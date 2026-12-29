@@ -60,7 +60,20 @@ pub(in crate::video) fn probe_info(source: &MediaSource, headers: &[(String, Str
         }
         (None, None) => return Err("no playable video or audio track".into()),
     };
-    Ok(MediaInfo::from_meta(meta, ColorGamut::Srgb))
+    let mut info = MediaInfo::from_meta(meta, ColorGamut::Srgb);
+    info.video_streams = mf::list_video_streams_raw(&reader);
+    info.audio_streams = mf::list_audio_tracks_raw(&reader)
+        .into_iter()
+        .map(super::super::AudioStreamInfo::from)
+        .collect();
+    if info
+        .video_streams
+        .first()
+        .is_some_and(|v| v.color.primaries.is_some_and(super::super::ColorPrimaries::is_wide_gamut))
+    {
+        info.gamut = ColorGamut::DisplayP3;
+    }
+    Ok(info)
 }
 
 /// Reads the first video stream's picture facts directly from its native media type (avoiding

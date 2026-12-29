@@ -13,6 +13,8 @@ fn default_media_info_is_empty_srgb() {
     assert_eq!(info.natural_size, None);
     assert!(!info.has_sound);
     assert_eq!(info.gamut, ColorGamut::Srgb);
+    assert!(info.video_streams.is_empty());
+    assert!(info.audio_streams.is_empty());
     assert_eq!(info.clone(), info);
     let dbg = format!("{info:?}");
     assert!(dbg.contains("MediaInfo"), "{dbg}");
@@ -100,6 +102,7 @@ fn probe_media_accepts_all_media_source_conversions() {
     all(target_os = "macos", feature = "macos-media"),
     all(target_os = "ios", feature = "ios-media"),
     all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux",
     target_os = "android"
 )))]
 #[test]
@@ -226,6 +229,11 @@ fn macos_probes_synthetic_wav_concurrently_on_worker_threads() {
         assert_eq!(info.natural_size, None);
         assert!(info.has_sound);
         assert_eq!(info.gamut, ColorGamut::Srgb);
+        assert!(info.video_streams.is_empty());
+        assert_eq!(info.audio_streams.len(), 1);
+        assert_eq!(info.audio_streams[0].codec.as_deref(), Some("pcm"));
+        assert_eq!(info.audio_streams[0].channels, Some(1));
+        assert_eq!(info.audio_streams[0].sample_rate, Some(44_100));
     }
 }
 
@@ -276,7 +284,21 @@ fn windows_probes_synthetic_wav_concurrently_on_worker_threads() {
         assert_eq!(info.natural_size, None);
         assert!(info.has_sound);
         assert_eq!(info.gamut, ColorGamut::Srgb);
+        assert!(info.video_streams.is_empty());
+        assert_eq!(info.audio_streams.len(), 1);
+        assert_eq!(info.audio_streams[0].codec.as_deref(), Some("pcm"));
+        assert_eq!(info.audio_streams[0].channels, Some(1));
+        assert_eq!(info.audio_streams[0].sample_rate, Some(44_100));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_probe_rejects_missing_and_directory() {
+    let missing = std::env::temp_dir().join(format!("rune_missing_probe_{}.mp4", std::process::id()));
+    let err = MediaInfo::probe(missing.as_path()).unwrap_err();
+    assert!(err.contains("no such file"), "{err}");
+    assert!(MediaInfo::probe(std::env::temp_dir()).is_err());
 }
 
 fn ref_source_coord(orient: Orient, bw: usize, bh: usize, x: usize, y: usize) -> (usize, usize) {

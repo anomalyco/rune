@@ -22,6 +22,26 @@ pub(crate) const MF_MT_VIDEO_ROTATION: Guid =
     Guid::from_u128(0xc380465d_2271_428c_9b83_ecea3b4a85c1);
 pub(crate) const MF_MT_DEFAULT_STRIDE: Guid =
     Guid::from_u128(0x644b4e48_1e02_4516_b0eb_c01ca9d49ac6);
+pub(crate) const MF_MT_AVG_BITRATE: Guid =
+    Guid::from_u128(0x20332624_fb0d_4d9e_bd0d_cbf6786c102e);
+pub(crate) const MF_MT_VIDEO_PROFILE: Guid =
+    Guid::from_u128(0xad76a80b_2d5c_4e0b_b375_64e520137036);
+pub(crate) const MF_MT_TRANSFER_FUNCTION: Guid =
+    Guid::from_u128(0x5fb0fce9_be5c_4935_a811_ec838f8eed93);
+pub(crate) const MF_MT_VIDEO_PRIMARIES: Guid =
+    Guid::from_u128(0xdbfbe4d7_0740_4ee0_8192_850ab0e21935);
+pub(crate) const MF_MT_MAX_LUMINANCE_LEVEL: Guid =
+    Guid::from_u128(0x50253128_c110_4de4_98ae_46a324fae6da);
+pub(crate) const MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL: Guid =
+    Guid::from_u128(0x58d4bf57_6f52_4733_a195_a9e29ecf9e27);
+pub(crate) const MF_MT_MAX_MASTERING_LUMINANCE: Guid =
+    Guid::from_u128(0xd6c6b997_272f_4ca1_8d00_8042111a0ff6);
+pub(crate) const MF_MT_MIN_MASTERING_LUMINANCE: Guid =
+    Guid::from_u128(0x839a4460_4e7e_4b4f_ae79_cc08905c7b27);
+pub(crate) const MF_MT_CUSTOM_VIDEO_PRIMARIES: Guid =
+    Guid::from_u128(0x47537213_8cfb_4722_aa34_fbc9e24d77b8);
+pub(crate) const MF_MT_AUDIO_CHANNEL_MASK: Guid =
+    Guid::from_u128(0x55fb5765_644a_4caf_8479_938983bb1588);
 pub(crate) const MF_MT_AUDIO_NUM_CHANNELS: Guid =
     Guid::from_u128(0x37e48bf5_645e_4c5b_89de_ada9e29b696a);
 pub(crate) const MF_MT_AUDIO_SAMPLES_PER_SECOND: Guid =
@@ -71,6 +91,26 @@ pub(crate) const MFVideoFormat_RGB32: Guid =
     Guid::from_u128(0x00000016_0000_0010_8000_00aa00389b71);
 pub(crate) const MFVideoFormat_ARGB32: Guid =
     Guid::from_u128(0x00000015_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_H264: Guid =
+    Guid::from_u128(0x34363248_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_HEVC: Guid =
+    Guid::from_u128(0x43564548_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_HEVC_ES: Guid =
+    Guid::from_u128(0x53564548_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_AV1: Guid =
+    Guid::from_u128(0x31305641_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_VP90: Guid =
+    Guid::from_u128(0x30395056_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_VP80: Guid =
+    Guid::from_u128(0x30385056_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_MP4V: Guid =
+    Guid::from_u128(0x5634504d_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_MJPG: Guid =
+    Guid::from_u128(0x47504a4d_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_WMV3: Guid =
+    Guid::from_u128(0x33564d57_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_H263: Guid =
+    Guid::from_u128(0x33363248_0000_0010_8000_00aa00389b71);
 pub(crate) const MFAudioFormat_PCM: Guid =
     Guid::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 pub(crate) const MFAudioFormat_Float: Guid =

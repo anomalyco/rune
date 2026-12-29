@@ -20,7 +20,10 @@ mod audio_tracks;
 mod error;
 mod foreign;
 
-pub(super) use audio_tracks::{list_audio_tracks, select_audio_stream};
+mod video_streams;
+
+pub(super) use audio_tracks::{list_audio_tracks, list_audio_tracks_raw, select_audio_stream};
+pub(super) use video_streams::{list_video_streams, list_video_streams_raw};
 mod format;
 mod reader_state;
 

@@ -220,6 +220,12 @@ pub(super) fn run_poster_job(job: PosterJob) {
                         let chapters = super::probe::read_chapters(&source, &asset);
                         crate::video::chapters::publish(&shared, chapters);
                     }
+                    if kind == Kind::Video && !lock(&shared.ctl).video_streams_loaded {
+                        let mut streams = super::probe::read_video_streams(&asset);
+                        let parsed = crate::video::stream_info::read_source_streams(&source);
+                        crate::video::stream_info::merge_video_streams(&mut streams, &parsed.video);
+                        crate::video::stream_info::publish(&shared, streams, true);
+                    }
                 }
                 let (generator, ranges) = if kind == Kind::Video && !asset::is_hls_source(&source) {
                     let ranges = asset::picture_ranges(&asset);
