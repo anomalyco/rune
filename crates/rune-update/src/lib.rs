@@ -71,7 +71,7 @@ pub use crate::crypto::{
     SigningKeySet, VerificationKey, default_digest_provider,
 };
 #[cfg(feature = "runtime")]
-pub use crate::config::RestartStyle;
+pub use crate::config::{HandoverSpacePolicy, RestartStyle};
 #[cfg(feature = "runtime")]
 pub use crate::trust::{MacCertificate, MacTeamPolicy};
 

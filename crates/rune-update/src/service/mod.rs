@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use rune_core::Waker;
 use rune_core::time::now;
 
-use crate::config::{RestartStyle, UpdaterConfig};
-use crate::hooks::{DefaultHooks, HandoffKind, ProfileLease, UpdateHooks};
+use crate::config::UpdaterConfig;
+use crate::hooks::{DefaultHooks, ProfileLease, UpdateHooks};
 use crate::machine::{self, Attempt, Effect, Event, Plan, State, View};
 use crate::model::BuildChannel;
 use crate::platform::Platform;
@@ -24,7 +24,9 @@ use crate::schedule::{
 use crate::store::{FailedApply, MemoryUpdateStore, UpdateStore};
 
 mod channel;
+mod handover;
 mod quit;
+use self::handover::HandoverCoord;
 mod recheck;
 mod worker;
 
@@ -68,8 +70,7 @@ pub struct UpdaterService {
     auto_install_on_ready: bool,
     auto_install_attempted: Option<(String, Option<String>)>,
     install_on_quit_opt_in: bool,
-    restart_style: RestartStyle,
-    pending_handover_attempt: Option<Attempt>,
+    handover: HandoverCoord,
     auto_check: AutoCheckState,
     stage_backoff: StageBackoff,
     failed_apply: Option<FailedApply>,
@@ -86,6 +87,7 @@ pub struct UpdaterService {
 impl Drop for UpdaterService {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.clear_deferred_handover();
         self.finish_quit();
     }
 }
@@ -166,8 +168,7 @@ impl UpdaterService {
             auto_install_on_ready: config.auto_install_on_ready,
             auto_install_attempted: None,
             install_on_quit_opt_in: config.install_on_quit,
-            restart_style: config.restart_style,
-            pending_handover_attempt: None,
+            handover: HandoverCoord::new(config.restart_style, config.handover_space_policy),
             auto_check: AutoCheckState::default(),
             stage_backoff: StageBackoff::Ready,
             failed_apply: None,
@@ -358,6 +359,7 @@ impl UpdaterService {
     /// relaunching (`R-08`: strictly separate from [`Self::handoff_quit`]).
     pub fn installs_on_quit(&self) -> bool {
         self.install_on_quit_active
+            || self.can_install_deferred_on_quit()
             || (!self.handoff_quit
                 && !machine::is_relaunch_handoff_active(&self.state)
                 && machine::can_install_on_quit(&self.state)
@@ -470,6 +472,7 @@ impl UpdaterService {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+        self.flush_deferred_handover();
         let progress = match self.staging_version_now() {
             Some(_) => self.progress.lock().ok().and_then(|p| p.progress),
             None => None,
@@ -486,10 +489,17 @@ impl UpdaterService {
         {
             let staged_key = (ver.clone(), self.staged_digest_for(ver));
             if self.auto_install_attempted.as_ref() != Some(&staged_key) {
-                self.auto_install_attempted = Some(staged_key);
-                let t = self.ticket();
-                self.own.insert(t);
-                self.dispatch(Event::InstallRequested(t));
+                if self.handover.should_defer_for_space() {
+                    self.handover.auto_install_deferred = true;
+                    self.arm_active_space_watch();
+                } else {
+                    self.handover.auto_install_deferred = false;
+                    self.disarm_active_space_watch();
+                    self.auto_install_attempted = Some(staged_key);
+                    let t = self.ticket();
+                    self.own.insert(t);
+                    self.dispatch(Event::InstallRequested(t));
+                }
             }
         }
         self.revision != before
@@ -596,21 +606,10 @@ impl UpdaterService {
             _ => {}
         }
 
-        let handover_abort = match &event {
-            Event::RestartSucceeded(a) if self.pending_handover_attempt == Some(*a) => {
-                self.pending_handover_attempt = None;
-                None
-            }
-            Event::RestartFailed(a, why)
-            | Event::RestartInvalidated(a, why)
-            | Event::RestartFallback(a, _, why)
-                if self.pending_handover_attempt == Some(*a) =>
-            {
-                self.pending_handover_attempt = None;
-                Some(why.clone())
-            }
-            _ => None,
-        };
+        if matches!(event, Event::Disposed) {
+            self.clear_deferred_handover();
+        }
+        let handover_abort = self.handover.settle_event(&event);
         let (next, effects) = machine::transition(&self.state, event);
         self.state = next;
         let view = machine::view(&self.state);
@@ -707,22 +706,7 @@ impl UpdaterService {
                     );
                 }
             }
-            Effect::Restart(a) => {
-                self.pending_quit_attempt = None;
-                let target_ver = match &self.state {
-                    State::Installing { info, .. } => Some(info.version.clone()),
-                    _ => self.ready_version_now().map(str::to_owned),
-                };
-                let click_epoch_us = self
-                    .pending_install_click_epoch_us
-                    .take()
-                    .or_else(crate::apply::take_click_epoch_us_from_env);
-                let handover_state = (self.restart_style == RestartStyle::Handover)
-                    .then(|| self.hooks.on_handover_save());
-                self.hooks.on_before_handoff(HandoffKind::Relaunch);
-                self.pending_handover_attempt = handover_state.is_some().then_some(a);
-                self.send(Job::Install(a, target_ver, click_epoch_us, handover_state));
-            }
+            Effect::Restart(a) => self.start_or_defer_restart(a),
             Effect::External(a, url) => self.send(Job::External(a, url)),
             Effect::Cancel(a) => {
                 self.cancelled_before.fetch_max(a, Ordering::AcqRel);

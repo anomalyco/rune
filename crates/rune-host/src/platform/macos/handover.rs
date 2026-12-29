@@ -6,11 +6,14 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use rune_core::handover::{HandoverHost, HandoverWindow, PromoteSignal};
+use rune_core::handover::{
+    ActiveSpaceCallback, HandoverHost, HandoverSpaceHost, HandoverWindow, PromoteSignal,
+};
 use rune_objc::app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWindow,
     NSWindowAnimationBehavior, NSWindowOrderingMode, NSWindowStyleMask,
@@ -22,6 +25,8 @@ use rune_objc::{
 };
 use winit::platform::macos::WindowExtMacOS;
 use winit::window::Window;
+
+use crate::window::displays::watch::macos::MacActiveSpaceWatch;
 
 const MAIN_PREPARE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAIN_YIELD_TIMEOUT: Duration = Duration::from_secs(1);
@@ -77,6 +82,7 @@ pub(crate) struct WindowCandidate {
     pub height: f64,
     pub fullscreen: bool,
     pub miniaturized: bool,
+    pub on_active_space: bool,
 }
 
 /// Selects the single eligible window for live handover, or `None` to fall back to a standard
@@ -102,9 +108,25 @@ pub(crate) fn select_handover_window(
     win.is_valid().then_some(win)
 }
 
+/// Returns `true` when `candidates` contains a single handover-eligible window and that window is
+/// currently on an inactive Space (`!NSWindow.isOnActiveSpace`).
+pub(crate) fn is_handover_candidate_on_inactive_space(candidates: &[WindowCandidate]) -> bool {
+    let [only] = candidates else {
+        return false;
+    };
+    select_handover_window(candidates, false).is_some() && !only.on_active_space
+}
+
 static WANT_REGULAR: AtomicBool = AtomicBool::new(true);
 static PROMOTE_STARTED: AtomicBool = AtomicBool::new(false);
 static INCOMING_TARGET: Mutex<Option<IncomingTarget>> = Mutex::new(None);
+static SPACE_WAITER: Mutex<Option<ActiveSpaceCallback>> = Mutex::new(None);
+
+thread_local! {
+    /// Main-thread-only `NSWorkspaceActiveSpaceDidChangeNotification` observer armed while a
+    /// handover is waiting for the outgoing window's Space to become active.
+    static SPACE_WATCH: RefCell<Option<MacActiveSpaceWatch>> = const { RefCell::new(None) };
+}
 
 /// Registers the macOS window-host handover callbacks with `rune_core::handover`.
 #[doc(hidden)]
@@ -113,6 +135,10 @@ pub fn register() {
         prepare,
         yield_activation,
         abort,
+    });
+    rune_core::handover::register_space_host(HandoverSpaceHost {
+        is_on_inactive_space,
+        watch_active_space,
     });
 }
 
@@ -278,6 +304,113 @@ fn prepare() -> Option<HandoverWindow> {
     run_on_main_sync(MAIN_PREPARE_TIMEOUT, prepare_on_main).flatten()
 }
 
+fn collect_candidates(app: &NSApplication) -> Vec<WindowCandidate> {
+    let windows = app.windows();
+    let panel_cls = class!(NSPanel);
+    let mut candidates = Vec::new();
+    for idx in 0..windows.count() {
+        let Some(raw) = windows.object_at_index(idx) else {
+            continue;
+        };
+        // SAFETY: `NSApplication.windows` contains only `NSWindow` (and subclass) instances.
+        let win: Retained<NSWindow> = unsafe { raw.cast() };
+        if !win.is_visible() && !win.is_miniaturized() {
+            continue;
+        }
+        if !is_ordinary_window(&win, panel_cls) {
+            continue;
+        }
+        let frame = win.frame();
+        let style = win.style_mask();
+        candidates.push(WindowCandidate {
+            window_number: win.window_number() as i64,
+            x: frame.origin.x,
+            y: frame.origin.y,
+            width: frame.size.width,
+            height: frame.size.height,
+            fullscreen: style.contains(NSWindowStyleMask::FullScreen),
+            miniaturized: win.is_miniaturized(),
+            on_active_space: win.is_on_active_space(),
+        });
+    }
+    candidates
+}
+
+fn is_on_inactive_space() -> bool {
+    run_on_main_sync(MAIN_PREPARE_TIMEOUT, is_on_inactive_space_on_main).unwrap_or(false)
+}
+
+fn is_on_inactive_space_on_main() -> bool {
+    if !NSThread::is_main_thread() {
+        return false;
+    }
+    autoreleasepool(|| {
+        // SAFETY: `NSThread::is_main_thread()` was verified above.
+        let app = unsafe { NSApplication::shared_application() };
+        is_handover_candidate_on_inactive_space(&collect_candidates(&app))
+    })
+}
+
+fn watch_active_space(callback: Option<ActiveSpaceCallback>) {
+    let installing = callback.is_some();
+    *SPACE_WAITER.lock().unwrap_or_else(|e| e.into_inner()) = callback;
+    let task: fn() = if installing {
+        install_space_watch_on_main
+    } else {
+        clear_space_watch_on_main
+    };
+    if NSThread::is_main_thread() {
+        task();
+    } else {
+        rune_core::main_queue::on_main(task);
+    }
+}
+
+fn install_space_watch_on_main() {
+    if !NSThread::is_main_thread() {
+        return;
+    }
+    if SPACE_WAITER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        clear_space_watch_on_main();
+        return;
+    }
+    let installed = SPACE_WATCH.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(ref existing) = *guard {
+            existing.clear_queued();
+            true
+        } else {
+            *guard = MacActiveSpaceWatch::new(Arc::new(fire_space_waiter));
+            guard.is_some()
+        }
+    });
+    // Re-check after installing so a Space switch between query and registration is never missed;
+    // also release the waiter if AppKit could not install an observer.
+    if !installed || !is_on_inactive_space_on_main() {
+        fire_space_waiter();
+    }
+}
+
+fn clear_space_watch_on_main() {
+    if !NSThread::is_main_thread() {
+        return;
+    }
+    if SPACE_WAITER.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    SPACE_WATCH.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+fn fire_space_waiter() {
+    let cb = SPACE_WAITER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    rune_core::main_queue::on_main(clear_space_watch_on_main);
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
 fn prepare_on_main() -> Option<HandoverWindow> {
     if !NSThread::is_main_thread() {
         return None;
@@ -286,33 +419,7 @@ fn prepare_on_main() -> Option<HandoverWindow> {
         // SAFETY: `NSThread::is_main_thread()` was verified above.
         let app = unsafe { NSApplication::shared_application() };
         let was_active = app.is_active();
-        let windows = app.windows();
-        let panel_cls = class!(NSPanel);
-        let mut candidates = Vec::new();
-        for idx in 0..windows.count() {
-            let Some(raw) = windows.object_at_index(idx) else {
-                continue;
-            };
-            // SAFETY: `NSApplication.windows` contains only `NSWindow` (and subclass) instances.
-            let win: Retained<NSWindow> = unsafe { raw.cast() };
-            if !win.is_visible() && !win.is_miniaturized() {
-                continue;
-            }
-            if !is_ordinary_window(&win, panel_cls) {
-                continue;
-            }
-            let frame = win.frame();
-            let style = win.style_mask();
-            candidates.push(WindowCandidate {
-                window_number: win.window_number() as i64,
-                x: frame.origin.x,
-                y: frame.origin.y,
-                width: frame.size.width,
-                height: frame.size.height,
-                fullscreen: style.contains(NSWindowStyleMask::FullScreen),
-                miniaturized: win.is_miniaturized(),
-            });
-        }
+        let candidates = collect_candidates(&app);
         select_handover_window(&candidates, was_active)
     })?;
     rune_core::handover::set_input_frozen(true);
@@ -393,6 +500,7 @@ mod tests {
             height: 600.0,
             fullscreen: false,
             miniaturized: false,
+            on_active_space: true,
         }
     }
 
@@ -437,5 +545,33 @@ mod tests {
         assert!(!first_present_focus(false, true));
         assert!(first_present_focus(true, false));
         assert!(!first_present_focus(false, false));
+    }
+
+    #[test]
+    fn inactive_space_check_matches_only_single_eligible_off_space_window() {
+        assert!(!is_handover_candidate_on_inactive_space(&[]));
+        assert!(!is_handover_candidate_on_inactive_space(&[normal(1)]));
+
+        let mut off = normal(1);
+        off.on_active_space = false;
+        assert!(is_handover_candidate_on_inactive_space(&[off]));
+        // Immediate policy still selects the off-Space window rather than falling back to restart.
+        assert_eq!(
+            select_handover_window(&[off], false).map(|w| w.window_number),
+            Some(1)
+        );
+
+        // Multi-window, fullscreen, minimized, and invalid windows fall back to standard restart
+        // rather than waiting on a Space switch.
+        assert!(!is_handover_candidate_on_inactive_space(&[off, normal(2)]));
+        let mut fs = off;
+        fs.fullscreen = true;
+        assert!(!is_handover_candidate_on_inactive_space(&[fs]));
+        let mut mini = off;
+        mini.miniaturized = true;
+        assert!(!is_handover_candidate_on_inactive_space(&[mini]));
+        let mut bad = off;
+        bad.window_number = 0;
+        assert!(!is_handover_candidate_on_inactive_space(&[bad]));
     }
 }

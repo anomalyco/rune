@@ -118,7 +118,23 @@ pub struct HandoverHost {
     pub abort: fn(),
 }
 
+/// One-shot callback invoked when the active macOS Space changes.
+pub type ActiveSpaceCallback = Box<dyn FnOnce() + Send + 'static>;
+
+/// Optional active-Space query and zero-polling observer callbacks registered by `rune-host` on
+/// macOS so live handover can wait until the outgoing window's Space is active.
+#[derive(Clone, Copy)]
+pub struct HandoverSpaceHost {
+    /// Returns `true` when a single handover-eligible window is open and is currently on an
+    /// inactive Space (`!NSWindow.isOnActiveSpace`).
+    pub is_on_inactive_space: fn() -> bool,
+    /// Installs or replaces a one-shot callback invoked on the next active-Space change
+    /// (`NSWorkspaceActiveSpaceDidChangeNotification`), or removes the observer when `None`.
+    pub watch_active_space: fn(Option<ActiveSpaceCallback>),
+}
+
 static HOST: OnceLock<HandoverHost> = OnceLock::new();
+static SPACE_HOST: OnceLock<HandoverSpaceHost> = OnceLock::new();
 static INPUT_FROZEN: AtomicBool = AtomicBool::new(false);
 static INCOMING: AtomicBool = AtomicBool::new(false);
 static INCOMING_WINDOW: Mutex<Option<(u32, HandoverWindow)>> = Mutex::new(None);
@@ -230,6 +246,25 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<HandoverEnvelope, String> {
 /// Registers the process's window-host handover callbacks (first registration wins).
 pub fn register_host(host: HandoverHost) {
     HOST.set(host).ok();
+}
+
+/// Registers the process's active-Space handover callbacks (first registration wins).
+pub fn register_space_host(host: HandoverSpaceHost) {
+    SPACE_HOST.set(host).ok();
+}
+
+/// Returns `true` when a single handover-eligible window is open on an inactive macOS Space.
+/// Always returns `false` when no space host is registered or on non-macOS targets.
+pub fn is_window_on_inactive_space() -> bool {
+    SPACE_HOST.get().is_some_and(|h| (h.is_on_inactive_space)())
+}
+
+/// Installs, replaces, or clears (`None`) a one-shot callback invoked when the active macOS Space
+/// changes. No-op when no space host is registered or on non-macOS targets.
+pub fn watch_active_space(callback: Option<ActiveSpaceCallback>) {
+    if let Some(host) = SPACE_HOST.get() {
+        (host.watch_active_space)(callback);
+    }
 }
 
 /// Asks the registered window host to freeze input and capture the single eligible window.
