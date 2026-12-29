@@ -196,13 +196,16 @@ fn step_with_publishes_initialized_only_after_callback_and_serializes_readers() 
 
     let lazy = LazyInit::new(1, 1);
     let entered = Barrier::new(2);
+    let checked = Barrier::new(2);
     let wrote = AtomicBool::new(false);
 
     std::thread::scope(|s| {
         let reader = s.spawn(|| {
             entered.wait();
+            let saw_uninit = lazy.has_uninit();
+            checked.wait();
             assert!(
-                lazy.has_uninit(),
+                saw_uninit,
                 "any_uninit must stay true until step_with's callback finishes",
             );
             let effects = collect(lazy.step(Event::Read(SubresourceRange::single(0, 0))));
@@ -214,6 +217,7 @@ fn step_with_publishes_initialized_only_after_callback_and_serializes_readers() 
             assert_eq!(collect(effects), vec![Effect::ClearSubresource(sub(0, 0))]);
             assert!(lazy.has_uninit(), "fast path must stay uninit while callback runs");
             entered.wait();
+            checked.wait();
             std::thread::yield_now();
             wrote.store(true, Ordering::Release);
         });
