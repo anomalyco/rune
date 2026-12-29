@@ -386,6 +386,21 @@ pub(crate) fn repair_for_adopt(
             return Ok(None);
         }
 
+        // Read the existing `PKEY_AppUserModel_ID` before `SetPath` so we preserve it even if the
+        // shell link implementation resets properties while retargeting.
+        let store: ComPtr<IPropertyStore> = link.cast().map_err(err("properties"))?;
+        let mut existing_pv = PropVariant::empty();
+        (store.vtbl().GetValue)(
+            store.as_raw(),
+            &PKEY_APP_USER_MODEL_ID,
+            existing_pv.out_ptr(),
+        )
+        .ok()
+        .map_err(err("read app id"))?;
+        let existing_id = existing_pv
+            .as_wide_string()
+            .filter(|s| !s.trim().is_empty());
+
         let mut modified = false;
         if retarget {
             (link.vtbl().SetPath)(link.as_raw(), target_w.as_ptr())
@@ -403,21 +418,31 @@ pub(crate) fn repair_for_adopt(
             modified = true;
         }
 
-        let store: ComPtr<IPropertyStore> = link.cast().map_err(err("properties"))?;
-        let mut existing_pv = PropVariant::empty();
-        (store.vtbl().GetValue)(
-            store.as_raw(),
-            &PKEY_APP_USER_MODEL_ID,
-            existing_pv.out_ptr(),
-        )
-        .ok()
-        .map_err(err("read app id"))?;
-        let existing_id = existing_pv
-            .as_wide_string()
-            .filter(|s| !s.trim().is_empty());
-
         let (preserved_app_id, matches_default) = match existing_id {
             Some(id) => {
+                if retarget {
+                    let mut after_pv = PropVariant::empty();
+                    (store.vtbl().GetValue)(
+                        store.as_raw(),
+                        &PKEY_APP_USER_MODEL_ID,
+                        after_pv.out_ptr(),
+                    )
+                    .ok()
+                    .map_err(err("read app id"))?;
+                    if after_pv
+                        .as_wide_string()
+                        .filter(|s| !s.trim().is_empty())
+                        .is_none()
+                    {
+                        (store.vtbl().SetValue)(
+                            store.as_raw(),
+                            &PKEY_APP_USER_MODEL_ID,
+                            existing_pv.as_raw_ptr(),
+                        )
+                        .ok()
+                        .map_err(err("restore app id"))?;
+                    }
+                }
                 let is_default = id == default_app_id;
                 (Some(id), is_default)
             }
@@ -500,9 +525,13 @@ pub(crate) fn arguments_of_for_test(path: &Path) -> Option<String> {
     }
 }
 
-#[cfg(test)]
+/// Reads the non-empty `PKEY_AppUserModel_ID` stored in a `.lnk` shortcut (including
+/// `VT_VECTOR | VT_LPWSTR` values written by installers such as Velopack).
 #[allow(unsafe_code)]
-pub(crate) fn app_id_of_for_test(path: &Path) -> Option<String> {
+pub(crate) fn app_id_of(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
     let path_w = wide_nul(path.as_os_str()).ok()?;
     let _com = CoGuard::init().ok()?;
     // SAFETY: COM calls on an owned `IShellLinkW` instance; `pv` clears itself on drop.
@@ -517,6 +546,147 @@ pub(crate) fn app_id_of_for_test(path: &Path) -> Option<String> {
         (store.vtbl().GetValue)(store.as_raw(), &PKEY_APP_USER_MODEL_ID, pv.out_ptr())
             .ok()
             .ok()?;
-        pv.as_wide_string()
+        pv.as_wide_string().filter(|s| !s.trim().is_empty())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn app_id_of_for_test(path: &Path) -> Option<String> {
+    app_id_of(path)
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) fn set_app_id_vector_for_test(path: &Path, values: &[&str]) -> Result<(), String> {
+    use rune_win32::Win32::System::Com::StructuredStorage::CALPWSTR;
+    use rune_win32::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
+    use rune_win32::Win32::System::Variant::{VT_LPWSTR, VT_VECTOR};
+
+    let path_w = wide_nul(path.as_os_str()).map_err(|e| e.to_string())?;
+    let _com = CoGuard::init().map_err(|e| e.to_string())?;
+    // SAFETY: Allocates a `CALPWSTR` and its NUL-terminated UTF-16 elements with `CoTaskMemAlloc`,
+    // matching `InitPropVariantFromStringVector`; `PropVariant` frees them via `PropVariantClear`
+    // on drop.
+    unsafe {
+        let elems = if values.is_empty() {
+            ptr::null_mut()
+        } else {
+            let buf = CoTaskMemAlloc(values.len() * size_of::<PWSTR>()).cast::<PWSTR>();
+            if buf.is_null() {
+                return Err("CoTaskMemAlloc failed".to_owned());
+            }
+            for (i, s) in values.iter().enumerate() {
+                let wide = match wide_nul(OsStr::new(s)) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        for j in 0..i {
+                            CoTaskMemFree((*buf.add(j)).cast());
+                        }
+                        CoTaskMemFree(buf.cast());
+                        return Err(e.to_string());
+                    }
+                };
+                let str_buf = CoTaskMemAlloc(wide.len() * size_of::<u16>()).cast::<u16>();
+                if str_buf.is_null() {
+                    for j in 0..i {
+                        CoTaskMemFree((*buf.add(j)).cast());
+                    }
+                    CoTaskMemFree(buf.cast());
+                    return Err("CoTaskMemAlloc failed".to_owned());
+                }
+                ptr::copy_nonoverlapping(wide.as_ptr(), str_buf, wide.len());
+                buf.add(i).write(str_buf);
+            }
+            buf
+        };
+        let mut raw = PROPVARIANT::default();
+        raw.Anonymous.Anonymous.vt = VT_VECTOR | VT_LPWSTR;
+        raw.Anonymous.Anonymous.Anonymous.calpwstr = CALPWSTR {
+            cElems: u32::try_from(values.len()).map_err(|e| e.to_string())?,
+            pElems: elems,
+        };
+        let pv = PropVariant::from_raw(raw);
+
+        let link: ComPtr<IShellLinkW> =
+            co_create(&CLSID_SHELL_LINK, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+        let file: ComPtr<IPersistFile> = link.cast().map_err(|e| e.to_string())?;
+        (file.vtbl().Load)(file.as_raw(), path_w.as_ptr(), STGM_READWRITE)
+            .ok()
+            .map_err(|e| e.to_string())?;
+        let store: ComPtr<IPropertyStore> = link.cast().map_err(|e| e.to_string())?;
+        (store.vtbl().SetValue)(store.as_raw(), &PKEY_APP_USER_MODEL_ID, pv.as_raw_ptr())
+            .ok()
+            .map_err(|e| e.to_string())?;
+        (store.vtbl().Commit)(store.as_raw())
+            .ok()
+            .map_err(|e| e.to_string())?;
+        (file.vtbl().Save)(file.as_raw(), ptr::null(), 1)
+            .ok()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) fn app_id_vt_for_test(path: &Path) -> Option<rune_win32::Win32::System::Variant::VARENUM> {
+    let path_w = wide_nul(path.as_os_str()).ok()?;
+    let _com = CoGuard::init().ok()?;
+    // SAFETY: COM calls on an owned `IShellLinkW` instance; `pv` clears itself on drop.
+    unsafe {
+        let link: ComPtr<IShellLinkW> = co_create(&CLSID_SHELL_LINK, CLSCTX_INPROC_SERVER).ok()?;
+        let file: ComPtr<IPersistFile> = link.cast().ok()?;
+        (file.vtbl().Load)(file.as_raw(), path_w.as_ptr(), STGM_READ)
+            .ok()
+            .ok()?;
+        let store: ComPtr<IPropertyStore> = link.cast().ok()?;
+        let mut pv = PropVariant::empty();
+        (store.vtbl().GetValue)(store.as_raw(), &PKEY_APP_USER_MODEL_ID, pv.out_ptr())
+            .ok()
+            .ok()?;
+        Some(pv.vt())
+    }
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) fn has_toast_clsid_for_test(path: &Path) -> bool {
+    use rune_win32::Win32::System::Variant::VT_CLSID;
+
+    let Ok(path_w) = wide_nul(path.as_os_str()) else {
+        return false;
+    };
+    let Ok(_com) = CoGuard::init() else {
+        return false;
+    };
+    // SAFETY: COM calls on an owned `IShellLinkW` instance; `pv` clears itself on drop.
+    unsafe {
+        let Ok(link) = co_create::<IShellLinkW>(&CLSID_SHELL_LINK, CLSCTX_INPROC_SERVER) else {
+            return false;
+        };
+        let Ok(file) = link.cast::<IPersistFile>() else {
+            return false;
+        };
+        if (file.vtbl().Load)(file.as_raw(), path_w.as_ptr(), STGM_READ)
+            .ok()
+            .is_err()
+        {
+            return false;
+        }
+        let Ok(store) = link.cast::<IPropertyStore>() else {
+            return false;
+        };
+        let mut pv = PropVariant::empty();
+        if (store.vtbl().GetValue)(
+            store.as_raw(),
+            &PKEY_APP_USER_MODEL_TOAST_ACTIVATOR_CLSID,
+            pv.out_ptr(),
+        )
+        .ok()
+        .is_err()
+        {
+            return false;
+        }
+        pv.vt() == VT_CLSID
     }
 }

@@ -470,3 +470,106 @@ fn adopt_rejects_mismatch_traversal_other_owner_and_unsigned_policy() {
     );
     assert!(registry::entry_root_under(&sb.targets.uninstall_key, "Example.App").is_some());
 }
+
+#[test]
+fn adopt_and_refresh_preserve_velopack_string_vector_app_user_model_id() {
+    use rune_win32::Win32::System::Variant::{VT_LPWSTR, VT_VECTOR};
+
+    let sb = Sandbox::new("velopack-aumid-vec");
+    let spec = ProductSpec::new("Example", "Example.App", "Example.exe", "2.0.0")
+        .with_app_artifact("example", "desktop");
+    let (parent, current, exe) = sb.make_velopack_layout("ExampleApp", "Example.exe");
+    let update_exe = parent.join("Update.exe");
+    sb.write_foreign_entry("Example.App", &parent, "Example");
+
+    let link_file = spec.shortcut_file_name().unwrap();
+    // Start Menu shortcut already targets `current\Example.exe` with a `VT_VECTOR | VT_LPWSTR` ID.
+    let start_lnk = sb.targets.start_menu_dir.as_ref().unwrap().join(&link_file);
+    shortcut::create(&start_lnk, &exe, "", None, "Example", &current).unwrap();
+    shortcut::set_app_id_vector_for_test(&start_lnk, &["velopack.Example.App"]).unwrap();
+    assert_eq!(shortcut::app_id_vt_for_test(&start_lnk), Some(VT_VECTOR | VT_LPWSTR));
+
+    // Desktop shortcut targets `Update.exe --processStart Example.exe` with a `VT_VECTOR | VT_LPWSTR` ID.
+    let desktop_lnk = sb.targets.desktop_dir.as_ref().unwrap().join(&link_file);
+    shortcut::create(&desktop_lnk, &update_exe, "", None, "Example", &parent).unwrap();
+    shortcut::set_arguments_for_test(&desktop_lnk, "--processStart Example.exe").unwrap();
+    shortcut::set_app_id_vector_for_test(&desktop_lnk, &["velopack.Example.App"]).unwrap();
+
+    // Taskbar pin carries an empty `VT_VECTOR | VT_LPWSTR`, which should fall back to `spec.app_id`.
+    let empty_vec_lnk = sb
+        .targets
+        .taskbar_pins_dir
+        .as_ref()
+        .unwrap()
+        .join("EmptyVec.lnk");
+    shortcut::create(&empty_vec_lnk, &exe, "", None, "Example", &current).unwrap();
+    shortcut::set_app_id_vector_for_test(&empty_vec_lnk, &[]).unwrap();
+
+    let outcome = adopt_in(
+        &sb.targets,
+        &spec,
+        &exe,
+        &[velopack_candidate("Example.App")],
+        &WindowsPublisherPolicy::Disabled,
+    )
+    .expect("adopt succeeds");
+
+    match outcome {
+        AdoptOutcome::Adopted {
+            repaired_shortcuts,
+            preserved_app_user_model_ids,
+            ..
+        } => {
+            assert_eq!(repaired_shortcuts, 2);
+            assert_eq!(
+                preserved_app_user_model_ids,
+                vec!["velopack.Example.App".to_owned()]
+            );
+        }
+        other => panic!("expected Adopted, got {other:?}"),
+    }
+
+    for lnk in [&start_lnk, &desktop_lnk] {
+        assert!(shortcut::target_of(lnk).is_some_and(|t| same_path(&t, &exe)));
+        assert_eq!(
+            shortcut::app_id_of_for_test(lnk).as_deref(),
+            Some("velopack.Example.App")
+        );
+        assert_eq!(shortcut::app_id_vt_for_test(lnk), Some(VT_VECTOR | VT_LPWSTR));
+        assert!(!shortcut::has_toast_clsid_for_test(lnk));
+    }
+    assert_eq!(
+        shortcut::app_id_of_for_test(&empty_vec_lnk).as_deref(),
+        Some("Example.App")
+    );
+    assert!(shortcut::has_toast_clsid_for_test(&empty_vec_lnk));
+
+    // A subsequent post-update `refresh_in` must not clobber the preserved ID or stamp
+    // `spec.app_id`'s toast activator CLSID onto a shortcut carrying a different ID.
+    let mut updated = spec.clone();
+    updated.version = "2.1.0".to_owned();
+    assert!(crate::win_install::refresh_in(&sb.targets, &updated, &current).unwrap());
+    for lnk in [&start_lnk, &desktop_lnk] {
+        assert_eq!(
+            shortcut::app_id_of_for_test(lnk).as_deref(),
+            Some("velopack.Example.App")
+        );
+        assert_eq!(shortcut::app_id_vt_for_test(lnk), Some(VT_VECTOR | VT_LPWSTR));
+        assert!(!shortcut::has_toast_clsid_for_test(lnk));
+    }
+
+    // Calling `stamp_toast_clsid` directly also leaves the `VT_VECTOR | VT_LPWSTR` ID intact.
+    shortcut::stamp_toast_clsid(&start_lnk, &spec.toast_activator()).unwrap();
+    assert!(shortcut::has_toast_clsid_for_test(&start_lnk));
+    assert_eq!(
+        shortcut::app_id_of_for_test(&start_lnk).as_deref(),
+        Some("velopack.Example.App")
+    );
+    assert_eq!(shortcut::app_id_vt_for_test(&start_lnk), Some(VT_VECTOR | VT_LPWSTR));
+
+    // Default (matching `spec.app_id`) shortcut still receives `ToastActivatorCLSID` on `refresh_in`.
+    shortcut::create(&desktop_lnk, &exe, &spec.app_id, None, "Example", &current).unwrap();
+    assert!(!shortcut::has_toast_clsid_for_test(&desktop_lnk));
+    assert!(crate::win_install::refresh_in(&sb.targets, &updated, &current).unwrap());
+    assert!(shortcut::has_toast_clsid_for_test(&desktop_lnk));
+}
