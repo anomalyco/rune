@@ -146,6 +146,18 @@ impl RuntimeCore {
         at: (f32, f32),
         hit_offset: Option<usize>,
     ) -> Option<(PopupMenu, FieldMenu)> {
+        self.build_field_menu_inner(app, i, path, at, hit_offset, false)
+    }
+
+    fn build_field_menu_inner(
+        &self,
+        app: &mut dyn AppDriver,
+        i: usize,
+        path: String,
+        at: (f32, f32),
+        hit_offset: Option<usize>,
+        spell_at_caret: bool,
+    ) -> Option<(PopupMenu, FieldMenu)> {
         let input = self.tree.node(i).input.as_deref()?;
         if input.field_menu_disabled {
             return None;
@@ -165,14 +177,24 @@ impl RuntimeCore {
             let e = access(app.states())?;
             let is_secure = secure || e.is_secure();
             let (a, b) = e.range();
-            let word = spell
-                .then(|| crate::spell::misspelled(&e.text, None))
-                .filter(|found| {
-                    found.contains(&(a, b))
-                        && !input.is_spellcheck_explicitly_skipped(a, b)
-                        && (e.is_plain() || !e.pills().any(|(r, _)| r.start < b && a < r.end))
+            let word = (spell && !is_secure)
+                .then(|| {
+                    if a < b {
+                        crate::spell::misspelled(&e.text, None)
+                            .contains(&(a, b))
+                            .then_some((a, b))
+                    } else if spell_at_caret && e.preedit().is_none() && !e.has_extra_carets() {
+                        crate::spell::misspelled_at(&e.text, a)
+                    } else {
+                        None
+                    }
                 })
-                .map(|_| (a, b, Box::<str>::from(&e.text[a..b])));
+                .flatten()
+                .filter(|&(wa, wb)| {
+                    !input.is_spellcheck_explicitly_skipped(wa, wb)
+                        && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))
+                })
+                .map(|(wa, wb)| (wa, wb, Box::<str>::from(&e.text[wa..wb])));
             let suggestions: Box<[Box<str>]> = word
                 .as_ref()
                 .map(|w| crate::spell::suggest(&w.2).into_iter().map(String::into_boxed_str).collect())
@@ -362,7 +384,7 @@ impl RuntimeCore {
         if changed_sel && let Some(selection_change) = selection_change {
             selection_change(app.states(), one);
         }
-        let Some((menu, field)) = self.build_field_menu(app, i, path.clone(), at, hit_offset) else {
+        let Some((menu, field)) = self.build_field_menu_inner(app, i, path.clone(), at, hit_offset, hit_at.is_none()) else {
             if focus_changed || changed_sel || has_custom_menu {
                 if (self.host.text_menus || from_touch) && (changed_sel || focus_changed) {
                     self.edit.bump_touch_selection_rev();

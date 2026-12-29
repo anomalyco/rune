@@ -1,0 +1,1 @@
+- Text fields (`rune-runtime`): include spelling suggestions and Learn Spelling when opening a field's context menu from the keyboard (Menu key or Shift+F10) with a collapsed caret on a misspelled word, leaving the caret unselected until a suggestion is picked.
