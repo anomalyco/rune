@@ -5,7 +5,25 @@ fn ref_sanitize_with(single_line: bool, secure: bool, s: &str) -> (bool, String)
         if !s.contains(is_line_break) {
             return (false, s.to_owned());
         }
-        return (true, s.chars().filter(|&c| !is_line_break(c)).collect());
+        if secure {
+            return (true, s.chars().filter(|&c| !is_line_break(c)).collect());
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut pending_space = false;
+        for c in s.chars() {
+            if is_line_break(c) {
+                if !out.is_empty() {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if pending_space && !out.ends_with(' ') && c != ' ' {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(c);
+        }
+        return (true, out);
     }
     if !s.contains('\r') {
         return (false, s.to_owned());
@@ -271,5 +289,64 @@ fn count_newlines_matches_reference_across_alignments_and_flush_boundaries() {
             let want = buf.iter().filter(|&&b| b == b'\n').count();
             assert_eq!(count_newlines(&buf), want, "lane={lane} nb=0x{nb:02X}");
         }
+    }
+}
+
+#[test]
+fn single_line_plain_paste_joins_lines_with_space_and_keeps_secure_stripping() {
+    let cases = [
+        ("12 Harbor Street\nBoston", "12 Harbor Street Boston"),
+        ("12 Harbor Street\r\nBoston", "12 Harbor Street Boston"),
+        ("12 Harbor Street\rBoston", "12 Harbor Street Boston"),
+        ("12 Harbor Street\u{2028}Boston", "12 Harbor Street Boston"),
+        ("12 Harbor Street\u{2029}Boston", "12 Harbor Street Boston"),
+        ("12 Harbor Street\n\nBoston", "12 Harbor Street Boston"),
+        ("12 Harbor Street\r\n\r\nBoston", "12 Harbor Street Boston"),
+        ("token123\n", "token123"),
+        ("token123\r\n", "token123"),
+        ("token123\r", "token123"),
+        ("\n\r\nBoston\r\n\n", "Boston"),
+        ("\r\n\n", ""),
+        ("a \nb", "a b"),
+        ("a\n b", "a b"),
+        ("a \n b", "a  b"),
+        ("a\n \nb", "a b"),
+        ("a\t\nb", "a\t b"),
+        ("a\u{00A0}\nb", "a\u{00A0} b"),
+    ];
+    for (input, want) in cases {
+        let mut field = TextEdit::new("");
+        field.set_single_line(true);
+        field.paste(input);
+        assert_eq!(field.text, want, "plain paste for {input:?}");
+    }
+
+    // Matches formatted rich paste, unformatted HTML fallback, and budgeted HTML fallback.
+    let address = "12 Harbor Street\nBoston";
+    let mut formatted = TextEdit::new("").rich();
+    formatted.set_single_line(true);
+    formatted.paste_html("<b>12 Harbor Street</b><br>Boston", address);
+    assert_eq!(formatted.text, "12 Harbor Street Boston");
+
+    let mut unformatted = TextEdit::new("").rich();
+    unformatted.set_single_line(true);
+    unformatted.paste_html("<p>12 Harbor Street</p><p>Boston</p>", address);
+    assert_eq!(unformatted.text, "12 Harbor Street Boston");
+
+    let mut budgeted = TextEdit::new("").rich().with_input_budget(InputBudget::chars(20));
+    budgeted.set_single_line(true);
+    budgeted.paste_html("<b>12 Harbor Street</b><br>Boston", address);
+    assert_eq!(budgeted.text, "12 Harbor Street Bos");
+
+    // Single-line secure fields still strip line breaks without inserting spaces.
+    for (input, want) in [
+        ("12 Harbor Street\nBoston", "12 Harbor StreetBoston"),
+        ("pw\r\n", "pw"),
+        ("a\rb\u{2028}c\u{2029}d\n", "abcd"),
+    ] {
+        let mut secure = TextEdit::new("").secure();
+        secure.set_single_line(true);
+        secure.paste(input);
+        assert_eq!(secure.text, want, "secure paste for {input:?}");
     }
 }

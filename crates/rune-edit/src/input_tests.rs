@@ -294,19 +294,17 @@ fn single_line_and_secure_fields_strip_only_line_breaks_keeping_tabs_and_control
     assert_eq!(pw.display_index(2), 2 * bullet);
     assert_eq!(pw.model_index(2 * bullet), 2);
 
-    // Single-line plain and secure fields strip LF, CR, U+2028, and U+2029, while keeping `\t`
-    // and other control characters (matching HTML `<input>` value sanitization + Parley's
-    // hard-break separators).
+    // Single-line plain fields replace interior line breaks (LF, CR, U+2028, U+2029) with a space
+    // while secure fields strip them; both keep `\t` and other control characters intact.
     let payload = "a\tb\x00\x07\x0b\x0c\x1b\x7f\u{0085}c\r\nd\re\nf\u{2028}g\u{2029}h";
-    let expected = "a\tb\x00\x07\x0b\x0c\x1b\x7f\u{0085}cdefgh";
     let mut single_plain = TextEdit::new("");
     single_plain.set_single_line(true);
+    single_plain.paste(payload);
+    assert_eq!(single_plain.text, "a\tb\x00\x07\x0b\x0c\x1b\x7f\u{0085}c d e f g h");
     let mut single_secure = TextEdit::new("").secure();
     single_secure.set_single_line(true);
-    for e in [&mut single_plain, &mut single_secure] {
-        e.paste(payload);
-        assert_eq!(e.text, expected);
-    }
+    single_secure.paste(payload);
+    assert_eq!(single_secure.text, "a\tb\x00\x07\x0b\x0c\x1b\x7f\u{0085}cdefgh");
 
     // Confirm Parley lays out the kept single-line text (with tabs and non-newline controls)
     // on strictly one line.
@@ -318,7 +316,7 @@ fn single_line_and_secure_fields_strip_only_line_breaks_keeping_tabs_and_control
     let mut ime_single = TextEdit::new("");
     ime_single.set_single_line(true);
     ime_single.ime(&Ime::Commit("a\tb\x07\r\nc\u{2029}d".into()));
-    assert_eq!(ime_single.text, "a\tb\x07cd");
+    assert_eq!(ime_single.text, "a\tb\x07 c d");
 
     // `Key::Text` containing a tab (e.g. web_secure / soft-keyboard commits) keeps `\t`, while
     // physical `Key::Tab` and raw control-only `Key::Text` (ESC, LF, CR, SOH) still do not insert.
