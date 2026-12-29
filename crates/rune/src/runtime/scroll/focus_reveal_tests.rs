@@ -124,7 +124,7 @@ fn focus_reveal_defaults_instant_and_overrides_work() {
 }
 
 #[test]
-fn focus_reveal_retarget_keeps_velocity_and_halves_spring_duration_once() {
+fn focus_reveal_retarget_keeps_velocity_and_scales_spring_duration() {
     let mut rt = App::new(AppSpec::new("fr-rt", (300.0, 200.0), || None, vertical_list_view))
         .focus_reveal(FocusReveal::smooth())
         .headless_runtime((300.0, 200.0), Env::new(true, 1.0));
@@ -142,21 +142,23 @@ fn focus_reveal_retarget_keeps_velocity_and_halves_spring_duration_once() {
     assert!(v_before > 0.0);
     assert!((scroll_state(&rt, "vp").glide_spring().duration - 0.32).abs() < 1e-4);
 
-    // Repeat mid-glide keeps offset & positive velocity and halves duration to 0.16 s.
+    // Repeat mid-glide keeps offset & positive velocity and scales duration into (0.16, 0.32).
     press(&mut rt, Key::Down); // r5 -> 100
     rt.frame(0.0);
     let st = scroll_state(&rt, "vp");
     assert!((st.offset - y_before).abs() < 1e-3, "retarget must keep current position");
     let v_after = st.glide().expect("retargeted glide active");
     assert!((v_after - v_before).abs() < 1e-3, "retarget must keep current velocity ({v_before} vs {v_after})");
-    assert!((st.glide_spring().duration - 0.16).abs() < 1e-4);
+    let d1 = st.glide_spring().duration;
+    assert!(d1 > 0.16 && d1 < 0.32, "expected scaled duration in (0.16, 0.32), got {d1}");
     assert_eq!(st.glide_to(), Some(100.0));
 
-    // A third repeat while still gliding keeps 0.16 s instead of halving repeatedly to 0.08 s.
+    // A third repeat while still gliding stays in [0.16, 0.32) instead of compounding below half.
     rt.frame(0.016);
     press(&mut rt, Key::Down); // r6 -> 150
     rt.frame(0.0);
-    assert!((scroll_state(&rt, "vp").glide_spring().duration - 0.16).abs() < 1e-4);
+    let d2 = scroll_state(&rt, "vp").glide_spring().duration;
+    assert!((0.16..0.32).contains(&d2), "expected scaled duration in [0.16, 0.32), got {d2}");
     assert_eq!(scroll_state(&rt, "vp").glide_to(), Some(150.0));
 
     // Once settled, the next reveal starts fresh at 0.32 s.
@@ -167,6 +169,144 @@ fn focus_reveal_retarget_keeps_velocity_and_halves_spring_duration_once() {
     rt.frame(0.0);
     assert!(gliding_y(&rt, "vp"));
     assert!((scroll_state(&rt, "vp").glide_spring().duration - 0.32).abs() < 1e-4);
+
+    // Custom spring curves scale relative to their own duration rather than GLIDE's 0.32 s.
+    settle(&mut rt);
+    rt.set_focus_reveal(FocusReveal::new().glide(Some(Curve::Spring(Spring::new(0.40, 0.0)))));
+    press(&mut rt, Key::Down); // r8 -> 250
+    rt.frame(0.016);
+    rt.frame(0.016);
+    press(&mut rt, Key::Down); // r9 -> 300
+    rt.frame(0.0);
+    let dc = scroll_state(&rt, "vp").glide_spring().duration;
+    assert!((0.20..0.40).contains(&dc), "expected custom duration in [0.20, 0.40), got {dc}");
+}
+
+#[test]
+fn focus_reveal_repeated_taps_keep_even_pace() {
+    let mut rt = App::new(AppSpec::new("fr-taps", (300.0, 200.0), || None, vertical_list_view))
+        .focus_reveal(FocusReveal::smooth())
+        .headless_runtime((300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("r3", true));
+    rt.frame(0.0);
+
+    // Taps every 300 ms land in the dying tail of the previous 0.32 s glide. Previously this
+    // alternated 0.32 / 0.16 / 0.32 / 0.16; now every tap stays near the full duration.
+    let mut durations = Vec::new();
+    let mut caught_tail = false;
+    for step in 0..8 {
+        if step > 0 && gliding_y(&rt, "vp") {
+            caught_tail = true;
+        }
+        press(&mut rt, Key::Down);
+        rt.frame(0.0);
+        durations.push(scroll_state(&rt, "vp").glide_spring().duration);
+        for _ in 0..18 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    assert!(caught_tail, "expected 300 ms taps to catch the tail of an active glide");
+    for &d in &durations {
+        assert!(d > 0.30 && d <= 0.32 + 1e-6, "tail-end tap should stay near 0.32 s: {durations:?}");
+    }
+    for pair in durations.windows(2) {
+        assert!(
+            (pair[1] - pair[0]).abs() < 0.01,
+            "repeated taps must not alternate slow/fast: {durations:?}"
+        );
+    }
+}
+
+#[test]
+fn focus_reveal_held_key_shortens_spring_and_stays_under_a_row_behind() {
+    let run = |interval_frames: usize| -> (Vec<f32>, Vec<f64>) {
+        let mut rt = App::new(AppSpec::new("fr-held", (300.0, 200.0), || None, vertical_list_view))
+            .focus_reveal(FocusReveal::smooth())
+            .headless_runtime((300.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("r3", true));
+        rt.frame(0.0);
+
+        let mut durations = Vec::new();
+        let mut lags = Vec::new();
+        for step in 1..=10 {
+            press(&mut rt, Key::Down);
+            rt.frame(0.0);
+            durations.push(scroll_state(&rt, "vp").glide_spring().duration);
+            for _ in 0..interval_frames {
+                rt.frame(1.0 / 60.0);
+            }
+            let target = (step as f64) * 50.0;
+            lags.push(target - offset_y(&rt, "vp"));
+        }
+        (durations, lags)
+    };
+
+    // ~12 Hz repeat (5 frames at 60 Hz): spring tightens and stays under one 50 pt row behind.
+    let (durs_12hz, lags_12hz) = run(5);
+    let steady_12hz = *durs_12hz.last().expect("non-empty");
+    assert!(
+        (0.16..0.29).contains(&steady_12hz),
+        "expected held 12 Hz repeat to tighten spring: {durs_12hz:?}"
+    );
+    for &lag in &lags_12hz {
+        assert!(lag < 50.0, "held 12 Hz repeat should stay under one row behind: {lags_12hz:?}");
+    }
+
+    // Faster 20 Hz repeat (3 frames at 60 Hz) tightens further without dropping below 0.16 s.
+    let (durs_20hz, _) = run(3);
+    let steady_20hz = *durs_20hz.last().expect("non-empty");
+    assert!(
+        steady_20hz >= 0.16 && steady_20hz < steady_12hz,
+        "expected faster repeat to tighten further ({steady_20hz} vs {steady_12hz})"
+    );
+}
+
+#[test]
+fn focus_reveal_same_frame_retarget_and_reversal_keep_full_duration() {
+    let mut rt = App::new(AppSpec::new("fr-edge", (300.0, 200.0), || None, vertical_list_view))
+        .focus_reveal(FocusReveal::smooth())
+        .headless_runtime((300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("r3", true));
+    rt.frame(0.0);
+
+    // Second request in the frame that started a glide (v == 0) keeps the full 0.32 s duration.
+    press(&mut rt, Key::Down); // r4 -> 50
+    rt.frame(0.0);
+    assert_eq!(scroll_state(&rt, "vp").glide(), Some(0.0));
+    press(&mut rt, Key::Down); // r5 -> 100
+    rt.frame(0.0);
+    assert_eq!(scroll_state(&rt, "vp").glide_to(), Some(100.0));
+    assert!((scroll_state(&rt, "vp").glide_spring().duration - 0.32).abs() < 1e-6);
+
+    // Reversing direction past the current offset mid-glide also keeps the full 0.32 s duration.
+    let mut rev = Runtime::new(None, vertical_list_view, (300.0, 200.0), Env::new(true, 1.0));
+    rev.set_focus_reveal(FocusReveal::smooth());
+    rev.frame(0.0);
+    rev.update(|_, tx| tx.focus_and_reveal("r7", true)); // -> 200
+    for _ in 0..3 {
+        rev.frame(0.016);
+    }
+    let y_mid = offset_y(&rev, "vp");
+    let v_mid = scroll_state(&rev, "vp")
+        .glide()
+        .unwrap_or_else(|| panic!("downward glide active (y_mid={y_mid})"));
+    assert!(y_mid > 0.0 && y_mid < 200.0 && v_mid > 0.0);
+    rev.update(|_, tx| tx.focus_and_reveal("r0", true)); // -> 0 (opposite direction)
+    rev.frame(0.0);
+    assert_eq!(scroll_state(&rev, "vp").glide_to(), Some(0.0));
+    assert!((scroll_state(&rev, "vp").glide_spring().duration - 0.32).abs() < 1e-6);
+
+    // Near-minimum spring duration does not panic when scaling would dip below Spring's floor.
+    settle(&mut rev);
+    rev.set_focus_reveal(FocusReveal::new().glide(Some(Curve::Spring(Spring::new(1.5e-6, 0.0)))));
+    rev.update(|_, tx| tx.focus_and_reveal("r4", true));
+    rev.frame(0.0);
+    rev.update(|_, tx| tx.focus_and_reveal("r5", true));
+    rev.frame(0.0);
+    assert!(scroll_state(&rev, "vp").glide_spring().duration.is_finite());
 }
 
 #[test]
@@ -282,13 +422,14 @@ fn focus_reveal_glides_horizontal_shelves_and_nested_ancestors() {
     assert!(offset_x(&rt, "shelf-3") > 0.0 && offset_x(&rt, "shelf-3") < 200.0);
 
     // Moving right to c-3-5 while the page is still gliding down keeps the page glide running
-    // and retargets the horizontal shelf glide with halved spring duration.
+    // and retargets the horizontal shelf glide with a scaled spring duration.
     rt.update(|_, tx| tx.focus_and_reveal("c-3-5", true)); // x [400, 480) -> 280
     rt.frame(0.0);
     assert!(gliding_y(&rt, "page"), "horizontal step must not halt page y glide");
     assert_eq!(scroll_state(&rt, "page").glide_to(), Some(200.0));
     assert!(gliding_x(&rt, "shelf-3"));
-    assert!((scroll_state(&rt, "shelf-3").glide_spring().duration - 0.16).abs() < 1e-4);
+    let shelf_dur = scroll_state(&rt, "shelf-3").glide_spring().duration;
+    assert!((0.16..0.32).contains(&shelf_dur), "expected scaled shelf duration, got {shelf_dur}");
     settle(&mut rt);
     assert!((offset_y(&rt, "page") - 200.0).abs() < 0.5);
     assert!((offset_x(&rt, "shelf-3") - 280.0).abs() < 0.5);

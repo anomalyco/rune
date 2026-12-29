@@ -3,27 +3,58 @@
 use super::*;
 use crate::runtime::types::XMotion;
 
-/// Halves a spring curve's duration when retargeting an in-flight glide so held navigation keys
-/// (such as a TV remote) keep up with repeated steps instead of trailing behind.
+/// Snapshot of an in-flight glide on one axis before a focus reveal retargets it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PrevGlide {
+    /// Current signed velocity in points per second.
+    pub(crate) v: f32,
+    /// Clamped resting target offset of the in-flight glide.
+    pub(crate) to: f64,
+}
+
+/// Scales a spring curve's duration smoothly between `duration` and `duration * 0.5` when
+/// retargeting an in-flight glide, based on how much of the previous glide is still under way.
+///
+/// Compares the smaller of the remaining distance to the old target and `v / ω` (with
+/// `ω = 2π / duration`, using speed toward the old target) against the distance to the new target.
+/// Held navigation keys shorten toward half duration to keep up, while tail-end taps, same-frame
+/// requests (`v == 0`), and reversals keep the full duration so repeated taps stay evenly paced.
 #[inline]
 pub(crate) fn retarget_focus_curve(
     curve: scroll_offset::GlideCurve,
-    retargeting: bool,
+    prev: Option<PrevGlide>,
+    start: f64,
+    end: f64,
 ) -> scroll_offset::GlideCurve {
-    if !retargeting {
+    let (Some(prev), scroll_offset::GlideCurve::Spring(s)) = (prev, curve) else {
+        return curve;
+    };
+    let dur = f64::from(s.duration);
+    let left = prev.to - start;
+    let to_go = end - start;
+    let v = f64::from(prev.v);
+    if !(dur.is_finite()
+        && dur > 0.0
+        && left.is_finite()
+        && left != 0.0
+        && to_go.is_finite()
+        && to_go != 0.0
+        && v.is_finite())
+    {
         return curve;
     }
-    match curve {
-        scroll_offset::GlideCurve::Spring(s) => {
-            let half = s.duration * 0.5;
-            if half.is_finite() && half > 0.0 {
-                scroll_offset::GlideCurve::Spring(s.with_duration(half))
-            } else {
-                scroll_offset::GlideCurve::Spring(s)
-            }
-        }
-        other => other,
+    let omega = core::f64::consts::TAU / dur;
+    if !(omega.is_finite() && omega > 0.0) {
+        return curve;
     }
+    let dir = left.signum();
+    let toward = (v * dir).max(0.0);
+    let way = dir * left.abs().min(toward / omega);
+    let raw_share = way / to_go;
+    let share = if raw_share.is_nan() { 0.0 } else { raw_share.clamp(0.0, 1.0) };
+    let scaled = (dur * (1.0 - 0.5 * share)) as f32;
+    let spring = rune_motion::Spring::try_new(scaled, s.bounce).unwrap_or(s);
+    scroll_offset::GlideCurve::Spring(spring)
 }
 
 /// Resting vertical offset for `st`: the active glide's clamped target, else `st.offset`.
@@ -46,28 +77,36 @@ pub(crate) fn glide_base_x(st: &ScrollState, max: f64) -> f64 {
     }
 }
 
-/// Active horizontal glide velocity on `st`, if a horizontal glide is in flight.
+/// Active vertical glide snapshot on `st`, if a vertical glide is in flight.
 #[inline]
-pub(crate) fn glide_vel_x(st: &ScrollState) -> Option<f32> {
+pub(crate) fn prev_glide_y(st: &ScrollState, max: f64) -> Option<PrevGlide> {
+    st.glide().map(|v| PrevGlide { v, to: glide_base_y(st, max) })
+}
+
+/// Active horizontal glide snapshot on `st`, if a horizontal glide is in flight.
+#[inline]
+pub(crate) fn prev_glide_x(st: &ScrollState, max: f64) -> Option<PrevGlide> {
     match st.x.motion {
-        XMotion::Glide { v, .. } => Some(v),
+        XMotion::Glide { v, aim, .. } => {
+            Some(PrevGlide { v, to: scroll_offset::clamp_axis_offset(aim, max) })
+        }
         _ => None,
     }
 }
 
 /// Launches or retargets a vertical focus-reveal glide from `start` toward `end`, preserving
-/// in-flight velocity and halving spring duration when retargeting.
+/// in-flight velocity and scaling spring duration when retargeting.
 pub(crate) fn launch_focus_glide_y(
     st: &mut ScrollState,
     curve: scroll_offset::GlideCurve,
     start: f64,
     end: f64,
     viewport: f64,
-    prev_glide_v: Option<f32>,
+    prev_glide: Option<PrevGlide>,
     detached: bool,
 ) {
     let end = scroll_offset::clamp_axis_offset(end, st.max);
-    let curve = retarget_focus_curve(curve, prev_glide_v.is_some());
+    let curve = retarget_focus_curve(curve, prev_glide, start, end);
     st.drop_slack_away_from_end(end);
     let before = st.offset;
     let reach = scroll_bottom::GLIDE_REACH * viewport;
@@ -79,7 +118,7 @@ pub(crate) fn launch_focus_glide_y(
         start
     };
     let aim = if detached { GlideTo::OffsetDetached(end) } else { GlideTo::Offset(end) };
-    scroll_offset::start_glide_y(st, curve, aim, end, prev_glide_v.unwrap_or(0.0), false);
+    scroll_offset::start_glide_y(st, curve, aim, end, prev_glide.map_or(0.0, |g| g.v), false);
     st.moved();
     if (st.offset - before).abs() > 1e-6 {
         st.note_source(crate::ScrollSource::Programmatic);
@@ -87,17 +126,17 @@ pub(crate) fn launch_focus_glide_y(
 }
 
 /// Launches or retargets a horizontal focus-reveal glide from `start` toward `end`, preserving
-/// in-flight velocity and halving spring duration when retargeting.
+/// in-flight velocity and scaling spring duration when retargeting.
 pub(crate) fn launch_focus_glide_x(
     st: &mut ScrollState,
     curve: scroll_offset::GlideCurve,
     start: f64,
     end: f64,
     viewport: f64,
-    prev_glide_v: Option<f32>,
+    prev_glide: Option<PrevGlide>,
 ) {
     let end = scroll_offset::clamp_axis_offset(end, st.x.max);
-    let curve = retarget_focus_curve(curve, prev_glide_v.is_some());
+    let curve = retarget_focus_curve(curve, prev_glide, start, end);
     let before = st.x.offset;
     let reach = scroll_bottom::GLIDE_REACH * viewport;
     st.x.offset = if !start.is_finite() {
@@ -107,7 +146,7 @@ pub(crate) fn launch_focus_glide_x(
     } else {
         start
     };
-    scroll_offset::start_glide_x(st, curve, end, end, prev_glide_v.unwrap_or(0.0), false);
+    scroll_offset::start_glide_x(st, curve, end, end, prev_glide.map_or(0.0, |g| g.v), false);
     st.moved();
     if (st.x.offset - before).abs() > 1e-6 {
         st.note_source(crate::ScrollSource::Programmatic);
@@ -178,7 +217,7 @@ impl RuntimeCore {
         focus_curve: Option<scroll_offset::GlideCurve>,
         released: &[NodeId],
     ) {
-        let Some(super::Was { id, offset: start, glide: v, viewport }) = was else {
+        let Some(super::Was { id, offset: start, glide: prev_glide, viewport }) = was else {
             return;
         };
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
@@ -189,7 +228,7 @@ impl RuntimeCore {
         }
         let hand = if let Some(curve) = focus_curve {
             let end = st.offset;
-            launch_focus_glide_y(st, curve, start, end, viewport, v, released.contains(&id));
+            launch_focus_glide_y(st, curve, start, end, viewport, prev_glide, released.contains(&id));
             false
         } else {
             scroll_offset::launch_reveal_glide(
@@ -197,7 +236,7 @@ impl RuntimeCore {
                 r,
                 start,
                 viewport,
-                v.unwrap_or(0.0),
+                prev_glide.map_or(0.0, |g| g.v),
                 released.contains(&id),
             )
         };

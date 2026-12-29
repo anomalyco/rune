@@ -451,7 +451,7 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
             st.max = max;
             let base = if focus_curve.is_some() { focus::glide_base_y(st, max) } else { st.offset };
-            (st.offset, base, st.glide())
+            (st.offset, base, focus::prev_glide_y(st, max))
         };
         let top = (lo - vp_start) + cur - top_shift;
         let raw_offset = if r.focus_ring {
@@ -575,7 +575,7 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
             st.x.max = max;
             let base = if focus_curve.is_some() { focus::glide_base_x(st, max) } else { st.x.offset };
-            (st.x.offset, base, focus::glide_vel_x(st), st.x.shift())
+            (st.x.offset, base, focus::prev_glide_x(st, max), st.x.shift())
         };
         let (unscrolled_lo, unscrolled_hi) = (lo + shift, hi + shift);
         let left = match flow {

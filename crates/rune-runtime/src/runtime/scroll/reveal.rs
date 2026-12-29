@@ -583,7 +583,7 @@ impl RuntimeCore {
             if r.unless_visible && first && !g.estimated {
                 let reveal_to = scroll_edge::reveal_sides(scroll.offset, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, scroll.max);
                 if (reveal_to - scroll.offset).abs() <= 0.5 {
-                    let was = Some(Was { id: g.id, offset: scroll.offset, glide: scroll.glide(), viewport: g.viewport });
+                    let was = Some(Was { id: g.id, offset: scroll.offset, glide: focus::prev_glide_y(scroll, scroll.max), viewport: g.viewport });
                     if detach { scroll.release_pin(); }
                     self.scroll.requests.step(requests::Event::Stop { viewport: &g.path });
                     return (false, was);
@@ -603,7 +603,7 @@ impl RuntimeCore {
         if first { self.interrupt_scroll_coast(Some((g.id, false))); }
         let (was, cur, pinned) = {
             let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) else { return (false, None) };
-            let was = first.then_some(Was { id: g.id, offset: scroll.offset, glide: scroll.glide(), viewport: g.viewport });
+            let was = first.then_some(Was { id: g.id, offset: scroll.offset, glide: focus::prev_glide_y(scroll, scroll.max), viewport: g.viewport });
             if first {
                 if detach { scroll.release_pin(); } else { scroll.halt(); }
                 if !detach { scroll.let_down = false; }
@@ -785,6 +785,6 @@ pub(super) struct RevealGeometry {
 pub(super) struct Was {
     #[doc(hidden)] pub id: NodeId,
     #[doc(hidden)] pub offset: f64,
-    pub(super) glide: Option<f32>,
+    pub(super) glide: Option<focus::PrevGlide>,
     pub(super) viewport: f64,
 }
