@@ -271,7 +271,12 @@ pub fn primary_mono_file(names: &[&str]) -> Option<PathBuf> {
 pub fn family_files(names: &[&str]) -> Vec<PathBuf> {
     with_autorelease_pool(|| {
         let mut out: Vec<PathBuf> = Vec::with_capacity(names.len());
+        let mut seen_sys: Vec<SystemFace<'_>> = Vec::new();
         for name in names {
+            if let Some(face) = system_family(name) {
+                if seen_sys.contains(&face) { continue; }
+                seen_sys.push(face);
+            }
             for path in family_paths(name) {
                 if !out.contains(&path) {
                     out.push(path);
@@ -294,18 +299,18 @@ fn system_face_paths(face: SystemFace<'_>) -> Vec<PathBuf> {
     let Some(file) = path_of(unsafe { ui.copy_attribute(kCTFontURLAttribute) }) else {
         return Vec::new();
     };
-    let italic = ui
-        .copy_with_symbolic_traits(
-            0.0,
-            None,
-            CTFontSymbolicTraits::TraitItalic,
-            CTFontSymbolicTraits::TraitItalic,
-        )
-        .and_then(|f| {
-            // SAFETY: `f` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
-            path_of(unsafe { f.copy_attribute(kCTFontURLAttribute) })
-        });
     let Some(suffix) = face.suffix() else {
+        let italic = ui
+            .copy_with_symbolic_traits(
+                0.0,
+                None,
+                CTFontSymbolicTraits::TraitItalic,
+                CTFontSymbolicTraits::TraitItalic,
+            )
+            .and_then(|f| {
+                // SAFETY: `f` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
+                path_of(unsafe { f.copy_attribute(kCTFontURLAttribute) })
+            });
         return std::iter::once(file.clone()).chain(italic.filter(|p| *p != file)).collect();
     };
     let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
@@ -764,7 +769,12 @@ fn public_family(font: &CTFont) -> Option<String> {
     if let Some(hit) = hit {
         return hit;
     }
-    let found = scan_public_family(&url);
+    // Read SFNT `name` tables from the cached/mapped blob first so large variable collections
+    // (e.g. `PingFangUI.ttc`, 268 instances) skip `CTFontManagerCreateFontDescriptorsFromURL`.
+    let found = super::blobs::load_blob(Path::new(&key))
+        .and_then(|blob| crate::fonts::collection::scan::first_public_family_name(blob.as_ref()))
+        .map(|name| name.filter(|n| system_family(n).is_none()))
+        .unwrap_or_else(|| scan_public_family(&url));
     let mut guard = PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
     guard.insert(key, found.clone());
     found

@@ -832,3 +832,37 @@ fn rest_clears_chinese_and_public_family_caches_and_skips_when_locked() {
     assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_some());
     rest();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sfnt_first_public_family_matches_core_text_descriptors() {
+    let candidates = [
+        "/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved/PingFangUI.ttc",
+        "/System/Library/Fonts/CJKSymbolsFallback.ttc",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/SFArabic.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ];
+    let mut checked = 0usize;
+    for raw in candidates {
+        let path = Path::new(raw);
+        if !path.is_file() {
+            continue;
+        }
+        let blob = super::super::blobs::load_blob(path)
+            .unwrap_or_else(|| panic!("load_blob failed for {raw}"));
+        let sfnt = crate::fonts::collection::scan::first_public_family_name(blob.as_ref())
+            .unwrap_or_else(|| panic!("first_public_family_name failed to parse {raw}"))
+            .filter(|n| system_family(n).is_none());
+        let url = CFURL::from_file_system_representation(raw.as_bytes(), false)
+            .unwrap_or_else(|| panic!("CFURL failed for {raw}"));
+        let ct = with_autorelease_pool(|| scan_public_family(&url));
+        assert_eq!(sfnt, ct, "SFNT vs CoreText first public family mismatch for {raw}");
+        checked += 1;
+    }
+    assert!(checked > 0, "expected at least one macOS system font to exist");
+}
