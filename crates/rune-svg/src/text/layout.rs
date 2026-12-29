@@ -11,7 +11,8 @@ use crate::limits::{CompileBudget, SvgError};
 use crate::path_stroke::PathBuf;
 use crate::xml::{Length, NodeId, NodeKind, NsKind, XmlDoc};
 
-use super::{FontSet, TextCompileScratch, shape_run_to_path};
+use super::fallback::shape_run_with_fallback;
+use super::{FontSet, TextCompileScratch};
 
 /// A styled glyph outline run emitted from a `<text>` or `<foreignObject>` element.
 pub(crate) struct StyledGlyphPath {
@@ -157,11 +158,14 @@ fn compile_text_with_layout(
         ) else {
             return Ok(Vec::new());
         };
-        let Some((path_opt, _, _, _)) = shape_run_to_path(
+        let Some((path_opt, _, _, _)) = shape_run_with_fallback(
+            fonts,
             face,
+            &base_style.font_family,
             &layout.text_arena[range],
             base_style.font_size,
             base_style.font_weight,
+            base_style.font_italic,
             base_style.letter_spacing,
             base_x,
             base_y + base_style.font_size,
@@ -218,11 +222,14 @@ fn compile_text_with_layout(
         ) else {
             continue;
         };
-        if let Some((path_opt, adv, ascent, descent)) = shape_run_to_path(
+        if let Some((path_opt, adv, ascent, descent)) = shape_run_with_fallback(
+            fonts,
             face,
+            &run.style.font_family,
             &layout.text_arena[run.text_range],
             run.style.font_size,
             run.style.font_weight,
+            run.style.font_italic,
             run.style.letter_spacing,
             cur_x,
             cur_y,

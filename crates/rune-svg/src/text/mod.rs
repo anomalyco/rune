@@ -1,8 +1,11 @@
 //! Isolated SFNT/TTC font collection (`FontSet`) with strict pre-validation and `rune-font`
 //! text shaping / outline extraction. Zero host OS font access.
 
+pub(crate) mod fallback;
 pub(crate) mod layout;
 pub(crate) mod scratch;
+
+pub use fallback::{FontFallbackFn, SharedFontBytes};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,19 +25,20 @@ pub const MAX_SVG_FONT_BLOBS: usize = 64;
 /// Maximum combined byte size across all font blobs (64 MiB).
 pub const MAX_SVG_FONT_BYTES: usize = 64 << 20;
 /// Maximum faces inside one TrueType/OpenType Collection (`.ttc`/`.otc`).
-const MAX_SVG_TTC_FACES: u32 = 64;
+pub(super) const MAX_SVG_TTC_FACES: u32 = 64;
 /// `head.macStyle` bit for bold faces when `OS/2` is absent.
 const HEAD_MAC_STYLE_BOLD: u16 = 1 << 0;
 /// `head.macStyle` bit for italic faces when `OS/2` is absent.
 const HEAD_MAC_STYLE_ITALIC: u16 = 1 << 1;
 /// Process-wide monotonic identifier assigned to each validated immutable font blob so cached
 /// `ShapePlan` and CFF1 descriptor entries never collide across distinct `FontSet`s.
-static NEXT_FONT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) static NEXT_FONT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub(crate) enum SvgFontData {
     Static(&'static [u8]),
     Shared(Arc<[u8]>),
+    Erased(SharedFontBytes),
 }
 
 impl SvgFontData {
@@ -43,6 +47,7 @@ impl SvgFontData {
         match self {
             Self::Static(bytes) => bytes,
             Self::Shared(bytes) => bytes,
+            Self::Erased(bytes) => bytes.as_ref().as_ref(),
         }
     }
 }
@@ -69,11 +74,13 @@ pub(crate) struct LoadedFace {
     pub(crate) metrics: Option<FaceMetrics>,
 }
 
-/// Validated, isolated in-memory font set for SVG `<text>` rendering (zero host OS fonts).
+/// Validated, isolated in-memory font set for SVG `<text>` rendering (zero host OS fonts unless a
+/// caller explicitly attaches a [`FontFallbackFn`] via [`Self::set_fallback_resolver`]).
 #[derive(Clone, Default)]
 pub struct FontSet {
-    faces: Vec<LoadedFace>,
+    pub(super) faces: Vec<LoadedFace>,
     fallback_family: Option<Box<str>>,
+    pub(super) fallback: Option<FontFallbackFn>,
     blob_count: usize,
     total_bytes: usize,
 }
@@ -129,70 +136,9 @@ impl FontSet {
         })?;
 
         let blob_id = NEXT_FONT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
-        let mut pending_faces: Vec<LoadedFace> = Vec::new();
-        for idx in 0..face_count {
-            let Ok(font) = FontRef::from_index(raw, idx) else {
-                continue;
-            };
-            let mut families: Vec<Box<str>> = Vec::new();
-            if let Ok(name_table) = font.name() {
-                for sid in [name_id::TYPO_FAMILY, name_id::FAMILY] {
-                    if let Some(preferred) = name_table.get(sid) {
-                        push_unique_family(&mut families, &preferred);
-                    }
-                    for rec in name_table.records() {
-                        if rec.name_id == sid
-                            && let Some(decoded) = name_table.decode_record(&rec)
-                        {
-                            push_unique_family(&mut families, &decoded);
-                        }
-                    }
-                }
-            }
-            let head = font.head().ok();
-            let os2 = font.os2().ok();
-            let (weight, italic) = if let Some(os2) = os2 {
-                (
-                    os2.weight_class.clamp(100, 900),
-                    os2.is_italic() || os2.is_oblique(),
-                )
-            } else if let Some(head) = head {
-                let weight = if (head.mac_style & HEAD_MAC_STYLE_BOLD) != 0 {
-                    700
-                } else {
-                    400
-                };
-                let italic = (head.mac_style & HEAD_MAC_STYLE_ITALIC) != 0;
-                (weight, italic)
-            } else {
-                (400, false)
-            };
-            let is_fixed_pitch = font.post().is_ok_and(|post| post.is_fixed_pitch);
-            let metrics = head.map(|head| {
-                let (ascender, descender) = unscaled_line_metrics(&font, os2);
-                let has_fvar = font
-                    .fvar()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|fvar| fvar.axis_count() > 0);
-                FaceMetrics {
-                    units_per_em: head.units_per_em,
-                    ascender,
-                    descender,
-                    has_fvar,
-                }
-            });
-            pending_faces.push(LoadedFace {
-                blob_id,
-                data: blob.clone(),
-                index: idx,
-                families,
-                weight,
-                italic,
-                is_fixed_pitch,
-                metrics,
-            });
-        }
+        let pending_faces: Vec<LoadedFace> = (0..face_count)
+            .filter_map(|idx| load_face(blob_id, &blob, idx))
+            .collect();
         if pending_faces.is_empty() {
             return Err(SvgError::new("SVG font data contains no valid font faces"));
         }
@@ -209,6 +155,12 @@ impl FontSet {
         if !trimmed.is_empty() {
             self.fallback_family = Some(trimmed.into());
         }
+    }
+
+    /// Attaches or clears an optional lazy fallback font resolver invoked only when a `<text>` run
+    /// contains characters missing from every face already loaded in this [`FontSet`].
+    pub fn set_fallback_resolver(&mut self, resolver: Option<FontFallbackFn>) {
+        self.fallback = resolver;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -290,7 +242,52 @@ fn is_monospace_generic(name: &str) -> bool {
     name.eq_ignore_ascii_case("monospace") || name.eq_ignore_ascii_case("ui-monospace")
 }
 
-fn is_generic_family(name: &str) -> bool {
+pub(super) fn load_face(blob_id: u64, blob: &SvgFontData, idx: u32) -> Option<LoadedFace> {
+    let font = FontRef::from_index(blob.as_slice(), idx).ok()?;
+    let mut families: Vec<Box<str>> = Vec::new();
+    if let Ok(name_table) = font.name() {
+        for sid in [name_id::TYPO_FAMILY, name_id::FAMILY] {
+            if let Some(preferred) = name_table.get(sid) {
+                push_unique_family(&mut families, &preferred);
+            }
+            for rec in name_table.records() {
+                if rec.name_id == sid
+                    && let Some(decoded) = name_table.decode_record(&rec)
+                {
+                    push_unique_family(&mut families, &decoded);
+                }
+            }
+        }
+    }
+    let head = font.head().ok();
+    let os2 = font.os2().ok();
+    let (weight, italic) = if let Some(os2) = os2 {
+        (os2.weight_class.clamp(100, 900), os2.is_italic() || os2.is_oblique())
+    } else if let Some(head) = head {
+        let weight = if (head.mac_style & HEAD_MAC_STYLE_BOLD) != 0 { 700 } else { 400 };
+        (weight, (head.mac_style & HEAD_MAC_STYLE_ITALIC) != 0)
+    } else {
+        (400, false)
+    };
+    let is_fixed_pitch = font.post().is_ok_and(|post| post.is_fixed_pitch);
+    let metrics = head.map(|head| {
+        let (ascender, descender) = unscaled_line_metrics(&font, os2);
+        let has_fvar = font.fvar().ok().flatten().is_some_and(|f| f.axis_count() > 0);
+        FaceMetrics { units_per_em: head.units_per_em, ascender, descender, has_fvar }
+    });
+    Some(LoadedFace {
+        blob_id,
+        data: blob.clone(),
+        index: idx,
+        families,
+        weight,
+        italic,
+        is_fixed_pitch,
+        metrics,
+    })
+}
+
+pub(super) fn is_generic_family(name: &str) -> bool {
     name.eq_ignore_ascii_case("serif")
         || name.eq_ignore_ascii_case("sans-serif")
         || name.eq_ignore_ascii_case("monospace")
@@ -371,6 +368,7 @@ fn normalized_weight_coords<'a>(
 
 /// Shapes `text` and extracts glyph outlines via `rune-font`, reusing `scratch` across runs and
 /// returning `(outline_path, total_advance_x, ascent, descent)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_run_to_path(
     face: &LoadedFace,
     text: &str,
@@ -381,6 +379,27 @@ pub(crate) fn shape_run_to_path(
     baseline_y: f32,
     scratch: &mut TextCompileScratch,
 ) -> Option<(Option<PathBuf>, f32, f32, f32)> {
+    let mut pb = PathBuilder::new();
+    let (adv, ascent, descent, _) = shape_run_into(
+        face, text, font_size, font_weight, letter_spacing, origin_x, baseline_y, &mut pb, scratch,
+    )?;
+    Some((pb.finish(), adv, ascent, descent))
+}
+
+/// Shapes `text` and appends glyph outlines into `pb`, returning
+/// `(total_advance_x, ascent, descent, had_glyphs)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn shape_run_into(
+    face: &LoadedFace,
+    text: &str,
+    font_size: f32,
+    font_weight: u16,
+    letter_spacing: f32,
+    origin_x: f32,
+    baseline_y: f32,
+    pb: &mut PathBuilder,
+    scratch: &mut TextCompileScratch,
+) -> Option<(f32, f32, f32, bool)> {
     let metrics = face.metrics?;
     let font = FontRef::from_index(face.data.as_slice(), face.index).ok()?;
     let upem = f32::from(metrics.units_per_em).max(1.0);
@@ -388,7 +407,7 @@ pub(crate) fn shape_run_to_path(
     let ascent = metrics.ascender * scale;
     let descent = metrics.descender * scale;
     if text.is_empty() {
-        return Some((None, 0.0, ascent, descent));
+        return Some((0.0, ascent, descent, false));
     }
 
     let mut inline_coords = [F2Dot14::ZERO; 8];
@@ -412,9 +431,9 @@ pub(crate) fn shape_run_to_path(
     plan.shape_scaled(&font, text, coords, scale, &mut scratch.shape)
         .ok()?;
 
-    let mut pb = PathBuilder::new();
     let mut pen_x = origin_x;
     let glyphs = scratch.shape.glyphs();
+    let had_glyphs = !glyphs.is_empty();
 
     scratch
         .glyph
@@ -431,7 +450,7 @@ pub(crate) fn shape_run_to_path(
                 }
                 let gx = pen_x + glyph.x_offset;
                 let gy = baseline_y - glyph.y_offset;
-                outline_glyph_into(&mut pb, gx, gy, |sink| {
+                outline_glyph_into(pb, gx, gy, |sink| {
                     font.outline_glyph_scaled(glyph.gid, coords, scale, glyph_scratch, sink)
                 });
                 pen_x += glyph.x_advance;
@@ -441,7 +460,7 @@ pub(crate) fn shape_run_to_path(
             }
         });
 
-    Some((pb.finish(), pen_x - origin_x, ascent, descent))
+    Some((pen_x - origin_x, ascent, descent, had_glyphs))
 }
 
 // --- Strict SFNT / TTC pre-validator (matches rune-image's security contract) ---
@@ -452,7 +471,7 @@ fn read_be_u16(data: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_be_bytes(bytes))
 }
 
-fn read_be_u32(data: &[u8], offset: usize) -> Option<u32> {
+pub(super) fn read_be_u32(data: &[u8], offset: usize) -> Option<u32> {
     let end = offset.checked_add(4)?;
     let bytes: [u8; 4] = data.get(offset..end)?.try_into().ok()?;
     Some(u32::from_be_bytes(bytes))
@@ -489,7 +508,7 @@ fn validate_font_blob(data: &[u8]) -> Option<u32> {
     validate_sfnt_face_at(data, 0).then_some(1)
 }
 
-fn validate_sfnt_face_at(data: &[u8], sfnt_offset: usize) -> bool {
+pub(super) fn validate_sfnt_face_at(data: &[u8], sfnt_offset: usize) -> bool {
     let Some(sfnt_ver) = sfnt_offset
         .checked_add(4)
         .and_then(|end| data.get(sfnt_offset..end))
@@ -754,6 +773,8 @@ fn validate_cff2(t: &[u8]) -> bool {
     validate_cff_index(t, subr_pos, 4).is_some()
 }
 
+#[cfg(test)]
+mod fallback_tests;
 #[cfg(test)]
 mod scratch_tests;
 #[cfg(test)]

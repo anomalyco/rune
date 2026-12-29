@@ -433,6 +433,9 @@ pub use svg::sanitize::{
     SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
 };
 pub use svg::{SvgRasterOptions, svg_rgba_with_options};
+#[cfg(feature = "svg-text")]
+#[doc(hidden)]
+pub use svg::{SvgFontFallbackFn, SvgSharedFontBytes};
 #[cfg(feature = "svg")]
 #[doc(hidden)]
 pub mod native_svg {

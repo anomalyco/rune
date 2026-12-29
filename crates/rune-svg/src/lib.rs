@@ -49,7 +49,7 @@ pub use compile::{
 #[cfg(feature = "svg")]
 pub use css::color::{display_p3_to_srgb, parse_color};
 #[cfg(feature = "text")]
-pub use text::{FontSet, MAX_SVG_FONT_BLOBS, MAX_SVG_FONT_BYTES};
+pub use text::{FontFallbackFn, FontSet, MAX_SVG_FONT_BLOBS, MAX_SVG_FONT_BYTES, SharedFontBytes};
 
 /// Computes fitted raster dimensions `(w, h)` and uniform `f32` scale `k` for intrinsic size
 /// `(iw, ih)` inside `px` (or 2× intrinsic when `px == 0`), using `f64` scale ratios.

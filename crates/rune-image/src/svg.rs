@@ -26,9 +26,14 @@ mod options;
 
 pub use options::SvgRasterOptions;
 #[cfg(feature = "svg-text")]
+pub use rune_svg::{
+    FontFallbackFn as SvgFontFallbackFn, SharedFontBytes as SvgSharedFontBytes,
+};
+#[cfg(feature = "svg-text")]
 pub(crate) use options::{
     DefaultSvgFonts, has_default_svg_fonts, hash_svg_fonts_digest, seed_default_svg_fonts_if_unset,
-    set_default_svg_fonts_if_unset, snapshot_default_svg_fonts,
+    set_default_svg_fonts_if_unset, set_seeded_svg_font_fallback_if_unset,
+    snapshot_default_svg_fonts,
 };
 pub use rune_core::svg_sanitize as sanitize;
 
