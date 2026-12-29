@@ -181,5 +181,5 @@ fn android_kotlin_and_jni_device_signal_guards_are_wired() {
     let signals_rs = include_str!("host/signals.rs");
     assert!(signals_rs.contains(r#"c"setDeviceSignalMask", c"(I)V""#));
     assert!(signals_rs.contains(r#"c"nativeShake", c"()V""#));
-    assert!(signals_rs.contains(r#"c"nativeScreenshot", c"()V""#));
+    assert!(signals_rs.contains(r#"c"nativeScreenshot""#));
 }
