@@ -551,20 +551,23 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
         "Classic page-0 growth must rebind once",
     );
 
-    // 2. Already-Windfoil growth-only (1024 -> 2048 rows, page 1 untouched).
+    // 2. Already-Windfoil growth-only (1024 -> 2048 rows, secondary steady pages untouched).
     let mut wf = Renderer::new_classic(device, OFFSCREEN_FORMAT);
     let mut wf_text = TextSystem::default();
     wf_text.atlas.outlines = outlines(1);
+    let steady = wf_text.atlas.steady_pages();
     wf_text.begin_frame();
     assert!(wf_text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
-    assert!(wf_text.icon_quad(&ICON, 1042, [0.0, 0.0]).is_some());
+    for p in 1..steady {
+        assert!(wf_text.icon_quad(&ICON, 1040 + p as u32 * 2, [0.0, 0.0]).is_some());
+    }
     wf.prepare(device, queue, &mut wf_text.atlas, &[], SIZE);
     assert_eq!(wf.atlas.height(), 1024);
-    assert_eq!(wf.atlas_pages.len(), 1);
+    assert_eq!(wf.atlas_pages.len(), steady - 1);
     let wf_gen_before = wf.layers.binding_generation();
 
     wf_text.begin_frame();
-    assert!(wf_text.icon_quad(&ICON, 1044, [0.0, 0.0]).is_some());
+    assert!(wf_text.icon_quad(&ICON, 1040 + steady as u32 * 2, [0.0, 0.0]).is_some());
     wf.prepare(device, queue, &mut wf_text.atlas, &[], SIZE);
     assert_eq!(wf.atlas.height(), 2048);
     assert_eq!(
@@ -582,14 +585,16 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
             0,
             "Windfoil page-0 growth",
         );
-        assert_page_matches(
-            device,
-            queue,
-            &wf.atlas_pages[0].0,
-            &wf_text.atlas,
-            1,
-            "Windfoil page 1 untouched",
-        );
+        for p in 1..steady {
+            assert_page_matches(
+                device,
+                queue,
+                &wf.atlas_pages[p - 1].0,
+                &wf_text.atlas,
+                p,
+                "Windfoil secondary page untouched",
+            );
+        }
     }
 }
 
