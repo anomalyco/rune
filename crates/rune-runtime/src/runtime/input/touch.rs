@@ -446,6 +446,7 @@ impl RuntimeCore {
     }
 
     fn touch_down_inner(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
+        if self.front_is_text_menu() { self.dismiss_front_text_menu(); }
         let starts_arena_press = !self.pointer.touch.state.is_active()
             && !self.pointer.gesture_arena.has_touch_contact()
             && !self.pointer.any_button_down() && !self.pointer.captured() && !self.pointer.autoscroll_active();

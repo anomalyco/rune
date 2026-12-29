@@ -643,16 +643,86 @@ fn tap_while_native_text_menu_is_open_clears_selectable_text_selection() {
     assert!(rt.core_mut().take_text_menu().is_some(), "native text menu opens");
     assert!(rt.core().front_is_text_menu());
 
-    // Tap elsewhere and hold across frames (30-150 ms) while the text menu is still open.
+    // Tap elsewhere and hold across frames (30-150 ms); touch down dismisses the native text menu.
     let t1 = rt.core().clock;
     rt.touch(2, TouchPhase::Started, 200.0, 150.0, t1);
+    assert!(!rt.core().front_is_text_menu(), "touch down must dismiss open native text menu");
+    assert!(rt.core().host.popups.is_empty());
     rt.frame(0.05);
     rt.frame(0.05);
     assert!(rt.touching(), "open native text menu must not cancel the dismissing touch");
 
-    // Lifting the finger commits the tap and clears the selection when the menu dismisses.
+    // Lifting the finger commits the tap and clears the selection.
     rt.touch(2, TouchPhase::Ended, 200.0, 150.0, t1 + 0.1);
-    rt.resolve_popup(None).expect("dismiss text menu");
+    assert!(rt.resolve_popup(None).is_err(), "native text menu was already dismissed on touch down");
     rt.frame(0.0);
     assert_eq!(rt.selected_text(), None, "dismissing tap must clear the selection");
+}
+
+#[test]
+fn touch_down_dismisses_queued_native_text_menu_only() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(300.0, 200.0).child(
+            crate::text("hello world here")
+                .font(TextStyle::new(14.0, 400.0))
+                .key("t")
+                .selectable(true),
+        )
+    }
+
+    // 1. Queued (not yet taken) native text menu is dismissed on touch down.
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().host.text_menus = true;
+    rt.frame(0.0);
+    let r = rt.presented("t").expect("selectable text").0;
+    let (wx, wy) = (r[0] + 10.0, r[1] + r[3] * 0.5);
+    let t0 = rt.core().clock;
+    rt.touch(1, TouchPhase::Started, wx, wy, t0);
+    rt.frame(0.6);
+    rt.touch(1, TouchPhase::Ended, wx, wy, t0 + 0.6);
+    assert!(rt.core().front_is_text_menu(), "native text menu is queued");
+    assert!(!rt.core().host.popups.is_open(), "host has not taken the menu yet");
+
+    let t1 = rt.core().clock;
+    rt.touch(2, TouchPhase::Started, 200.0, 150.0, t1);
+    assert!(!rt.core().front_is_text_menu(), "touch down must dismiss queued native text menu");
+    assert!(rt.core_mut().take_text_menu().is_none());
+    rt.touch(2, TouchPhase::Ended, 200.0, 150.0, t1 + 0.02);
+    rt.frame(0.0);
+
+    // 2. Non-text popups on a native text-menu host stay queued on touch down.
+    rt.update(|_, tx| {
+        tx.popup_menu(
+            crate::PopupMenu::new().item(crate::PopupItem::new("a", "A")),
+            (20.0, 20.0),
+            |_: &mut (), _, _| {},
+        );
+    });
+    assert!(!rt.core().host.popups.is_empty());
+    assert!(!rt.core().front_is_text_menu());
+    let t2 = rt.core().clock;
+    rt.touch(3, TouchPhase::Started, 200.0, 150.0, t2);
+    assert!(!rt.core().host.popups.is_empty(), "non-text popup must remain on touch down");
+    rt.touch(3, TouchPhase::Ended, 200.0, 150.0, t2 + 0.02);
+    rt.resolve_popup(None).expect("dismiss non-text popup");
+
+    // 3. Hosts without native text menus keep fallback text menus so item taps reach them.
+    let mut fallback = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    assert!(!fallback.core().host.text_menus);
+    fallback.frame(0.0);
+    let fr = fallback.presented("t").expect("selectable text").0;
+    let (fx, fy) = (fr[0] + 10.0, fr[1] + fr[3] * 0.5);
+    let ft0 = fallback.core().clock;
+    fallback.touch(1, TouchPhase::Started, fx, fy, ft0);
+    fallback.frame(0.6);
+    fallback.touch(1, TouchPhase::Ended, fx, fy, ft0 + 0.6);
+    assert!(fallback.core().front_popup_is_text_menu(), "fallback text menu is queued");
+    let ft1 = fallback.core().clock;
+    fallback.touch(2, TouchPhase::Started, 200.0, 150.0, ft1);
+    assert!(
+        fallback.core().front_popup_is_text_menu(),
+        "fallback text menu must stay open on touch down when host.text_menus is false"
+    );
+    fallback.touch(2, TouchPhase::Ended, 200.0, 150.0, ft1 + 0.02);
+    fallback.resolve_popup(None).expect("dismiss fallback text menu");
 }
