@@ -6247,6 +6247,96 @@ test('presented hands off scroll anchor with numeric-leading id from static expo
     }
 });
 
+test('presented skips sticky and fixed static export elements when picking the scroll anchor (#13468)', () => {
+    const runCase = ({ menuPos, nested = false, outerPos = 'static', includeSection = true }) => {
+        const { doc, win, body, h } = setup({ page: true });
+        const savedRaf = globalThis.requestAnimationFrame;
+        const savedCustomEvent = globalThis.CustomEvent;
+        const savedGetComputedStyle = globalThis.getComputedStyle;
+        const rafQueue = [];
+        const scrolls = [];
+        const positions = new Map();
+        Object.defineProperty(globalThis, 'requestAnimationFrame', {
+            value: fn => { rafQueue.push(fn); return rafQueue.length; },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init = {}) { this.type = type; this.bubbles = !!init.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            value: node => ({ position: positions.get(node) ?? 'relative', direction: 'ltr' }),
+            configurable: true,
+            writable: true,
+        });
+        try {
+            win.scrollY = 700;
+            win.scrollTo = opts => scrolls.push(opts);
+            h.lastScrollAt = -1000;
+
+            doc.append(body);
+            positions.set(body, outerPos);
+            const staticRoot = doc.createElement('main');
+            staticRoot.setAttribute('data-rune-static', '');
+
+            const menuEl = doc.createElement('nav');
+            menuEl.id = 'menu';
+            menuEl.getBoundingClientRect = () => ({ left: 0, top: 0, right: 200, bottom: 400, width: 200, height: 400 });
+            if (nested) {
+                const wrapper = doc.createElement('aside');
+                positions.set(wrapper, menuPos);
+                wrapper.append(menuEl);
+                staticRoot.append(wrapper);
+            } else {
+                positions.set(menuEl, menuPos);
+                staticRoot.append(menuEl);
+            }
+
+            if (includeSection) {
+                const section = doc.createElement('h2');
+                section.id = 'section';
+                section.getBoundingClientRect = () => ({ left: 220, top: 40, right: 800, bottom: 80, width: 580, height: 40 });
+                staticRoot.append(section);
+            }
+            body.append(staticRoot);
+
+            const items = [
+                { k: 'heading', p: '#0/menu', r: [0, 60, 200, 400], l: 2, t: 'Menu', i: 'menu' },
+            ];
+            if (includeSection) {
+                items.push({ k: 'heading', p: '#0/section', r: [220, 764, 580, 40], l: 2, t: 'Section', i: 'section' });
+            }
+            bridge.syncA11y(h, JSON.stringify(items));
+            const liveMenu = h.a11y.querySelector('#menu');
+            liveMenu.getBoundingClientRect = () => ({ left: 0, top: -640, right: 200, bottom: -240, width: 200, height: 400 });
+            if (includeSection) {
+                const liveSection = h.a11y.querySelector('#section');
+                liveSection.getBoundingClientRect = () => ({ left: 220, top: 64, right: 800, bottom: 104, width: 580, height: 40 });
+            }
+
+            bridge.presented(h);
+            while (rafQueue.length) rafQueue.shift()();
+            return scrolls;
+        } finally {
+            Object.defineProperty(globalThis, 'requestAnimationFrame', { value: savedRaf, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'getComputedStyle', { value: savedGetComputedStyle, configurable: true, writable: true });
+            bridge.destroy(h);
+        }
+    };
+
+    for (const menuPos of ['sticky', 'fixed']) {
+        assert.deepEqual(runCase({ menuPos }), [{ top: 724, behavior: 'instant' }], `${menuPos} element skipped`);
+        assert.deepEqual(runCase({ menuPos, nested: true }), [{ top: 724, behavior: 'instant' }], `descendant of ${menuPos} ancestor skipped`);
+        assert.deepEqual(runCase({ menuPos, includeSection: false }), [], `only ${menuPos} element keeps scrollY`);
+    }
+    // In-flow control (and sticky ancestor outside [data-rune-static] does not suppress anchoring).
+    assert.deepEqual(runCase({ menuPos: 'relative' }), [{ top: 60, behavior: 'instant' }]);
+    assert.deepEqual(runCase({ menuPos: 'relative', outerPos: 'sticky' }), [{ top: 60, behavior: 'instant' }]);
+});
+
 test('syncA11y applies, patches, and clears CSS text-transform from item.f without affecting plain 6-element fonts', () => {
     const { h } = setup();
     try {

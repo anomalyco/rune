@@ -1,0 +1,1 @@
+- Web: skipped `position: sticky` and `position: fixed` elements (and their descendants inside `[data-rune-static]`) when `App::web_document` picks a scroll anchor during static-export takeover, so pages with a pinned menu or header keep the reader's scroll position instead of jumping toward the top (#13468).
