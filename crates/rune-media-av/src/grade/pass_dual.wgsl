@@ -51,12 +51,9 @@ fn srgb_decode(x: vec3<f32>) -> vec3<f32> {
     );
 }
 
+// BT.709 SDR video displays with CoreMedia709's 502/256 gamma (matches AVFoundation/QuickTime).
 fn bt709_decode(x: vec3<f32>) -> vec3<f32> {
-    return select(
-        pow((x + 0.099) / 1.099, vec3<f32>(1.0 / 0.45)),
-        x / 4.5,
-        x < vec3<f32>(0.081),
-    );
+    return pow(clamp(x, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.9609375));
 }
 
 fn pq_eotf_edr(v: vec3<f32>) -> vec3<f32> {

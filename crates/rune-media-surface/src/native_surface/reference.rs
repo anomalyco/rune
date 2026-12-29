@@ -75,13 +75,8 @@ pub fn p010_reference(y: u16, cb: u16, cr: u16, format: Format, color: ColorInfo
 pub fn linear(x: f32, transfer: Transfer) -> f32 {
     match transfer {
         Transfer::Srgb => rune_core::color::srgb_decode(x),
-        Transfer::Bt709 => {
-            if x < 0.081 {
-                x / 4.5
-            } else {
-                ((x + 0.099) / 1.099).powf(1.0 / 0.45)
-            }
-        }
+        // CoreMedia709's 502/256 gamma, matching AVFoundation/QuickTime SDR video display.
+        Transfer::Bt709 => x.clamp(0.0, 1.0).powf(1.9609375),
         Transfer::Linear => x,
         Transfer::Pq => hdr::pq_to_linear_edr(x),
         Transfer::Hlg => hdr::hlg_to_linear_edr_scalar(x),

@@ -5,15 +5,15 @@ use rune_gpu::BuiltinDxbcEntry;
 
 #[cfg_attr(not(test), allow(dead_code))]
 #[rustfmt::skip]
-pub(crate) const ARCHIVE_BLAKE3: &str = "70dbc447120a68b8ea716997559f328866972ff32d2e1b4859688833ad192491";
+pub(crate) const ARCHIVE_BLAKE3: &str = "466409b13b93ac9112e507689d4f183d480a140db5692913d93a5ae92f2cccf3";
 
 #[rustfmt::skip]
 pub(crate) const ENTRIES: &[BuiltinDxbcEntry] = &[
-    BuiltinDxbcEntry { key: "5a51d9d2451a573038c7db5a4fb6b08d:fs", byte_offset: 0, byte_len: 71472 },
-    BuiltinDxbcEntry { key: "5a51d9d2451a573038c7db5a4fb6b08d:vs", byte_offset: 71472, byte_len: 1656 },
-    BuiltinDxbcEntry { key: "9f9ee52b3a9c0e9170132b14f44fd5d7:fs_alpha_one", byte_offset: 73128, byte_len: 452 },
-    BuiltinDxbcEntry { key: "9f9ee52b3a9c0e9170132b14f44fd5d7:vs_fill", byte_offset: 73580, byte_len: 1084 },
-    BuiltinDxbcEntry { key: "c5d9ef9362c4150eda9dcd7fe62d7597:fs_swap_rb", byte_offset: 74664, byte_len: 740 },
-    BuiltinDxbcEntry { key: "c5d9ef9362c4150eda9dcd7fe62d7597:fs_swap_rb_opaque", byte_offset: 75404, byte_len: 760 },
-    BuiltinDxbcEntry { key: "c5d9ef9362c4150eda9dcd7fe62d7597:vs_swizzle", byte_offset: 73580, byte_len: 1084 },
+    BuiltinDxbcEntry { key: "9f9ee52b3a9c0e9170132b14f44fd5d7:fs_alpha_one", byte_offset: 0, byte_len: 452 },
+    BuiltinDxbcEntry { key: "9f9ee52b3a9c0e9170132b14f44fd5d7:vs_fill", byte_offset: 452, byte_len: 1084 },
+    BuiltinDxbcEntry { key: "c5d9ef9362c4150eda9dcd7fe62d7597:fs_swap_rb", byte_offset: 1536, byte_len: 740 },
+    BuiltinDxbcEntry { key: "c5d9ef9362c4150eda9dcd7fe62d7597:fs_swap_rb_opaque", byte_offset: 2276, byte_len: 760 },
+    BuiltinDxbcEntry { key: "c5d9ef9362c4150eda9dcd7fe62d7597:vs_swizzle", byte_offset: 452, byte_len: 1084 },
+    BuiltinDxbcEntry { key: "ed65aa1fb65a0e02bf7707c2de2165ea:fs", byte_offset: 3036, byte_len: 70296 },
+    BuiltinDxbcEntry { key: "ed65aa1fb65a0e02bf7707c2de2165ea:vs", byte_offset: 73332, byte_len: 1656 },
 ];

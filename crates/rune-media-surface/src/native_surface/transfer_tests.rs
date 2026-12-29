@@ -318,7 +318,7 @@ fn video_transfers_match_reference_in_linear_and_srgb_blend_on(gpu: Gpu) {
             }
         }
 
-        // BGRA frames in both transfers and both blend modes, including BT.709 code 54 (-> 70) and partial alpha.
+        // BGRA frames in both transfers and both blend modes, including BT.709 code 54 (-> 62) and partial alpha.
         for transfer in [Transfer::Srgb, Transfer::Bt709] {
             let color = ColorInfo { matrix: Matrix::Bt709, transfer, gamut: ColorGamut::Srgb };
             for &v in &[0u8, 3, 16, 32, 51, 54, 64, 128, 192, 235, 255] {
