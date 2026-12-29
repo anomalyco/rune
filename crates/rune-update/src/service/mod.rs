@@ -9,18 +9,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rune_core::Waker;
 use rune_core::time::now;
 
 use crate::config::UpdaterConfig;
-use crate::hooks::{DefaultHooks, ProfileLease, UpdateHooks};
+use crate::hooks::{DefaultHooks, UpdateHooks};
 use crate::machine::{self, Attempt, Effect, Event, Plan, State, View};
 use crate::model::BuildChannel;
 use crate::platform::Platform;
-use crate::schedule::{
-    AutoCheckEffect, AutoCheckEvent, AutoCheckState, StageBackoff, ready_refresh_interval,
-};
+use crate::schedule::{AutoCheckEvent, AutoCheckState, StageBackoff};
 use crate::store::{FailedApply, MemoryUpdateStore, UpdateStore};
 
 mod channel;
@@ -28,13 +27,15 @@ mod handover;
 mod quit;
 use self::handover::HandoverCoord;
 mod recheck;
+mod schedule;
 mod worker;
 
 pub use self::worker::{
     Answer, MakePlatform, Progress, QuitDecision, QuitRequester, Snapshot, Ticket,
 };
 use self::worker::{
-    ChannelSwitchPayload, Job, Message, PendingChannelSwitch, Published, Worker, wake_all,
+    ChannelSwitchPayload, Job, Message, PendingChannelSwitch, Published, ReadyRefreshTimer, Worker,
+    wake_all,
 };
 pub use crate::feed::ChannelSwitch;
 
@@ -66,6 +67,8 @@ pub struct UpdaterService {
     own: HashSet<Ticket>,
     answers: HashMap<Ticket, Answer>,
     build_channel: BuildChannel,
+    ready_refresh_interval: Option<Duration>,
+    ready_timer: ReadyRefreshTimer,
     auto_check_enabled: bool,
     auto_install_on_ready: bool,
     auto_install_attempted: Option<(String, Option<String>)>,
@@ -87,6 +90,7 @@ pub struct UpdaterService {
 impl Drop for UpdaterService {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.ready_timer.disarm();
         self.clear_deferred_handover();
         self.finish_quit();
     }
@@ -141,6 +145,7 @@ impl UpdaterService {
             version: config.current_version.clone(),
             channel: config.feed_channel.clone(),
         };
+        let ready_timer = ReadyRefreshTimer::new(msg_tx.clone(), wakers.clone(), stopped.clone());
         let mut service = Self {
             state,
             snapshot,
@@ -164,6 +169,8 @@ impl UpdaterService {
             own: HashSet::new(),
             answers: HashMap::new(),
             build_channel: config.build_channel,
+            ready_refresh_interval: config.ready_refresh_interval.filter(|d| !d.is_zero()),
+            ready_timer,
             auto_check_enabled: config.auto_check,
             auto_install_on_ready: config.auto_install_on_ready,
             auto_install_attempted: None,
@@ -382,35 +389,8 @@ impl UpdaterService {
             .is_some_and(|p| p.supports_install_on_quit())
     }
 
-    pub fn set_auto_check_enabled(&mut self, enabled: bool) {
-        self.auto_check_enabled = enabled;
-    }
-
     pub fn set_install_on_quit(&mut self, enabled: bool) {
         self.install_on_quit_opt_in = enabled;
-    }
-
-    pub fn set_app_focused(&mut self, focused: bool) {
-        if !self.auto_check.needs_focus_update(focused) {
-            return;
-        }
-        if self.auto_check.step(AutoCheckEvent::FocusChanged {
-            focused,
-            now: now(),
-        }) == AutoCheckEffect::CheckNow
-            && self.auto_check_enabled
-        {
-            self.start_scheduled_check();
-        }
-    }
-
-    fn start_scheduled_check(&mut self) {
-        if self.hooks.holds_profile() == ProfileLease::NotHeld {
-            return;
-        }
-        let t = self.ticket();
-        self.own.insert(t);
-        self.dispatch(Event::CheckRequested(t));
     }
 
     /// Drains worker messages and updates the UI snapshot. Returns `true` if `revision()` changed
@@ -418,6 +398,7 @@ impl UpdaterService {
     pub fn poll(&mut self) -> bool {
         let before = self.revision;
         let had_pending_quit = self.pending_quit_attempt.is_some();
+        let poll_start_gen = self.ready_timer.current_generation();
         loop {
             match self.messages.try_recv() {
                 Ok(Message::Started(platform, event, failed_apply, init_staged_digest)) => {
@@ -451,16 +432,14 @@ impl UpdaterService {
                 Ok(Message::FailedApply(failed_apply)) => {
                     self.failed_apply = failed_apply;
                 }
-                Ok(Message::Tick) => {
-                    if self.auto_check_enabled {
-                        let ready_refresh = ready_refresh_interval(self.build_channel);
-                        if self.auto_check.step(AutoCheckEvent::Tick {
-                            now: now(),
-                            ready_refresh,
-                        }) == AutoCheckEffect::CheckNow
-                        {
-                            self.start_scheduled_check();
+                Ok(Message::Tick) => self.handle_tick(false),
+                Ok(Message::ReadyRefreshTick(generation)) => {
+                    if self.ready_timer.matches(generation) {
+                        if generation != poll_start_gen {
+                            self.sync_ready_refresh_tick();
+                            break;
                         }
+                        self.handle_tick(true);
                     }
                 }
                 Ok(Message::Event(event)) => {
@@ -608,6 +587,7 @@ impl UpdaterService {
 
         if matches!(event, Event::Disposed) {
             self.clear_deferred_handover();
+            self.ready_timer.disarm();
         }
         let handover_abort = self.handover.settle_event(&event);
         let (next, effects) = machine::transition(&self.state, event);
@@ -621,10 +601,13 @@ impl UpdaterService {
                     && check_settled
                     && !matches!(self.auto_check, AutoCheckState::ReadyCooldown { .. }))
             {
+                let entered_at = now();
                 self.auto_check
-                    .step(AutoCheckEvent::EnteredReady { now: now() });
+                    .step(AutoCheckEvent::EnteredReady { now: entered_at });
+                self.sync_ready_refresh_tick_at(entered_at);
             } else if was_ready && !is_ready {
                 self.auto_check.step(AutoCheckEvent::LeftReady);
+                self.ready_timer.disarm();
             }
         }
         if stage_succeeded && let View::Ready(ref ver) = view {

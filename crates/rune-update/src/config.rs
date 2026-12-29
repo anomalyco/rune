@@ -100,6 +100,10 @@ pub struct UpdaterConfig {
     pub initial_delay: Duration,
     /// Interval between scheduled background checks.
     pub check_interval: Duration,
+    /// Optional interval between scheduled background refresh checks while an update is already
+    /// staged (`Ready` or `DownloadRequired`). When `None` (default), uses the per-channel default
+    /// (`6 hours` on `dev`, `1 hour` on all other channels).
+    pub ready_refresh_interval: Option<Duration>,
     /// Whether periodic background checks are enabled.
     pub auto_check: bool,
     /// Whether to trigger installation automatically once an update enters `Ready`.
@@ -167,6 +171,7 @@ impl UpdaterConfig {
             prewarm: true,
             initial_delay: DEFAULT_INITIAL_DELAY,
             check_interval: DEFAULT_CHECK_INTERVAL,
+            ready_refresh_interval: None,
             auto_check: true,
             auto_install_on_ready: false,
             install_on_quit: false,
@@ -254,6 +259,16 @@ impl UpdaterConfig {
         self
     }
 
+    /// Sets how often scheduled background checks refresh the feed while an update is already
+    /// staged (`Ready` or `DownloadRequired`).
+    ///
+    /// Leaving [`Self::ready_refresh_interval`] as `None` keeps the per-channel default (`6 hours`
+    /// on `dev`, `1 hour` on all other channels).
+    pub fn with_ready_refresh_interval(mut self, interval: Duration) -> Self {
+        self.ready_refresh_interval = Some(interval);
+        self
+    }
+
     /// Enables or disables persisting and resuming interrupted full-payload downloads via HTTP
     /// `Range` / `If-Range`.
     pub fn with_resume_downloads(mut self, enabled: bool) -> Self {
@@ -312,6 +327,16 @@ impl UpdaterConfig {
         self.handover_timeout.unwrap_or(DEFAULT_HANDOVER_TIMEOUT)
     }
 
+    /// Returns the effective background refresh cooldown while an update is staged, falling back
+    /// to the per-channel default (`6 hours` on `dev`, `1 hour` on all other channels) when
+    /// [`Self::ready_refresh_interval`] is `None` (or zero).
+    #[cfg(feature = "in-app")]
+    pub fn effective_ready_refresh_interval(&self) -> Duration {
+        self.ready_refresh_interval
+            .filter(|d| !d.is_zero())
+            .unwrap_or_else(|| crate::schedule::ready_refresh_interval(self.build_channel))
+    }
+
     /// Validates required identity fields and rejects control characters in prefixes or names.
     pub fn validate(&self) -> Result<(), UpdateError> {
         if self.app_name.trim().is_empty() {
@@ -352,6 +377,11 @@ impl UpdaterConfig {
         if self.download_recheck_interval == Some(Duration::ZERO) {
             return Err(UpdateError::format(
                 "UpdaterConfig.download_recheck_interval must be non-zero",
+            ));
+        }
+        if self.ready_refresh_interval == Some(Duration::ZERO) {
+            return Err(UpdateError::format(
+                "UpdaterConfig.ready_refresh_interval must be non-zero",
             ));
         }
         Ok(())

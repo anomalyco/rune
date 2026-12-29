@@ -112,6 +112,7 @@ pub(super) enum Message {
     ChannelSwitchFailed(Attempt, String, String),
     FailedApply(Option<FailedApply>),
     Tick,
+    ReadyRefreshTick(u64),
     Event(Event),
 }
 
@@ -168,6 +169,63 @@ fn schedule_tick(target: TickTarget, delay: Duration) {
         schedule_tick(target, next_interval);
     })
     .ok();
+}
+
+pub(super) struct ReadyRefreshTimer {
+    messages: Sender<Message>,
+    wakers: Arc<Mutex<Vec<Waker>>>,
+    stopped: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+}
+
+impl ReadyRefreshTimer {
+    pub(super) fn new(
+        messages: Sender<Message>,
+        wakers: Arc<Mutex<Vec<Waker>>>,
+        stopped: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            messages,
+            wakers,
+            stopped,
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(super) fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(super) fn matches(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Acquire) == generation
+    }
+
+    pub(super) fn disarm(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn arm(&self, delay: Duration) {
+        let generation = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let messages = self.messages.clone();
+        let wakers = self.wakers.clone();
+        let stopped = self.stopped.clone();
+        let gen_slot = self.generation.clone();
+        rune_core::task::spawn_after("rune-updater-ready-refresh", delay, move || {
+            if stopped.load(Ordering::Acquire) || gen_slot.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if messages.send(Message::ReadyRefreshTick(generation)).is_ok() {
+                wake_all(&wakers);
+            }
+        })
+        .ok();
+    }
 }
 
 pub(super) struct Worker {
