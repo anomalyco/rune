@@ -379,6 +379,8 @@ pub mod runtime {
             mod shared_capture_tests;
             #[path = "hover_tests.rs"]
             mod tests;
+            #[path = "input/hover/focus_highlight_tests.rs"]
+            mod focus_highlight_tests;
             #[path = "input/hover/touch_hover_tests.rs"]
             mod touch_hover_tests;
             #[path = "hover_within_tests.rs"]

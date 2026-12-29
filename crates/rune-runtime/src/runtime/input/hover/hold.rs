@@ -64,6 +64,8 @@ impl TextHoverState {
 #[derive(Default)]
 #[doc(hidden)] pub struct HoverHold {
     #[doc(hidden)] pub hold: Hold,
+    /// Suppresses `focus_highlight` focus steals while the pointer stays still after a key press.
+    #[doc(hidden)] pub hover_focus: super::HoverFocusGate,
     /// Scratch for the hover tracks `update_interaction` would change.
     #[doc(hidden)] pub flips: Vec<Flip>,
     /// True when `flips` and `candidates` were just computed by `refresh_hover_for_build`.

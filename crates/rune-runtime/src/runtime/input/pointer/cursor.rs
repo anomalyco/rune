@@ -148,6 +148,7 @@ impl RuntimeCore {
         let moved = self.pointer.pos != Some((x, y));
         if moved || was_left || self.pointer.is_touch_input() {
             self.pointer.hover_paused = false;
+            self.pointer.hover_hold.hover_focus.note_pointer_move();
             self.release_hover_hold();
         }
         self.pointer.pos = Some((x, y));
@@ -602,6 +603,7 @@ impl RuntimeCore {
         self.host.titlebar.leave();
         self.pointer.hovered = None;
         self.pointer.hover_hit = None;
+        self.pointer.hover_hold.hover_focus = crate::runtime::hover::HoverFocusGate::Active;
         self.pointer.clear_hover_cache();
         if !self.pointer.captured() {
             self.pointer.pos = None;

@@ -199,6 +199,7 @@ impl RuntimeCore {
             self.kbd.note_key_consumed(true);
             return;
         }
+        self.pointer.hover_hold.hover_focus.note_logical_key(&ev.key);
         self.frame.queue.push(Action::Key {
             ev,
             repeat: false,
@@ -218,6 +219,7 @@ impl RuntimeCore {
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
             return;
         }
+        self.pointer.hover_hold.hover_focus.note_logical_key(&ev.key);
         self.frame.queue.push(Action::Key {
             ev,
             repeat: true,
