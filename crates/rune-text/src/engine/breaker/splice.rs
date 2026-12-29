@@ -110,6 +110,7 @@ pub(crate) fn rebreak_incremental_from(
         || !params.line_boxes.is_empty()
         || !params.line_gaps.is_empty()
         || params.y_frac != 0.0
+        || params.wrap_trailing_spaces
     {
         return None;
     }
@@ -244,6 +245,7 @@ pub(crate) fn rebreak_incremental_from(
             line_gaps: &[],
             isolate_cursor: align::IsolateCursor::default(),
             overlay_cursor: 0,
+            wrap_trailing_spaces: false,
         };
         step::break_range_until_converged(
             old,

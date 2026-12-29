@@ -670,6 +670,7 @@ impl TextSystem {
             line_height_mode: options.line_height_mode_value(),
             word_break: options.word_break_value(), word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis_value(),
             wrap_anywhere: options.is_wrap_anywhere(),
+            wrap_trailing_spaces: options.is_wrap_trailing_spaces(),
             dir: options.text_dir_value(),
             language: options.language_value(),
             ..TextInput::plain(text, spans, style)

@@ -188,6 +188,7 @@ struct BreakSpec<'a> {
     alignment: Alignment,
     alignment_options: AlignmentOptions,
     wrap_anywhere: bool,
+    wrap_trailing_spaces: bool,
 }
 
 impl<'a> BreakSpec<'a> {
@@ -215,7 +216,7 @@ impl<'a> BreakSpec<'a> {
         );
         Self {
             blocks, code_block, first_indent, hanging, line_layouts, font_size, scale,
-            max_width, alignment, alignment_options, wrap_anywhere,
+            max_width, alignment, alignment_options, wrap_anywhere, wrap_trailing_spaces: false,
         }
     }
 
@@ -318,7 +319,7 @@ impl<'a> BreakSpec<'a> {
         let is_rtl = shaped.base_level.is_rtl();
         let params = EngineBreakParams {
             max_width: self.max_width, alignment: self.alignment, alignment_options: self.alignment_options,
-            y_frac, line_gaps, wrap_anywhere: self.wrap_anywhere, ..EngineBreakParams::default()
+            y_frac, line_gaps, wrap_anywhere: self.wrap_anywhere, wrap_trailing_spaces: self.wrap_trailing_spaces, ..EngineBreakParams::default()
         };
         scratch.rebreak_into_with(target, shaped, &params, |para_idx, line_in_para| {
             let (line_x, line_max, line_nowrap, line_indent) = self.line_room(para_idx, line_in_para, is_rtl);
@@ -366,14 +367,16 @@ pub(crate) fn rebreak_at_y_with_gaps(
     scale: f32,
     max_width: Option<f32>,
     wrap_anywhere: bool,
+    wrap_trailing_spaces: bool,
     align: Alignment,
     y_frac: f64,
     line_gaps: &[(usize, f64)],
 ) {
-    let spec = BreakSpec::resolve(
+    let mut spec = BreakSpec::resolve(
         &shaped, text, blocks, code_block, text_indent, hanging_indent, line_layouts,
         font_size, scale, max_width, wrap_anywhere, align, AlignmentOptions::default(),
     );
+    spec.wrap_trailing_spaces = wrap_trailing_spaces;
     let need_capped = !spec.line_layouts.is_empty()
         || blocks.iter().any(|&b| b != crate::Block::Paragraph)
         || !shaped.inline_boxes.is_empty()
@@ -390,6 +393,7 @@ pub(crate) fn rebreak_at_y_with_gaps(
             first_indent: spec.first_indent,
             hanging_indent: spec.hanging.uniform().unwrap_or(0.0),
             wrap_anywhere,
+            wrap_trailing_spaces,
             ..EngineBreakParams::default()
         };
         scratch.rebreak_into(target, shaped, &params);
@@ -420,11 +424,42 @@ pub(crate) fn break_new(
     fit: Option<f32>,
     align: Alignment,
 ) {
+    break_new_with_trailing(
+        scratch, target, shaped, text, blocks, code_block, text_indent, hanging_indent,
+        line_layouts, indented, font_size, scale, max_width, wrap_anywhere, false, pretty,
+        no_wrap_ranges, fit, align,
+    );
+}
+
+/// Like [`break_new`], additionally honoring `wrap_trailing_spaces` (`white-space: break-spaces`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn break_new_with_trailing(
+    scratch: &mut EngineScratch,
+    target: &mut BrokenParagraph,
+    shaped: Arc<ShapedParagraph>,
+    text: &str,
+    blocks: &[crate::Block],
+    code_block: crate::CodeBlockLayout,
+    text_indent: f32,
+    hanging_indent: HangingIndent,
+    line_layouts: &[LineLayout],
+    indented: bool,
+    font_size: f32,
+    scale: f32,
+    max_width: Option<f32>,
+    wrap_anywhere: bool,
+    wrap_trailing_spaces: bool,
+    pretty: bool,
+    no_wrap_ranges: &[(usize, usize)],
+    fit: Option<f32>,
+    align: Alignment,
+) {
     let align_opts = super::justify::alignment(fit.is_some());
-    let spec = BreakSpec::resolve(
+    let mut spec = BreakSpec::resolve(
         &shaped, text, blocks, code_block, text_indent, hanging_indent, line_layouts,
         font_size, scale, max_width, wrap_anywhere, align, align_opts,
     );
+    spec.wrap_trailing_spaces = wrap_trailing_spaces;
     if let Some(base) = fit {
         let simple_fit = spec.line_layouts.is_empty()
             && blocks.iter().all(|&b| b == crate::Block::Paragraph)
@@ -488,6 +523,7 @@ pub(crate) fn break_new(
         first_indent: spec.first_indent,
         hanging_indent: spec.hanging.uniform().unwrap_or(0.0),
         wrap_anywhere,
+        wrap_trailing_spaces,
         ..EngineBreakParams::default()
     };
     scratch.rebreak_into(target, Arc::clone(&shaped), &params);
@@ -539,6 +575,7 @@ pub(crate) fn apply_plain_pretty(
         alignment,
         alignment_options: super::justify::alignment(false),
         wrap_anywhere,
+        wrap_trailing_spaces: false,
     };
     spec.break_pretty_slice(scratch, target, shaped, raw.as_slice(), 0.0, &[]);
 }
@@ -560,6 +597,7 @@ pub(crate) fn rebreak_rc_at_y_with_gaps(
     scale: f32,
     max_width: Option<f32>,
     wrap_anywhere: bool,
+    wrap_trailing_spaces: bool,
     align: Alignment,
     y_frac: f64,
     line_gaps: &[(usize, f64)],
@@ -577,7 +615,7 @@ pub(crate) fn rebreak_rc_at_y_with_gaps(
     target.redacted.set(redacted);
     rebreak_at_y_with_gaps(
         scratch, target, shaped, text, blocks, code_block, text_indent, hanging_indent,
-        line_layouts, font_size, scale, max_width, wrap_anywhere, align, y_frac, line_gaps,
+        line_layouts, font_size, scale, max_width, wrap_anywhere, wrap_trailing_spaces, align, y_frac, line_gaps,
     );
 }
 #[cfg(test)]
@@ -587,6 +625,10 @@ mod tests;
 #[cfg(test)]
 #[path = "line_break_tests.rs"]
 mod line_break_tests;
+
+#[cfg(test)]
+#[path = "wrap_trailing_spaces_tests.rs"]
+mod wrap_trailing_spaces_tests;
 
 #[cfg(test)]
 #[path = "line_break/pretty_caps_tests.rs"]

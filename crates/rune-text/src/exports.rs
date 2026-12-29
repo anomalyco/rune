@@ -238,6 +238,8 @@ pub use crate::layout::hash::mix_text_box_trim;
 #[doc(hidden)]
 pub use crate::layout::hash::mix_word_break;
 #[doc(hidden)]
+pub use crate::layout::hash::mix_wrap_trailing_spaces;
+#[doc(hidden)]
 pub use crate::layout::hash::mix_line_layouts;
 #[doc(hidden)]
 pub use crate::layout::hash::mix_line_widgets;

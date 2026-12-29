@@ -33,7 +33,7 @@ fn nowrap_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle, by_li
         pretty: false,
         total_fit: false,
         redacted: false,
-        masked_display: false, word_break: crate::WordBreak::Normal, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
+        masked_display: false, word_break: crate::WordBreak::Normal, wrap_trailing_spaces: false, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
         by_line,
         by_paragraph: true,
         dir, language: None,

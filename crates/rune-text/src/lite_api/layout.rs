@@ -40,6 +40,7 @@ pub struct CachedElision {
 pub struct RichLayoutOptions {
     pub(super) align: Alignment,
     wrap_anywhere: bool,
+    wrap_trailing_spaces: bool,
     direction: Direction,
     flow: Option<Flow>,
     byte_order: bool,
@@ -63,6 +64,7 @@ impl RichLayoutOptions {
         Self {
             align: Alignment::Start,
             wrap_anywhere: false,
+            wrap_trailing_spaces: false,
             direction: Direction::Auto,
             flow: None,
             byte_order: false,
@@ -79,6 +81,7 @@ impl RichLayoutOptions {
     }
     pub fn align(mut self, align: Alignment) -> Self { self.align = align; self }
     pub fn wrap_anywhere(mut self) -> Self { self.wrap_anywhere = true; self }
+    pub fn wrap_trailing_spaces(mut self) -> Self { self.wrap_trailing_spaces = true; self }
     pub fn direction(mut self, direction: Direction) -> Self { self.direction = direction; self }
     pub fn flow(mut self, flow: Option<Flow>) -> Self { self.flow = flow; self }
     pub fn byte_order(mut self, enabled: bool) -> Self { self.byte_order = enabled; self }

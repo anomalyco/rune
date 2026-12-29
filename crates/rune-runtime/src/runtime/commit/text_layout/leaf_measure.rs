@@ -27,6 +27,7 @@ use super::*;
     mask_input.text_indent = 0.0;
     mask_input.hanging_indent = crate::text::HangingIndent::None;
     mask_input.wrap_anywhere = false;
+    mask_input.wrap_trailing_spaces = false;
     mask_input.pretty = false;
     mask_input.balance = false;
     mask_input.total_fit = false;
@@ -711,6 +712,7 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
     pl_input.text_indent = 0.0;
     pl_input.hanging_indent = crate::text::HangingIndent::None;
     pl_input.wrap_anywhere = false;
+    pl_input.wrap_trailing_spaces = false;
     pl_input.pretty = false;
     pl_input.balance = false;
     pl_input.total_fit = false;

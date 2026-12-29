@@ -9434,6 +9434,7 @@ edits and unrelated parallel PRs stay churn- and conflict-free.
 - `pub fn TextArea::new(edit: &TextEdit) -> TextArea` [crates/rune-kit-core/src/controls/text_input/area.rs]
 - `pub fn TextArea::on_key_preview<S: 'static>(self, f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static) -> Self` [crates/rune-kit-core/src/controls/text_input/area.rs]
 - `pub fn TextArea::wrap_anywhere(self) -> Self` [crates/rune-kit-core/src/controls/text_input/area.rs]
+- `pub fn TextArea::wrap_trailing_spaces(self) -> Self` [crates/rune-kit-core/src/controls/text_input/area.rs]
 - `pub struct TextAreaMetrics` [crates/rune-kit-core/src/tokens/metrics/inputs.rs]
 - `pub TextAreaMetrics.padding: f32` [crates/rune-kit-core/src/tokens/metrics/inputs.rs]
 - `pub TextAreaMetrics.style: TextStyle` [crates/rune-kit-core/src/tokens/metrics/inputs.rs]

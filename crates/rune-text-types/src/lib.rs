@@ -68,7 +68,7 @@ pub use font_types::{
 pub use hash::{
     byte_ordered, directed, elide_key, mix_element_features, mix_family_features, mix_inline_boxes,
     mix_language, mix_line_height_mode, mix_line_layouts, mix_line_widgets, mix_mono_tab_columns,
-    mix_font_extras, mix_no_wrap_ranges, mix_span_boxes, mix_span_styles, mix_text_box_trim, mix_word_break,
+    mix_font_extras, mix_no_wrap_ranges, mix_span_boxes, mix_span_styles, mix_text_box_trim, mix_word_break, mix_wrap_trailing_spaces,
     shape_key, shape_key_certified,
 };
 pub use hash::{text_hash, text_hash_certified};

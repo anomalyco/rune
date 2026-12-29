@@ -517,7 +517,7 @@ impl TextSpec {
                     out.line_widgets = &extra.line_widgets;
                     out.element_features = &extra.font_features;
                     out.line_height_mode = extra.line_height_mode;
-                    out.word_break = extra.word_break;
+                    out.word_break = extra.word_break; out.wrap_trailing_spaces = extra.wrap_trailing_spaces;
                     out.text_box_trim = extra.text_box_trim;
                     out.text_box_edge = extra.text_box_edge; out.word_spacing = extra.word_spacing; out.font_width = extra.font_width; out.font_synthesis = extra.font_synthesis;
                     out.hanging_indent = extra.hanging_indent;
@@ -703,7 +703,7 @@ impl TextSpec {
             if let Some(e) = extra && !e.font_features.is_empty() { key = crate::text::mix_element_features(key, &e.font_features); }
             if cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS { key = crate::text::mix_mono_tab_columns(key, cold.mono_tab_columns); }
             if let Some(e) = extra && e.line_height_mode != crate::text::LineHeightMode::Relative { key = crate::text::mix_line_height_mode(key, e.line_height_mode); }
-            if let Some(e) = extra && e.word_break != crate::text::WordBreak::Normal { key = crate::text::mix_word_break(key, e.word_break); }
+            if let Some(e) = extra { if e.word_break != crate::text::WordBreak::Normal { key = crate::text::mix_word_break(key, e.word_break); } if e.wrap_trailing_spaces { key = crate::text::mix_wrap_trailing_spaces(key, true); } }
             if let Some(e) = extra { if e.text_box_trim != crate::text::TextBoxTrim::None { key = crate::text::mix_text_box_trim(key, e.text_box_trim, e.text_box_edge); } key = crate::text::mix_font_extras(key, e.word_spacing, e.font_width, e.font_synthesis); }
             if cold.lang.is_some() { key = crate::text::mix_language(key, cold.lang); }
         }
@@ -1002,6 +1002,8 @@ mod tests {
         rich.cold.font_features.push((*b"liga", 0));
         rich.cold.mono_tab_columns = std::num::NonZeroU8::new(8).unwrap();
         rich.cold.line_height_mode = crate::text::LineHeightMode::Absolute;
+        rich.cold.word_break = crate::text::WordBreak::KeepHangul;
+        rich.cold.wrap_trailing_spaces = true;
         rich.cold.lang = Some(crate::text::Language::parse("ja").unwrap());
         rich.cold.inline_boxes.push(crate::text::InlineBoxRun {
             at: 5,
@@ -1012,5 +1014,31 @@ mod tests {
             rich.fresh_shape_key_for("hello world", 2.0),
             rich.as_text_input(2.0, false).fresh_shape_key(2.0),
         );
+    }
+
+    #[test]
+    fn wrap_trailing_spaces_is_zero_alloc_when_off_and_cleared_by_nowrap_and_single_line() {
+        assert_eq!(std::mem::size_of::<TextSpec>(), 112);
+        let plain = crate::text("hello   ").nowrap();
+        let ps = plain.text.as_ref().unwrap();
+        assert!(ps.cold.get().is_none(), "nowrap must not allocate cold storage");
+        assert!(!ps.cold.wrap_trailing_spaces);
+
+        let wrapped = crate::text("hello   ").wrap_trailing_spaces();
+        let ws = wrapped.text.as_ref().unwrap();
+        assert!(ws.wrap && ws.cold.wrap_trailing_spaces);
+        assert_ne!(ws.fresh_shape_key_for("hello   ", 1.0), ps.fresh_shape_key_for("hello   ", 1.0));
+
+        let cleared = wrapped.nowrap();
+        let cs = cleared.text.as_ref().unwrap();
+        assert!(!cs.wrap && !cs.cold.wrap_trailing_spaces);
+        assert_eq!(cs.fresh_shape_key_for("hello   ", 1.0), ps.fresh_shape_key_for("hello   ", 1.0));
+
+        let edit = crate::edit::TextEdit::new("hello   ");
+        let style = crate::tok::TextStyle::new(14.0, 400.0);
+        let sl_before = crate::text_input(&edit, style).single_line().wrap_trailing_spaces();
+        assert!(!sl_before.text.as_ref().unwrap().cold.wrap_trailing_spaces);
+        let sl_after = crate::text_input(&edit, style).wrap_trailing_spaces().single_line();
+        assert!(!sl_after.text.as_ref().unwrap().cold.wrap_trailing_spaces);
     }
 }

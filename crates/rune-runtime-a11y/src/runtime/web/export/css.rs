@@ -562,7 +562,7 @@ fn mask([l, t, r, b]: [f32; 4], axes: crate::el::ClipAxes, d: &mut Decls) {
     if spec.truncate {
         for (k, v) in [("white-space", "pre"), ("overflow", "hidden"), ("text-overflow", "ellipsis")] { push_b(d, k, v); }
     } else {
-        push_b(d, "white-space", if spec.wrap { "pre-wrap" } else { "pre" });
+        push_b(d, "white-space", if !spec.wrap { "pre" } else if spec.cold.wrap_trailing_spaces { "break-spaces" } else { "pre-wrap" });
         if spec.wrap_anywhere() { push_b(d, "overflow-wrap", "anywhere"); }
         if spec.pretty() { push_b(d, "text-wrap-style", "pretty"); } else if spec.balance() { push_b(d, "text-wrap-style", "balance"); }
     }

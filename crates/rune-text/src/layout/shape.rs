@@ -337,10 +337,12 @@ impl TextSystem {
     ) -> (bool, bool, bool) {
         let has_indented_blocks = spec.blocks.iter().any(|&b| b != crate::Block::Paragraph);
         let fit = spec.total_fit
+            && !spec.wrap_trailing_spaces
             && align == Alignment::Justify
             && justify::eligible(spec.content, spec.blocks, spec.style, spec.base());
         let pretty = spec.pretty
             && spec.word_break == crate::WordBreak::Normal
+            && !spec.wrap_trailing_spaces
             && max_width.is_some()
             && !matches!(spec.style.family, Family::Mono | Family::SystemMono);
         (has_indented_blocks, fit, pretty)
@@ -374,6 +376,7 @@ impl TextSystem {
             let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
             let k = hash::mix_line_height_mode(k, spec.line_height_mode);
             let k = hash::mix_word_break(k, spec.word_break);
+            let k = hash::mix_wrap_trailing_spaces(k, spec.wrap_trailing_spaces);
             let k = hash::mix_text_box_trim(k, spec.text_box_trim, spec.text_box_edge);
             let k = hash::mix_font_extras(k, spec.word_spacing, spec.font_width, spec.font_synthesis);
             let k = hash::mix_language(k, spec.language);
@@ -686,7 +689,7 @@ impl TextSystem {
             None
         };
         if same_commit_rebreak.is_none() {
-            line_break::break_new(
+            line_break::break_new_with_trailing(
                 &mut self.engine_scratch,
                 target,
                 shaped,
@@ -701,6 +704,7 @@ impl TextSystem {
                 scale,
                 max_width,
                 spec.wrap_anywhere,
+                spec.wrap_trailing_spaces,
                 pretty,
                 no_wrap,
                 fit.then_some(-justify::BASE_EM * spec.style.size * scale),
@@ -743,7 +747,7 @@ impl TextSystem {
             .with_owned_stage1(cap, owned_s1),
         };
         self.layouts.insert(key, entry);
-        if plain_single && !pretty && !balance && max_width.is_some_and(|w| w.is_finite() && w > 0.0) {
+        if plain_single && !pretty && !balance && !spec.wrap_trailing_spaces && max_width.is_some_and(|w| w.is_finite() && w > 0.0) {
             self.layouts.record_break_interval(key, &l, spec.content, spec.wrap_anywhere);
         }
         self.layouts.prime_l1(key, g, &l);
