@@ -7,12 +7,15 @@ mod passes;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) use passes::{MIN_UNIFORM_SLOTS, align_uniform_stride, plan_uniform_slab_slots};
-use passes::{PassDst, PassInputs, PassTarget, PreparedPass, UniformSlab, record_fullscreen_pass};
+use passes::{
+    PassDst, PassInputs, PassTarget, PreparedPass, TemporalPassInput, UniformSlab,
+    record_fullscreen_pass,
+};
 
 use super::config::{GradeConfig, GradeError};
-use super::params::{GradeChain, GradeStage};
+use super::params::{GradeChain, GradeStage, sanitize_clamped, sanitize_finite};
 use super::pool::{LutTextureCache, TargetPool, TargetPoolStats};
-use super::shader::{PipelineCache, PipelineCacheStats, validate_custom_defines};
+use super::shader::{PipelineCache, PipelineCacheStats, TemporalUniforms, validate_custom_defines};
 use crate::native_surface::{
     ExternalSurface, ExternalTextureOptions, ImportedSurface, NativeSurface, SurfaceImporter,
 };
@@ -44,6 +47,61 @@ impl GradeInput<'_> {
             Self::Texture2d { size, .. } | Self::RawExternal { size, .. } => *size,
             Self::Imported(imp) => imp.display_size(),
             Self::External(ext) => ext.upright_size(),
+        }
+    }
+}
+
+/// Previous-frame history and timing metadata supplied to [`GradeRunner::encode_temporal`] for
+/// [`CustomPass`](super::CustomPass) stages with `history_frames > 0`.
+#[derive(Clone, Copy, Debug)]
+pub struct GradeTemporalInput<'a> {
+    /// Immediately preceding ingested frame (`t - 1`) in the chain's working color space.
+    /// When `None`, `grade_sample_prev` falls back to the current stage input.
+    pub prev: Option<&'a rune_gpu::TextureView>,
+    /// Second-preceding ingested frame (`t - 2`) in the chain's working color space.
+    /// When `None`, `grade_sample_prev2` falls back to `prev` (or the current stage input).
+    pub prev2: Option<&'a rune_gpu::TextureView>,
+    /// Number of valid previous frames available (`0..=2`, clamped to supplied views).
+    pub history_count: u32,
+    /// Decoded frame counter since playback start or the last history flush.
+    pub frame_index: u32,
+    /// Presentation timestamp of the current decoded frame, in seconds.
+    pub pts: f32,
+    /// Presentation timestamp of `prev` in seconds (`pts` when `history_count == 0`).
+    pub prev_pts: f32,
+    /// Nominal or observed duration of one decoded frame, in seconds (`>= 0.0`).
+    pub frame_duration: f32,
+    /// Interpolation phase in `[0.0, 1.0]` across `prev -> curr`.
+    pub phase: f32,
+}
+
+impl Default for GradeTemporalInput<'_> {
+    fn default() -> Self {
+        Self {
+            prev: None,
+            prev2: None,
+            history_count: 0,
+            frame_index: 0,
+            pts: 0.0,
+            prev_pts: 0.0,
+            frame_duration: 0.0,
+            phase: 1.0,
+        }
+    }
+}
+
+impl GradeTemporalInput<'_> {
+    fn to_uniforms(self) -> TemporalUniforms {
+        let avail = u32::from(self.prev.is_some())
+            + u32::from(self.prev.is_some() && self.prev2.is_some());
+        let count = self.history_count.min(avail);
+        let pts = sanitize_finite(self.pts, 0.0);
+        let prev_pts = if count == 0 { pts } else { sanitize_finite(self.prev_pts, pts) };
+        let frame_duration = sanitize_finite(self.frame_duration, 0.0).max(0.0);
+        let phase = sanitize_clamped(self.phase, 0.0, 1.0, 1.0);
+        TemporalUniforms {
+            timing: [pts, prev_pts, frame_duration, phase],
+            meta: [self.frame_index, count, 0, 0],
         }
     }
 }
@@ -223,9 +281,59 @@ impl GradeRunner {
         chain: &GradeChain,
         output: GradeOutput<'_>,
     ) -> Result<GradePassReport, GradeError> {
+        self.encode_with_capture(device, queue, encoder, primary, secondary, None, None, chain, output)
+    }
+
+    /// Encodes `chain` like [`Self::encode`], supplying optional previous-frame history and timing
+    /// metadata to temporal [`CustomPass`](super::CustomPass) stages (`history_frames > 0`).
+    ///
+    /// When `chain` has no active temporal stage, `temporal` is ignored with zero extra GPU
+    /// allocations or uniform slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_temporal(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        primary: GradeInput<'_>,
+        secondary: Option<GradeInput<'_>>,
+        temporal: Option<GradeTemporalInput<'_>>,
+        chain: &GradeChain,
+        output: GradeOutput<'_>,
+    ) -> Result<GradePassReport, GradeError> {
+        self.encode_with_capture(
+            device, queue, encoder, primary, secondary, temporal, None, chain, output,
+        )
+    }
+
+    /// Encodes `chain` while optionally directing the primary decoded-surface ingest pass straight
+    /// into a caller-owned `intermediate_format` texture view (used by `PlayerGrader`'s temporal
+    /// history ring to avoid an extra copy/blit pass or a second uniform-slab upload).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_with_capture(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        primary: GradeInput<'_>,
+        secondary: Option<GradeInput<'_>>,
+        temporal: Option<GradeTemporalInput<'_>>,
+        capture_ingest: Option<&rune_gpu::TextureView>,
+        chain: &GradeChain,
+        output: GradeOutput<'_>,
+    ) -> Result<GradePassReport, GradeError> {
         rune_staging::track_encoder(encoder);
         self.bind_cache.begin_frame(self.pool.stats().evictions);
-        let res = self.encode_inner(device, queue, encoder, (primary, secondary), chain, output);
+        let res = self.encode_inner(
+            device,
+            queue,
+            encoder,
+            (primary, secondary),
+            temporal,
+            capture_ingest,
+            chain,
+            output,
+        );
         self.prepared_passes.clear();
         shrink_scratch(&mut self.prepared_passes, res.as_ref().map_or(0, |(n, _)| *n));
         self.pool.release_all();
@@ -304,12 +412,15 @@ impl GradeRunner {
         Ok(Some((report, submission)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_inner(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         encoder: &mut rune_gpu::CommandEncoder,
         inputs: (GradeInput<'_>, Option<GradeInput<'_>>),
+        temporal: Option<GradeTemporalInput<'_>>,
+        capture_ingest: Option<&rune_gpu::TextureView>,
         chain: &GradeChain,
         output: GradeOutput<'_>,
     ) -> Result<(usize, bool), GradeError> {
@@ -321,6 +432,7 @@ impl GradeRunner {
 
         let primary_is_plain = primary.is_plain_texture_2d();
         let mut needs_secondary = false;
+        let mut needs_temporal = false;
         let mut first_invalid: Option<GradeError> = None;
         self.scheduled_steps.clear();
         if !primary_is_plain {
@@ -347,6 +459,7 @@ impl GradeRunner {
                 }
                 GradeStage::Custom(custom) => {
                     needs_secondary |= custom.uses_secondary;
+                    needs_temporal |= custom.is_temporal();
                     if first_invalid.is_none()
                         && let Err(err) = validate_custom_defines(&custom.defines)
                     {
@@ -392,12 +505,32 @@ impl GradeRunner {
             },
         )?;
 
+        let temporal_slot = needs_temporal.then_some(total_passes);
+        let total_uniform_slots =
+            total_passes.checked_add(usize::from(needs_temporal)).ok_or(
+                GradeError::PoolBudgetExceeded {
+                    required: u64::MAX,
+                    budget: self.uniforms.max_buffer_size(),
+                },
+            )?;
+        let use_capture = !primary_is_plain && capture_ingest.is_some();
+
         let sec_slot: Option<usize> = if needs_sec_ingest {
             Some(self.pool.acquire_one(device, out_w, out_h, inter_fmt)?)
         } else {
             None
         };
-        let ping_pong: [Option<usize>; 2] = if total_steps <= 1 {
+        let ping_pong: [Option<usize>; 2] = if use_capture {
+            let stage_steps = total_steps - 1;
+            if stage_steps <= 1 {
+                [None, None]
+            } else if stage_steps == 2 {
+                [Some(self.pool.acquire_one(device, out_w, out_h, inter_fmt)?), None]
+            } else {
+                let [a, b] = self.pool.acquire_pair(device, out_w, out_h, inter_fmt)?;
+                [Some(a), Some(b)]
+            }
+        } else if total_steps <= 1 {
             [None, None]
         } else if total_steps == 2 {
             // Keep a single-stage decoded-surface ingest at native resolution when upscaling so
@@ -414,7 +547,14 @@ impl GradeRunner {
             [Some(a), Some(b)]
         };
 
-        self.prepare_uniform_slab(device, total_passes)?;
+        self.prepare_uniform_slab(device, total_uniform_slots)?;
+        let temporal_input = if let Some(slot) = temporal_slot {
+            let t = temporal.unwrap_or_default();
+            self.uniforms.write_temporal_slot(slot, &t.to_uniforms())?;
+            Some(TemporalPassInput { slot, prev: t.prev, prev2: t.prev2 })
+        } else {
+            None
+        };
 
         let slot_views: [Option<rune_gpu::TextureView>; 2] = [
             ping_pong[0].and_then(|s| self.pool.view(s).cloned()),
@@ -448,16 +588,25 @@ impl GradeRunner {
                 None
             };
 
-        let mut read_ping: Option<usize> = None;
+        #[derive(Clone, Copy)]
+        enum ReadSrc {
+            Primary,
+            Capture,
+            PingPong(usize),
+        }
+        let mut read_src = ReadSrc::Primary;
         let mut next_write_ping: usize = 0;
 
         for step_idx in 0..total_steps {
             let step = self.scheduled_steps[step_idx];
             let is_last = step_idx + 1 == total_steps;
+            let is_captured_ingest = use_capture && matches!(step, ScheduledStep::IngestPrimary);
             let dst_format = if is_last { output.format } else { inter_fmt };
             let write_ping = next_write_ping;
             let dst = if is_last {
                 PassDst::Output
+            } else if is_captured_ingest {
+                PassDst::IngestCapture
             } else {
                 if slot_views[write_ping].is_none() {
                     return Err(GradeError::ZeroDimensions);
@@ -471,9 +620,12 @@ impl GradeRunner {
                     Some(self.prepare_input_pass(device, &primary, chain.space, target)?)
                 }
                 _ => {
-                    let src_view: &rune_gpu::TextureView = match read_ping {
-                        Some(idx) => slot_views[idx].as_ref().ok_or(GradeError::ZeroDimensions)?,
-                        None => match &primary {
+                    let src_view: &rune_gpu::TextureView = match read_src {
+                        ReadSrc::PingPong(idx) => {
+                            slot_views[idx].as_ref().ok_or(GradeError::ZeroDimensions)?
+                        }
+                        ReadSrc::Capture => capture_ingest.ok_or(GradeError::ZeroDimensions)?,
+                        ReadSrc::Primary => match &primary {
                             GradeInput::Texture2d { view, .. } => view,
                             _ => return Err(GradeError::ZeroDimensions),
                         },
@@ -482,7 +634,12 @@ impl GradeRunner {
                         (device, queue),
                         step,
                         &chain.stages,
-                        PassInputs { src_view, secondary_view: secondary_view_ref, size: output.size },
+                        PassInputs {
+                            src_view,
+                            secondary_view: secondary_view_ref,
+                            temporal: temporal_input,
+                            size: output.size,
+                        },
                         target,
                     )?
                 }
@@ -493,9 +650,13 @@ impl GradeRunner {
                 uniform_idx += 1;
             }
             if !is_last {
-                read_ping = Some(write_ping);
-                if ping_pong[1].is_some() {
-                    next_write_ping = 1 - write_ping;
+                if is_captured_ingest {
+                    read_src = ReadSrc::Capture;
+                } else {
+                    read_src = ReadSrc::PingPong(write_ping);
+                    if ping_pong[1].is_some() {
+                        next_write_ping = 1 - write_ping;
+                    }
                 }
             }
         }
@@ -504,12 +665,16 @@ impl GradeRunner {
         debug_assert_eq!(self.prepared_passes.len(), uniform_idx);
         // Upload once after all fallible pass preparation succeeds and before recording the first
         // render pass so Metal keeps its direct idle-write / spare-storage-swap path.
-        self.uniforms.flush(queue, uniform_idx);
+        self.uniforms.flush(queue, total_uniform_slots);
         for pass in self.prepared_passes.drain(..) {
             let dst_view = match pass.dst {
                 PassDst::Output => output.view,
                 PassDst::Secondary => {
                     let Some(v) = sec_view_owned.as_ref() else { continue };
+                    v
+                }
+                PassDst::IngestCapture => {
+                    let Some(v) = capture_ingest else { continue };
                     v
                 }
                 PassDst::PingPong(idx) => {

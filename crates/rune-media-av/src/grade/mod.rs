@@ -46,11 +46,12 @@ pub use lut::{
 };
 pub use params::{
     AscCdl, CustomPass, DEFAULT_CONTRAST_PIVOT, FilmGrain, GradeChain, GradeStage, GradingSpace,
-    LutStage, MAX_BLUR_RADIUS, PreviewBlur, PrimaryGrade, WipeComposite, WipeMode,
+    LutStage, MAX_BLUR_RADIUS, MAX_TEMPORAL_HISTORY, PreviewBlur, PrimaryGrade, WipeComposite,
+    WipeMode,
 };
 pub use pool::{
     DEFAULT_MAX_IDLE_FRAMES, DEFAULT_TARGET_POOL_BUDGET, TargetPool, TargetPoolStats,
     target_byte_size,
 };
-pub use runner::{GradeInput, GradeOutput, GradePassReport, GradeRunner};
+pub use runner::{GradeInput, GradeOutput, GradePassReport, GradeRunner, GradeTemporalInput};
 pub use shader::{BuiltInPass, DEFAULT_MAX_PIPELINES, PipelineCacheStats, PipelineKey};

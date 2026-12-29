@@ -255,6 +255,7 @@ impl Shared {
             self.sync_text_tracks();
             self.clamp_due_for_text_tracks(due, active)
         };
+        let due = self.sync_grade_cadence(surface, clock, due, active);
         let (pulled, clear_surface) = {
             let mut c = lock(&self.ctl);
             let clear_surface = matches!(c.run, Run::Failed { drawn: false, .. });
@@ -470,12 +471,36 @@ pub(crate) struct Control {
     /// The poster attempt started for a paused seek, until its frame lands or is overtaken.
     pub(super) poster_seeking: Option<rune_core::machine::Attempt>,
     pub(super) generation: u64,
+    /// Monotonic counter bumped on playback discontinuities (seek, step, loop, rate change, or
+    /// restart from end) so temporal post-processing flushes stale frame history.
+    pub(super) discontinuity: u64,
     pub(super) frame_id: u64,
     /// Headless: `(frame_index, max_side_px)` of the picture currently on the surface.
     pub(super) shown: Option<(i64, u32)>,
 }
 
 impl Control {
+    #[inline]
+    pub(super) fn bump_discontinuity(&mut self) {
+        self.discontinuity = self.discontinuity.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(super) fn set_rate_value(&mut self, rate: f32) {
+        if self.rate.to_bits() != rate.to_bits() {
+            self.bump_discontinuity();
+        }
+        self.rate = rate;
+    }
+
+    #[inline]
+    pub(super) fn wrap_loop(&mut self, wrapped_time: f64) {
+        if wrapped_time < self.time {
+            self.bump_discontinuity();
+        }
+        self.time = wrapped_time;
+    }
+
     /// Replaces the discovered audio-track list and active track ID, bumping `generation` on change.
     #[cfg_attr(
         not(any(
@@ -595,6 +620,7 @@ impl Default for Control {
             poster_at: None,
             poster_seeking: None,
             generation: 0,
+            discontinuity: 0,
             frame_id: 0,
             shown: None,
         }

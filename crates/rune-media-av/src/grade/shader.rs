@@ -53,6 +53,43 @@ impl PassUniforms {
 
 pub(crate) const UNIFORM_SIZE_BYTES: u64 = std::mem::size_of::<PassUniforms>() as u64;
 
+/// 32-byte std140/WGSL uniform block bound at `@binding(6)` only for temporal [`CustomPass`]
+/// stages (`history_frames > 0`), leaving the 80-byte [`PassUniforms`] ABI and all precompiled
+/// built-in shader archives untouched.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TemporalUniforms {
+    /// `[pts, prev_pts, frame_duration, phase]`.
+    pub(crate) timing: [f32; 4],
+    /// `[frame_index, history_count, 0, 0]`.
+    pub(crate) meta: [u32; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<TemporalUniforms>() == 32);
+    assert!(std::mem::size_of::<TemporalUniforms>() <= std::mem::size_of::<PassUniforms>());
+    assert!(std::mem::offset_of!(TemporalUniforms, timing) == 0);
+    assert!(std::mem::offset_of!(TemporalUniforms, meta) == 16);
+};
+
+impl TemporalUniforms {
+    #[inline]
+    pub(crate) const fn to_words(&self) -> [u32; 8] {
+        [
+            self.timing[0].to_bits(),
+            self.timing[1].to_bits(),
+            self.timing[2].to_bits(),
+            self.timing[3].to_bits(),
+            self.meta[0],
+            self.meta[1],
+            self.meta[2],
+            self.meta[3],
+        ]
+    }
+}
+
+pub(crate) const TEMPORAL_UNIFORM_SIZE_BYTES: u64 = std::mem::size_of::<TemporalUniforms>() as u64;
+
 /// Pipeline cache key derived solely from `(shader_hash, variant_hash, format)` — never from
 /// runtime uniform values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -185,10 +222,12 @@ pub(crate) struct PipelineCache {
     pub(crate) lut_bgl: rune_gpu::BindGroupLayout,
     pub(crate) dual_bgl: rune_gpu::BindGroupLayout,
     external_bgl: Option<rune_gpu::BindGroupLayout>,
+    temporal_bgl: Option<rune_gpu::BindGroupLayout>,
     single_pl: rune_gpu::PipelineLayout,
     lut_pl: rune_gpu::PipelineLayout,
     dual_pl: rune_gpu::PipelineLayout,
     external_pl: Option<rune_gpu::PipelineLayout>,
+    temporal_pl: Option<rune_gpu::PipelineLayout>,
     single_shader: Option<rune_gpu::ShaderModule>,
     lut_shader: Option<rune_gpu::ShaderModule>,
     dual_shader: Option<rune_gpu::ShaderModule>,
@@ -270,10 +309,12 @@ impl PipelineCache {
             lut_bgl,
             dual_bgl,
             external_bgl: None,
+            temporal_bgl: None,
             single_pl,
             lut_pl,
             dual_pl,
             external_pl: None,
+            temporal_pl: None,
             single_shader: None,
             lut_shader: None,
             dual_shader: None,
@@ -451,6 +492,53 @@ impl PipelineCache {
         Ok(pipeline)
     }
 
+    pub(crate) fn get_custom_temporal(
+        &mut self,
+        device: &rune_gpu::Device,
+        custom: &CustomPass,
+        format: rune_gpu::TextureFormat,
+        defines_validated: bool,
+    ) -> Result<(rune_gpu::BindGroupLayout, rune_gpu::RenderPipeline), GradeError> {
+        if !defines_validated {
+            validate_custom_defines(&custom.defines)?;
+        }
+        let bgl = self
+            .temporal_bgl
+            .get_or_insert_with(|| create_temporal_bgl(device))
+            .clone();
+        let pl = self
+            .temporal_pl
+            .get_or_insert_with(|| {
+                device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+                    label: Some("grade temporal pl"),
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                })
+            })
+            .clone();
+        self.stamp = self.stamp.wrapping_add(1);
+        let stamp = self.stamp;
+        let key = PipelineKey::for_custom(custom, format);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = stamp;
+            self.hits = self.hits.saturating_add(1);
+            return Ok((bgl, entry.pipeline.clone()));
+        }
+
+        let source = compose_custom_wgsl(custom)?;
+        let module = compile_module(device, "grade custom temporal", &source);
+        let pipeline = build_render_pipeline(
+            device,
+            &pl,
+            &module,
+            "fs_custom",
+            format,
+            "grade custom temporal",
+        );
+        self.insert(key, pipeline.clone(), stamp);
+        Ok((bgl, pipeline))
+    }
+
     fn insert(&mut self, key: PipelineKey, pipeline: rune_gpu::RenderPipeline, stamp: u64) {
         if self.entries.len() >= self.max_entries
             && !self.entries.contains_key(&key)
@@ -558,6 +646,46 @@ fn grade_output_size() -> vec2<f32> {
 }
 "#,
     );
+    let depth = custom.clamped_history_frames();
+    if depth > 0 {
+        out.push_str(
+            r#"
+struct TemporalUniforms {
+    timing: vec4<f32>,
+    meta: vec4<u32>,
+};
+@group(0) @binding(4) var t_prev: texture_2d<f32>;
+@group(0) @binding(5) var t_prev2: texture_2d<f32>;
+@group(0) @binding(6) var<uniform> u_temporal: TemporalUniforms;
+fn grade_sample_prev(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(t_prev, s_lin, uv, 0.0);
+}
+fn grade_sample_prev2(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(t_prev2, s_lin, uv, 0.0);
+}
+fn grade_frame_index() -> u32 {
+    return u_temporal.meta.x;
+}
+fn grade_pts() -> f32 {
+    return u_temporal.timing.x;
+}
+fn grade_prev_pts() -> f32 {
+    return u_temporal.timing.y;
+}
+fn grade_frame_duration() -> f32 {
+    return u_temporal.timing.z;
+}
+fn grade_phase() -> f32 {
+    return u_temporal.timing.w;
+}
+"#,
+        );
+        if depth == 1 {
+            out.push_str("fn grade_history_count() -> u32 { return min(u_temporal.meta.y, 1u); }\n");
+        } else {
+            out.push_str("fn grade_history_count() -> u32 { return u_temporal.meta.y; }\n");
+        }
+    }
     out.push_str(&custom.wgsl);
     out.push_str(
         r#"
@@ -570,6 +698,47 @@ fn grade_output_size() -> vec2<f32> {
 "#,
     );
     Ok(out)
+}
+
+fn create_temporal_bgl(device: &rune_gpu::Device) -> rune_gpu::BindGroupLayout {
+    let uniform = |binding, size| rune_gpu::BindGroupLayoutEntry {
+        binding,
+        visibility: rune_gpu::ShaderStages::FRAGMENT,
+        ty: rune_gpu::BindingType::Buffer {
+            ty: rune_gpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: NonZeroU64::new(size),
+        },
+        count: None,
+    };
+    let tex2d = |binding| rune_gpu::BindGroupLayoutEntry {
+        binding,
+        visibility: rune_gpu::ShaderStages::FRAGMENT,
+        ty: rune_gpu::BindingType::Texture {
+            sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+            view_dimension: rune_gpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    let sampler = rune_gpu::BindGroupLayoutEntry {
+        binding: 3,
+        visibility: rune_gpu::ShaderStages::FRAGMENT,
+        ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
+        count: None,
+    };
+    device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+        label: Some("grade temporal bgl"),
+        entries: &[
+            uniform(0, UNIFORM_SIZE_BYTES),
+            tex2d(1),
+            tex2d(2),
+            sampler,
+            tex2d(4),
+            tex2d(5),
+            uniform(6, TEMPORAL_UNIFORM_SIZE_BYTES),
+        ],
+    })
 }
 
 fn compile_module(device: &rune_gpu::Device, label: &str, wgsl: &str) -> rune_gpu::ShaderModule {

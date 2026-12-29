@@ -181,7 +181,7 @@ pub use control::Shared;
 pub use control::Snapshot;
 #[doc(hidden)]
 pub use grade::{PlayerGrader, any_grade_active};
-pub use grade::{MAX_GRADE_OUTPUT_SCALE, MIN_GRADE_OUTPUT_SCALE};
+pub use grade::{GradeCadence, MAX_GRADE_OUTPUT_SCALE, MAX_GRADE_SUBFRAMES, MIN_GRADE_OUTPUT_SCALE};
 pub use player::Clock;
 pub use player::Kind;
 pub use player::Player;
