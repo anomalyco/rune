@@ -50,9 +50,33 @@ fn focus_key(rt: &Runtime<ShiftState>) -> Option<String> {
     rt.kbd.focus.path().and_then(|p| p.rsplit('/').next()).map(str::to_owned)
 }
 
+fn hovered_key(rt: &Runtime<ShiftState>) -> Option<String> {
+    rt.pointer.hovered.as_deref().and_then(|p| p.rsplit('/').next()).map(str::to_owned)
+}
+
 fn settle(rt: &mut Runtime<ShiftState>, frames: usize) {
     for _ in 0..frames {
         rt.frame(FRAME);
+    }
+}
+
+fn shift_layout(rt: &mut Runtime<ShiftState>, shift_top: f32) {
+    rt.update(|s, tx| {
+        s.shift_top = shift_top;
+        tx.instant();
+    });
+    rt.settle_all();
+    settle(rt, 3);
+}
+
+fn phys_key(key: PhysicalKeyCode, pressed: bool) -> PhysicalInput {
+    PhysicalInput::Key {
+        key,
+        mods: Mods::default(),
+        pressed,
+        repeat: false,
+        text: None,
+        consumed_mods: Default::default(),
     }
 }
 
@@ -78,9 +102,9 @@ fn layout_shift_under_stationary_pointer_after_key_does_not_steal_focus_until_mo
     assert_eq!(focus_key(&rt).as_deref(), Some("row-2"));
     assert!(!rt.kbd.focus.hovered());
 
-    // Shift layout down by 30px so row-0 now sits beneath the stationary pointer at (40, 45).
-    rt.update(|s, _| s.shift_top = 30.0);
-    settle(&mut rt, 4);
+    // Shift layout down by 30px so row-0 settles directly beneath the stationary pointer.
+    shift_layout(&mut rt, 30.0);
+    assert_eq!(hovered_key(&rt).as_deref(), Some("row-0"));
     assert_eq!(
         focus_key(&rt).as_deref(),
         Some("row-2"),
@@ -137,17 +161,12 @@ fn keyboard_scroll_and_repeat_key_under_stationary_pointer_keep_focus() {
     assert!(!rt.kbd.focus.hovered());
 
     // Once the pointer actually moves inside the top slot, focus moves to whichever row sits there.
-    let hovered_key = rt
-        .pointer
-        .hovered
-        .as_deref()
-        .and_then(|p| p.rsplit('/').next())
-        .map(str::to_owned);
-    assert_ne!(hovered_key.as_deref(), Some("row-0"));
-    assert_ne!(hovered_key.as_deref(), Some("row-5"));
+    let under = hovered_key(&rt);
+    assert_ne!(under.as_deref(), Some("row-0"));
+    assert_ne!(under.as_deref(), Some("row-5"));
     rt.pointer_move(42.0, 15.0);
     settle(&mut rt, 2);
-    assert_eq!(focus_key(&rt), hovered_key);
+    assert_eq!(focus_key(&rt), under);
     assert!(rt.kbd.focus.hovered());
 }
 
@@ -166,52 +185,27 @@ fn physical_key_suppresses_stationary_hover_focus_but_bare_modifier_does_not() {
     assert_eq!(focus_key(&rt).as_deref(), Some("row-1"));
 
     // A bare modifier press is not keyboard navigation, so layout shift still updates hover focus.
-    rt.physical_input(PhysicalInput::Key {
-        key: PhysicalKeyCode::ShiftLeft,
-        mods: Mods::default(),
-        pressed: true,
-        repeat: false,
-        text: None,
-        consumed_mods: Default::default(),
-    });
-    rt.update(|s, _| s.shift_top = 30.0);
-    settle(&mut rt, 3);
+    rt.physical_input(phys_key(PhysicalKeyCode::ShiftLeft, true));
+    rt.physical_input(phys_key(PhysicalKeyCode::ShiftLeft, false));
+    shift_layout(&mut rt, 30.0);
+    assert_eq!(hovered_key(&rt).as_deref(), Some("row-0"));
     assert_eq!(focus_key(&rt).as_deref(), Some("row-0"));
 
     // A real physical ArrowDown (as dispatched by desktop hosts) suppresses stationary hover focus.
-    rt.physical_key_input(
-        PhysicalInput::Key {
-            key: PhysicalKeyCode::ArrowDown,
-            mods: Mods::default(),
-            pressed: true,
-            repeat: false,
-            text: None,
-            consumed_mods: Default::default(),
-        },
-        KeyEvent { key: Key::Down, mods: Mods::default() },
-        None,
-    );
-    settle(&mut rt, 2);
-    assert_eq!(focus_key(&rt).as_deref(), Some("row-1"));
+    for expected in ["row-1", "row-2"] {
+        rt.physical_key_input(
+            phys_key(PhysicalKeyCode::ArrowDown, true),
+            KeyEvent { key: Key::Down, mods: Mods::default() },
+            None,
+        );
+        rt.physical_input(phys_key(PhysicalKeyCode::ArrowDown, false));
+        settle(&mut rt, 2);
+        assert_eq!(focus_key(&rt).as_deref(), Some(expected));
+    }
 
-    rt.physical_key_input(
-        PhysicalInput::Key {
-            key: PhysicalKeyCode::ArrowDown,
-            mods: Mods::default(),
-            pressed: true,
-            repeat: false,
-            text: None,
-            consumed_mods: Default::default(),
-        },
-        KeyEvent { key: Key::Down, mods: Mods::default() },
-        None,
-    );
-    settle(&mut rt, 2);
-    assert_eq!(focus_key(&rt).as_deref(), Some("row-2"));
-
-    // Shift layout back so row-1 moves under the stationary pointer at (40, 45).
-    rt.update(|s, _| s.shift_top = 0.0);
-    settle(&mut rt, 3);
+    // Shift layout back so row-1 settles under the stationary pointer at (40, 45).
+    shift_layout(&mut rt, 0.0);
+    assert_eq!(hovered_key(&rt).as_deref(), Some("row-1"));
     assert_eq!(focus_key(&rt).as_deref(), Some("row-2"));
 
     // Moving the pointer releases suppression and focuses row-1.
