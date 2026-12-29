@@ -119,7 +119,7 @@ pub(super) fn normalize(mut chapters: Vec<Chapter>) -> Vec<Chapter> {
 )]
 fn is_readable_source(source: &MediaSource) -> bool {
     match source {
-        MediaSource::Stream(_) => true,
+        MediaSource::Stream(stream) => !stream.is_live(),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         MediaSource::File(_) => true,
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -208,10 +208,11 @@ pub(super) fn spawn_if_needed(shared: &Arc<Shared>) {
 /// any I/O or parse error.
 pub(super) fn read_source_chapters(source: &MediaSource) -> Vec<Chapter> {
     match source {
-        MediaSource::Stream(stream) => {
+        MediaSource::Stream(stream) if !stream.is_live() => {
             let mut reader = Budgeted::new(StreamReader(stream));
             parse_container(&mut reader)
         }
+        MediaSource::Stream(_) => Vec::new(),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         MediaSource::File(path) => read_file_chapters(path),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
