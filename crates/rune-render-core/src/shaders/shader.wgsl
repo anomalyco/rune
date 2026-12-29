@@ -121,20 +121,48 @@ fn core_inset(size: vec2<f32>, r: vec4<f32>, m: f32) -> f32 {
 // `+off`), inset conservatively for hard AA, packed soft-edge fades (including stop-tagged and
 // shifted-origin ramps), and circular or continuous rounded clip radii. Returns an empty box when
 // any unpacked fade/radius is non-finite or a rounded clip lies outside `±1e5`.
+// Vertex-only `abs(unpack_f16(h))`: kept separate from `clip.wgsl`'s fragment helpers so
+// `native_vs.air` and `native_fs.air` share no duplicate helper symbols when linked into one
+// `uber*_native.metallib`.
+fn core_unpack_f16_abs(h: u32) -> f32 {
+    let exp = (h >> 10u) & 0x1Fu;
+    let mant = h & 0x03FFu;
+    let sub = bitcast<u32>(f32(mant) * (1.0 / 16777216.0));
+    let norm = ((exp + 112u) << 23u) | (mant << 13u);
+    let inf_nan = 0x7F800000u | (mant << 13u) | select(0u, 0x00400000u, mant != 0u);
+    return bitcast<f32>(select(select(norm, inf_nan, exp == 31u), sub, exp == 0u));
+}
+
 fn core_within_clip(core: vec4<f32>, clip: vec4<f32>, off: vec2<f32>, packed: vec4<u32>) -> vec4<f32> {
     var pad = vec4<f32>(1.0);
     if ((packed.x | packed.y) != 0u) {
-        let f = vec4<f32>(unpack_f16x2(packed.x), unpack_f16x2(packed.y));
+        let f = vec4<f32>(
+            core_unpack_f16_abs(packed.x & 0xFFFFu),
+            core_unpack_f16_abs(packed.x >> 16u),
+            core_unpack_f16_abs(packed.y & 0xFFFFu),
+            core_unpack_f16_abs(packed.y >> 16u),
+        );
         if (!all((bitcast<vec4<u32>>(f) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u))) {
             return vec4<f32>(0.0);
         }
-        pad = abs(f) + vec4<f32>(1.0);
+        pad = f + vec4<f32>(1.0);
     }
     if (packed.w != 0u) {
         if (!all(abs(clip) < vec4<f32>(1.0e5))) {
             return vec4<f32>(0.0);
         }
-        let cr = unpack_clip_radii(packed.w);
+        var cr: vec4<f32>;
+        if ((packed.w & 0x60000000u) != 0x60000000u) {
+            cr = vec4<f32>(bitcast<f32>(packed.w));
+        } else {
+            let step = select(0.5, 2.0, (packed.w & 0x10000000u) != 0u);
+            cr = vec4<f32>(
+                f32(packed.w & 0x7fu),
+                f32((packed.w >> 7u) & 0x7fu),
+                f32((packed.w >> 14u) & 0x7fu),
+                f32((packed.w >> 21u) & 0x7fu),
+            ) * step;
+        }
         if (!all((bitcast<vec4<u32>>(cr) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u))) {
             return vec4<f32>(0.0);
         }
