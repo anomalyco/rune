@@ -333,6 +333,48 @@ fn prop_variant_round_trip() {
 
     let pv_clsid = PropVariant::from_clsid(&IStream::IID).expect("VT_CLSID");
     assert_eq!(pv_clsid.vt(), VT_CLSID);
+
+    // `VT_VECTOR | VT_LPWSTR` (0x101f), as emitted by `InitPropVariantFromStringVector`.
+    // SAFETY: Allocates the `CALPWSTR` array and its NUL-terminated UTF-16 element with
+    // `CoTaskMemAlloc`; `PropVariant` frees both via `PropVariantClear` on drop.
+    let pv_vec = unsafe {
+        use rune_win32::Win32::System::Com::CoTaskMemAlloc;
+        use rune_win32::Win32::System::Com::StructuredStorage::{CALPWSTR, PROPVARIANT};
+        use rune_win32::Win32::System::Variant::VT_VECTOR;
+        use rune_win32::core::PWSTR;
+
+        let wide: Vec<u16> = "velopack.Example.App\0".encode_utf16().collect();
+        let str_buf = CoTaskMemAlloc(wide.len() * core::mem::size_of::<u16>()).cast::<u16>();
+        assert!(!str_buf.is_null());
+        core::ptr::copy_nonoverlapping(wide.as_ptr(), str_buf, wide.len());
+        let elems = CoTaskMemAlloc(core::mem::size_of::<PWSTR>()).cast::<PWSTR>();
+        assert!(!elems.is_null());
+        elems.write(str_buf);
+        let mut raw = PROPVARIANT::default();
+        raw.Anonymous.Anonymous.vt = VT_VECTOR | VT_LPWSTR;
+        raw.Anonymous.Anonymous.Anonymous.calpwstr = CALPWSTR {
+            cElems: 1,
+            pElems: elems,
+        };
+        PropVariant::from_raw(raw)
+    };
+    assert_eq!(pv_vec.as_wide_string().as_deref(), Some("velopack.Example.App"));
+
+    // Empty `VT_VECTOR | VT_LPWSTR` returns `None`.
+    // SAFETY: Zero-element `CALPWSTR` with null `pElems` is a valid `VT_VECTOR | VT_LPWSTR`.
+    let pv_empty_vec = unsafe {
+        use rune_win32::Win32::System::Com::StructuredStorage::{CALPWSTR, PROPVARIANT};
+        use rune_win32::Win32::System::Variant::VT_VECTOR;
+
+        let mut raw = PROPVARIANT::default();
+        raw.Anonymous.Anonymous.vt = VT_VECTOR | VT_LPWSTR;
+        raw.Anonymous.Anonymous.Anonymous.calpwstr = CALPWSTR {
+            cElems: 0,
+            pElems: core::ptr::null_mut(),
+        };
+        PropVariant::from_raw(raw)
+    };
+    assert_eq!(pv_empty_vec.as_wide_string(), None);
 }
 
 #[test]

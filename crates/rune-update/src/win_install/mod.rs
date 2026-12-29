@@ -388,7 +388,9 @@ mod ops {
                 .flatten()
                 .map(|dir| dir.join(&link_file))
             {
-                if shortcut::target_of(&link).is_some_and(|t| same_path(&t, &exe)) {
+                if shortcut::target_of(&link).is_some_and(|t| same_path(&t, &exe))
+                    && shortcut::app_id_of(&link).is_none_or(|id| id == spec.app_id)
+                {
                     shortcut::stamp_toast_clsid(&link, clsid.as_str())?;
                     refreshed_shell = true;
                 }

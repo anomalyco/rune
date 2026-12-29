@@ -246,15 +246,29 @@ impl PropVariant {
         }
     }
 
-    /// Reads a `VT_LPWSTR` `PROPVARIANT` into a UTF-8 `String`.
+    /// Reads a `VT_LPWSTR` `PROPVARIANT`, or the first element of a non-empty
+    /// `VT_VECTOR | VT_LPWSTR` (`0x101f`), into a UTF-8 `String`.
+    ///
+    /// Some Windows installers (such as Velopack via `InitPropVariantFromStringVector`) store
+    /// single-valued string properties like `PKEY_AppUserModel_ID` as a one-element
+    /// `VT_VECTOR | VT_LPWSTR`.
     pub fn as_wide_string(&self) -> Option<String> {
-        // SAFETY: Checks `vt == VT_LPWSTR` and non-null `pwszVal` before scanning to NUL.
+        const VT_VECTOR_LPWSTR: VARENUM = VT_VECTOR | VT_LPWSTR;
+        // SAFETY: Each arm checks `vt` before reading the matching union member, and verifies
+        // non-zero `cElems` and non-null pointers before dereferencing or scanning to NUL.
         unsafe {
             let inner = &self.0.Anonymous.Anonymous;
-            if inner.vt != VT_LPWSTR {
-                return None;
-            }
-            let p = inner.Anonymous.pwszVal;
+            let p = match inner.vt {
+                VT_LPWSTR => inner.Anonymous.pwszVal,
+                VT_VECTOR_LPWSTR => {
+                    let vec = inner.Anonymous.calpwstr;
+                    if vec.cElems == 0 || vec.pElems.is_null() {
+                        return None;
+                    }
+                    *vec.pElems
+                }
+                _ => return None,
+            };
             if p.is_null() {
                 return Some(String::new());
             }
