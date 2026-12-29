@@ -200,6 +200,7 @@ fn chunk_memos_invalidate_on_options_prefix_edit_truncation_and_late_ref_def() {
         src: String,
         dark: bool,
         selectable: bool,
+        drag_selection: bool,
         autolink: bool,
         inline_code_pad: f32,
         reveal: f32,
@@ -211,13 +212,14 @@ fn chunk_memos_invalidate_on_options_prefix_edit_truncation_and_late_ref_def() {
     src.push_str("Tail word");
 
     let mut rt = Runtime::new(
-        State { src, dark: true, selectable: true, autolink: false, inline_code_pad: 3.5, reveal: 0.0 },
+        State { src, dark: true, selectable: true, drag_selection: true, autolink: false, inline_code_pad: 3.5, reveal: 0.0 },
         |s: &State, _| {
             let style = MarkdownStyle::from_kit(&Kit::neutral(s.dark)).inline_code_pad(s.inline_code_pad);
             col().w(680.0).child(
                 Markdown::new(s.src.as_str())
                     .streaming(true)
                     .selectable(s.selectable)
+                    .drag_selection(s.drag_selection)
                     .autolink(s.autolink)
                     .reveal(s.reveal)
                     .on_link(|_: &mut State, _| {})
@@ -240,6 +242,7 @@ fn chunk_memos_invalidate_on_options_prefix_edit_truncation_and_late_ref_def() {
 
     assert_eq!(step(&mut rt, &mut t, |s| s.src.push_str(" one")), 0, "steady-state append hits chunk memos");
     assert!(step(&mut rt, &mut t, |s| s.dark = false) >= 64, "dark/light theme change must invalidate chunks");
+    assert!(step(&mut rt, &mut t, |s| s.drag_selection = false) >= 64, "drag_selection change must invalidate chunks");
     assert!(step(&mut rt, &mut t, |s| s.selectable = false) >= 64, "selectable change must invalidate chunks");
     assert!(step(&mut rt, &mut t, |s| s.autolink = true) >= 64, "autolink toggle must invalidate chunks");
     assert!(

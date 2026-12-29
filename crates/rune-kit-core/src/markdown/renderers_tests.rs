@@ -506,6 +506,7 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
     flip("tasks_read_only", |m| m.tasks_read_only = !m.tasks_read_only);
     flip("link_menu", |m| m.link_menu = !m.link_menu);
     flip("selectable", |m| m.selectable = !m.selectable);
+    flip("drag_selection", |m| m.drag_selection = !m.drag_selection);
     flip("scroll_wide", |m| m.scroll_wide = !m.scroll_wide);
     flip("wrap_code", |m| m.wrap_code = !m.wrap_code);
     flip("wrap_anywhere", |m| m.wrap_anywhere = !m.wrap_anywhere);

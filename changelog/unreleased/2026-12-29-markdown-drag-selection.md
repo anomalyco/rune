@@ -1,0 +1,1 @@
+- `rune-kit`: Add `Markdown::drag_selection(bool)` (default `true`), forwarding `El::drag_selection` to every selectable text in a Markdown document and including it in memo digests and virtual-row snapshots so apps can disable dragging Markdown selections without turning off `App::text_drag_and_drop` for text fields (#13534).
