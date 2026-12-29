@@ -110,13 +110,15 @@ fn find_grid(v: &rune::rune_json::Value) -> Option<&rune::rune_json::Value> {
 
 fn has_row_outline(rt: &Runtime<App>, key: &str) -> bool {
     let r = find_el(rt, |e| !e.exiting && e.role == "row" && e.key.as_deref() == Some(key)).rect;
+    let nodes = rt.spatial_nodes();
     rt.instances.iter().any(|i| {
-        i.params[1] == rune::render::KIND_RECT
+        let off = nodes.get(usize::from(i.spatial_id())).map_or([0.0; 2], |n| n.offset);
+        i.kind() == Some(rune::render::Kind::Rect)
             && (i.params[0] - 1.0).abs() < 0.01
             && i.fill == [0.0; 4]
             && i.border[3] > 0.0
-            && (i.rect[0] - r[0]).abs() < 0.5
-            && (i.rect[1] - r[1]).abs() < 0.5
+            && (i.rect[0] + off[0] - r[0]).abs() < 0.5
+            && (i.rect[1] + off[1] - r[1]).abs() < 0.5
             && (i.rect[2] - r[2]).abs() < 0.5
             && (i.rect[3] - r[3]).abs() < 0.5
     })

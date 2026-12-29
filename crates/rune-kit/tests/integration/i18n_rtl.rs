@@ -12,16 +12,31 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 
 fn glyphs_in<S>(rt: &Runtime<S>, rect: [f32; 4]) -> Vec<([f32; 4], [f32; 4])> {
     let [rx, ry, rw, rh] = rect;
+    let nodes = rt.spatial_nodes();
     let mut out: Vec<([f32; 4], [f32; 4])> = rt
         .instances
         .iter()
-        .filter(|inst| inst.params[1] == Kind::Glyph.as_f32())
-        .filter(|inst| {
-            let cx = inst.rect[0] + inst.rect[2] * 0.5;
-            let cy = inst.rect[1] + inst.rect[3] * 0.5;
-            cx >= rx - 1.0 && cx <= rx + rw + 1.0 && cy >= ry - 1.0 && cy <= ry + rh + 1.0
+        .filter(|inst| inst.kind() == Some(Kind::Glyph))
+        .filter_map(|inst| {
+            let off = nodes.get(usize::from(inst.spatial_id())).map_or([0.0; 2], |n| n.offset);
+            let r = [inst.rect[0] + off[0], inst.rect[1] + off[1], inst.rect[2], inst.rect[3]];
+            let cx = r[0] + r[2] * 0.5;
+            let cy = r[1] + r[3] * 0.5;
+            if !(cx >= rx - 1.0 && cx <= rx + rw + 1.0 && cy >= ry - 1.0 && cy <= ry + rh + 1.0) {
+                return None;
+            }
+            let mut fade = unpack_fade(inst.fade).0;
+            let mut sid = usize::from(inst.spatial_id());
+            for _ in 0..4 {
+                let Some(sn) = (sid != 0).then(|| nodes.get(sid)).flatten() else { break };
+                let sw = unpack_fade(sn.fade).0;
+                for e in 0..4 {
+                    if sw[e].abs() > fade[e].abs() { fade[e] = sw[e]; }
+                }
+                sid = ((sn.meta >> 8) & 0xFF) as usize;
+            }
+            Some((r, fade))
         })
-        .map(|inst| (inst.rect, unpack_fade(inst.fade).0))
         .collect();
     out.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
     out

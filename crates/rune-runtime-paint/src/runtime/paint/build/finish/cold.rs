@@ -537,7 +537,24 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 next_rigid[0] -= st.drawn_x;
             }
         }
-        self.step_node_rigid_glide(i, &pc_orig, &mut next_cold, *next_rigid, scroll_y, s);
+        let parent_sid = self.paint.spatial.cur_sid();
+        let is_scroll_node = {
+            let n = self.tree.node(i);
+            n.scroll.is_some() || n.scroll_axes.x()
+        };
+        if parent_sid != 0
+            && is_scroll_node
+            && !pc_orig.in_scroll
+            && let Some(anc) =
+                scroll_pose::spatial_ancestor_scroll_rigid(&self.paint.spatial.entries, parent_sid)
+        {
+            let (mut step_pc, mut step_cold, mut step_rigid) = (pc_orig, next_cold, *next_rigid);
+            scroll_pose::apply_spatial_ancestor_rigid(&mut step_pc, &mut step_cold, &mut step_rigid, anc);
+            self.step_node_rigid_glide(i, &step_pc, &mut step_cold, step_rigid, scroll_y, s);
+            (next_cold.rigid_corr, next_cold.rigid_gliding) = (step_cold.rigid_corr, step_cold.rigid_gliding);
+        } else {
+            self.step_node_rigid_glide(i, &pc_orig, &mut next_cold, *next_rigid, scroll_y, s);
+        }
         if open_cache && sc > 1e-4 {
             *dx += (r_exact[0] / s - rect_pt[0]) / sc;
             let off_y = (r_exact[1] / s - rect_pt[1]) / sc;

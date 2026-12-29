@@ -548,7 +548,31 @@ fn give_way_fractional_height_125x_no_post_settle_jump() {
 #[test]
 fn folding_card_keeps_its_inset_and_only_feathers_hidden_content() {
     use rune::Spring;
-    use rune::render::{KIND_RECT, unpack_fade};
+    use rune::render::{Instance, Kind, SpatialNode, unpack_fade};
+
+    fn resolve_clip_fade(nodes: &[SpatialNode], i: &Instance) -> ([f32; 4], [f32; 4]) {
+        let mut clip = i.clip;
+        let mut fade = unpack_fade(i.fade).0;
+        let mut sid = usize::from(i.spatial_id());
+        if let Some(sn) = (sid != 0).then(|| nodes.get(sid)).flatten() {
+            let [dx, dy] = sn.offset;
+            clip = [
+                (clip[0] + dx).max(sn.clip[0]),
+                (clip[1] + dy).max(sn.clip[1]),
+                (clip[2] + dx).min(sn.clip[2]),
+                (clip[3] + dy).min(sn.clip[3]),
+            ];
+        }
+        for _ in 0..4 {
+            let Some(sn) = (sid != 0).then(|| nodes.get(sid)).flatten() else { break };
+            let sw = unpack_fade(sn.fade).0;
+            for e in 0..4 {
+                if sw[e].abs() > fade[e].abs() { fade[e] = sw[e]; }
+            }
+            sid = ((sn.meta >> 8) & 0xFF) as usize;
+        }
+        (clip, fade)
+    }
 
     fn view(open: &bool, _: &mut Cx<bool>) -> El {
         let content = el().w_full().h(320.0).fill(Color::WHITE);
@@ -574,16 +598,19 @@ fn folding_card_keeps_its_inset_and_only_feathers_hidden_content() {
             let card = at("card");
             let available = row[3] - 28.0 - 10.0 - 6.0;
             if available < 5.0 { continue; }
-            let ink = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[0] > 0.95).unwrap();
-            let rim = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0).unwrap();
-            assert_eq!(unpack_fade(rim.fade).0[3], 0.0, "faded rim at {tick}");
-            assert!(rim.clip[3] <= 2.0 * (row[1] + row[3]) + 0.5 || available >= 122.0);
-            let [left, _, right, bottom_fade] = unpack_fade(ink.fade).0;
+            let nodes = rt.spatial_nodes();
+            let ink = rt.instances.iter().find(|i| i.kind() == Some(Kind::Rect) && i.fill[0] > 0.95).unwrap();
+            let rim = rt.instances.iter().find(|i| i.kind() == Some(Kind::Rect) && i.radii[0] > 0.0).unwrap();
+            let (ink_clip, ink_fade) = resolve_clip_fade(nodes, ink);
+            let (rim_clip, rim_fade) = resolve_clip_fade(nodes, rim);
+            assert_eq!(rim_fade[3], 0.0, "faded rim at {tick}");
+            assert!(rim_clip[3] <= 2.0 * (row[1] + row[3]) + 0.5 || available >= 122.0);
+            let [left, _, right, bottom_fade] = ink_fade;
             assert_eq!([left, right], [8.0, 8.0]);
             let fade = bottom_fade / 2.0;
             let bottom = (row[1] + row[3] - 6.0).min(card[1] + 122.0);
             assert!((card[1] + card[3] - bottom).abs() <= 0.51, "open={open} tick={tick}: {card:?} vs {row:?}");
-            assert!((ink.clip[3] / 2.0 - (bottom - 1.0)).abs() <= 0.51);
+            assert!((ink_clip[3] / 2.0 - (bottom - 1.0)).abs() <= 0.51);
             let expected = (122.0 - available).clamp(0.0, 10.0);
             assert!((fade - expected).abs() <= 0.51, "open={open} tick={tick}: {fade} vs {expected}");
             if expected >= 8.0 { moving[usize::from(open)] += 1; }

@@ -413,28 +413,46 @@ fn assert_inset_kit_focus_ring<S: 'static>(
         "{label}: drew Rune's outward default focus ring instead of Kit::focus_ring"
     );
     let slot_rect = rect_of(rt, target_key);
-    let ring = rt.instances.iter().find(|i| {
-        rgba_close(i.border, kit_ring)
+    let nodes = rt.spatial_nodes();
+    let resolve = |i: &rune::render::Instance| {
+        let Some(n) = (i.spatial_id() != 0).then(|| nodes.get(usize::from(i.spatial_id()))).flatten() else {
+            return (i.rect, i.clip);
+        };
+        let [dx, dy] = n.offset;
+        let rect = [i.rect[0] + dx, i.rect[1] + dy, i.rect[2], i.rect[3]];
+        let clip = [
+            (i.clip[0] + dx).max(n.clip[0]),
+            (i.clip[1] + dy).max(n.clip[1]),
+            (i.clip[2] + dx).min(n.clip[2]),
+            (i.clip[3] + dy).min(n.clip[3]),
+        ];
+        (rect, clip)
+    };
+    let ring = rt.instances.iter().find_map(|i| {
+        let (rect, clip) = resolve(i);
+        (rgba_close(i.border, kit_ring)
             && (i.params[0] - 2.0).abs() < 0.1
-            && rect_close(i.rect, slot_rect)
+            && rect_close(rect, slot_rect))
+            .then_some((rect, clip))
     });
-    let Some(ring) = ring else {
+    let Some((ring_rect, ring_clip)) = ring else {
         let matching_borders: Vec<_> = rt
             .instances
             .iter()
             .filter(|i| rgba_close(i.border, kit_ring))
-            .map(|i| (i.rect, i.params[0], i.clip))
+            .map(|i| {
+                let (rect, clip) = resolve(i);
+                (rect, i.params[0], clip)
+            })
             .collect();
         panic!(
             "{label}: expected inset Kit::focus_ring (width=2, offset=-2) matching slot rect {slot_rect:?}; found {matching_borders:?}"
         );
     };
     assert!(
-        ring.rect[0] >= ring.clip[0] - 0.5
-            && ring.rect[0] + ring.rect[2] <= ring.clip[0] + ring.clip[2] + 0.5,
-        "{label}: inset focus ring {:?} must stay inside clip {:?} horizontally",
-        ring.rect,
-        ring.clip
+        ring_rect[0] >= ring_clip[0] - 0.5
+            && ring_rect[0] + ring_rect[2] <= ring_clip[2] + 0.5,
+        "{label}: inset focus ring {ring_rect:?} must stay inside clip {ring_clip:?} horizontally",
     );
 }
 

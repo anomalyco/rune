@@ -28,11 +28,15 @@ fn find_suffix<S>(rt: &Runtime<S>, suffix: &str) -> ElementInfo {
 
 /// Centres (points) of painted glyphs inside element `e`, ordered left-to-right.
 fn line_glyphs<S>(rt: &Runtime<S>, e: &ElementInfo) -> Vec<(f32, f32)> {
+    let nodes = rt.spatial_nodes();
     let mut out: Vec<(f32, f32)> = rt
         .instances
         .iter()
-        .filter(|i| i.params[1] == rune::render::KIND_GLYPH)
-        .map(|i| ((i.rect[0] + i.rect[2] * 0.5) / SCALE, (i.rect[1] + i.rect[3] * 0.5) / SCALE))
+        .filter(|i| i.kind() == Some(rune::render::Kind::Glyph))
+        .map(|i| {
+            let off = nodes.get(usize::from(i.spatial_id())).map_or([0.0; 2], |n| n.offset);
+            ((i.rect[0] + off[0] + i.rect[2] * 0.5) / SCALE, (i.rect[1] + off[1] + i.rect[3] * 0.5) / SCALE)
+        })
         .filter(|&(x, y)| {
             x >= e.rect[0]
                 && x <= e.rect[0] + e.rect[2]

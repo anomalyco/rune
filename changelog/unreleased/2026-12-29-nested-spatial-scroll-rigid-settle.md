@@ -1,0 +1,1 @@
+- Fix nested scrollport subpixel settle and outer-scroll Y-axis takeover when spatial nodes are active by passing the enclosing spatial scroll chain's combined offset, snap phase, and active rigid-glide state into `step_node_rigid_glide` on both full-paint and pure-scroll frames (#13501).

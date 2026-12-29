@@ -7,7 +7,7 @@
 //! 5. `motion_gate`'s `pixel-jitter` rule (zero-finding verification across real fold scenarios).
 
 use rune::motion_gate::{self, Run};
-use rune::render::{KIND_GLYPH, KIND_RECT};
+use rune::render::{Instance, Kind, SpatialNode};
 use rune::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row, text};
 
 const SCALES: [f32; 9] = [1.0, 1.1, 1.25, 1.3333334, 1.5, 1.6666666, 1.75, 1.8, 2.0];
@@ -76,19 +76,37 @@ fn fold_view(s: &FoldState, _: &mut Cx<FoldState>) -> El {
     )
 }
 
+fn resolve(nodes: &[SpatialNode], i: &Instance) -> ([f32; 4], [f32; 4]) {
+    let Some(n) = (i.spatial_id() != 0).then(|| nodes.get(usize::from(i.spatial_id()))).flatten() else {
+        return (i.rect, i.clip);
+    };
+    let [dx, dy] = n.offset;
+    let rect = [i.rect[0] + dx, i.rect[1] + dy, i.rect[2], i.rect[3]];
+    let clip = [
+        (i.clip[0] + dx).max(n.clip[0]),
+        (i.clip[1] + dy).max(n.clip[1]),
+        (i.clip[2] + dx).min(n.clip[2]),
+        (i.clip[3] + dy).min(n.clip[3]),
+    ];
+    (rect, clip)
+}
+
 fn rect_for_fill<S: 'static>(rt: &Runtime<S>) -> [f32; 4] {
+    let nodes = rt.spatial_nodes();
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.5)
-        .map(|i| i.rect)
+        .find(|i| i.kind() == Some(Kind::Rect) && i.fill[3] > 0.5)
+        .map(|i| resolve(nodes, i).0)
         .expect("expected filled bubble rect")
 }
 
 fn glyphs_in_band<S: 'static>(rt: &Runtime<S>, y0: f32, y1: f32) -> Vec<f32> {
+    let nodes = rt.spatial_nodes();
     rt.instances
         .iter()
-        .filter(|i| i.params[1] == KIND_GLYPH && i.rect[1] >= y0 && i.rect[1] <= y1)
-        .map(|i| i.rect[1])
+        .filter(|i| i.kind() == Some(Kind::Glyph))
+        .map(|i| resolve(nodes, i).0[1])
+        .filter(|&y| y >= y0 && y <= y1)
         .collect()
 }
 
@@ -296,10 +314,11 @@ fn scaled_scroll_uses_the_layer_grid_for_both_columns() {
     for y in [12.25, 13.25] {
         rt.update(move |_, tx| tx.scroll_to_instant("outer", 0.0, y));
         rt.frame(0.0);
-        let mut stripes = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.5);
-        let first = stripes.next().unwrap();
-        let second = stripes.next().unwrap();
-        assert_eq!(first.rect[1], second.rect[1], "offset={y}");
+        let nodes = rt.spatial_nodes();
+        let mut stripes = rt.instances.iter().filter(|i| i.kind() == Some(Kind::Rect) && i.fill[3] > 0.5);
+        let first = resolve(nodes, stripes.next().unwrap()).0;
+        let second = resolve(nodes, stripes.next().unwrap()).0;
+        assert_eq!(first[1], second[1], "offset={y}");
     }
 }
 
@@ -336,8 +355,13 @@ fn pinned_inner_fold_does_not_move_the_line_below_it() {
         assert_eq!(rt.scroll_offset_f64("inner"), Some((0.0, 10.0)));
         // The outer viewport stopped this frame. Its pixel must survive both
         // the next repaint and every frame of the child's independent fold.
-        let line = |rt: &Runtime<bool>| rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH)
-            .map(|i| (i.rect[1], i.clip[1], i.clip[3])).collect::<Vec<_>>();
+        let line = |rt: &Runtime<bool>| {
+            let nodes = rt.spatial_nodes();
+            rt.instances.iter().filter(|i| i.kind() == Some(Kind::Glyph)).map(|i| {
+                let (r, c) = resolve(nodes, i);
+                (r[1], c[1], c[3])
+            }).collect::<Vec<_>>()
+        };
         let rest = line(&rt);
         assert!(!rest.is_empty());
         for open in [true, false] {
@@ -409,14 +433,16 @@ fn check_idle_nested_scroll(outlines: bool, reduced: bool) {
                 // With atlas text the rect alone misses quarter-pixel turns: compare
                 // mask page and UV as well as placement and both clip edges.
                 let mut lines = [vec![], vec![]];
-                for i in rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
+                let nodes = rt.spatial_nodes();
+                for i in rt.instances.iter().filter(|i| i.kind() == Some(Kind::Glyph)) {
+                    let (r, c) = resolve(nodes, i);
                     // Outline padding can extend left of the column boundary.
-                    let side = usize::from(i.clip[0] > 90.0 * scale);
+                    let side = usize::from(c[0] > 90.0 * scale);
                     // Padding and negative scroll both round half up at rest. The
                     // resulting one-pixel separation must stay constant in flight.
                     let dy = if side == 1 && (pad * scale).fract() == 0.5 { 1.0 } else { 0.0 };
-                    lines[side].push((i.rect[1] - dy, i.params[2], i.uv, i.clip[1] - dy, i.clip[3] - dy));
-                    fractional |= i.clip[1].fract() != 0.0;
+                    lines[side].push((r[1] - dy, i.params[2], i.uv, c[1] - dy, c[3] - dy));
+                    fractional |= c[1].fract() != 0.0;
                 }
                 assert!(!lines[0].is_empty());
                 assert_eq!(lines[0], lines[1], "outlines={outlines} reduced={reduced} scale={scale} pad={pad} open={open} frame={f}");
@@ -476,10 +502,15 @@ fn a_fold_carries_an_inner_scroll_that_is_still_settling() {
             if moving || rt.scroll_offset_f64("inner") == Some((0.0, 12.25)) { break; }
         }
         if !moving { for _ in 0..3 { rt.frame(dt); } }
-        let lines = |rt: &Runtime<(bool, Stack)>| [false, true].map(|right| {
-            rt.instances.iter().find(|i| i.params[1] == KIND_GLYPH && (i.clip[0] > 180.0) == right)
-                .unwrap().rect[1] - if right { 1.0 } else { 0.0 }
-        });
+        let lines = |rt: &Runtime<(bool, Stack)>| {
+            let nodes = rt.spatial_nodes();
+            [false, true].map(|right| {
+                rt.instances.iter().filter(|i| i.kind() == Some(Kind::Glyph))
+                    .map(|i| resolve(nodes, i))
+                    .find(|(_, c)| (c[0] > 180.0) == right)
+                    .unwrap().0[1] - if right { 1.0 } else { 0.0 }
+            })
+        };
         if !moving {
             let [a, b] = lines(&rt);
             assert!((a - b).abs() > 0.1, "not settling: {a} vs {b}");

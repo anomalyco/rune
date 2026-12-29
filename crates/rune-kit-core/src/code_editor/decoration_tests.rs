@@ -1,7 +1,7 @@
 //! Headless tests for `CodeEditor` and `CodeView` paint-only `text_decoration` /
 //! `text_decorations` forwarding (styles, folds, IME preedit, and masked secure fields).
 
-use rune::render::KIND_DASHED;
+use rune::render::Kind;
 use rune::text::DecoPattern;
 use rune::{
     Color, Cx, DecorationStyle, El, Env, FrameSnapshot, Ime, PaintCommand, Runtime, TextDecoration,
@@ -287,7 +287,7 @@ fn code_editor_decorations_shift_across_ime_preedit_and_clear_when_masked_secure
         rt.instances
             .iter()
             .filter(|q| {
-                q.params[1] == KIND_DASHED
+                q.kind() == Some(Kind::Dashed)
                     && q.uv[3] == DecoPattern::WAVY
                     && approx_premul(&q.fill, RED)
             })

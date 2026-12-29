@@ -434,7 +434,7 @@ fn record_rewind_reference<S: 'static>(rt: &Runtime<S>, ref_r: &Rewind) {
                 continue;
             }
             let key = crate::rewind::StableKey::for_path(n.path.as_str(), n.id.0);
-            let q = crate::rewind::quantize(c.paint.drawn[i], c.paint.inh_scratch[i].opacity);
+            let q = crate::rewind::quantize(c.spatial_offset_xywh(i, c.paint.drawn[i]), c.paint.inh_scratch[i].opacity);
             tape.sample_tagged_str(key, q, false, n.trace_name, || {
                 n.key.as_deref().unwrap_or(n.path.as_str())
             });
