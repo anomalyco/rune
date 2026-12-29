@@ -318,7 +318,7 @@ impl RuntimeCore {
                 self.tree.node(i).scroll.is_some_and(|s| s.stick_bottom),
                 f64::from(self.node_h(self.tree.node(i))),
             );
-            self.cancel_glide_reveal_for(id);
+            self.scroll.cancel_viewport(self.tree.node(i).path.as_str(), Some(id));
             let active_stop = self.tree.node(i)
                 .stick_bottom_stop
                 .as_ref()

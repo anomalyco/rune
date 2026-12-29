@@ -348,8 +348,8 @@ impl ScrollTables {
     NewTail { viewport: &'a str, key: &'a str },
     /// A user or explicit scroll ends every request that would pull the view back.
     Cancel,
-    /// Caret-follow inside `viewport` drops holds and reveals only on `viewport`, leaving
-    /// sibling viewports' sticky-header holds intact.
+    /// Caret-follow or a targeted scroll inside `viewport` drops holds and reveals only on
+    /// `viewport`, leaving sibling viewports' holds and reveals intact.
     CancelViewport { viewport: &'a str },
     /// An explicit destination wins over a reveal for its whole lifetime; holds stay.
     Destination,
@@ -648,7 +648,8 @@ impl RuntimeCore {
             return;
         }
         let cold = tx.cold.as_deref_mut().expect("scrolls checked");
-        let destination = !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty() || !cold.scroll_flings.is_empty();
+        let global_dest = !cold.scroll_pages.is_empty() || !cold.scroll_flings.is_empty();
+        let destination = global_dest || !cold.scroll_bottom.is_empty() || !cold.scroll_offsets.is_empty();
         let holds = std::mem::take(&mut cold.scroll_holds);
         if !cold.scroll_stops.is_empty() { self.stop_scrolls(std::mem::take(&mut cold.scroll_stops)); }
         if !cold.scroll_shifts.is_empty() { self.apply_scroll_shifts(std::mem::take(&mut cold.scroll_shifts)); }
@@ -657,10 +658,11 @@ impl RuntimeCore {
             self.release_stick_bottoms(&keys)
         };
         if !cold.scroll_to.is_empty() || destination || follow || self.edit.reflow_caret.is_some() {
-            if destination || cold.scroll_to.iter().any(|r| !r.unless_visible) {
+            if global_dest || cold.scroll_to.iter().any(|r| !r.unless_visible) {
                 self.drop_scroll_holds();
-            } else if follow {
-                self.drop_caret_scroll_holds();
+            } else {
+                self.cancel_destination_viewports(&cold.scroll_bottom, &cold.scroll_offsets);
+                if follow { self.drop_caret_scroll_holds(); }
             }
             let reveals = std::mem::take(&mut cold.scroll_to);
             if !reveals.is_empty() && self.edit.reflow_caret.is_some() { self.note_reflow_scroll_reveals(&reveals); }
@@ -676,7 +678,7 @@ impl RuntimeCore {
                 if !cold.scroll_pages.is_empty() { self.scroll_pages(app, std::mem::take(&mut cold.scroll_pages), snaps); }
                 if !cold.scroll_offsets.is_empty() { self.scroll_to_offsets(app, std::mem::take(&mut cold.scroll_offsets)); }
                 if !cold.scroll_flings.is_empty() { self.apply_scroll_flings(std::mem::take(&mut cold.scroll_flings), snaps); }
-                if destination { self.scroll.requests.step(Event::Destination); }
+                if global_dest { self.scroll.requests.step(Event::Destination); }
             }
         }
         if !holds.is_empty() { self.apply_scroll_hold_ops(app, holds); }
