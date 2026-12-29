@@ -225,3 +225,252 @@ fn vertical_columns_in_horizontal_pager_stay_populated_and_match_flat() {
     let hits = on.core().paint.spatial.fast_scroll_hits - hits_before;
     assert!(hits >= 54, "only {hits} scroll-only frames of 60");
 }
+
+fn focus_reveal_list_view(_: &(), _: &mut Cx<()>) -> El {
+    col()
+        .key("vp")
+        .size(160.0, 160.0)
+        .scroll(ScrollSpec::default())
+        .focus_reveal(crate::FocusReveal::smooth())
+        .directional_focus()
+        .children((0..20).map(|i| {
+            el().key(format!("r{i}"))
+                .size(160.0, 40.0)
+                .shrink_by(0.0)
+                .fill(swatch(i))
+                .focusable(true)
+                .no_focus_ring()
+        }))
+}
+
+fn dual_scroll_view(_: &(), _: &mut Cx<()>) -> El {
+    row()
+        .size(160.0, 160.0)
+        .child(
+            col()
+                .key("left")
+                .size(80.0, 160.0)
+                .shrink_by(0.0)
+                .scroll(ScrollSpec::default())
+                .children((0..20).map(|i| {
+                    el().key(format!("l{i}")).size(80.0, 40.0).shrink_by(0.0).fill(swatch(i))
+                })),
+        )
+        .child(
+            col()
+                .key("right")
+                .size(80.0, 160.0)
+                .shrink_by(0.0)
+                .scroll(ScrollSpec::default())
+                .children((0..20).map(|i| {
+                    el().key(format!("r{i}")).size(80.0, 40.0).shrink_by(0.0).fill(swatch(i + 3))
+                })),
+        )
+}
+
+fn virtual_glide_view(_: &(), _: &mut Cx<()>) -> El {
+    col()
+        .key("vp")
+        .size(160.0, 160.0)
+        .scroll(ScrollSpec::default())
+        .child(
+            col()
+                .key("list")
+                .w_full()
+                .virtual_rows(
+                    120,
+                    40.0,
+                    |_: &(), i| Cow::Owned(format!("r{i}")),
+                    |_: &(), i| el().size(160.0, 40.0).shrink_by(0.0).fill(swatch(i)),
+                )
+                .virtual_row_heights(|_: &(), _| 40.0),
+        )
+}
+
+fn scroll_y(rt: &Runtime<()>, key: &str) -> f64 {
+    let id = rt
+        .core()
+        .tree
+        .iter_nodes()
+        .find(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing scroll node {key:?}"))
+        .id;
+    rt.core().scroll.scrolls[&id].offset
+}
+
+#[test]
+fn focus_reveal_glide_uses_scroll_only_frames_and_matches_flat() {
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(focus_reveal_list_view, (160.0, 160.0), 1.0));
+    let mut on = with_spatial_nodes_enabled(true, || {
+        let mut rt = new_rt(focus_reveal_list_view, (160.0, 160.0), 1.0);
+        rt.set_paint_keep_strict(true);
+        rt
+    });
+    for (rt, spatial) in [(&mut off, false), (&mut on, true)] {
+        with_spatial_nodes_enabled(spatial, || {
+            rt.update(|_, tx| tx.focus("r3", true));
+            rt.frame(1.0 / 60.0);
+            rt.key(crate::KeyEvent { key: crate::Key::Down, mods: crate::Mods::default() });
+            rt.frame(1.0 / 60.0);
+        });
+    }
+    assert!(
+        on.core().scroll.requests.reveals().next().is_some(),
+        "smooth focus reveal should remain pending while gliding",
+    );
+    assert!(
+        on.core().paint.spatial.pure_scroll_stamp.is_some(),
+        "pending focus reveal must not block recording pure_scroll_stamp",
+    );
+    let mut hits_while_pending = 0u64;
+    for f in 0..120 {
+        let was_pending = on.core().scroll.requests.reveals().next().is_some();
+        let hits_before = on.core().paint.spatial.fast_scroll_hits;
+        let a_off = with_spatial_nodes_enabled(false, || off.frame(1.0 / 60.0));
+        let a_on = with_spatial_nodes_enabled(true, || on.frame(1.0 / 60.0));
+        if was_pending {
+            hits_while_pending += on.core().paint.spatial.fast_scroll_hits - hits_before;
+        }
+        assert_eq!(
+            max_channel_diff(&render_cpu(&off, 160, 160), &render_cpu(&on, 160, 160)),
+            0,
+            "frame {f}",
+        );
+        assert_eq!(on.paint_keep_mismatches(), 0, "frame {f}: PaintKeep mismatch");
+        if !a_off && !a_on {
+            break;
+        }
+    }
+    assert!(
+        hits_while_pending > 0,
+        "expected scroll-only frames while focus reveal was pending",
+    );
+    assert!((scroll_y(&on, "vp") - 40.0).abs() < 0.5);
+    assert!((scroll_y(&on, "vp") - scroll_y(&off, "vp")).abs() < 1e-3);
+    assert!(on.core().scroll.requests.reveals().next().is_none());
+}
+
+#[test]
+fn scroll_only_allows_sibling_hold_and_refuses_active_keep() {
+    use crate::runtime::paint_ext::PaintBuildSpatialScopeCoreExt;
+    use rune_runtime::runtime::scroll::requests::{Event, Request};
+    use rune_runtime::runtime::scroll::sticky::Keep;
+
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(dual_scroll_view, (160.0, 160.0), 1.0));
+    let mut on = with_spatial_nodes_enabled(true, || {
+        let mut rt = new_rt(dual_scroll_view, (160.0, 160.0), 1.0);
+        rt.set_paint_keep_strict(true);
+        rt
+    });
+    for (rt, spatial) in [(&mut off, false), (&mut on, true)] {
+        with_spatial_nodes_enabled(spatial, || {
+            rt.update(|_, tx| tx.hold_key_at("left", "l4", 20.0));
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+        });
+    }
+    assert!(!on.core().scroll.requests.holds.is_empty());
+    assert!(!on.core().scroll.requests.has_keeps());
+    let hits_before = on.core().paint.spatial.fast_scroll_hits;
+    for k in 1..=10 {
+        let y = f64::from(k) * 6.0;
+        for (rt, spatial) in [(&mut off, false), (&mut on, true)] {
+            with_spatial_nodes_enabled(spatial, || {
+                set_scroll(rt, "right", None, Some(y));
+                rt.frame(1.0 / 60.0);
+            });
+        }
+        assert_eq!(
+            max_channel_diff(&render_cpu(&off, 160, 160), &render_cpu(&on, 160, 160)),
+            0,
+            "k={k} y={y}",
+        );
+        assert_eq!(on.paint_keep_mismatches(), 0, "k={k}: PaintKeep mismatch");
+    }
+    assert!(
+        on.core().paint.spatial.fast_scroll_hits > hits_before,
+        "active Tx::hold_key_at on a sibling viewport must not block scroll-only frames",
+    );
+    assert!((scroll_y(&on, "left") - 140.0).abs() < 0.5);
+    assert!(!on.core().scroll.requests.holds.is_empty());
+
+    // An active `Keep` must still fail closed for both pure-scroll ticks and stamp recording.
+    let left_path = on
+        .core()
+        .tree
+        .iter_nodes()
+        .find(|n| n.key.as_deref() == Some("left"))
+        .expect("left viewport")
+        .path
+        .to_string();
+    on.core_mut().scroll.requests.step(Event::Arrive(Request::Capture(Keep {
+        path: "l4".into(),
+        viewport: left_path.as_str().into(),
+        was: 20.0,
+        virtual_row: None,
+        hold: None,
+        fallbacks: Vec::new(),
+        explicit: true,
+        viewport_was: None,
+    })));
+    assert!(on.core().scroll.requests.has_keeps());
+    with_spatial_nodes_enabled(true, || {
+        assert!(
+            !on.core_mut().try_spatial_pure_scroll(1.0),
+            "active Keep must refuse try_spatial_pure_scroll",
+        );
+        on.core_mut().finish_spatial_frame(1.0, [0.0, 0.0, 160.0, 160.0], false);
+        assert!(
+            on.core().paint.spatial.pure_scroll_stamp.is_none(),
+            "active Keep must refuse recording pure_scroll_stamp",
+        );
+    });
+}
+
+#[test]
+fn glide_reveal_allows_scroll_only_frames_and_matches_flat() {
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(virtual_glide_view, (160.0, 160.0), 1.0));
+    let mut on = with_spatial_nodes_enabled(true, || {
+        let mut rt = new_rt(virtual_glide_view, (160.0, 160.0), 1.0);
+        rt.set_paint_keep_strict(true);
+        rt
+    });
+    for (rt, spatial) in [(&mut off, false), (&mut on, true)] {
+        with_spatial_nodes_enabled(spatial, || {
+            rt.update_if(|_, tx| {
+                tx.scroll_center_in("vp", "r90");
+                false
+            });
+            assert!(rt.frame(1.0 / 60.0), "long-jump reveal should glide");
+        });
+    }
+    assert!(
+        !on.core().scroll.requests.glide_reveal_is_idle(),
+        "expected active glide_reveal after launching long-jump reveal",
+    );
+    let mut hits_while_gliding = 0u64;
+    for f in 0..360 {
+        let was_active = !on.core().scroll.requests.glide_reveal_is_idle();
+        let hits_before = on.core().paint.spatial.fast_scroll_hits;
+        let a_off = with_spatial_nodes_enabled(false, || off.frame(1.0 / 60.0));
+        let a_on = with_spatial_nodes_enabled(true, || on.frame(1.0 / 60.0));
+        if was_active {
+            hits_while_gliding += on.core().paint.spatial.fast_scroll_hits - hits_before;
+        }
+        assert_eq!(
+            max_channel_diff(&render_cpu(&off, 160, 160), &render_cpu(&on, 160, 160)),
+            0,
+            "frame {f}",
+        );
+        assert_eq!(on.paint_keep_mismatches(), 0, "frame {f}: PaintKeep mismatch");
+        if !a_off && !a_on {
+            break;
+        }
+    }
+    assert!(
+        hits_while_gliding > 0,
+        "expected scroll-only frames while glide_reveal was active",
+    );
+    assert!(on.core().scroll.requests.glide_reveal_is_idle());
+    assert!((scroll_y(&on, "vp") - scroll_y(&off, "vp")).abs() < 1e-3);
+}

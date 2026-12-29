@@ -1,0 +1,1 @@
+- **Scroll-only paint (#13436):** Allow spatial scroll-only frames while scroll reveals, glide reveals, or `Tx::hold_key_at` holds are active, refusing only while `keep_on_screen` or fold-anchor keeps are present.
