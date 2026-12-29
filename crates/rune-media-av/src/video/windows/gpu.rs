@@ -414,7 +414,7 @@ fn slot(
         size: [w, h],
         format,
         crop: None,
-        fences: fences.clone(),
+        fences: Some(fences.clone()),
         d3d12_sync: None,
         device: device.d3d12.as_raw() as usize,
     });

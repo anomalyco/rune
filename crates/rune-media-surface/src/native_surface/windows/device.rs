@@ -32,7 +32,9 @@ pub struct DecodedPlanes {
     /// Optional clean-aperture crop inside `size` (used by direct D3D12 decoder surfaces whose
     /// coded dimensions include alignment padding, such as `1920x1088` for `1080p`).
     pub crop: Option<crate::frame::CropRect>,
-    pub fences: Arc<VideoFences>,
+    /// Shared-ring ready/release fence pair; `None` for external same-device [`super::D3d12Frame`]
+    /// frames that synchronize through `d3d12_sync` (or are already complete on push).
+    pub fences: Option<Arc<VideoFences>>,
     /// Present for direct D3D12 Media Foundation samples; replaces `fences` wait/signal and keeps
     /// the underlying `IMFSample` alive until every GPU submission sampling it completes.
     pub d3d12_sync: Option<Arc<dyn D3d12SampleSync>>,
@@ -65,7 +67,12 @@ pub struct VideoFences {
 /// textures on.
 static DEVICE: Mutex<Option<ID3D12Device>> = Mutex::new(None);
 
-#[doc(hidden)]
+/// Returns a cloned handle to the [`ID3D12Device`] of the last window Rune created with D3D12, or
+/// `None` before a D3D12 window is created or while a removed device awaits replacement.
+///
+/// External same-device decoders (such as FFmpeg D3D12VA) allocate their `NV12`/`P010` output
+/// textures and ready fences on this device and deliver them via [`super::D3d12Frame`]. Pair with
+/// [`device_generation`] to detect device replacement after TDR.
 pub fn presenting_device() -> Option<ID3D12Device> {
     crate::native_surface::lock::lock(&DEVICE).clone()
 }
@@ -73,9 +80,8 @@ pub fn presenting_device() -> Option<ID3D12Device> {
 /// Blocks the calling thread until a presenting D3D12 device is registered or `timeout` elapses.
 ///
 /// Returns immediately via [`presenting_device`] when a device is already registered, or `None`
-/// when none is registered and `timeout` is [`Duration::ZERO`]. Wakes whenever `note_adapter`
-/// transitions `DEVICE` from `None` to `Some`, including same-LUID TDR recovery.
-#[doc(hidden)]
+/// when none is registered and `timeout` is [`Duration::ZERO`]. Wakes whenever Rune registers a
+/// new presenting device, including same-LUID TDR recovery.
 pub fn wait_presenting_device(timeout: Duration) -> Option<ID3D12Device> {
     if let Some(device) = presenting_device() {
         return Some(device);
@@ -97,7 +103,11 @@ pub(crate) fn release_removed_device() {
 /// was opened on the old device (a decoder's textures and fences) is opened again.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-#[doc(hidden)]
+/// Monotonic generation counter incremented whenever Rune registers a presenting D3D12 device
+/// (including replacement after device removal / TDR).
+///
+/// Sample this before calling [`presenting_device`] when opening an external decoder, and recreate
+/// the decoder when the counter changes.
 pub fn device_generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
@@ -362,7 +372,9 @@ pub(crate) fn release_decoded(queue: &rune_gpu::Queue, planes: &DecodedPlanes, v
         }
         return;
     }
-    queue.signal_d3d12_fence(&planes.fences.release, value).ok();
+    if let Some(fences) = &planes.fences {
+        queue.signal_d3d12_fence(&fences.release, value).ok();
+    }
 }
 
 #[cfg(test)]

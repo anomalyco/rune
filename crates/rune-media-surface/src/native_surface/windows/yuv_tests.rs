@@ -291,7 +291,7 @@ fn import_decoded_p010_wraps_r16_rg16_and_renders_hdr_pq() {
         size: [w, h],
         format: Format::P010Video,
         crop: None,
-        fences: fences.clone(),
+        fences: Some(fences.clone()),
         d3d12_sync: None,
         device: raw.as_raw() as usize,
     });
@@ -306,7 +306,7 @@ fn import_decoded_p010_wraps_r16_rg16_and_renders_hdr_pq() {
         size: [w, h],
         format: Format::Bgra,
         crop: None,
-        fences,
+        fences: Some(fences),
         d3d12_sync: None,
         device: raw.as_raw() as usize,
     });
@@ -438,7 +438,7 @@ fn import_decoded_d3d12_sync_and_crop_forwards_clean_aperture() {
         size: [w, h],
         format: Format::Nv12Video,
         crop: Some(crate::frame::CropRect::new(0, 0, w, 8)),
-        fences: fences.clone(),
+        fences: Some(fences.clone()),
         d3d12_sync: Some(sync),
         device: raw.as_raw() as usize,
     });
