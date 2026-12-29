@@ -25,12 +25,12 @@ use super::state::reopen::RestoredSize;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::surface::Win;
 use crate::el::Tx;
-use crate::windows::{OpenAs, WindowOptions, WindowPlacement};
+use crate::windows::{OffscreenPlacement, OpenAs, WindowOptions, WindowPlacement};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[doc(hidden)] pub mod visibility;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-#[doc(hidden)] pub use visibility::{event_loop_display_areas, filter_reopen_position, size_for_plan};
+#[doc(hidden)] pub use visibility::{clamp_reopen_frame, event_loop_display_areas, filter_reopen_position, size_for_plan};
 
 /// `App::on_placement`'s hook.
 #[cfg(not(target_arch = "wasm32"))]
@@ -44,6 +44,7 @@ use crate::windows::{OpenAs, WindowOptions, WindowPlacement};
     _marker: std::marker::PhantomData<fn(&mut S)>,
     #[doc(hidden)] pub logical_position: Option<(f64, f64)>,
     #[doc(hidden)] pub initial_placement: Option<WindowPlacement>,
+    #[doc(hidden)] pub offscreen_placement: OffscreenPlacement,
     #[doc(hidden)] pub full_screen_display: Option<crate::DisplayTarget>,
     #[doc(hidden)] pub centered: bool,
 }
@@ -57,6 +58,7 @@ impl<S> Default for AppPlacement<S> {
             _marker: std::marker::PhantomData,
             logical_position: None,
             initial_placement: None,
+            offscreen_placement: OffscreenPlacement::Drop,
             full_screen_display: None,
             centered: false,
         }
@@ -229,7 +231,8 @@ impl<S: 'static> crate::App<S> {
     /// maximized or minimized) on Windows and X11; and logical size on Wayland (where position is
     /// compositor-owned). When no connected display shows a grabbable portion of the saved frame's
     /// top strip (for example after unplugging a monitor), the saved position is dropped so the
-    /// window opens where a new window would while keeping the saved size. Restores `maximized`
+    /// window opens where a new window would while keeping the saved size (override with
+    /// [`Self::offscreen_placement`]). Restores `maximized`
     /// and `full_screen` state; `minimized` is ignored so the window opens visible.
     ///
     /// ```no_run

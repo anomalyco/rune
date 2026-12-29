@@ -405,6 +405,9 @@ fn window_plan_filters_reopen_position_before_center_and_apply() {
     let filter_at = plan_rs
         .find("filter_reopen_position(")
         .expect("window_plan must filter restored position against connected displays");
+    let clamp_at = plan_rs
+        .find("clamp_reopen_frame(")
+        .expect("window_plan must clamp restored frame when ClampToNearest is selected");
     let center_at = plan_rs
         .find("should_center_on_create(")
         .expect("window_plan must compute should_center_on_create");
@@ -412,5 +415,247 @@ fn window_plan_filters_reopen_position_before_center_and_apply() {
         .find("apply_create_plan(")
         .expect("window_plan must apply create plan");
     assert!(filter_at < center_at, "filter_reopen_position must run before should_center_on_create");
+    assert!(clamp_at < center_at, "clamp_reopen_frame must run before should_center_on_create");
     assert!(center_at < apply_at, "should_center_on_create must run before apply_create_plan");
+}
+
+#[test]
+fn clamp_to_nearest_disconnected_monitor_and_oversized_preserves_aspect_ratio() {
+    // Built-in 1440x900 macOS display with 25 pt menu bar and 15 pt bottom Dock (work area 1440x860).
+    let builtin = [mac_display((0.0, 0.0), (1440.0, 900.0), (0.0, 25.0), (1440.0, 860.0), 2.0)];
+
+    // 1600x1000 (16:10) saved on an unplugged external display to the right shrinks by 0.86 to
+    // 1376x860 and hugs the right edge of the work area (x = 1440 - 1376 = 64, y = 25).
+    let (pos, size) = clamp_reopen_frame(
+        log_pos(2000.0, 100.0),
+        Some(RestoredSize::Logical(1600.0, 1000.0)),
+        None,
+        None,
+        None,
+        false,
+        true,
+        &builtin,
+        2.0,
+    );
+    assert_eq!(pos, log_pos(64.0, 25.0));
+    assert_eq!(size, Some(RestoredSize::Logical(1376.0, 860.0)));
+
+    // Default Drop policy remains unchanged: position dropped, oversized size untouched.
+    assert_eq!(
+        filter_reopen_position(
+            log_pos(2000.0, 100.0),
+            log_size(1600.0, 1000.0),
+            false,
+            true,
+            &builtin,
+            2.0,
+        ),
+        None,
+    );
+    assert_eq!(
+        ReopenState::new(OpenAs::Normal).offscreen_placement,
+        crate::OffscreenPlacement::Drop,
+    );
+
+    // Explicit aspect_ratio overrides the saved frame's ratio when shrinking.
+    let (pos, size) = clamp_reopen_frame(
+        log_pos(2000.0, 100.0),
+        Some(RestoredSize::Logical(1600.0, 1000.0)),
+        None,
+        None,
+        Some((1.0, 1.0)),
+        false,
+        true,
+        &builtin,
+        2.0,
+    );
+    assert_eq!(pos, log_pos(1440.0 - 860.0, 25.0));
+    assert_eq!(size, Some(RestoredSize::Logical(860.0, 860.0)));
+
+    // min_inner_size is respected when the target work area can hold it.
+    let (pos, size) = clamp_reopen_frame(
+        log_pos(2000.0, 0.0),
+        Some(RestoredSize::Logical(2880.0, 800.0)),
+        None,
+        log_size(600.0, 500.0),
+        None,
+        false,
+        true,
+        &builtin,
+        2.0,
+    );
+    assert_eq!(pos, log_pos(0.0, 25.0));
+    assert_eq!(size, Some(RestoredSize::Logical(1440.0, 500.0)));
+
+    // Oversized fallback_inner_size (when plan_size is None) is also shrunk into a RestoredSize.
+    let (pos, size) = clamp_reopen_frame(
+        phys_pos(3000, 50),
+        None,
+        phys_size(2000, 1000),
+        None,
+        None,
+        false,
+        false,
+        &[phys_display((0, 0), (1920, 1080), (0, 0), (1600, 1000), 1.0)],
+        1.0,
+    );
+    assert_eq!(pos, phys_pos(0, 50));
+    assert_eq!(size, Some(RestoredSize::Physical(1600, 800)));
+}
+
+#[test]
+fn clamp_to_nearest_handles_negative_coordinates_and_multi_monitor() {
+    let left = phys_display((-1920, -200), (1920, 1080), (-1920, -200), (1920, 1040), 1.0);
+    let primary = phys_display((0, 0), (1920, 1080), (0, 0), (1920, 1040), 1.0);
+    let above = phys_display((-500, -1440), (2560, 1440), (-500, -1440), (2560, 1400), 1.0);
+    let monitors = [left, primary, above];
+
+    // Already completely inside a negative-coordinate display: returned untouched.
+    let (pos, size) = clamp_reopen_frame(
+        phys_pos(-1600, -100),
+        Some(RestoredSize::Physical(1200, 800)),
+        None,
+        None,
+        None,
+        false,
+        false,
+        &monitors,
+        1.0,
+    );
+    assert_eq!(pos, phys_pos(-1600, -100));
+    assert_eq!(size, Some(RestoredSize::Physical(1200, 800)));
+
+    // Disconnected far-left / negative-Y monitor clamps to `left` (nearest by edge distance).
+    let (pos, size) = clamp_reopen_frame(
+        phys_pos(-4000, -500),
+        Some(RestoredSize::Physical(800, 600)),
+        None,
+        None,
+        None,
+        false,
+        false,
+        &monitors,
+        1.0,
+    );
+    assert_eq!(pos, phys_pos(-1920, -200));
+    assert_eq!(size, Some(RestoredSize::Physical(800, 600)));
+
+    // Disconnected monitor far above clamps to `above` (negative Y preserved).
+    let (pos, size) = clamp_reopen_frame(
+        phys_pos(100, -3000),
+        Some(RestoredSize::Physical(1000, 700)),
+        None,
+        None,
+        None,
+        false,
+        false,
+        &monitors,
+        1.0,
+    );
+    assert_eq!(pos, phys_pos(100, -1440));
+    assert_eq!(size, Some(RestoredSize::Physical(1000, 700)));
+
+    // Straddling `left` (300 px) and `primary` (500 px) picks `primary` (largest overlap).
+    let (pos, size) = clamp_reopen_frame(
+        phys_pos(-300, 200),
+        Some(RestoredSize::Physical(800, 600)),
+        None,
+        None,
+        None,
+        false,
+        false,
+        &monitors,
+        1.0,
+    );
+    assert_eq!(pos, phys_pos(0, 200));
+    assert_eq!(size, Some(RestoredSize::Physical(800, 600)));
+
+    // Straddling `left` (600 px) and `primary` (200 px) picks `left` and shifts inside its right edge.
+    let (pos, size) = clamp_reopen_frame(
+        phys_pos(-600, 200),
+        Some(RestoredSize::Physical(800, 600)),
+        None,
+        None,
+        None,
+        false,
+        false,
+        &monitors,
+        1.0,
+    );
+    assert_eq!(pos, phys_pos(-800, 200));
+    assert_eq!(size, Some(RestoredSize::Physical(800, 600)));
+}
+
+#[test]
+fn clamp_to_nearest_preserves_fullscreen_bounds_and_handles_invalid_inputs() {
+    let primary = phys_display((0, 0), (1920, 1080), (0, 40), (1920, 1000), 1.0);
+    let secondary = phys_display((1920, 0), (2560, 1440), (1920, 40), (2560, 1360), 1.0);
+
+    // Full-screen window on a connected secondary monitor uses full bounds and stays untouched.
+    let (pos, size) = clamp_reopen_frame(
+        phys_pos(1920, 0),
+        Some(RestoredSize::Physical(2560, 1440)),
+        None,
+        None,
+        None,
+        true,
+        false,
+        &[primary, secondary],
+        1.0,
+    );
+    assert_eq!(pos, phys_pos(1920, 0));
+    assert_eq!(size, Some(RestoredSize::Physical(2560, 1440)));
+
+    // Full-screen window from a disconnected secondary monitor clamps to primary's full bounds.
+    let (pos, size) = clamp_reopen_frame(
+        phys_pos(1920, 0),
+        Some(RestoredSize::Physical(2560, 1440)),
+        None,
+        None,
+        None,
+        true,
+        false,
+        &[primary],
+        1.0,
+    );
+    assert_eq!(pos, phys_pos(0, 0));
+    assert_eq!(size, Some(RestoredSize::Physical(1920, 1080)));
+
+    // Empty/invalid display list, None position, and non-finite coordinates drop position.
+    let saved_sz = Some(RestoredSize::Logical(800.0, 600.0));
+    assert_eq!(
+        clamp_reopen_frame(log_pos(100.0, 100.0), saved_sz, None, None, None, false, true, &[], 1.0),
+        (None, saved_sz),
+    );
+    let broken = [phys_display((0, 0), (0, 0), (0, 0), (0, 0), 1.0)];
+    assert_eq!(
+        clamp_reopen_frame(phys_pos(100, 100), saved_sz, None, None, None, false, false, &broken, 1.0),
+        (None, saved_sz),
+    );
+    assert_eq!(
+        clamp_reopen_frame(None, saved_sz, None, None, None, false, false, &[primary], 1.0),
+        (None, saved_sz),
+    );
+    for bad in [(f64::NAN, 0.0), (0.0, f64::INFINITY), (f64::NEG_INFINITY, 0.0)] {
+        assert_eq!(
+            clamp_reopen_frame(log_pos(bad.0, bad.1), saved_sz, None, None, None, false, true, &[primary], 1.0),
+            (None, saved_sz),
+        );
+    }
+
+    // Overflow-safe distance when coordinates are huge (1e200 would overflow dx*dx to infinity).
+    let far_left = mac_display((-1e200, 0.0), (1000.0, 1000.0), (-1e200, 0.0), (1000.0, 1000.0), 1.0);
+    let (pos, size) = clamp_reopen_frame(
+        log_pos(1e200, 0.0),
+        saved_sz,
+        None,
+        None,
+        None,
+        false,
+        true,
+        &[far_left, primary],
+        1.0,
+    );
+    assert_eq!(pos, log_pos(1920.0 - 800.0, 40.0));
+    assert_eq!(size, saved_sz);
 }
