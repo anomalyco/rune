@@ -120,7 +120,10 @@ unsafe fn forward_touches(this: *mut AnyObject, touches: *mut AnyObject) {
         let id = touch::touch_id_from_ptr(touch_obj.addr());
         let x = point.x as f32;
         let y = point.y as f32;
-        let consumed = unsafe { selection::route_touch(&view, id, raw_phase, x, y, timestamp) };
+        let allow_caret_tap = raw_type != touch::UI_TOUCH_TYPE_INDIRECT_POINTER;
+        let consumed = unsafe {
+            selection::route_touch(&view, id, raw_phase, x, y, timestamp, allow_caret_tap)
+        };
         if !consumed {
             unsafe {
                 step_view_retained(

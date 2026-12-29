@@ -586,6 +586,8 @@ impl IosApp for BoxedApp {
 
     fn wants_system_paste_shortcut(&mut self) -> bool { self.state.can_perform_edit_action(EditAction::Paste) }
     fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> { self.state.core()?.touch_selection_snapshot() }
+    fn focus_gen(&self) -> u64 { self.state.core().map_or(0, |rt| rt.focus_gen()) }
+    fn touch_long_press(&self) -> f64 { self.state.core().map_or(super::field_touch::CARET_TAP_MAX_SECS, |rt| rt.touch_long_press()) }
     fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool { self.state.core_mut().is_some_and(|rt| rt.touch_handle_grab(handle, x, y)) }
 
     fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool { let mut dragged = false; self.state.with_driver(&mut |c, a| dragged = c.touch_handle_drag(a, x, y)); dragged }

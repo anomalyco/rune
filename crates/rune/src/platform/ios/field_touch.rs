@@ -18,6 +18,14 @@ pub(crate) const HANDLE_HIT_RADIUS_PT: f32 = 22.0;
 /// letting taps, double-taps, and long-presses pass through to Rune.
 pub(crate) const CARET_DRAG_SLOP_PT: f32 = 4.0;
 
+/// Maximum movement in logical points for a tap elsewhere in an empty focused field to still
+/// toggle the edit menu (matches Rune's touch tap slop without claiming drags/scrolls).
+pub(crate) const EMPTY_FIELD_TAP_SLOP_PT: f32 = 8.0;
+
+/// Default maximum hold duration in seconds for a caret tap to toggle the edit menu (matches
+/// Rune's default 0.5 s long-press threshold; callers pass `RuntimeCore::touch_long_press()`).
+pub(crate) const CARET_TAP_MAX_SECS: f64 = 0.5;
+
 /// Visual diameter of each selection lollipop circle in logical points.
 pub(crate) const HANDLE_LOLLIPOP_DIAMETER_PT: f32 = 10.0;
 
@@ -50,7 +58,21 @@ pub(crate) enum FieldTouchPhase {
     PendingCaret {
         touch_id: u64,
         origin: (f32, f32),
+        started_at: f64,
+        tap: Option<PendingCaretTap>,
     },
+    /// Finger `touch_id` touched outside the 44 pt caret target while an empty field was focused.
+    /// Never promotes to `DraggingCaret` so scrolling and drags stay unclaimed; a short lift
+    /// toggles the edit menu only if Rune's post-frame sync confirms a tap on the same field.
+    PendingEmptyFieldTap {
+        touch_id: u64,
+        origin: (f32, f32),
+        started_at: f64,
+        tap: PendingCaretTap,
+    },
+    /// A short tap on a focused caret (or empty focused field) just lifted and is waiting for the
+    /// next post-frame [`FieldTouchEvent::Sync`] to confirm Rune committed a tap on the same field.
+    AwaitingCaretTapSync(PendingCaretTap),
     /// User is dragging a collapsed text-field caret with finger `touch_id`.
     DraggingCaret {
         touch_id: u64,
@@ -64,11 +86,25 @@ pub(crate) enum FieldTouchPhase {
     },
 }
 
+/// Snapshot captured when a candidate caret tap begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingCaretTap {
+    /// `RuntimeCore::focus_gen()` at touch-down so tapping a different field never opens the menu.
+    pub(crate) focus_gen: u64,
+    /// `TouchSelectionSnapshot::revision` at touch-down; Rune bumps it in `input_tap_up` only when
+    /// a touch tap actually commits on a text field (not a button, overlay, or cancelled gesture).
+    pub(crate) revision: u64,
+    /// Whether the native edit menu was visible at touch-down so a second tap closes it instead of
+    /// reopening after `touch_down` dismissed Rune's front text menu.
+    pub(crate) menu_was_visible: bool,
+}
+
 /// Complete host-side selection-touch state for one `RuneView`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FieldTouchState {
     pub(crate) phase: FieldTouchPhase,
     pub(crate) snapshot: Option<TouchSelectionSnapshot>,
+    focus_gen: u64,
     touch_active: bool,
     had_range: bool,
     last_revision: u64,
@@ -77,12 +113,25 @@ pub(crate) struct FieldTouchState {
 /// Input events routed into [`FieldTouchState`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum FieldTouchEvent {
-    /// One finger touched down at `(x, y)` in view points.
-    TouchBegan { id: u64, x: f32, y: f32 },
+    /// One finger (or pointer) touched down at `(x, y)` in view points.
+    TouchBegan {
+        id: u64,
+        x: f32,
+        y: f32,
+        time_secs: f64,
+        menu_visible: bool,
+        allow_caret_tap: bool,
+    },
     /// One finger moved to `(x, y)` in view points.
     TouchMoved { id: u64, x: f32, y: f32 },
     /// One finger lifted at `(x, y)` in view points.
-    TouchEnded { id: u64, x: f32, y: f32 },
+    TouchEnded {
+        id: u64,
+        x: f32,
+        y: f32,
+        time_secs: f64,
+        max_tap_secs: f64,
+    },
     /// One finger was cancelled by UIKit.
     TouchCancelled { id: u64 },
     /// UIKit started spacebar floating-cursor mode at `point`, with the current caret `caret_rect`.
@@ -92,7 +141,11 @@ pub(crate) enum FieldTouchEvent {
     /// UIKit ended floating-cursor mode.
     EndFloatingCursor,
     /// Post-frame synchronization with Rune's live [`TouchSelectionSnapshot`].
-    Sync { snapshot: Option<TouchSelectionSnapshot> },
+    Sync {
+        snapshot: Option<TouchSelectionSnapshot>,
+        focus_gen: u64,
+        menu_opened: bool,
+    },
     /// View backgrounded, detached, destroyed, or a 3-finger gesture claimed active touches.
     CancelAll,
 }
@@ -217,7 +270,10 @@ impl FieldTouchState {
     pub(crate) fn is_manipulating(&self) -> bool {
         !matches!(
             self.phase,
-            FieldTouchPhase::Idle | FieldTouchPhase::PendingCaret { .. }
+            FieldTouchPhase::Idle
+                | FieldTouchPhase::PendingCaret { .. }
+                | FieldTouchPhase::PendingEmptyFieldTap { .. }
+                | FieldTouchPhase::AwaitingCaretTapSync(_)
         )
     }
 
@@ -226,7 +282,10 @@ impl FieldTouchState {
     #[inline]
     pub(crate) fn loupe_point(&self) -> Option<(f32, f32)> {
         match self.phase {
-            FieldTouchPhase::Idle | FieldTouchPhase::PendingCaret { .. } => None,
+            FieldTouchPhase::Idle
+            | FieldTouchPhase::PendingCaret { .. }
+            | FieldTouchPhase::PendingEmptyFieldTap { .. }
+            | FieldTouchPhase::AwaitingCaretTapSync(_) => None,
             FieldTouchPhase::DraggingHandle { loupe, .. }
             | FieldTouchPhase::DraggingCaret { loupe, .. } => Some(loupe),
             FieldTouchPhase::FloatingCursor { current, .. } => Some(current),
@@ -273,6 +332,26 @@ fn caret_center(rect: [f32; 4]) -> (f32, f32) {
     (x + w * 0.5, y + h * 0.5)
 }
 
+#[inline]
+fn within_slop(origin: (f32, f32), x: f32, y: f32, slop: f32) -> bool {
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    let (dx, dy) = (x - origin.0, y - origin.1);
+    dx * dx + dy * dy < slop * slop
+}
+
+#[inline]
+fn is_short_tap(started_at: f64, ended_at: f64, max_tap_secs: f64) -> bool {
+    let limit = if max_tap_secs.is_finite() && max_tap_secs > 0.0 {
+        max_tap_secs
+    } else {
+        CARET_TAP_MAX_SECS
+    };
+    let elapsed = ended_at - started_at;
+    elapsed.is_finite() && elapsed >= 0.0 && elapsed < limit
+}
+
 /// Pure transition function for iOS selection handles, loupe tracking, and floating cursor.
 pub(crate) fn step_field_touch(
     state: &mut FieldTouchState,
@@ -280,28 +359,60 @@ pub(crate) fn step_field_touch(
 ) -> Effects<FieldTouchEffect> {
     let mut effects = Effects::none();
     match event {
-        FieldTouchEvent::TouchBegan { id, x, y } => {
-            if let FieldTouchPhase::Idle = state.phase {
-                if let Some(snap) = state.snapshot.as_ref()
-                    && let Some(handle) = hit_test_handle(snap, x, y)
+        FieldTouchEvent::TouchBegan { id, x, y, time_secs, menu_visible, allow_caret_tap } => {
+            match state.phase {
+                FieldTouchPhase::Idle | FieldTouchPhase::AwaitingCaretTapSync(_) => {
+                    state.phase = FieldTouchPhase::Idle;
+                    if let Some(snap) = state.snapshot.as_ref()
+                        && let Some(handle) = hit_test_handle(snap, x, y)
+                    {
+                        state.phase = FieldTouchPhase::DraggingHandle {
+                            touch_id: id,
+                            handle,
+                            loupe: (x, y),
+                        };
+                        effects.push(FieldTouchEffect::HideEditMenu);
+                        effects.push(FieldTouchEffect::GrabHandle { handle, x, y });
+                        effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
+                        return effects;
+                    }
+                    if let Some(snap) = state.snapshot.as_ref()
+                        && snap.kind == TouchSelectionKind::FieldCaret
+                        && snap.start.visible
+                        && x.is_finite()
+                        && y.is_finite()
+                    {
+                        let make_tap = || PendingCaretTap {
+                            focus_gen: state.focus_gen,
+                            revision: snap.revision,
+                            menu_was_visible: menu_visible,
+                        };
+                        if hit_test_caret(snap, x, y) {
+                            state.phase = FieldTouchPhase::PendingCaret {
+                                touch_id: id,
+                                origin: (x, y),
+                                started_at: time_secs,
+                                tap: allow_caret_tap.then(make_tap),
+                            };
+                        } else if allow_caret_tap && !snap.can_select_all {
+                            state.phase = FieldTouchPhase::PendingEmptyFieldTap {
+                                touch_id: id,
+                                origin: (x, y),
+                                started_at: time_secs,
+                                tap: make_tap(),
+                            };
+                        }
+                    }
+                    state.touch_active = true;
+                }
+                // A second finger cancels a pending single-finger caret tap.
+                FieldTouchPhase::PendingCaret { touch_id, .. }
+                | FieldTouchPhase::PendingEmptyFieldTap { touch_id, .. }
+                    if touch_id != id =>
                 {
-                    state.phase = FieldTouchPhase::DraggingHandle {
-                        touch_id: id,
-                        handle,
-                        loupe: (x, y),
-                    };
-                    effects.push(FieldTouchEffect::HideEditMenu);
-                    effects.push(FieldTouchEffect::GrabHandle { handle, x, y });
-                    effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
-                    return effects;
+                    state.phase = FieldTouchPhase::Idle;
                 }
-                if state.snapshot.as_ref().is_some_and(|snap| hit_test_caret(snap, x, y)) {
-                    state.phase = FieldTouchPhase::PendingCaret {
-                        touch_id: id,
-                        origin: (x, y),
-                    };
-                }
-                state.touch_active = true;
+                _ => {}
             }
         }
         FieldTouchEvent::TouchMoved { id, x, y } => {
@@ -318,10 +429,8 @@ pub(crate) fn step_field_touch(
                     effects.push(FieldTouchEffect::DragHandle { x, y });
                     effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
                 }
-                FieldTouchPhase::PendingCaret { touch_id, origin } if touch_id == id => {
-                    let dx = x - origin.0;
-                    let dy = y - origin.1;
-                    if dx * dx + dy * dy >= CARET_DRAG_SLOP_PT * CARET_DRAG_SLOP_PT {
+                FieldTouchPhase::PendingCaret { touch_id, origin, .. } if touch_id == id => {
+                    if !within_slop(origin, x, y, CARET_DRAG_SLOP_PT) {
                         state.phase = FieldTouchPhase::DraggingCaret {
                             touch_id,
                             loupe: (x, y),
@@ -331,6 +440,11 @@ pub(crate) fn step_field_touch(
                         effects.push(FieldTouchEffect::MoveFloatingCursor { target: (x, y) });
                         effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
                     }
+                }
+                FieldTouchPhase::PendingEmptyFieldTap { touch_id, origin, .. }
+                    if touch_id == id && !within_slop(origin, x, y, EMPTY_FIELD_TAP_SLOP_PT) =>
+                {
+                    state.phase = FieldTouchPhase::Idle;
                 }
                 FieldTouchPhase::DraggingCaret { touch_id, .. } if touch_id == id => {
                     state.phase = FieldTouchPhase::DraggingCaret {
@@ -343,7 +457,7 @@ pub(crate) fn step_field_touch(
                 _ => {}
             }
         }
-        FieldTouchEvent::TouchEnded { id, x, y } => {
+        FieldTouchEvent::TouchEnded { id, x, y, time_secs, max_tap_secs } => {
             match state.phase {
                 FieldTouchPhase::DraggingHandle { touch_id, .. } if touch_id == id => {
                     if x.is_finite() && y.is_finite() {
@@ -364,8 +478,29 @@ pub(crate) fn step_field_touch(
                     effects.push(FieldTouchEffect::RequestEditMenu);
                     return effects;
                 }
-                FieldTouchPhase::PendingCaret { touch_id, .. } if touch_id == id => {
-                    state.phase = FieldTouchPhase::Idle;
+                FieldTouchPhase::PendingCaret { touch_id, origin, started_at, tap }
+                    if touch_id == id =>
+                {
+                    state.phase = match tap {
+                        Some(tap)
+                            if within_slop(origin, x, y, CARET_DRAG_SLOP_PT)
+                                && is_short_tap(started_at, time_secs, max_tap_secs) =>
+                        {
+                            FieldTouchPhase::AwaitingCaretTapSync(tap)
+                        }
+                        _ => FieldTouchPhase::Idle,
+                    };
+                }
+                FieldTouchPhase::PendingEmptyFieldTap { touch_id, origin, started_at, tap }
+                    if touch_id == id =>
+                {
+                    state.phase = if within_slop(origin, x, y, EMPTY_FIELD_TAP_SLOP_PT)
+                        && is_short_tap(started_at, time_secs, max_tap_secs)
+                    {
+                        FieldTouchPhase::AwaitingCaretTapSync(tap)
+                    } else {
+                        FieldTouchPhase::Idle
+                    };
                 }
                 _ => {}
             }
@@ -384,7 +519,10 @@ pub(crate) fn step_field_touch(
                     effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
                     return effects;
                 }
-                FieldTouchPhase::PendingCaret { touch_id, .. } if touch_id == id => {
+                FieldTouchPhase::PendingCaret { touch_id, .. }
+                | FieldTouchPhase::PendingEmptyFieldTap { touch_id, .. }
+                    if touch_id == id =>
+                {
                     state.phase = FieldTouchPhase::Idle;
                 }
                 _ => {}
@@ -436,7 +574,7 @@ pub(crate) fn step_field_touch(
                 effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
             }
         }
-        FieldTouchEvent::Sync { snapshot } => {
+        FieldTouchEvent::Sync { snapshot, focus_gen, menu_opened } => {
             let now_has_range = snapshot.is_some_and(|s| {
                 matches!(
                     s.kind,
@@ -445,7 +583,9 @@ pub(crate) fn step_field_touch(
             });
             let next_rev = snapshot.map_or(state.last_revision, |s| s.revision);
             let rev_bumped = next_rev != state.last_revision;
+            let focus_changed = focus_gen != state.focus_gen;
             state.snapshot = snapshot;
+            state.focus_gen = focus_gen;
             state.last_revision = next_rev;
 
             // Cancel an active handle or caret drag if the underlying selection disappeared.
@@ -455,13 +595,32 @@ pub(crate) fn step_field_touch(
             }
             let now_has_caret =
                 snapshot.is_some_and(|s| s.kind == TouchSelectionKind::FieldCaret);
-            if matches!(
-                state.phase,
-                FieldTouchPhase::PendingCaret { .. } | FieldTouchPhase::DraggingCaret { .. }
-            ) && !now_has_caret
-            {
-                state.phase = FieldTouchPhase::Idle;
-            }
+            let pending_tap = match state.phase {
+                FieldTouchPhase::AwaitingCaretTapSync(tap) => {
+                    state.phase = FieldTouchPhase::Idle;
+                    Some(tap)
+                }
+                FieldTouchPhase::DraggingCaret { .. } if !now_has_caret => {
+                    state.phase = FieldTouchPhase::Idle;
+                    None
+                }
+                FieldTouchPhase::PendingCaret { .. }
+                    if !now_has_caret || focus_changed || menu_opened =>
+                {
+                    state.phase = FieldTouchPhase::Idle;
+                    None
+                }
+                FieldTouchPhase::PendingEmptyFieldTap { .. }
+                    if !now_has_caret
+                        || focus_changed
+                        || menu_opened
+                        || snapshot.is_some_and(|s| s.can_select_all) =>
+                {
+                    state.phase = FieldTouchPhase::Idle;
+                    None
+                }
+                _ => None,
+            };
 
             let lost_range = state.had_range && !now_has_range;
             // If a touch interaction (e.g. double-tap word selection) just created a new range
@@ -479,6 +638,17 @@ pub(crate) fn step_field_touch(
             effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
             if newly_selected_by_touch {
                 effects.push(FieldTouchEffect::RequestEditMenu);
+            } else if let Some(tap) = pending_tap
+                && !menu_opened
+                && now_has_caret
+                && focus_gen == tap.focus_gen
+                && snapshot.is_some_and(|s| s.start.visible && s.revision != tap.revision)
+            {
+                effects.push(if tap.menu_was_visible {
+                    FieldTouchEffect::HideEditMenu
+                } else {
+                    FieldTouchEffect::RequestEditMenu
+                });
             }
         }
         FieldTouchEvent::CancelAll => {
@@ -490,6 +660,8 @@ pub(crate) fn step_field_touch(
                 }
                 FieldTouchPhase::FloatingCursor { .. }
                 | FieldTouchPhase::PendingCaret { .. }
+                | FieldTouchPhase::PendingEmptyFieldTap { .. }
+                | FieldTouchPhase::AwaitingCaretTapSync(_)
                 | FieldTouchPhase::DraggingCaret { .. } => {
                     state.phase = FieldTouchPhase::Idle;
                 }
@@ -502,163 +674,9 @@ pub(crate) fn step_field_touch(
     effects
 }
 
-// ── Native tint-colored UIView selection handle indicators ──────────────────────────────────
-
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
-mod uikit {
-    use rune_objc::{AnyObject, CGFloat, CGPoint, CGRect, CGSize, NO, Retained, YES, lookup_class, msg_send};
-
-    use crate::runtime::selection::touch_ui::HandleAnchor;
-
-    use super::{HANDLE_LOLLIPOP_DIAMETER_PT, HANDLE_STEM_WIDTH_PT, HandleOverlayPose};
-
-    struct HandleIndicator {
-        stem: Retained<AnyObject>,
-        dot: Retained<AnyObject>,
-    }
-
-    impl HandleIndicator {
-        unsafe fn new(parent: &AnyObject) -> Option<Self> {
-            let view_cls = lookup_class(c"UIView")?;
-            let zero = CGRect::default();
-            let make_subview = || -> Option<Retained<AnyObject>> {
-                let alloc: *mut AnyObject = unsafe { msg_send![view_cls, alloc] };
-                let raw: *mut AnyObject = unsafe { msg_send![alloc, initWithFrame: zero] };
-                // SAFETY: `raw` is null or a +1 owned `UIView` from `initWithFrame:`.
-                let v = unsafe { Retained::from_retained(raw)? };
-                unsafe {
-                    let _: () = msg_send![&*v, setUserInteractionEnabled: NO];
-                    let _: () = msg_send![&*v, setHidden: YES];
-                    let _: () = msg_send![&*v, setIsAccessibilityElement: NO];
-                    let _: () = msg_send![parent, addSubview: v.as_ptr()];
-                }
-                Some(v)
-            };
-            let stem = make_subview()?;
-            let dot = make_subview()?;
-            unsafe {
-                let layer: *mut AnyObject = msg_send![&*dot, layer];
-                if !layer.is_null() {
-                    let radius = (HANDLE_LOLLIPOP_DIAMETER_PT * 0.5) as CGFloat;
-                    let _: () = msg_send![layer, setCornerRadius: radius];
-                }
-            }
-            Some(Self { stem, dot })
-        }
-
-        unsafe fn apply(&self, parent: &AnyObject, anchor: Option<HandleAnchor>, dot_at_top: bool) {
-            let Some(a) = anchor.filter(|a| a.visible) else {
-                unsafe {
-                    let _: () = msg_send![&*self.stem, setHidden: YES];
-                    let _: () = msg_send![&*self.dot, setHidden: YES];
-                }
-                return;
-            };
-            let tint: *mut AnyObject = unsafe { msg_send![parent, tintColor] };
-            let h = (a.bottom - a.top).max(2.0);
-            let stem_rect = CGRect {
-                origin: CGPoint {
-                    x: (a.x - HANDLE_STEM_WIDTH_PT * 0.5) as CGFloat,
-                    y: a.top as CGFloat,
-                },
-                size: CGSize {
-                    width: HANDLE_STEM_WIDTH_PT as CGFloat,
-                    height: h as CGFloat,
-                },
-            };
-            let dot_d = HANDLE_LOLLIPOP_DIAMETER_PT;
-            let dot_y = if dot_at_top {
-                a.top - dot_d * 0.85
-            } else {
-                a.bottom - dot_d * 0.15
-            };
-            let dot_rect = CGRect {
-                origin: CGPoint {
-                    x: (a.x - dot_d * 0.5) as CGFloat,
-                    y: dot_y as CGFloat,
-                },
-                size: CGSize {
-                    width: dot_d as CGFloat,
-                    height: dot_d as CGFloat,
-                },
-            };
-            unsafe {
-                if !tint.is_null() {
-                    let _: () = msg_send![&*self.stem, setBackgroundColor: tint];
-                    let _: () = msg_send![&*self.dot, setBackgroundColor: tint];
-                }
-                let _: () = msg_send![&*self.stem, setFrame: stem_rect];
-                let _: () = msg_send![&*self.dot, setFrame: dot_rect];
-                let _: () = msg_send![&*self.stem, setHidden: NO];
-                let _: () = msg_send![&*self.dot, setHidden: NO];
-                let _: () = msg_send![parent, bringSubviewToFront: self.stem.as_ptr()];
-                let _: () = msg_send![parent, bringSubviewToFront: self.dot.as_ptr()];
-            }
-        }
-
-        unsafe fn remove(self) {
-            unsafe {
-                let _: () = msg_send![&*self.stem, removeFromSuperview];
-                let _: () = msg_send![&*self.dot, removeFromSuperview];
-            }
-        }
-    }
-
-    /// Owns the two non-interactive native iOS selection handle indicators (`start` and `end`).
-    #[derive(Default)]
-    pub(in crate::platform::ios) struct SelectionHandlesOverlay {
-        start: Option<HandleIndicator>,
-        end: Option<HandleIndicator>,
-    }
-
-    impl SelectionHandlesOverlay {
-        /// Updates handle positions and visibility from `pose`.
-        ///
-        /// # Safety
-        /// Must be called on UIKit's main thread with a live `RuneView`.
-        pub(in crate::platform::ios) unsafe fn apply(
-            &mut self,
-            view: &AnyObject,
-            pose: HandleOverlayPose,
-        ) {
-            if pose.start.is_none() && pose.end.is_none() {
-                if let Some(s) = self.start.as_ref() {
-                    unsafe { s.apply(view, None, true) };
-                }
-                if let Some(e) = self.end.as_ref() {
-                    unsafe { e.apply(view, None, false) };
-                }
-                return;
-            }
-            if self.start.is_none() {
-                self.start = unsafe { HandleIndicator::new(view) };
-            }
-            if self.end.is_none() {
-                self.end = unsafe { HandleIndicator::new(view) };
-            }
-            if let Some(s) = self.start.as_ref() {
-                unsafe { s.apply(view, pose.start, true) };
-            }
-            if let Some(e) = self.end.as_ref() {
-                unsafe { e.apply(view, pose.end, false) };
-            }
-        }
-
-        /// Removes indicator subviews during detach or teardown.
-        ///
-        /// # Safety
-        /// Must be called on UIKit's main thread.
-        pub(in crate::platform::ios) unsafe fn teardown(&mut self) {
-            if let Some(s) = self.start.take() {
-                unsafe { s.remove() };
-            }
-            if let Some(e) = self.end.take() {
-                unsafe { e.remove() };
-            }
-        }
-    }
-}
+mod uikit;
 
 #[cfg(target_os = "ios")]
 pub(in crate::platform::ios) use uikit::SelectionHandlesOverlay;

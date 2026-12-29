@@ -290,9 +290,16 @@ fn apply_field_touch_effects(
 /// Synchronizes native selection handles and `UIEditMenuInteraction` after each rendered frame.
 pub(super) fn sync_after_frame(inner: &mut ViewInner, pending: &mut PendingSelectionUi) {
     let snap = inner.app.touch_selection_snapshot();
+    let focus_gen = inner.app.focus_gen();
     let text_menu = inner.app.take_text_menu();
-    let ft_effs =
-        field_touch::step_field_touch(&mut inner.field_touch, FieldTouchEvent::Sync { snapshot: snap });
+    let ft_effs = field_touch::step_field_touch(
+        &mut inner.field_touch,
+        FieldTouchEvent::Sync {
+            snapshot: snap,
+            focus_gen,
+            menu_opened: text_menu.is_some(),
+        },
+    );
     let _ = apply_field_touch_effects(inner, ft_effs, pending);
 
     if let Some(show) = text_menu {

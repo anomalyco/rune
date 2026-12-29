@@ -26,6 +26,7 @@ pub(in crate::platform::ios::view) unsafe fn route_touch(
     x: f32,
     y: f32,
     time_secs: f64,
+    allow_caret_tap: bool,
 ) -> bool {
     let Some(phase) = touch::phase_from_raw(raw_phase) else {
         return false;
@@ -108,9 +109,22 @@ pub(in crate::platform::ios::view) unsafe fn route_touch(
         } else {
             let was_claiming_handle = inner.field_touch.claims_touch(id);
             let ft_ev = match phase {
-                TouchPhase::Started => FieldTouchEvent::TouchBegan { id, x, y },
+                TouchPhase::Started => FieldTouchEvent::TouchBegan {
+                    id,
+                    x,
+                    y,
+                    time_secs,
+                    menu_visible: inner.edit_menu.is_visible(),
+                    allow_caret_tap,
+                },
                 TouchPhase::Moved => FieldTouchEvent::TouchMoved { id, x, y },
-                TouchPhase::Ended => FieldTouchEvent::TouchEnded { id, x, y },
+                TouchPhase::Ended => FieldTouchEvent::TouchEnded {
+                    id,
+                    x,
+                    y,
+                    time_secs,
+                    max_tap_secs: inner.app.touch_long_press(),
+                },
                 TouchPhase::Cancelled => FieldTouchEvent::TouchCancelled { id },
             };
             let ft_effs = field_touch::step_field_touch(&mut inner.field_touch, ft_ev);
