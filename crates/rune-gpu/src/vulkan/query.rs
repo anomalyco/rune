@@ -359,6 +359,11 @@ impl VulkanCommandEncoder {
         range: &ImageSubresourceRange,
     ) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &texture.inner.shared)?;
+        if texture.inner.subsampled {
+            return Err(VulkanError::InvalidArgument(
+                "cannot clear a subsampled Vulkan texture outside a render pass",
+            ));
+        }
         let is_owned = matches!(texture.inner.memory, TextureMemoryKind::Owned(_));
         let Some(vk_range) = validate::validate_clear_texture(
             texture.format(), texture.sample_count(), texture.usage(), is_owned,

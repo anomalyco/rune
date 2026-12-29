@@ -655,3 +655,59 @@ fn create_with_and_load_handle_errors_null_and_cleanup() {
     .expect("device load succeeds");
     assert_eq!(dev.handle().as_raw(), 0x88);
 }
+
+#[test]
+fn fragment_density_map_abi_matches_vulkan_spec() {
+    assert_eq!(EXT_FRAGMENT_DENSITY_MAP_NAME, c"VK_EXT_fragment_density_map");
+    assert_eq!(EXT_FRAGMENT_DENSITY_MAP_2_NAME, c"VK_EXT_fragment_density_map2");
+    assert_eq!(StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT.as_raw(), 1_000_218_000);
+    assert_eq!(StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT.as_raw(), 1_000_218_001);
+    assert_eq!(StructureType::RENDER_PASS_FRAGMENT_DENSITY_MAP_CREATE_INFO_EXT.as_raw(), 1_000_218_002);
+    assert_eq!(StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_2_FEATURES_EXT.as_raw(), 1_000_332_000);
+    assert_eq!(ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT.as_raw(), 1_000_218_000);
+    assert_eq!(ImageCreateFlags::SUBSAMPLED_EXT.as_raw(), 0x0000_4000);
+    assert_eq!(ImageUsageFlags::FRAGMENT_DENSITY_MAP_EXT.as_raw(), 0x0000_0200);
+    assert_eq!(ImageViewCreateFlags::FRAGMENT_DENSITY_MAP_DYNAMIC_EXT.as_raw(), 0x0000_0001);
+    assert_eq!(ImageViewCreateFlags::FRAGMENT_DENSITY_MAP_DEFERRED_EXT.as_raw(), 0x0000_0002);
+    assert_eq!(AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT.as_raw(), 0x0100_0000);
+    assert_eq!(FormatFeatureFlags::FRAGMENT_DENSITY_MAP_EXT.as_raw(), 0x0100_0000);
+    assert_eq!(PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT.as_raw(), 0x0080_0000);
+
+    let f1 = PhysicalDeviceFragmentDensityMapFeaturesEXT::default();
+    let f2 = PhysicalDeviceFragmentDensityMap2FeaturesEXT::default();
+    let props = PhysicalDeviceFragmentDensityMapPropertiesEXT::default();
+    let rp = RenderPassFragmentDensityMapCreateInfoEXT::default();
+    assert_eq!(f1.s_type, StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT);
+    assert_eq!(f2.s_type, StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_2_FEATURES_EXT);
+    assert_eq!(props.s_type, StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT);
+    assert_eq!(rp.s_type, StructureType::RENDER_PASS_FRAGMENT_DENSITY_MAP_CREATE_INFO_EXT);
+    assert!(f1.p_next.is_null() && f2.p_next.is_null() && props.p_next.is_null() && rp.p_next.is_null());
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMapFeaturesEXT>(), 32);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapFeaturesEXT, fragment_density_map), 16);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapFeaturesEXT, fragment_density_map_dynamic), 20);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapFeaturesEXT, fragment_density_map_non_subsampled_images), 24);
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMap2FeaturesEXT>(), 24);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMap2FeaturesEXT, fragment_density_map_deferred), 16);
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMapPropertiesEXT>(), 40);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapPropertiesEXT, min_fragment_density_texel_size), 16);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapPropertiesEXT, max_fragment_density_texel_size), 24);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapPropertiesEXT, fragment_density_invocations), 32);
+        assert_eq!(size_of::<RenderPassFragmentDensityMapCreateInfoEXT>(), 24);
+        assert_eq!(offset_of!(RenderPassFragmentDensityMapCreateInfoEXT, fragment_density_map_attachment), 16);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMapFeaturesEXT>(), 20);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapFeaturesEXT, fragment_density_map), 8);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapFeaturesEXT, fragment_density_map_non_subsampled_images), 16);
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMap2FeaturesEXT>(), 12);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMap2FeaturesEXT, fragment_density_map_deferred), 8);
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMapPropertiesEXT>(), 28);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapPropertiesEXT, fragment_density_invocations), 24);
+        assert_eq!(size_of::<RenderPassFragmentDensityMapCreateInfoEXT>(), 16);
+        assert_eq!(offset_of!(RenderPassFragmentDensityMapCreateInfoEXT, fragment_density_map_attachment), 8);
+    }
+}

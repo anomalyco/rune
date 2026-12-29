@@ -229,6 +229,7 @@ impl crate::vulkan::texture::VulkanTexture {
                 sample_count: desc.sample_count.max(1),
                 dimension: desc.dimension,
                 usage: desc.usage,
+                subsampled: false,
                 view_formats: std::sync::Arc::from(desc.view_formats),
                 view_components,
                 view_aspect,

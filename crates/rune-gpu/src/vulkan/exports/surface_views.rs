@@ -79,6 +79,7 @@ pub(super) fn new_swapchain_texture(
             sample_count: 1,
             dimension: TextureDimension::D2,
             usage,
+            subsampled: false,
             view_formats,
             view_components: vk::ComponentMapping::default(),
             view_aspect: None,

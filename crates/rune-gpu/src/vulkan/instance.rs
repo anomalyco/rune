@@ -487,6 +487,7 @@ pub struct VulkanAdapter {
     pub(crate) limits: Limits,
     pub(crate) features: Features,
     pub(crate) shader_f16_support: super::shader_f16::VulkanShaderF16Support,
+    pub(crate) fdm_support: super::exports::density_map::VulkanFragmentDensityMapSupport,
     pub(crate) supported_extensions: Vec<CString>,
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub(crate) drm_node_ids: Option<crate::types::DrmNodeIds>,
@@ -640,6 +641,8 @@ impl VulkanAdapter {
         );
         features |= shader_f16_support.adapter_features();
         super::multiview::probe_adapter(&instance, physical_device, device_api_version, &mut features, &mut limits);
+        let fdm_support = super::exports::density_map::probe(&instance, physical_device, device_api_version, &supported_extensions);
+        features |= fdm_support.adapter_features();
         features |= super::format_features::probe(&instance, physical_device, device_api_version, &supported_extensions);
         features |= Features::PIPELINE_CACHE;
 
@@ -661,6 +664,7 @@ impl VulkanAdapter {
             limits,
             features,
             shader_f16_support,
+            fdm_support,
             supported_extensions,
             memory_properties,
             drm_node_ids,

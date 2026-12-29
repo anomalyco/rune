@@ -2,6 +2,7 @@
 //! `webgpu::exports` and `noop::exports` 1:1.
 
 pub mod command;
+pub(crate) mod density_map;
 pub mod descriptors;
 mod external_sync;
 mod raw_create;
@@ -11,6 +12,7 @@ mod shader;
 pub mod surface;
 mod ycbcr;
 
+pub use density_map::{VkFragmentDensityMap, VkFragmentDensityMapDesc};
 pub use raw_create::VkCreateInstanceError;
 pub use ycbcr::{VkYcbcrConversionDesc, VkYcbcrSampler};
 pub use external_sync::{
@@ -590,7 +592,9 @@ impl Device {
     }
 
     #[must_use]
-    pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
+    pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline { self.create_render_pipeline_inner(desc, None) }
+
+    pub(super) fn create_render_pipeline_inner(&self, desc: &RenderPipelineDescriptor<'_>, fragment_density_map: Option<vk::Format>) -> RenderPipeline {
         let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let Some(layout) = desc.layout.and_then(|l| l.raw.as_ref()) else {
             self.0
@@ -675,7 +679,7 @@ impl Device {
             multisample: desc.multisample,
             cache: desc.cache.and_then(|c| c.raw.as_deref()),
         };
-        match super::multiview::create_render_pipeline(&self.0, &raw_desc, desc.multiview_mask, vs, fs) {
+        match super::multiview::create_render_pipeline(&self.0, &raw_desc, desc.multiview_mask, vs, fs, fragment_density_map) {
             Ok(p) => RenderPipeline::new(Some(p), saved_layouts),
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
@@ -790,6 +794,8 @@ impl Device {
 const INLINE_BIND_GROUP_ENTRIES: usize = 12;
 const INLINE_PIPELINE_LAYOUTS: usize = 8;
 
+#[cfg(test)]
+mod density_map_tests;
 #[cfg(test)]
 mod parity_tests;
 #[cfg(test)]

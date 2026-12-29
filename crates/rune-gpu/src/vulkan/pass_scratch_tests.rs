@@ -89,7 +89,7 @@ fn pass_color_keys_reuses_capacity_restores_on_err_and_shrinks_after_burst() {
     // Take pooled vec, populate sparse slots, move into `RenderPassKey`, and restore even on `Err`.
     let mut color_keys = core::mem::take(&mut scratch.pass_color_keys);
     color_keys.extend([Some(sample_color_key()), None]);
-    let key = RenderPassKey { color_attachments: color_keys, depth_stencil: None };
+    let key = RenderPassKey { color_attachments: color_keys, depth_stencil: None, fragment_density_map: None };
     let lookup_res: Result<(), ()> = Err(());
     scratch.pass_color_keys = key.color_attachments;
     clear_and_cap_vec(&mut scratch.pass_color_keys);

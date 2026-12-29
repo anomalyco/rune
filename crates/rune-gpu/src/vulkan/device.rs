@@ -108,6 +108,7 @@ pub struct VulkanDeviceShared {
     pub has_image_format_list: bool,
     pub has_storage_push_constant_16: bool,
     pub(crate) externally_created: bool,
+    pub(crate) fdm_support: super::exports::density_map::VulkanFragmentDensityMapSupport,
     pub(crate) pipeline_limits: super::pipeline_check::VulkanPipelineLimits,
 
     hardware_lost: AtomicBool,
@@ -219,6 +220,8 @@ impl VulkanDevice {
         if let Some(ext) = super::shader_f16::required_device_extension(shader_f16_mode, adapter.device_api_version) && !enabled_extensions.contains(&ext) {
             enabled_extensions.push(ext);
         }
+        let fdm_support = if desc.required_features.contains(Features::VULKAN_FRAGMENT_DENSITY_MAP) { adapter.fdm_support } else { Default::default() };
+        super::exports::density_map::push_device_extensions(&mut enabled_extensions, fdm_support);
         let dev_ver = adapter.device_api_version;
         let inst_ver = adapter.instance.api_version;
 
@@ -298,9 +301,9 @@ impl VulkanDevice {
         };
         let (mut en_f16, mut en_16bit) = super::shader_f16::enable_feature_structs(shader_f16_mode, adapter.shader_f16_support);
         let mut en_multiview = super::multiview::enable_feature_struct();
-        // SAFETY: all chained feature structs (including `en_f16`, `en_16bit`, and `en_multiview`
-        // when enabled) start with `(s_type, p_next)` and remain live and pinned on this stack
-        // frame through `vkCreateDevice` below.
+        let (mut en_fdm, mut en_fdm2) = super::exports::density_map::enable_feature_structs(fdm_support);
+        // SAFETY: all chained feature structs start with `(s_type, p_next)` and remain live and
+        // pinned on this stack frame through `vkCreateDevice` below.
         unsafe {
             if has_ycbcr { vk::push_next(&mut create_info, &mut en_ycbcr); }
             if has_timeline { vk::push_next(&mut create_info, &mut en_timeline); }
@@ -308,6 +311,8 @@ impl VulkanDevice {
             if shader_f16_mode.allows_arithmetic() { vk::push_next(&mut create_info, &mut en_f16); }
             if shader_f16_mode.allows_storage() { vk::push_next(&mut create_info, &mut en_16bit); }
             if enable_multiview { vk::push_next(&mut create_info, &mut en_multiview); }
+            if fdm_support.supported { vk::push_next(&mut create_info, &mut en_fdm); }
+            if fdm_support.deferred { vk::push_next(&mut create_info, &mut en_fdm2); }
         }
 
         let dev_exts = vk::DeviceExtensions::from_enabled(&enabled_extensions);
@@ -371,6 +376,7 @@ impl VulkanDevice {
             has_image_format_list: dev_ver >= vk::API_VERSION_1_2 || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
             has_storage_push_constant_16: shader_f16_mode.allows_storage() && adapter.shader_f16_support.storage_push_constant_16,
             externally_created,
+            fdm_support,
             pipeline_limits: adapter.pipeline_limits,
             features,
             enabled_extensions,
@@ -443,11 +449,11 @@ impl VulkanDevice {
     #[must_use] pub fn has_descriptor_indexing(&self) -> bool { self.shared.has_descriptor_indexing }
     #[must_use] pub fn strong_ref_count(&self) -> usize { Arc::strong_count(&self.shared) }
 
-    pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Result<VulkanBuffer, VulkanError> {
-        VulkanBuffer::new(&self.shared, desc)
-    }
+    pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Result<VulkanBuffer, VulkanError> { VulkanBuffer::new(&self.shared, desc) }
+    pub fn create_texture(&self, desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>) -> Result<VulkanTexture, VulkanError> { self.create_texture_inner(desc, false) }
 
-    pub fn create_texture(&self, desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>) -> Result<VulkanTexture, VulkanError> {
+    pub(crate) fn create_texture_inner(&self, desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>, subsampled: bool) -> Result<VulkanTexture, VulkanError> {
+        if subsampled { super::exports::density_map::validate_subsampled_texture_desc(self.shared.fdm_support, desc)?; }
         super::texture::validate_texture_desc(&self.shared, desc)?;
         let vk_format = super::texture_format_to_vk(desc.format);
         let mut vk_view_formats = vec![vk_format];
@@ -457,16 +463,14 @@ impl VulkanDevice {
             let vkf = super::texture_format_to_vk(vf);
             if !vk_view_formats.contains(&vkf) { vk_view_formats.push(vkf); }
         }
-        let mut flags = vk::ImageCreateFlags::empty();
+        let mut flags = if subsampled { vk::ImageCreateFlags::SUBSAMPLED_EXT } else { vk::ImageCreateFlags::empty() };
         if has_distinct_alias {
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
             if self.shared.has_extended_usage { flags |= vk::ImageCreateFlags::EXTENDED_USAGE; }
         }
-        // P2-2: `CUBE_COMPATIBLE` requires single-sampled square 2D images with >= 6 array layers.
-        if desc.dimension == TextureDimension::D2
-            && desc.sample_count == 1
-            && desc.size.width == desc.size.height
-            && desc.size.depth_or_array_layers >= 6
+        // P2-2: `CUBE_COMPATIBLE` requires non-subsampled single-sampled square 2D images with >= 6 layers.
+        if !subsampled && desc.dimension == TextureDimension::D2 && desc.sample_count == 1
+            && desc.size.width == desc.size.height && desc.size.depth_or_array_layers >= 6
         {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
@@ -483,7 +487,7 @@ impl VulkanDevice {
             samples: super::try_sample_count_to_vk(desc.sample_count)
                 .ok_or(VulkanError::InvalidArgument("texture sample_count must be 1, 2, 4, 8, or 16"))?,
             tiling: vk::ImageTiling::OPTIMAL,
-            usage: super::texture::owned_image_usage_to_vk(desc.usage, desc.format),
+            usage: if subsampled { super::texture_usage_to_vk(desc.usage, desc.format) } else { super::texture::owned_image_usage_to_vk(desc.usage, desc.format) },
             sharing_mode: vk::SharingMode::EXCLUSIVE,
             initial_layout: vk::ImageLayout::UNDEFINED,
             ..Default::default()
@@ -520,7 +524,7 @@ impl VulkanDevice {
             return Err(VulkanError::from_vk("vkBindImageMemory", err));
         }
 
-        let init_layout = super::texture::initial_texture_layout(desc.usage);
+        let init_layout = if subsampled { vk::ImageLayout::UNDEFINED } else { super::texture::initial_texture_layout(desc.usage) };
         let init_state = super::state_for_layout(init_layout);
         let subresources = (mip_levels as usize).saturating_mul(array_layers as usize).max(1);
         let transient_valid_aspects = super::texture::initial_transient_valid_aspects(
@@ -538,6 +542,7 @@ impl VulkanDevice {
                 sample_count: desc.sample_count,
                 dimension: desc.dimension,
                 usage: desc.usage,
+                subsampled,
                 view_formats: Arc::from(desc.view_formats),
                 view_components: vk::ComponentMapping::default(),
                 view_aspect: None,
@@ -549,7 +554,7 @@ impl VulkanDevice {
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
         };
-        if !is_transient {
+        if !is_transient && !subsampled {
             lock_unpoison(&self.shared.pending_init_textures).push(Arc::downgrade(&tex.inner));
         }
         Ok(tex)
@@ -725,9 +730,7 @@ impl VulkanDevice {
         vertex: &VulkanShaderModule,
         fragment: Option<&VulkanShaderModule>,
     ) -> Result<VulkanRenderPipeline, VulkanError> {
-        check_same_device(&self.shared, &vertex.shared)?;
-        if let Some(f) = fragment { check_same_device(&self.shared, &f.shared)?; }
-        VulkanRenderPipeline::from_modules(&self.shared, desc, None, (vertex.raw(), vertex.renames()), fragment.map(|f| (f.raw(), f.renames())))
+        super::multiview::create_render_pipeline(self, desc, None, vertex, fragment, None)
     }
 
     pub fn create_render_pipeline_from_spv(

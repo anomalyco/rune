@@ -350,6 +350,7 @@ fn live_transient_msaa_color_and_depth_resolve_pass() {
             stencil_store: 1,
             initial_layout: vk::ImageLayout::UNDEFINED,
         }),
+        fragment_density_map: None,
     };
     assert!(lock_unpoison(&device.0.shared.render_pass_cache).contains_key(&(expected_key, 0)));
     // StoreOp::Discard resets tracked transient layouts back to UNDEFINED; the stored resolve
@@ -635,6 +636,7 @@ fn live_transient_load_validation_and_cross_cb_store_load_preservation() {
             final_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         })],
         depth_stencil: None,
+        fragment_density_map: None,
     };
     assert!(lock_unpoison(&device.0.shared.render_pass_cache).contains_key(&(load_rp_key, 0)));
 

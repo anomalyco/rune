@@ -357,6 +357,7 @@ pub(crate) struct VulkanTextureInner {
     pub(crate) sample_count: u32,
     pub(crate) dimension: TextureDimension,
     pub(crate) usage: TextureUsages,
+    pub(crate) subsampled: bool,
     pub(crate) view_formats: Arc<[TextureFormat]>,
     pub(crate) view_components: vk::ComponentMapping,
     /// Optional single-plane aspect override (`PLANE_0` / `PLANE_1` / `PLANE_2`) for external

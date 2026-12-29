@@ -44,6 +44,7 @@ rune_alloc::bitflags! {
         const SHADER_F16_ARITHMETIC = 1 << 37;
         const TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES = 1 << 38;
         const MULTISAMPLE_ARRAY = 1 << 39;
+        const VULKAN_FRAGMENT_DENSITY_MAP = 1 << 40;
     }
 }
 
