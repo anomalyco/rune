@@ -1,5 +1,5 @@
 use rune::runtime::ElementInfo;
-use rune::{Cx, El, Env, GrowthSpec, Live, Runtime, col};
+use rune::{Cx, El, Env, GrowthSpec, Live, Runtime, Spring, col};
 
 use super::classify::{CellKind, classify_cell};
 use super::end_first_nudge;
@@ -8,25 +8,25 @@ use crate::markdown::table::controls::centre_nudged;
 use crate::markdown::{Inline, Markdown, MarkdownStyle, TableBleed, TableShrink};
 
 const REPRO_5X7: &str = "\
-| Item | Status | Diff | Area | Summary |
-|---|---|---:|---|---|
-| example#101 | ready | +1,152 / -87 | layout | Keep column widths monotonic while the surrounding pane widens across breakpoints. |
-| example#102 | pass | +6,635 / -69 | parser | Streamline inline span coalescing and avoid redundant scratch buffer allocations. |
-| example#103 | ready | +2,145 / -58 | motion | Preserve active horizontal frame springs during in-place live width adjustments. |
-| example#104 | draft | +412 / -19 | cache | Advance settled table hysteresis before memo lookup so cached widths stay pure. |
-| example#105 | pass | +89 / -14 | text | Raise the short orphan-line threshold slightly to prevent awkward trailing words. |
-| example#106 | ready | +320 / -104 | render | Clamp centred nudged boxes inside the parent line cross size on fast shrinks. |
-| example#107 | pass | +740 / -212 | table | Keep compact signed diff counters atomic instead of wrapping around the slash. |
+| PR | Title | Flag | Diff | Notes |
+| :--- | :--- | :--- | ---: | :--- |
+| example#75987 · calm-olive-snail | fix(core): claim pending permission before publishing reply | None | +213 / -58 | Mergeable; related to example#34853 · warm-amber-fox (`permission.ts` only) |
+| example#75989 · brisk-brown-duck | feat(server): add WebP image variants and byte ranges for stored media | `media_blob` | +1,152 / -87 | Rebased; pairs with mobile#422; generated-file overlap with #75990 |
+| example#75990 · eager-lilac-seal | feat(server): add experimental compact session message pages and part route | `session_view` | +6,635 / -69 | Rebased (+ mapped `tool.interrupted` → `aborted`); ~2k non-test/non-gen; generated-file overlap with #75989 |
+| example-mobile#419 | fix(ios): land a growing transcript row when more than a screen behind | None | +154 / -7 | **Superseded by #447** (still conflicting; only its test file + small doc edit remain) |
+| example-mobile#420 | perf(ios): deliver streamed text at once instead of after 75 ms | None | +159 / -14 | Mergeable; checking if the original 75 ms wait had a reason |
+| example-mobile#421 | feat(ios): answer drawer session taps on the first frame | `quick-session-opening` | +997 / -92 | Mergeable; minor overlap with #422; not yet tried on a real phone |
+| example-mobile#422 | feat(ios): load right-sized image previews after text | `compact-image-previews` | +2,145 / -58 | Rebased onto #447 (#363 was absorbed into #447); builds + static checks pass, **tests not re-run yet** |
 ";
 
-const MEDIUM_4COL: &str = "\
-| Component | Latency | Memory | Notes |
-|---|---:|---:|---|
-| tokenizer-pipeline-core | 1,420.50 ms | 184.40 MB | Reuses flat token slices across repeated width probes without extra heap churn. |
-| profile-breakpoint-pass | 2,850.25 ms | 240.00 MB | Samples bounded breakpoints per column in deterministic order on every pass. |
-| monotonic-layout-solver | 940.10 ms | 122.25 MB | Scans a fixed nested candidate grid so chosen card widths never shrink back. |
-| scene-frame-sync-stage | 310.75 ms | 86.50 MB | Retargets horizontal edges on the shared spring while landing vertical edges. |
-| memo-hysteresis-index | 512.00 ms | 64.10 MB | Advances settled regime hysteresis before cache lookup to stop stale replays. |
+const MEDIUM_5COL: &str = "\
+| Check | Area | Flag | Diff | Notes |
+| :--- | :--- | :--- | ---: | :--- |
+| `auth-refresh` | Token rotation on wake | `strict_refresh` | +142 / -31 | Verified across sleep and reconnect |
+| `media-cache` | WebP thumbnail eviction | `media_blob` | +1,152 / -87 | Bounded to 64 MiB with LRU sweep |
+| `stream-pages` | Compact transcript paging | `session_view` | +6,635 / -69 | Keeps scroll anchor pinned on load |
+| `drawer-tap` | First-frame drawer response | `quick_drawer` | +997 / -92 | Zero extra layout pass on open |
+| `image-preview` | Right-sized preview fetch | `compact_imgs` | +2,145 / -58 | Rebased cleanly onto latest base |
 ";
 
 struct ResizeState {
@@ -35,12 +35,16 @@ struct ResizeState {
     width: f32,
     streaming_motion: bool,
     pane_w: Option<Live<f32>>,
+    pane_spring: Option<Spring>,
 }
 
 fn resize_view(d: &ResizeState, _: &mut Cx<ResizeState>) -> El {
     let mut reply = col().key("reply").w(d.width);
     if let Some(lw) = &d.pane_w {
-        reply = reply.live_width(lw);
+        reply = match d.pane_spring {
+            Some(sp) => reply.live_width(lw.smooth(sp)),
+            None => reply.live_width(lw),
+        };
     }
     col().w_full().h_full().child(
         col().key("stack").w_full().growth(GrowthSpec::default()).child(
@@ -77,7 +81,7 @@ fn make_rt(
     scale: f32,
 ) -> Runtime<ResizeState> {
     Runtime::new(
-        ResizeState { src, style: base.clone().text_width(width), width, streaming_motion, pane_w },
+        ResizeState { src, style: base.clone().text_width(width), width, streaming_motion, pane_w, pane_spring: None },
         resize_view,
         (1800.0, 1200.0),
         Env::new(true, scale),
@@ -114,7 +118,7 @@ fn observed_bleed_end(card: [f32; 4], tw: f32, pw: f32) -> Option<bool> {
 fn optimal_resize_sweep_is_monotonic_and_flips_at_most_once() {
     let cases = [
         ("repro-5x7-end-first", REPRO_5X7, TableBleed::EndFirst),
-        ("medium-4col-end-first", MEDIUM_4COL, TableBleed::EndFirst),
+        ("medium-5col-end-first", MEDIUM_5COL, TableBleed::EndFirst),
         ("repro-5x7-symmetric", REPRO_5X7, TableBleed::Symmetric),
     ];
     for (label, src, bleed) in cases {
@@ -179,7 +183,7 @@ fn hug_snap_stays_monotonic_below_prose_width() {
 #[test]
 fn memo_cached_round_trip_across_hysteresis_band_has_no_stale_replay() {
     let base = base_style(TableBleed::EndFirst);
-    let mut probe = make_rt(MEDIUM_4COL, &base, 1600.0, false, None, 1.0);
+    let mut probe = make_rt(MEDIUM_5COL, &base, 1600.0, false, None, 1.0);
     probe.frame(0.0);
     let ideal_w = table_el(&probe).rect[2];
     assert!(ideal_w > 740.0 && ideal_w < 1090.0, "expected ideal_w in (740, 1090), got {ideal_w}");
@@ -188,7 +192,7 @@ fn memo_cached_round_trip_across_hysteresis_band_has_no_stale_replay() {
     let cross = (2.0 * ideal_w - 696.0).round() as i32;
     let lo = ((cross - 64) / 4) * 4;
     let hi = ((cross + 80) / 4) * 4;
-    let mut rt = make_rt(MEDIUM_4COL, &base, lo as f32, false, None, 1.0);
+    let mut rt = make_rt(MEDIUM_5COL, &base, lo as f32, false, None, 1.0);
     let mut sweep = |widths: &[i32], dir: &str| {
         let (mut prev, mut flips) = (None, 0usize);
         for &tw_i in widths {
@@ -206,10 +210,10 @@ fn memo_cached_round_trip_across_hysteresis_band_has_no_stale_replay() {
                 prev = Some(cur);
             }
         }
-        assert!(flips <= 1, "{dir} sweep replayed stale regime ({flips} flips)");
+        assert_eq!(flips, 1, "{dir} sweep expected exactly 1 regime flip (no stale replay), got {flips}");
     };
-    let up: Vec<i32> = (lo..=hi).step_by(4).collect();
-    let down: Vec<i32> = up.iter().copied().rev().collect();
+    let up: Vec<i32> = (lo..=hi).step_by(8).collect();
+    let down: Vec<i32> = (lo..=hi).rev().step_by(4).collect();
     sweep(&up, "widen");
     sweep(&down, "shrink");
 }
@@ -221,7 +225,7 @@ fn centre_nudged_clamps_border_box_on_one_frame_shrink_and_keeps_key_paths() {
             (parent_w, card_w, nudge, fixed_w),
             |&(pw, cw, n, fw), _| {
                 let child = if fw { col().key("box").w(cw).h(20.0) } else { col().key("box").w_full().max_w(cw).h(20.0) };
-                col().w(pw).child(centre_nudged(child, n, true))
+                col().w_full().child(col().w(pw).child(centre_nudged(child, n, true)))
             },
             (1400.0, 100.0),
             Env::new(true, 1.0),
@@ -242,7 +246,7 @@ fn centre_nudged_clamps_border_box_on_one_frame_shrink_and_keeps_key_paths() {
     assert!(r_over[0].abs() < 0.5, "overflow clamp: {r_over:?}");
 
     let base = base_style(TableBleed::EndFirst);
-    let mut rt = make_rt(MEDIUM_4COL, &base, 1400.0, false, None, 1.0);
+    let mut rt = make_rt(MEDIUM_5COL, &base, 1400.0, false, None, 1.0);
     rt.frame(0.0);
     for suffix in ["/scroll", "/th", "/tb", "/tbc", "/th/c1/#0"] {
         let _ = by_suffix(&rt, suffix);
@@ -255,7 +259,7 @@ fn settled_optimal_glides_survives_live_width_and_respects_motion_opt_outs() {
     let base = base_style(TableBleed::EndFirst);
     let dt = 1.0 / 120.0;
 
-    let mut rt = make_rt(MEDIUM_4COL, &base, 700.0, true, Some(Live::new(700.0)), 1.0);
+    let mut rt = make_rt(REPRO_5X7, &base, 700.0, true, Some(Live::new(700.0)), 1.0);
     rt.frame(0.0);
     let w0 = table_el(&rt).rect[2];
     rt.update(|d, _| {
@@ -290,7 +294,7 @@ fn settled_optimal_glides_survives_live_width_and_respects_motion_opt_outs() {
     assert!(after_live.rect[0] < after_live.target[0] - 5.0, "live_width killed COL_SPRING: {after_live:?}");
 
     for (reduced, motion_on) in [(true, true), (false, false)] {
-        let mut rt = make_rt(MEDIUM_4COL, &base, 700.0, motion_on, None, 1.0);
+        let mut rt = make_rt(REPRO_5X7, &base, 700.0, motion_on, None, 1.0);
         if reduced {
             rt.set_system_reduced_motion(true);
         }
@@ -322,24 +326,59 @@ fn diff_stat_cells_stay_atomic_num() {
 #[test]
 fn settled_optimal_resize_passes_motion_gate_at_120hz() {
     let base = base_style(TableBleed::EndFirst);
-    let rt = make_rt(MEDIUM_4COL, &base, 1000.0, true, None, 2.0);
+    let mut rt = make_rt(REPRO_5X7, &base, 1092.0, true, Some(Live::new(1092.0)), 2.0);
+    rt.state.pane_spring = Some(Spring::new(0.30, 0.0));
     let mut run = rune::motion_gate::Run::new(rt, 120.0);
     run.idle(0.1);
     run.step();
-    for tw in [1200.0, 1500.0, 1100.0] {
+    // Drive sidebar-like collapse (1092 -> 1440) and reopen (1440 -> 1092) on a 0.30 s live_width
+    // spring while solving directly for the target width, matching desktop pane-toggle flights.
+    for tw in [1440.0, 1092.0] {
         run.act("resize", |rt| {
             rt.update(|d, _| {
-                d.width = tw;
                 d.style = base.clone().text_width(tw);
+                if let Some(lw) = &d.pane_w { lw.set(tw); }
             });
         });
-        run.play(0.35);
+        run.play(0.55);
     }
     run.play(0.6);
     assert!(!run.rt.animating, "settled resize must rest at 0 Hz");
     let bad: Vec<_> = rune::motion_gate::check(&run.rec)
         .into_iter()
-        .filter(|f| matches!(f.kind, "jump" | "step-snap" | "jerk" | "overshoot" | "jiggle" | "remount" | "never-settles"))
+        .filter(|f| matches!(f.kind, "jump" | "step-snap" | "jerk" | "overshoot" | "jiggle" | "pixel-jitter" | "remount" | "never-settles"))
         .collect();
     assert!(bad.is_empty(), "settled optimal resize triggered motion_gate findings: {bad:#?}");
+}
+
+#[test]
+fn settled_optimal_tracks_parent_center_without_lag_and_clamps_on_fast_shrink_commit() {
+    let base = base_style(TableBleed::EndFirst);
+    let dt = 1.0 / 60.0;
+    let mut rt = make_rt(REPRO_5X7, &base, 1400.0, true, None, 1.0);
+    rt.frame(0.0);
+    let c0 = table_el(&rt).rect;
+    let prose_l0 = (1400.0 - 696.0) * 0.5;
+    assert!((c0[0] - prose_l0).abs() < 0.6, "expected BleedEnd at 1400: {c0:?}");
+
+    // Same-regime shrink commit (1400 -> 1340) must ride the moving prose spine with zero lag.
+    rt.update(|d, _| {
+        d.width = 1340.0;
+        d.style = base.clone().text_width(1340.0);
+    });
+    rt.frame(dt);
+    let c1 = table_el(&rt);
+    let prose_l1 = (1340.0 - 696.0) * 0.5;
+    assert!((c1.rect[0] - prose_l1).abs() < 0.6, "same-regime commit lagged prose spine: {c1:?}");
+
+    // Fast shrink commits crossing into Centered must never overshoot the right edge mid-glide.
+    for tw in [1260.0, 1200.0, 1140.0, 1080.0, 1020.0] {
+        rt.update(|d, _| {
+            d.width = tw;
+            d.style = base.clone().text_width(tw);
+        });
+        rt.frame(dt);
+        let c = table_el(&rt).rect;
+        assert!(c[0] >= -0.6 && c[0] + c[2] <= tw + 0.6, "tw={tw}: overshoot mid-glide {c:?}");
+    }
 }

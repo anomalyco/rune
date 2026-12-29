@@ -13,7 +13,7 @@ pub(super) use crate::style::EXTREME_LAYOUT_COORD;
 use crate::style::LayoutStyle;
 use crate::solver::StepOutcome;
 use crate::types::{
-    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, Baselines, BoxGenerationMode,
+    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignmentSafety, Baselines, BoxGenerationMode,
     BoxSizing, Direction, FlexWrap, JustifyContent, LayoutInput,
     LayoutOutput, OofCandidates, OofPositioningArea, Overflow, Position, SizingMode,
 };
@@ -124,11 +124,25 @@ pub(super) fn record_fast_child(
 }
 
 #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
-pub(super) fn fast_cross_offset(eff_inner: f32, outer_cross: f32, aself: AlignItems) -> f32 {
+pub(super) fn center_cross_offset(
+    line_cross: f32, size_cross: f32, margin_start: f32, free: f32, safety: AlignmentSafety,
+) -> f32 {
+    if matches!(safety, AlignmentSafety::Clamp) {
+        let max_x = (line_cross - size_cross).max(0.0);
+        (free * 0.5 + margin_start).clamp(0.0, max_x) - margin_start
+    } else {
+        free * 0.5
+    }
+}
+
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+pub(super) fn fast_cross_offset(
+    eff_inner: f32, size_cross: f32, margin_start: f32, outer_cross: f32, aself: AlignItems,
+) -> f32 {
     let free_c = eff_inner - outer_cross;
     match resolve_self_alignment_safety(aself, free_c < 0.0) {
         AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => free_c,
-        AlignItemsKeyword::Center => free_c * 0.5,
+        AlignItemsKeyword::Center => center_cross_offset(eff_inner, size_cross, margin_start, free_c, aself.safety),
         _ => 0.0,
     }
 }
@@ -164,7 +178,7 @@ pub(super) fn cross_pos_is_finite(
     if !outer.is_finite() || !free_c.is_finite() { return false; }
     let off_c = match resolve_self_alignment_safety(aself, free_c < 0.0) {
         AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => free_c,
-        AlignItemsKeyword::Center => free_c * 0.5,
+        AlignItemsKeyword::Center => center_cross_offset(eff_inner, cross, margin_start, free_c, aself.safety),
         _ => 0.0,
     };
     (inset_start + off_c + margin_start).is_finite()

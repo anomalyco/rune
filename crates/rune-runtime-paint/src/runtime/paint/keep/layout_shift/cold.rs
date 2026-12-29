@@ -120,7 +120,22 @@ fn glide_by_x(rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, a: &GlideX
     if let Some(spec) = n.text() {
         let ox = pv.out_x[0] - pv.out_x[0].round();
         if (a.old_flags & shift::HAS_OUTLINE_GLYPH) != 0 { outline_rebase = Some(super::outline::validate_outline_text_x(rt, n, spec, &pv, ox, a.s)?); }
-        if (a.old_flags & shift::HAS_ATLAS_GLYPH) != 0 && (pv.shift_x != pv.shift_x.trunc() || (rt.text.draws_outline_glides() && ox.abs() >= 1.0 / 256.0)) { return None; }
+        if (a.old_flags & shift::HAS_ATLAS_GLYPH) != 0
+            && (pv.shift_x != pv.shift_x.trunc()
+                || (rt.text.draws_outline_glides() && ox.abs() >= 1.0 / 256.0)
+                || (pv.shift_x != 0.0
+                    && !super::outline::atlas_text_bins_invariant_snapped(
+                        rt,
+                        n,
+                        spec,
+                        [pv.prev_out_x[0] + pv.exact_off_x, pv.prev_out_x[1] + pv.exact_off_x],
+                        [pv.out_x[0] + pv.exact_off_x, pv.out_x[1] + pv.exact_off_x],
+                        pv.shift_x,
+                        a.s,
+                    )))
+        {
+            return None;
+        }
     }
     Some((pv.shift_x, a.old_sp.map(|sp| sp.advance_glide_x([a.cur_r_x[0] - a.rigid_x, a.cur_r_x[1] - a.rigid_x], [pv.out_x[0] - a.eff_shift_x, pv.out_x[1] - a.eff_shift_x], pv.left)), true, outline_rebase))
 }

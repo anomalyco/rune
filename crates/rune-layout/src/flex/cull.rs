@@ -301,7 +301,7 @@ pub(super) fn resolve_row(
     }
     let off_c = match resolve_self_alignment_safety(aself, free_c < 0.0) {
         AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => free_c,
-        AlignItemsKeyword::Center => free_c * 0.5,
+        AlignItemsKeyword::Center => super::setup::center_cross_offset(inner_w, cw, margin.left, free_c, aself.safety),
         _ => 0.0,
     };
     let cx = inset_left + off_c + margin.left;

@@ -67,7 +67,7 @@ enum SingleCol {
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn cross_offset(eff_inner_w: f32, fc: &FastChild) -> f32 {
-    fast_cross_offset(eff_inner_w, fc.cross + fc.margin.horizontal_axis_sum(), fc.aself)
+    fast_cross_offset(eff_inner_w, fc.cross, fc.margin.left, fc.cross + fc.margin.horizontal_axis_sum(), fc.aself)
 }
 
 #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]

@@ -84,6 +84,9 @@ impl Scene {
         }
         if let Some(t) = frame_track {
             self.store.translate(t.index_usize(), &[dx, 0.0, dx, 0.0]);
+        } else {
+            let f = self.nodes[i].frame;
+            self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(f));
         }
         self.mark_dirty(i);
     }

@@ -28,6 +28,87 @@ struct SolveEnv<'a> {
     reuse_text: bool,
 }
 
+#[inline]
+pub(super) fn is_center_clamped(taffy: &LayoutEngine, n: &Node) -> bool {
+    taffy.style(n.taffy).align_self() == Some(rune_layout::prelude::AlignItems::CENTER_CLAMPED)
+}
+
+#[inline]
+fn inner_span_x(w: f32, inset: [f32; 4]) -> (f32, f32, f32) {
+    let pl = inset[0];
+    let inner_w = (w - pl - inset[2]).max(0.0);
+    (pl, inner_w, pl + 0.5 * inner_w)
+}
+
+/// Rebases a `CENTER_CLAMPED` child's stored/in-flight horizontal frame by its parent's inner
+/// center delta `dcx` (so centered and prose-spine-nudged children ride parent width changes with
+/// zero lag and spring only their own offset/width changes), then clamps the drawn border box
+/// inside `[pl, pl + inner_w]`.
+#[cold]
+#[inline(never)]
+pub(super) fn rebase_and_clamp_center_x(
+    scene: &mut Scene,
+    id: NodeId,
+    dcx: f32,
+    pl: f32,
+    inner_w: f32,
+    scene_rect: MRect,
+) {
+    let Some(drawn) = scene.get(id, prop::FRAME) else { return };
+    let animating = scene.store().is_animating(id, prop::FRAME);
+    let max_x = pl + (inner_w - drawn.w).max(0.0);
+    let mut next_x = (drawn.x + dcx).clamp(pl, max_x);
+    if !animating && (next_x - scene_rect.x).abs() < 1e-3 && (drawn.w - scene_rect.w).abs() < 1e-3 {
+        next_x = scene_rect.x;
+    }
+    let dx = next_x - drawn.x;
+    if dx.abs() > 1e-4 || (!animating && dx != 0.0) {
+        scene.translate_frame_x(id, dx);
+    }
+}
+
+impl RuntimeCore {
+    /// Commit-time counterpart to the `live_size` `CENTER_CLAMPED` rebase and edge clamp.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rebase_center_clamped_in_apply(
+        &mut self,
+        id: NodeId,
+        parent: usize,
+        old: Option<usize>,
+        taffy: &LayoutEngine,
+        old_scratch: &types::OldTreeScratch,
+        undo: &types::CommitUndo,
+        scene_rect: MRect,
+    ) {
+        let pn = self.tree.node(parent);
+        if !taffy.style(pn.taffy).flex_direction().is_column() {
+            return;
+        }
+        let curr_g = types::NodeGeom::curr(taffy, &self.tree.local_overrides, &self.tree.exiting_boxes, &[], &self.tree.root_origins);
+        let curr_pw = curr_g.size(pn).0;
+        let (pl, inner_w, curr_cx) = inner_span_x(curr_pw, curr_g.inset(pn));
+        let parent_w_animating = self.scene.store().is_animating(pn.id, prop::FRAME)
+            && self.scene.get(pn.id, prop::FRAME).is_some_and(|r| (r.w - curr_pw).abs() > 0.5);
+        let mut dcx = 0.0;
+        if !parent_w_animating
+            && let Some(o) = old
+        {
+            let old_view = self.tree.old_tree_view(old_scratch, undo);
+            if let Some(on) = old_view.old_node(o)
+                && let Some(op) = on.parent().and_then(|pi| old_view.old_node(pi))
+                && op.id == pn.id
+            {
+                let prev_g = self.tree.prev_geom(taffy);
+                let (_, _, prev_cx) = inner_span_x(prev_g.size_old(&old_view, op).0, prev_g.inset(op));
+                dcx = curr_cx - prev_cx;
+            }
+        }
+        rebase_and_clamp_center_x(&mut self.scene, id, dcx, pl, inner_w, scene_rect);
+    }
+}
+
 fn set_node_style(taffy: &mut LayoutEngine, tree: &types::TreeState, idx: usize, style: CompactStyle) {
     if tree.is_present(idx) {
         let n = tree.node(idx);
@@ -488,6 +569,8 @@ impl RuntimeCore {
         let (mut next_has_zero_inline, mut any_rect_changed) = (false, false);
         let mut last_vp: (usize, Option<(&crate::el::virtual_list::VirtualList, bool)>) = (usize::MAX, None);
         let mut to_mount_frames: Vec<(usize, NodeId, MRect, MRect, Option<LayoutAnim>)> = Vec::new();
+        let has_active_tracks = self.scene.store().active_len() > 0;
+        let mut prev_parent_cx: Vec<(usize, f32)> = Vec::new();
         let slots = self.tree.slots_slice();
         for (i, n) in self.tree.walk_present_nodes() {
             if update_prev && scratch.has_inline && n.geom_flags.is_zero_box() && !n.deferred_offscreen() {
@@ -514,7 +597,12 @@ impl RuntimeCore {
                 }
             }
             let prev_rect = scratch.prev[i].0;
-            if nl != prev_rect || before_changed {
+            let parent_cx_moved = !prev_parent_cx.is_empty()
+                && !self.tree.is_implicit_static(i)
+                && is_center_clamped(&taffy, n)
+                && self.scene.store().is_animating(n.id, prop::FRAME)
+                && n.parent().is_some_and(|p| prev_parent_cx.iter().rev().any(|&(s, _)| s == p));
+            if nl != prev_rect || before_changed || parent_cx_moved {
                 any_rect_changed = true;
                 let nid = n.id;
                 if animate_reflow {
@@ -540,20 +628,17 @@ impl RuntimeCore {
                     && !patches.iter().any(|p| p.id == nid)
                 {
                     if let Some(p) = n.parent()
-                        && taffy
-                            .style(n.taffy)
-                            .align_self()
-                            .is_some_and(|a| a.safety == rune_layout::prelude::AlignmentSafety::Clamp)
-                        && let Some(drawn) = self.scene.get(nid, prop::FRAME)
+                        && is_center_clamped(&taffy, n)
+                        && taffy.style(slots[p].taffy).flex_direction().is_column()
                     {
                         let pn = &slots[p];
-                        let [pl, _, pr, _] = final_geom.inset(pn);
-                        let inner_w = (final_geom.size(pn).0 - pl - pr).max(0.0);
-                        let max_x = pl + (inner_w - drawn.w).max(0.0);
-                        let dx = drawn.x.clamp(pl, max_x) - drawn.x;
-                        if dx.abs() > 0.01 {
-                            self.scene.translate_frame_x(nid, dx);
-                        }
+                        let (pl, inner_w, curr_cx) = inner_span_x(final_geom.size(pn).0, final_geom.inset(pn));
+                        let prev_cx = prev_parent_cx
+                            .iter()
+                            .rev()
+                            .find(|&&(s, _)| s == p)
+                            .map_or_else(|| inner_span_x(scratch.prev[p].0.w, scratch.prev[p].1).2, |&(_, cx)| cx);
+                        rebase_and_clamp_center_x(&mut self.scene, nid, curr_cx - prev_cx, pl, inner_w, scene_rect);
                     }
                     let anim_x: rune_motion::Anim = n
                         .frame_motion()
@@ -564,7 +649,17 @@ impl RuntimeCore {
                 }
             }
             if update_prev && (force_prev_update || !types::rect_bits_eq(nl, prev_rect) || !n.geom_flags.is_empty() || taffy.is_box_written(n.taffy)) {
-                scratch.prev[i] = (nl, final_geom.inset(n));
+                let new_ins = final_geom.inset(n);
+                if has_active_tracks && self.tree.first_present_child(i).is_some() {
+                    let prev_ins = scratch.prev[i].1;
+                    if nl.w.to_bits() != prev_rect.w.to_bits()
+                        || prev_ins[0].to_bits() != new_ins[0].to_bits()
+                        || prev_ins[2].to_bits() != new_ins[2].to_bits()
+                    {
+                        prev_parent_cx.push((i, inner_span_x(prev_rect.w, prev_ins).2));
+                    }
+                }
+                scratch.prev[i] = (nl, new_ins);
             }
         }
         for (i, nid, prev_rect, scene_rect, anim) in to_mount_frames {
