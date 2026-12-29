@@ -70,6 +70,65 @@ internal fun shouldSampleAudioPosition(
 ): Boolean =
     (!videoEnabled || videoLegEnded) && ready && !ended && !seeking && !hasPendingSeek && playing
 
+/** Sentinel returned by `RuneMediaPlayer.getActiveAudioTrack` while a track switch is in flight. */
+internal const val ACTIVE_AUDIO_TRACK_PENDING: Long = -2L
+
+/** Pure-Kotlin descriptor for one `MediaExtractor` audio track (zero `android.*` imports). */
+internal data class RuneAudioTrackEntry(
+    val index: Int,
+    val mime: String,
+    val language: String?,
+    val label: String?,
+    val channels: Int,
+    val isDefault: Boolean,
+)
+
+/** Selects the initial audio track index: first track marked default, else the first audio track. */
+internal fun pickInitialAudioTrackIndex(tracks: List<RuneAudioTrackEntry>): Int =
+    tracks.firstOrNull { it.isDefault }?.index ?: tracks.firstOrNull()?.index ?: -1
+
+/** Decision for a `RuneMediaPlayer.selectAudioTrack` request. */
+internal enum class AudioTrackSwitchDecision {
+    REJECT,
+    NO_OP,
+    SWITCH,
+}
+
+/** Validates an incoming audio-track switch against the discovered list and in-flight state. */
+internal fun decideAudioTrackSwitch(
+    tracks: List<RuneAudioTrackEntry>,
+    activeIndex: Int,
+    switchingIndex: Int,
+    pendingIndex: Int,
+    requestedIndex: Int,
+    ready: Boolean,
+    hasError: Boolean,
+): AudioTrackSwitchDecision {
+    if (!ready || hasError || requestedIndex < 0) return AudioTrackSwitchDecision.REJECT
+    if (tracks.none { it.index == requestedIndex }) return AudioTrackSwitchDecision.REJECT
+    val effective = when {
+        pendingIndex >= 0 -> pendingIndex
+        switchingIndex >= 0 -> switchingIndex
+        else -> activeIndex
+    }
+    return if (effective == requestedIndex) {
+        AudioTrackSwitchDecision.NO_OP
+    } else {
+        AudioTrackSwitchDecision.SWITCH
+    }
+}
+
+/** Encodes the active/pending audio-track index for the JNI bridge. */
+internal fun encodeActiveAudioTrack(
+    activeIndex: Int,
+    switchingIndex: Int,
+    pendingIndex: Int,
+): Long = when {
+    pendingIndex >= 0 || switchingIndex >= 0 -> ACTIVE_AUDIO_TRACK_PENDING
+    activeIndex >= 0 -> activeIndex.toLong()
+    else -> -1L
+}
+
 /** Clamps a finite linear audio volume into `0f..=1f`, mapping non-finite values to `0f`. */
 internal fun sanitizeAudioVolume(value: Float): Float =
     if (value.isFinite()) value.coerceIn(0f, 1f) else 0f

@@ -96,6 +96,10 @@ class RuneMediaPlayer private constructor(
     @Volatile private var fps: Float = 0f
     @Volatile private var hasAudioTrack = false
     @Volatile private var videoLegEnded = false
+    private var audioTracks: List<RuneAudioTrackEntry> = emptyList()
+    private var activeAudioTrackIndex: Int = -1
+    private var switchingAudioTrackIndex: Int = -1
+    private var pendingAudioTrackIndex: Int = -1
     @Volatile private var colorStandard: Int = 1 // COLOR_STANDARD_BT709
     @Volatile private var colorRange: Int = 2 // COLOR_RANGE_LIMITED
     @Volatile private var colorTransfer: Int = 3 // COLOR_TRANSFER_SDR_VIDEO
@@ -441,6 +445,76 @@ class RuneMediaPlayer private constructor(
         engine?.pauseForBackground()
     }
 
+    fun getAudioTracks(): Array<Any?>? {
+        if (hlsEngine != null || hasPairedAudio || !videoEnabled) return null
+        return stateLock.withLock {
+            if (closed.get() || hlsEngine != null || !ready || errorMessage != null || audioTracks.isEmpty()) {
+                return@withLock null
+            }
+            val list = audioTracks
+            val meta = LongArray(1 + list.size * 3)
+            meta[0] = encodeActiveAudioTrack(
+                activeAudioTrackIndex,
+                switchingAudioTrackIndex,
+                pendingAudioTrackIndex,
+            )
+            val strs = arrayOfNulls<String>(list.size * 3)
+            for (i in list.indices) {
+                val entry = list[i]
+                val base = 1 + i * 3
+                meta[base] = entry.index.toLong()
+                meta[base + 1] = entry.channels.toLong()
+                meta[base + 2] = if (entry.isDefault) 1L else 0L
+                val sbase = i * 3
+                strs[sbase] = entry.mime
+                strs[sbase + 1] = entry.language
+                strs[sbase + 2] = entry.label
+            }
+            arrayOf<Any?>(meta, strs)
+        }
+    }
+
+    fun getActiveAudioTrack(): Long {
+        if (hlsEngine != null || hasPairedAudio || !videoEnabled) return -1L
+        return stateLock.withLock {
+            if (closed.get() || hlsEngine != null || !ready || errorMessage != null) {
+                -1L
+            } else {
+                encodeActiveAudioTrack(
+                    activeAudioTrackIndex,
+                    switchingAudioTrackIndex,
+                    pendingAudioTrackIndex,
+                )
+            }
+        }
+    }
+
+    fun selectAudioTrack(trackIndex: Int): Boolean {
+        if (hlsEngine != null || hasPairedAudio || !videoEnabled) return false
+        return stateLock.withLock {
+            if (closed.get() || hlsEngine != null) return@withLock false
+            when (
+                decideAudioTrackSwitch(
+                    tracks = audioTracks,
+                    activeIndex = activeAudioTrackIndex,
+                    switchingIndex = switchingAudioTrackIndex,
+                    pendingIndex = pendingAudioTrackIndex,
+                    requestedIndex = trackIndex,
+                    ready = ready,
+                    hasError = errorMessage != null,
+                )
+            ) {
+                AudioTrackSwitchDecision.REJECT -> false
+                AudioTrackSwitchDecision.NO_OP -> true
+                AudioTrackSwitchDecision.SWITCH -> {
+                    pendingAudioTrackIndex = trackIndex
+                    stateChanged.signalAll()
+                    true
+                }
+            }
+        }
+    }
+
     fun takeFrame(): Array<Any>? {
         hlsEngine?.let { return it.takeFrame() }
         return stateLock.withLock {
@@ -458,6 +532,8 @@ class RuneMediaPlayer private constructor(
             playCommandSeq += 1L
             latestFrame = null
             targetRate = 0f
+            pendingAudioTrackIndex = -1
+            switchingAudioTrackIndex = -1
             buffering = false
             cancelBufferWatchLocked()
             stateChanged.signalAll()
@@ -576,6 +652,27 @@ class RuneMediaPlayer private constructor(
             safeReleaseCodec(codec)
         }
         return accepted
+    }
+
+    private fun replaceAudioCodec(next: MediaCodec): Boolean {
+        var previous: MediaCodec? = null
+        var rejected = false
+        synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                rejected = true
+            } else {
+                previous = activeAudioCodec
+                activeAudioCodec = next
+            }
+        }
+        if (previous !== next) {
+            safeReleaseCodec(previous)
+        }
+        if (rejected) {
+            safeReleaseCodec(next)
+            return false
+        }
+        return true
     }
 
     private fun replaceAudioTrack(next: AudioTrack?): AudioTrack? {
@@ -1021,7 +1118,7 @@ class RuneMediaPlayer private constructor(
             var audioExtractor: MediaExtractor? = null
             var audioStreamDataSource: NativeStreamDataSource? = null
             var audioExtractorNeedsReopen = false
-            val audioTrackIndex: Int
+            var audioTrackIndex: Int
             val aFmt: MediaFormat?
             val videoDurationUs = tracks.durationUs
             if (hasPairedAudio) {
@@ -1103,6 +1200,10 @@ class RuneMediaPlayer private constructor(
             }
 
             stateLock.withLock {
+                if (videoEnabled && !hasPairedAudio) {
+                    audioTracks = tracks.audioTracks
+                    activeAudioTrackIndex = audioTrackIndex
+                }
                 ready = true
             }
             notifyNative()
@@ -1135,8 +1236,14 @@ class RuneMediaPlayer private constructor(
                 var keepFocusForTransientLoss = false
                 var cmdSeq = 0L
                 var seekEpoch = 0L
+                var switchAudioTrack = -1
 
                 stateLock.withLock {
+                    if (pendingAudioTrackIndex >= 0) {
+                        switchAudioTrack = pendingAudioTrackIndex
+                        pendingAudioTrackIndex = -1
+                        switchingAudioTrackIndex = switchAudioTrack
+                    }
                     if (pendingSeekUs >= 0L || pendingRestart) {
                         seekTarget = if (pendingSeekUs >= 0L) pendingSeekUs else 0L
                         seekExact = pendingSeekExact
@@ -1152,6 +1259,97 @@ class RuneMediaPlayer private constructor(
                     audioDirty = false
                     keepFocusForTransientLoss = audioFocusState == FOCUS_PAUSED_TRANSIENT
                     cmdSeq = playCommandSeq
+                }
+
+                if (switchAudioTrack >= 0 && !hasPairedAudio) {
+                    if (switchAudioTrack == audioTrackIndex) {
+                        stateLock.withLock {
+                            switchingAudioTrackIndex = -1
+                        }
+                        notifyNative()
+                    } else {
+                        var newCodec: MediaCodec? = null
+                        var newTrack: AudioTrack? = null
+                        var prepared = false
+                        try {
+                            val newFmt = extractor.getTrackFormat(switchAudioTrack)
+                            val newMime = newFmt.getString(MediaFormat.KEY_MIME)
+                                ?: throw IOException("audio track missing MIME type")
+                            val createdCodec = MediaCodec.createDecoderByType(newMime)
+                            newCodec = createdCodec
+                            createdCodec.configure(newFmt, null, null, 0)
+                            createdCodec.start()
+                            newTrack = buildAudioTrack(newFmt)
+                            prepared = true
+                        } catch (_: Throwable) {
+                            safeReleaseCodec(newCodec)
+                            safeReleaseAudioTrack(newTrack)
+                            newCodec = null
+                            newTrack = null
+                        }
+                        val readyCodec = newCodec
+                        val readyTrack = newTrack
+                        if (prepared && readyCodec != null && readyTrack != null) {
+                            val prevIndex = audioTrackIndex
+                            var extractorSwitched = false
+                            try {
+                                if (prevIndex >= 0) extractor.unselectTrack(prevIndex)
+                                extractor.selectTrack(switchAudioTrack)
+                                extractorSwitched = true
+                            } catch (_: Throwable) {
+                                try { extractor.unselectTrack(switchAudioTrack) } catch (_: Throwable) {}
+                                if (prevIndex >= 0) {
+                                    try { extractor.selectTrack(prevIndex) } catch (_: Throwable) {}
+                                }
+                            }
+                            if (extractorSwitched) {
+                                val resumeUs = stateLock.withLock {
+                                    if (seekTarget >= 0L) {
+                                        seekTarget
+                                    } else if (audioClock.hasWrittenFrames() && targetRate > 0f && !ended) {
+                                        sampleAudioPositionLocked(playing = true)
+                                    } else {
+                                        positionUs
+                                    }
+                                }
+                                if (!replaceAudioCodec(readyCodec)) {
+                                    safeReleaseAudioTrack(readyTrack)
+                                    return
+                                }
+                                val installedTrack = replaceAudioTrack(readyTrack) ?: return
+                                audioCodec = readyCodec
+                                audioTrack = installedTrack
+                                audioTrackIndex = switchAudioTrack
+                                audioPlaying = false
+                                framesWritten = 0L
+                                appliedSpeed = 1f
+                                needAudioSync = true
+                                val currentEpoch = stateLock.withLock {
+                                    audioSpeed = 1f
+                                    activeAudioTrackIndex = switchAudioTrack
+                                    switchingAudioTrackIndex = -1
+                                    audioClock.reset(resumeUs, System.nanoTime())
+                                    streamEpoch
+                                }
+                                if (seekTarget < 0L && !endedSnapshot) {
+                                    seekTarget = resumeUs
+                                    seekExact = true
+                                    seekEpoch = currentEpoch
+                                }
+                            } else {
+                                safeReleaseCodec(readyCodec)
+                                safeReleaseAudioTrack(readyTrack)
+                                stateLock.withLock {
+                                    switchingAudioTrackIndex = -1
+                                }
+                            }
+                        } else {
+                            stateLock.withLock {
+                                switchingAudioTrackIndex = -1
+                            }
+                        }
+                        notifyNative()
+                    }
                 }
 
                 if (seekTarget >= 0L) {
@@ -1320,7 +1518,7 @@ class RuneMediaPlayer private constructor(
                 if (!isPlaying && deliveredInitialFrame && !seekingSnapshot) {
                     var interrupted = false
                     stateLock.withLock {
-                        if (!closed.get() && (targetRate <= 0f || ended) && pendingSeekUs < 0L && !pendingRestart && !audioDirty) {
+                        if (!closed.get() && (targetRate <= 0f || ended) && pendingSeekUs < 0L && !pendingRestart && !audioDirty && pendingAudioTrackIndex < 0) {
                             try {
                                 stateChanged.await(200L, TimeUnit.MILLISECONDS)
                             } catch (_: InterruptedException) {
@@ -1652,6 +1850,8 @@ class RuneMediaPlayer private constructor(
                 val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
                 stateLock.withLock {
                     errorMessage = msg
+                    pendingAudioTrackIndex = -1
+                    switchingAudioTrackIndex = -1
                     seeking = false
                     buffering = false
                     cancelBufferWatchLocked()
@@ -1798,6 +1998,7 @@ class RuneMediaPlayer private constructor(
         val videoFormat: MediaFormat?,
         val audioIndex: Int,
         val audioFormat: MediaFormat?,
+        val audioTracks: List<RuneAudioTrackEntry>,
         val durationUs: Long,
         val rotationDegrees: Int,
         val fps: Float,
@@ -2272,8 +2473,8 @@ class RuneMediaPlayer private constructor(
         ): TrackSelection {
             var videoIndex = -1
             var videoFormat: MediaFormat? = null
-            var audioIndex = -1
-            var audioFormat: MediaFormat? = null
+            val audioEntries = ArrayList<RuneAudioTrackEntry>()
+            val audioFormats = HashMap<Int, MediaFormat>()
             var durationUs = 0L
             var rotation = 0
             var fps = 0f
@@ -2299,17 +2500,30 @@ class RuneMediaPlayer private constructor(
                     colorStd = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_STANDARD, 1)
                     colorRng = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_RANGE, 2)
                     colorXfer = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_TRANSFER, 3)
-                } else if (wantAudio && audioIndex < 0 && isAudio) {
-                    audioIndex = i
-                    audioFormat = fmt
+                } else if (wantAudio && isAudio) {
+                    audioFormats[i] = fmt
+                    audioEntries.add(
+                        RuneAudioTrackEntry(
+                            index = i,
+                            mime = mime,
+                            language = getStringOrNull(fmt, MediaFormat.KEY_LANGUAGE),
+                            label = getStringOrNull(fmt, "track-name") ?: getStringOrNull(fmt, "title"),
+                            channels = getIntOrDefault(fmt, MediaFormat.KEY_CHANNEL_COUNT, 0),
+                            isDefault = getIntOrDefault(fmt, MediaFormat.KEY_IS_DEFAULT, 0) != 0,
+                        ),
+                    )
                 }
             }
+
+            val audioIndex = pickInitialAudioTrackIndex(audioEntries)
+            val audioFormat = if (audioIndex >= 0) audioFormats[audioIndex] else null
 
             return TrackSelection(
                 videoIndex = videoIndex,
                 videoFormat = videoFormat,
                 audioIndex = audioIndex,
                 audioFormat = audioFormat,
+                audioTracks = audioEntries,
                 durationUs = durationUs,
                 rotationDegrees = rotation,
                 fps = fps,
@@ -2460,6 +2674,15 @@ class RuneMediaPlayer private constructor(
             try { track.pause() } catch (_: Throwable) {}
             try { track.flush() } catch (_: Throwable) {}
             try { track.release() } catch (_: Throwable) {}
+        }
+
+        private fun getStringOrNull(format: MediaFormat, key: String): String? {
+            if (!format.containsKey(key)) return null
+            return try {
+                format.getString(key)
+            } catch (_: Throwable) {
+                null
+            }
         }
 
         private fun getIntOrDefault(format: MediaFormat, key: String, default: Int): Int {

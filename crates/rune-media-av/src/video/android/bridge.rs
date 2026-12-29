@@ -107,6 +107,28 @@ pub struct AndroidSessionStatus {
     pub audio_focus: AndroidAudioFocusState,
 }
 
+/// Raw audio-track descriptor reported by `dev.rune.RuneMediaPlayer` via `MediaExtractor`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AndroidAudioTrack {
+    pub id: u64,
+    pub mime: String,
+    pub language: Option<String>,
+    pub label: Option<String>,
+    pub channels: Option<u32>,
+    pub is_default: bool,
+}
+
+/// Active audio-track state reported by `dev.rune.RuneMediaPlayer`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AndroidActiveAudioTrack {
+    #[default]
+    None,
+    /// A requested track switch is still queued or running on the decode worker thread.
+    Pending,
+    /// The settled `MediaExtractor` track index currently selected.
+    Track(u64),
+}
+
 /// Resolved media source handed to the Android JNI player bridge.
 #[derive(Clone, Debug)]
 pub enum AndroidSourceSpec {
@@ -142,6 +164,15 @@ pub trait AndroidPlayerSession: Send + Sync {
     fn seek_to(&self, position_us: i64, exact: bool);
     fn restart(&self, rate: f32);
     fn take_frame(&self) -> Option<AndroidDecodedFrame>;
+    fn audio_tracks(&self) -> (Vec<AndroidAudioTrack>, AndroidActiveAudioTrack) {
+        (Vec::new(), AndroidActiveAudioTrack::None)
+    }
+    fn active_audio_track(&self) -> AndroidActiveAudioTrack {
+        AndroidActiveAudioTrack::None
+    }
+    fn select_audio_track(&self, _id: u64) -> bool {
+        false
+    }
     fn pause_for_background(&self);
     fn close(&self);
 }
