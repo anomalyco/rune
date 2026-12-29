@@ -1,0 +1,1 @@
+- iOS (`rune`): show (and toggle closed on a second tap) the native edit menu when tapping the collapsed caret of an already-focused text field, or anywhere inside an already-focused empty text field, so Paste and Select All are reachable without a long press (#13575).
