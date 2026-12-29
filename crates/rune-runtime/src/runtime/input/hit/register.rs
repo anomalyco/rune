@@ -11,11 +11,21 @@ impl RuntimeCore {
         rect_pt: [f32; 4],
         (press_k, press_xy, press_anchor, press_off): (f32, Option<[f32; 2]>, [f32; 2], [f32; 2]),
     ) {
-        if !visible || effective_opacity <= 0.001 {
+        if effective_opacity <= 0.001 || (!visible && self.commit.virtuals.is_empty()) {
             return;
         }
         let n = self.tree.node(i);
         if n.is_contents_active() {
+            return;
+        }
+        let (visible, rect_pt) = if n.virtual_list() {
+            self.virtual_list_hit_rect_cold(i, pinh_clip, visible, rect_pt)
+        } else if !visible {
+            return;
+        } else {
+            (visible, rect_pt)
+        };
+        if !visible {
             return;
         }
         let may_hit = n.vis_flags.hit()
@@ -44,6 +54,81 @@ impl RuntimeCore {
             return;
         }
         self.register_node_hits_active(i, pinh_clip, (effective_opacity, visible), rect_pt, (press_k, press_xy, press_anchor, press_off));
+    }
+
+    /// Restores a growth-row virtual list container's true vertical hit span from its
+    /// `scene_origin`-shifted, possibly rebased painted `rect_pt`.
+    ///
+    /// Paint shifts a growth-row virtual list by `+virtual_growth_origin(i)` so mounted rows stay
+    /// in small scene coordinates, and rebasing omits `layout_origin` / `tail_omitted` spacers from
+    /// Taffy past `VIRTUAL_REBASE_THRESHOLD`. Without restoring both here, a rebased container's
+    /// painted box can sit entirely above the viewport (dropping `on_drag` and other container
+    /// hits), and a non-rebased container's bottom edge overshoots by `scene_origin`.
+    #[cold]
+    #[inline(never)]
+    fn virtual_list_hit_rect_cold(
+        &self,
+        i: usize,
+        pinh_clip: [f32; 4],
+        visible: bool,
+        mut rect_pt: [f32; 4],
+    ) -> (bool, [f32; 4]) {
+        const CLIP_SLACK_PT: f64 = 4_096.0;
+        let origin = self.virtual_growth_origin(i);
+        if origin == 0.0 {
+            return (visible, rect_pt);
+        }
+        let n = self.tree.node(i);
+        let (layout_origin, tail_omitted) = self
+            .commit
+            .virtuals
+            .get(n.path.as_str())
+            .filter(|v| v.uses_growth_rows() && v.is_rebased())
+            .map_or((0.0, 0.0), |v| (v.layout_origin, v.tail_omitted));
+        let sc = f64::from(self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4));
+        let y0 = f64::from(rect_pt[1]) - origin * sc;
+        // An active growth stack's `row_h` already subtracts `scene_before`
+        // (`scene_origin - layout_origin`), leaving only `tail_omitted` out of `rect_pt[3]`.
+        // Without `row_h`, `rect_pt[3]` uses Taffy's height, which omits both rebased spacers
+        // while still carrying the `+origin` shift.
+        let bottom_delta = if n.growth.is_some() && self.paint.row_h_at(i) >= 0.0 {
+            tail_omitted
+        } else {
+            layout_origin + tail_omitted - origin
+        };
+        let y1 = f64::from(rect_pt[3]) + bottom_delta * sc;
+        let s = f64::from(self.env.scale);
+        let (cx0, cy0, cx1, cy1) = if n.parent().is_some() && s > 0.0 && s.is_finite() {
+            (
+                f64::from(pinh_clip[0]) / s,
+                f64::from(pinh_clip[1]) / s,
+                f64::from(pinh_clip[2]) / s,
+                f64::from(pinh_clip[3]) / s,
+            )
+        } else {
+            (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY)
+        };
+        // Clamp huge restored extents near the parent clip in `f64` before narrowing so deep lists
+        // keep `f32` precision while preserving headroom for press offsets and `hit_slop`.
+        if cy0.is_finite() && cy1.is_finite() {
+            let ry1 = y1.min(cy1 + CLIP_SLACK_PT);
+            let ry0 = y0.max(cy0 - CLIP_SLACK_PT).min(ry1);
+            rect_pt[1] = ry0 as f32;
+            rect_pt[3] = ry1 as f32;
+        } else {
+            rect_pt[1] = y0 as f32;
+            rect_pt[3] = y1 as f32;
+        }
+        if visible {
+            return (true, rect_pt);
+        }
+        let now_visible = cx1 > cx0
+            && cy1 > cy0
+            && f64::from(rect_pt[2]) > cx0
+            && f64::from(rect_pt[0]) < cx1
+            && y1 > cy0
+            && y0 < cy1;
+        (now_visible, rect_pt)
     }
 
     #[inline(never)]

@@ -1,0 +1,1 @@
+- **rune-runtime:** Keep `virtual_rows` container hit rects and fast-path `element_at` local coordinates aligned past `SCENE_ORIGIN_SPAN` (4096 pt) and `VIRTUAL_REBASE_THRESHOLD` (131,072 pt), so `on_drag` and interactive picks stay accurate and hit-testable at deep scroll offsets without overshooting trailing siblings.

@@ -290,3 +290,229 @@ fn paint_keep_matches_fresh_for_hit_panel_across_modal_lifecycle() {
     step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, "modal-close");
     assert_eq!(rt_copy.hit_regions(), &[[0.0, 0.0, 360.0, 240.0]]);
 }
+
+#[test]
+fn virtual_rows_drag_and_pick_stay_aligned_past_scene_origin_and_rebase() {
+    use crate::{Drag, GrowthSpec, Phase, Pick, ScrollSpec, Tx, row};
+
+    #[derive(Default)]
+    struct State {
+        count: usize,
+        with_growth: bool,
+        events: Vec<(Phase, f32, f32)>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut rows = col().key("rows").w_full();
+        if s.with_growth {
+            rows = rows.growth(GrowthSpec::default());
+        }
+        let rows = rows
+            .virtual_rows_key_with(
+                s.count,
+                32.0,
+                |_: &State, i, emit| {
+                    let k = format!("r{i}");
+                    emit(&k);
+                },
+                |_: &State, i| row().h(32.0).w_full().child(text(format!("row {i}"))),
+            )
+            .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| {
+                s.events.push((d.phase, d.start_y, d.y));
+            });
+        col()
+            .key("scroll")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(rows)
+    }
+
+    for with_growth in [false, true] {
+        for (count, depths) in [
+            (500usize, &[0.0f64, 4_500.0, 8_000.0, 12_500.0][..]),
+            (10_000usize, &[8_000.0, 200_000.0][..]),
+            (20_000usize, &[200_000.0][..]),
+        ] {
+            let mut rt = Runtime::new(
+                State { count, with_growth, events: Vec::new() },
+                view,
+                (400.0, 400.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            for &depth in depths {
+                rt.update(move |s, tx| {
+                    s.events.clear();
+                    tx.scroll_to_instant_f64("scroll", 0.0, depth);
+                });
+                for _ in 0..4 {
+                    rt.frame(1.0 / 60.0);
+                }
+                let idx = rt.core().tree.selects_index("rows").expect("rows mounted");
+                if depth >= 8_000.0 {
+                    assert!(
+                        rt.core().virtual_growth_origin(idx) >= 4_096.0,
+                        "growth={with_growth} count={count} depth={depth}: expected stepped scene origin",
+                    );
+                }
+                if count == 20_000 && depth == 200_000.0 {
+                    let v = &rt.core().commit.virtuals["scroll/rows"];
+                    assert!(
+                        v.layout_origin > 0.0 && v.tail_omitted > 0.0,
+                        "growth={with_growth}: expected both ends rebased at {depth}",
+                    );
+                }
+
+                let picked = rt
+                    .element_at_with(200.0, 100.0, Pick::new().interactive(true))
+                    .unwrap_or_else(|| {
+                        panic!("growth={with_growth} count={count} depth={depth}: expected rows pick")
+                    });
+                assert_eq!(picked.key(), Some("rows"));
+                let want_start = (depth + 100.0) as f32;
+                let want_end = (depth + 160.0) as f32;
+                assert!(
+                    (picked.local()[1] - want_start).abs() < 1.0,
+                    "growth={with_growth} count={count} depth={depth}: picked local y {}, want {want_start}",
+                    picked.local()[1],
+                );
+
+                rt.pointer_move(200.0, 100.0);
+                rt.pointer_down(200.0, 100.0);
+                rt.frame(1.0 / 60.0);
+                rt.pointer_move(200.0, 160.0);
+                rt.frame(1.0 / 60.0);
+                rt.pointer_up(200.0, 160.0);
+                rt.frame(1.0 / 60.0);
+
+                let evs = &rt.state.events;
+                assert_eq!(
+                    evs.len(),
+                    3,
+                    "growth={with_growth} count={count} depth={depth}: expected Down/Move/Up, got {evs:?}",
+                );
+                assert_eq!((evs[0].0, evs[1].0, evs[2].0), (Phase::Down, Phase::Move, Phase::Up));
+                for &(phase, sy, y) in evs {
+                    let want_y = if phase == Phase::Down { want_start } else { want_end };
+                    assert!(
+                        (sy - want_start).abs() < 1.0 && (y - want_y).abs() < 1.0,
+                        "growth={with_growth} count={count} depth={depth} {phase:?}: got ({sy}, {y}), want ({want_start}, {want_y})",
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn virtual_rows_drag_coords_follow_mid_drag_scene_origin_step() {
+    use crate::{Drag, Phase, ScrollSpec, Tx, row};
+
+    fn view(_: &Vec<(Phase, f32, f32)>, _: &mut Cx<Vec<(Phase, f32, f32)>>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .virtual_rows_key_with(
+                1_000,
+                32.0,
+                |_: &Vec<(Phase, f32, f32)>, i, emit| {
+                    let k = format!("r{i}");
+                    emit(&k);
+                },
+                |_: &Vec<(Phase, f32, f32)>, i| row().h(32.0).w_full().child(text(format!("row {i}"))),
+            )
+            .on_drag(|evs: &mut Vec<(Phase, f32, f32)>, d: &mut Drag, _: &mut Tx| {
+                evs.push((d.phase, d.start_y, d.y));
+            });
+        col()
+            .key("scroll")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(rows)
+    }
+
+    let mut rt = Runtime::new(Vec::new(), view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 3_900.0));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_move(200.0, 100.0);
+    rt.pointer_down(200.0, 100.0);
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 8_500.0));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_move(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.len(), 3, "unexpected events: {:?}", rt.state);
+    assert!((rt.state[0].1 - 4_000.0).abs() < 1.0 && (rt.state[0].2 - 4_000.0).abs() < 1.0);
+    for &(_, sy, y) in &rt.state[1..] {
+        assert!(
+            (sy - 4_000.0).abs() < 1.0 && (y - 8_650.0).abs() < 1.0,
+            "expected (4000, 8650), got ({sy}, {y})",
+        );
+    }
+}
+
+#[test]
+fn virtual_rows_hit_rect_does_not_overshoot_trailing_footer() {
+    use crate::{Drag, GrowthSpec, Pick, ScrollSpec, Tx, row};
+
+    fn view(with_growth: &bool, _: &mut Cx<bool>) -> El {
+        let mut rows = col().key("rows").w_full();
+        if *with_growth {
+            rows = rows.growth(GrowthSpec::default());
+        }
+        let rows = rows
+            .virtual_rows_key_with(
+                300,
+                32.0,
+                |_: &bool, i, emit| {
+                    let k = format!("r{i}");
+                    emit(&k);
+                },
+                |_: &bool, i| row().h(32.0).w_full().child(text(format!("row {i}"))),
+            )
+            .on_drag(|_: &mut bool, _: &mut Drag, _: &mut Tx| {});
+        col()
+            .key("scroll")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(rows)
+            .child(el().key("footer").w_full().h(400.0))
+    }
+
+    for with_growth in [false, true] {
+        let mut rt = Runtime::new(with_growth, view, (400.0, 400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        // 300 * 32 = 9,600 pt list, so at scroll_y = 9,400 the list ends at y = 200 and the
+        // non-interactive footer fills y = 200..400.
+        rt.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 9_400.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            rt.element_at_with(200.0, 100.0, Pick::new().interactive(true))
+                .as_ref()
+                .and_then(|p| p.key()),
+            Some("rows"),
+            "growth={with_growth}: expected rows hit above footer",
+        );
+        assert_ne!(
+            rt.element_at_with(200.0, 300.0, Pick::new().interactive(true))
+                .as_ref()
+                .and_then(|p| p.key()),
+            Some("rows"),
+            "growth={with_growth}: virtual list hit rect must not overshoot past its bottom edge by scene_origin",
+        );
+    }
+}
