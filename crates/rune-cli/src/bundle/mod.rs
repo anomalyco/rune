@@ -16,6 +16,7 @@ pub mod linux;
 pub mod macos;
 pub mod nested_sign;
 pub mod pipeline;
+pub mod privileged_updater;
 pub mod windows;
 mod workspace;
 
@@ -29,6 +30,8 @@ mod linux_tests;
 mod msix_tests;
 #[cfg(test)]
 mod nested_sign_tests;
+#[cfg(test)]
+mod privileged_updater_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

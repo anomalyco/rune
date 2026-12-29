@@ -44,6 +44,10 @@ macOS options:
   --camera[=<desc>]               Add NSCameraUsageDescription (and MSIX webcam cap)
   --sign-identity <id>            Codesign identity (Developer ID or `-` for ad-hoc)
   --notarize                      Submit to Apple notarization (`xcrun notarytool`) and staple
+  --privileged-updater-bin-path <file>
+                                  Use an existing helper binary for [bundle.privileged_updater]
+  --allow-unsigned-privileged-updater
+                                  Allow [bundle.privileged_updater] without Developer ID + --notarize (local testing only)
 
 Windows & Linux options:
   --sign                          Sign Windows binaries/setup/MSIX (or require signing on macOS)
@@ -108,6 +112,8 @@ pub struct BundleArgs {
     pub formats: Vec<BundleFormat>,
     pub sign_identity: Option<String>,
     pub notarize: bool,
+    pub privileged_updater_bin_path: Option<PathBuf>,
+    pub allow_unsigned_privileged_updater: bool,
     pub sign: bool,
     pub publisher: Option<String>,
     pub shortcut_basename: Option<String>,
@@ -306,6 +312,17 @@ pub fn parse_bundle_with_extras(
             "--notarize" => {
                 reject_inline("--notarize", inline)?;
                 opts.notarize = true;
+            }
+            "--privileged-updater-bin-path" => {
+                let v = value_or_next(args, &mut i, "--privileged-updater-bin-path", inline)?;
+                if v.trim().is_empty() {
+                    return Err(CliError::usage("--privileged-updater-bin-path must not be empty"));
+                }
+                opts.privileged_updater_bin_path = Some(PathBuf::from(v));
+            }
+            "--allow-unsigned-privileged-updater" => {
+                reject_inline("--allow-unsigned-privileged-updater", inline)?;
+                opts.allow_unsigned_privileged_updater = true;
             }
             "--sign" => {
                 reject_inline("--sign", inline)?;

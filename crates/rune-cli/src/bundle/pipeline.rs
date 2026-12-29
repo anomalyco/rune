@@ -184,6 +184,11 @@ pub fn execute_bundle_for_host_with_extras(
         return build_dry_run_receipt(cfg, host_os, appimage_opts, appinstaller_url);
     }
 
+    if cfg.target_os == BundleTargetOs::MacOs && cfg.privileged_updater.is_some() {
+        let mode = macos::resolve_sign_mode(cfg, host_os)?;
+        crate::bundle::privileged_updater::validate_signing_gate(cfg, mode.as_ref())?;
+    }
+
     let binary = resolve_or_build_binary(cfg)?;
     fs::create_dir_all(&cfg.out_dir).map_err(|err| {
         error_fmt(format_args!(
@@ -194,7 +199,9 @@ pub fn execute_bundle_for_host_with_extras(
 
     let (raw_artifacts, signed, notarized) = match cfg.target_os {
         BundleTargetOs::MacOs => {
-            let res = macos::package_macos(cfg, &binary, host_os)?;
+            let helper_bin =
+                crate::bundle::privileged_updater::resolve_or_build_helper_binary(cfg, &binary)?;
+            let res = macos::package_macos_with_helper(cfg, &binary, helper_bin.as_deref(), host_os)?;
             (res.artifacts, res.signed, res.notarized)
         }
         BundleTargetOs::Windows => {
@@ -268,6 +275,7 @@ fn build_dry_run_receipt(
     let (signed, notarized) = match cfg.target_os {
         BundleTargetOs::MacOs => {
             let mode = macos::resolve_sign_mode(cfg, host_os)?;
+            crate::bundle::privileged_updater::validate_signing_gate(cfg, mode.as_ref())?;
             if cfg.notarize {
                 macos::resolve_notary_auth(&cfg.env)?;
             }
