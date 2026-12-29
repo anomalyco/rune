@@ -600,7 +600,7 @@ impl<'a> RunMarkY<'a> {
     pub(crate) fn new(glyph_run: &'a GlyphRunView<'_>) -> Self {
         let run = glyph_run.run();
         let font_size = run.font_size();
-        if crate::is_hidden_size(font_size) || font_size <= 0.0 {
+        if crate::is_hidden_size(font_size) || font_size <= 0.0 || run.raw().has_mark_pos() {
             return Self::disabled();
         }
         if run.is_rtl() {
@@ -720,7 +720,7 @@ impl<'a> RunMarkY<'a> {
 pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRunView<'_>) -> Option<Vec<f32>> {
     let run = glyph_run.run();
     let font_size = run.font_size();
-    if crate::is_hidden_size(font_size) || font_size <= 0.0 {
+    if crate::is_hidden_size(font_size) || font_size <= 0.0 || run.raw().has_mark_pos() {
         return None;
     }
     let mut has_zero_adv = false;

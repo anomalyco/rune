@@ -19,6 +19,9 @@ use crate::ot::features::{
     Feature, RangedPlan, TAG_DNOM, TAG_FRAC, TAG_NUMR, is_kern_enabled_at,
 };
 use crate::ot::gdef::Gdef;
+use crate::ot::gpos::{
+    GPOS_EXTENSION, GPOS_MARK_TO_BASE, GPOS_MARK_TO_LIG, GPOS_MARK_TO_MARK, Gpos,
+};
 use crate::ot::layout::{GlyphInfo, LayoutTable, LookupEntry, resolve_feature_value};
 use crate::ot::normalize::resolve_script_tag;
 use crate::ot::shaper::TableView;
@@ -96,12 +99,13 @@ pub(super) fn compile_plan(tv: TableView<'_>, spec: PlanSpec<'_>) -> Result<Shap
     global_features.extend_from_slice(spec.globals);
     let active_gsub = gsub.filter(|_| !use_morx);
     let active_gpos = gpos.filter(|_| !use_kerx);
+    let has_mark_pos = active_gpos.is_some_and(|g| has_mark_and_mkmk(&g, &gpos_lookups));
     let gsub_digests = TableDigests::build_gsub(active_gsub, tv, &mut gsub_lookups)?;
     let gpos_digests = TableDigests::build_gpos(active_gpos, tv, &mut gpos_lookups)?;
     let gsub_sig = gsub_digests.sig().or_else(|| active_gsub.and_then(|_| tv.data?.gsub_sig));
     let gpos_sig = gpos_digests.sig().or_else(|| active_gpos.and_then(|_| tv.data?.gpos_sig));
     Ok(ShapePlan {
-        script, direction: spec.direction, complex, has_rphf, has_thai_ot,
+        script, direction: spec.direction, complex, has_rphf, has_thai_ot, has_mark_pos,
         gsub_digests, gsub_sig, gsub_lig_luts: OnceCell::new(),
         gpos_digests, gpos_sig, gpos_pair_luts: OnceCell::new(), pair_lut_seen: Cell::new(0),
         gsub_lookups, gpos_lookups, global_features, ranged,
@@ -109,6 +113,27 @@ pub(super) fn compile_plan(tv: TableView<'_>, spec: PlanSpec<'_>) -> Result<Shap
         aat,
         kern_enabled, use_legacy_kern,
     })
+}
+
+fn has_mark_and_mkmk(gpos: &Gpos<'_>, lookups: &[LookupEntry]) -> bool {
+    let mut has_base = false;
+    let mut has_mkmk = false;
+    for entry in lookups {
+        if entry.feat_mask != 0 {
+            continue;
+        }
+        let Some(header) = gpos.layout.lookup(entry.index) else { continue };
+        let Some((kind, _)) = header.subtable(0, GPOS_EXTENSION) else { continue };
+        match kind {
+            GPOS_MARK_TO_BASE | GPOS_MARK_TO_LIG => has_base = true,
+            GPOS_MARK_TO_MARK => has_mkmk = true,
+            _ => {}
+        }
+        if has_base && has_mkmk {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_table_lookups(

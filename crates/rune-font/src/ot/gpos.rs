@@ -27,9 +27,9 @@ use crate::ot::value::{
 const GPOS_SINGLE: u16 = 1;
 pub(super) const GPOS_PAIR: u16 = 2;
 const GPOS_CURSIVE: u16 = 3;
-const GPOS_MARK_TO_BASE: u16 = 4;
-const GPOS_MARK_TO_LIG: u16 = 5;
-const GPOS_MARK_TO_MARK: u16 = 6;
+pub(super) const GPOS_MARK_TO_BASE: u16 = 4;
+pub(super) const GPOS_MARK_TO_LIG: u16 = 5;
+pub(super) const GPOS_MARK_TO_MARK: u16 = 6;
 const GPOS_CONTEXT: u16 = 7;
 const GPOS_CHAIN_CONTEXT: u16 = 8;
 pub(super) const GPOS_EXTENSION: u16 = 9;
