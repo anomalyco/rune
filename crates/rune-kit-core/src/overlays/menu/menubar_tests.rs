@@ -920,3 +920,57 @@ fn held_press_and_slide_switches_menus_and_keeps_hover_open() {
     settle(&mut rt);
     assert_eq!(rt.state.open.as_deref(), Some("edit"));
 }
+
+#[test]
+fn held_press_and_drag_opens_submenu_and_nested_submenu() {
+    let mut rt = make_rt(BarApp::default());
+    let (fx, fy) = rt.find("file-trigger").unwrap();
+
+    // Press down on File and keep the primary button held while dragging to Share.
+    rt.pointer_move(fx, fy);
+    settle(&mut rt);
+    rt.pointer_down(fx, fy);
+    settle(&mut rt);
+    assert!(rt.pressing(), "primary button remains held");
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+
+    let (sx, sy) = rt.find("file-share").unwrap();
+    rt.pointer_move(sx, sy);
+    rt.frame(0.05);
+    assert!(!rt.state.share_open, "brief pass while held must still wait for hover delay");
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.pressing(), "primary button still held over Share");
+    assert!(rt.state.share_open, "resting on submenu row while held must open it");
+    assert!(live_el(&rt, "share-mail").is_some());
+
+    // Dragging into the open submenu onto a nested submenu row opens it while still held.
+    let (cx, cy) = rt.find("share-cloud").unwrap();
+    rt.pointer_move(cx, cy);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.pressing(), "primary button still held over Cloud");
+    assert!(rt.state.cloud_open, "resting on nested submenu row while held must open it");
+    assert!(live_el(&rt, "cloud-drive").is_some());
+
+    // Dragging to a plain sibling row and resting closes the open submenu while still held.
+    let (nx, ny) = rt.find("file-new").unwrap();
+    rt.pointer_move(nx, ny);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.share_open, "resting on sibling row while held must close submenu");
+
+    // Dragging back onto Share reopens it, and releasing there leaves both menus open.
+    rt.pointer_move(sx, sy);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.share_open);
+    rt.pointer_up(sx, sy);
+    settle(&mut rt);
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+    assert!(rt.state.share_open);
+}

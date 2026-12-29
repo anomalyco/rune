@@ -126,7 +126,7 @@ impl Tx {
     /// `true` to defer acting (for example while a pointer crosses a menu sibling diagonally
     /// toward an open submenu) and hear `on_hover_change(true)` again once `delay` elapses if the
     /// pointer is still inside. Ignored outside an `on_hover_change(true)` dispatch, when the
-    /// element has no `hover_delays`, when a press or window blur is active, or if the pointer
+    /// element has no `hover_delays`, while a capturing press or blur pauses hover, or if the pointer
     /// has already left the element; leaving before `delay` elapses cancels the pending enter
     /// without firing a `false` leave.
     pub fn defer_hover_enter(&mut self, delay: std::time::Duration) {

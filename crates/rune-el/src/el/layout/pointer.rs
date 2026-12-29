@@ -353,8 +353,8 @@ impl El {
     }
     /// Delay [`Self::on_hover_change`]: `true` arrives once the pointer has rested inside for
     /// `enter`, and `false` once it has stayed out for `leave`. A pass shorter than the delay
-    /// reports nothing, and a held button never starts the wait (a press during it cancels it;
-    /// the wait starts again when the pointer next moves). Losing window focus ends a shown hover
+    /// reports nothing. A press cancels the wait; a held button blocks it except after moving off
+    /// a pure [`Self::press_on_down`] trigger (such as a menu bar title). Blur ends a shown hover
     /// and cancels a wait; the pointer's next move over the window, still unfocused, starts the
     /// wait again, so tooltips and hover cards open in a window behind another. A sidebar that
     /// peeks open when the pointer rests at the window's edge uses `hover_delays(40 ms, 0)`.

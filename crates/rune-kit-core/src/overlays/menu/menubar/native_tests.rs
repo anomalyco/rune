@@ -708,3 +708,34 @@ fn from_erased_menu_items_shares_ordering_submenus_shortcuts_and_app_title_witho
     assert!(live_el(&plain_rt, "ebar-menu-ErasedApp-trigger").is_none());
     assert!(live_el(&plain_rt, "ebar-menu-File-trigger").is_some());
 }
+
+#[test]
+fn held_press_opens_submenu_in_from_menu_items_bar() {
+    let mut rt = Runtime::new(DemoApp::default(), demo_view, (640.0, 420.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let (fx, fy) = rt.find("app-bar-menu-File-trigger").expect("File trigger");
+    rt.pointer_move(fx, fy);
+    rt.pointer_down(fx, fy);
+    settle(&mut rt);
+    assert!(rt.pressing());
+    assert!(rt.state.menubar.is_open());
+
+    let (ex, ey) = rt.find("app-bar-sub-0-5").expect("Export submenu row");
+    for step in 1..=10 {
+        let t = step as f32 / 10.0;
+        rt.pointer_move(fx + (ex - fx) * t, fy + (ey - fy) * t);
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.pressing(), "primary button remains held");
+    assert!(live_el(&rt, "app-bar-sub-0-5-0").is_some(), "Export submenu must open while held");
+    assert!(live_el(&rt, "app-bar-item-export-quick").is_some());
+
+    rt.pointer_up(ex, ey);
+    settle(&mut rt);
+    assert!(rt.state.menubar.is_open());
+    assert!(live_el(&rt, "app-bar-item-export-quick").is_some());
+}
