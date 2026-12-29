@@ -5,6 +5,7 @@
 use super::Importer;
 use super::acquire;
 use super::copy::{self, CachedSourceTextures};
+use super::direct::FenceSignalGate;
 use super::format;
 use super::shared::{SharedSource, SharedTexture};
 use crate::native_surface::Format;
@@ -31,16 +32,27 @@ pub(super) enum TextureKey {
     NtHandle(usize),
 }
 
+pub(super) struct ResolvedTexture {
+    pub(super) textures: CachedSourceTextures,
+    pub(super) array_size: u32,
+    pub(super) cache_hit: bool,
+}
+
 pub(super) struct CachedTexture {
     pub(super) surface: usize,
     pub(super) key: TextureKey,
+    /// Whether `source_textures` holds a direct-sample (`TEXTURE_BINDING`) wrapper rather than a
+    /// `COPY_SRC` wrapper. Part of the cache key so direct and copy paths never share wrappers.
+    pub(super) direct: bool,
+    /// Whether the opened `ID3D12Resource` descriptor satisfies direct-sampling eligibility.
+    direct_eligible: bool,
     /// Keeps `TextureKey::NtHandle` immune to pointer ABA reuse: valid only while live.
     handle_live: Option<Weak<OwnedHandle>>,
     size: [u32; 2],
     format: Format,
     array_size: u32,
     last_import: u64,
-    _resource: ID3D12Resource,
+    resource: ID3D12Resource,
     source_textures: CachedSourceTextures,
 }
 
@@ -51,8 +63,8 @@ impl CachedTexture {
             .is_none_or(|w| w.strong_count() > 0)
     }
 
-    fn matches(&self, surface: usize, source: &SharedSource) -> bool {
-        if self.surface != surface {
+    fn matches(&self, surface: usize, source: &SharedSource, direct: bool) -> bool {
+        if self.surface != surface || self.direct != direct {
             return false;
         }
         match (&self.key, source) {
@@ -73,6 +85,7 @@ pub(super) struct CachedFence {
     pub(super) role: acquire::FenceRole,
     pub(super) name: String,
     pub(super) fence: ID3D12Fence,
+    pub(super) gate: Arc<FenceSignalGate>,
     /// Whether `Signal` or `Wait` has been queued on this fence.
     pub(super) signaled: bool,
 }
@@ -83,6 +96,19 @@ pub(super) struct RetainedFence {
     _fence: ID3D12Fence,
     #[cfg(test)]
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RetainedFence {
+    pub(super) fn new(
+        fence: ID3D12Fence,
+        #[cfg(test)] in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            _fence: fence,
+            #[cfg(test)]
+            in_flight,
+        }
+    }
 }
 
 // SAFETY: D3D12 COM objects (`ID3D12Fence`) are free-threaded and `IUnknown::Release` is
@@ -160,7 +186,8 @@ impl Importer {
         surface: usize,
         import_gen: u64,
         frame: &SharedTexture,
-    ) -> Result<(CachedSourceTextures, u32), String> {
+        want_direct: bool,
+    ) -> Result<ResolvedTexture, String> {
         let size = frame.size();
         let fmt = frame.format();
         let slice = frame.array_slice_index();
@@ -179,60 +206,85 @@ impl Importer {
         if let Some(i) = self
             .textures
             .iter()
-            .position(|e| e.matches(surface, frame.source()))
+            .position(|e| e.matches(surface, frame.source(), want_direct))
         {
-            let array_size = self.textures[i].array_size;
+            return self.touch_cached_texture(i, import_gen, slice);
+        }
+        // If the handle is already open in the opposite mode, reuse an ineligible copy entry on
+        // direct-sample fallback without reopening; otherwise clone the COM handle and build a
+        // separate wrapper keyed by `direct` so direct and copy paths never share state.
+        let reused = if let Some(i) = self
+            .textures
+            .iter()
+            .position(|e| e.matches(surface, frame.source(), !want_direct))
+        {
+            if want_direct && !self.textures[i].direct_eligible {
+                return self.touch_cached_texture(i, import_gen, slice);
+            }
+            let entry = &self.textures[i];
+            Some((entry.resource.clone(), entry.array_size, entry.direct_eligible))
+        } else {
+            None
+        };
+        let (key, handle_live) = match frame.source() {
+            SharedSource::Named(name) => (TextureKey::Named(name.clone()), None),
+            SharedSource::NtHandle(handle) => (
+                TextureKey::NtHandle(Arc::as_ptr(handle).addr()),
+                Some(Arc::downgrade(handle)),
+            ),
+        };
+        let (resource, array_size, direct_eligible) = if let Some((res, array_size, eligible)) =
+            reused
+        {
             if slice >= array_size {
                 return Err(format!(
                     "shared texture array slice {slice} out of bounds for array size {array_size}"
                 ));
             }
-            self.textures[i].last_import = import_gen;
-            let source_textures = self.textures[i].source_textures.clone();
-            if i + 1 < self.textures.len()
-                && let Some(entry) = self.textures.remove(i)
-            {
-                self.textures.push_back(entry);
-            }
-            return Ok((source_textures, array_size));
-        }
-        let (resource, key, handle_live, label): (
-            ID3D12Resource,
-            TextureKey,
-            Option<Weak<OwnedHandle>>,
-            String,
-        ) = match frame.source() {
-            SharedSource::Named(name) => (
-                self.open(name)?,
-                TextureKey::Named(name.clone()),
-                None,
-                format!("{name:?}"),
-            ),
-            SharedSource::NtHandle(handle) => (
-                self.open_handle(handle)?,
-                TextureKey::NtHandle(Arc::as_ptr(handle).addr()),
-                Some(Arc::downgrade(handle)),
-                "NT handle".to_owned(),
-            ),
+            (res, array_size, eligible)
+        } else {
+            let (resource, label): (ID3D12Resource, String) = match frame.source() {
+                SharedSource::Named(name) => (self.open(name)?, format!("{name:?}")),
+                SharedSource::NtHandle(handle) => {
+                    (self.open_handle(handle)?, "NT handle".to_owned())
+                }
+            };
+            // SAFETY: a plain query on a live resource.
+            let desc = unsafe { resource.GetDesc() };
+            let is_tex2d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            let array_size = u32::from(desc.DepthOrArraySize);
+            let mip_levels = u32::from(desc.MipLevels);
+            format::validate_shared_resource_desc(
+                is_tex2d,
+                desc.Width,
+                desc.Height,
+                array_size,
+                mip_levels,
+                desc.SampleDesc.Count,
+                desc.Format.0,
+                size,
+                fmt,
+                slice,
+                &label,
+            )?;
+            let eligible = format::is_direct_sample_eligible(
+                fmt,
+                is_tex2d,
+                array_size,
+                0,
+                mip_levels,
+                desc.SampleDesc.Count,
+                desc.Flags.0,
+                desc.Layout.0,
+            );
+            (resource, array_size, eligible)
         };
-        // SAFETY: a plain query on a live resource.
-        let desc = unsafe { resource.GetDesc() };
-        let array_size = u32::from(desc.DepthOrArraySize);
-        format::validate_shared_resource_desc(
-            desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            desc.Width,
-            desc.Height,
-            array_size,
-            u32::from(desc.MipLevels),
-            desc.SampleDesc.Count,
-            desc.Format.0,
-            size,
-            fmt,
-            slice,
-            &label,
-        )?;
-        let source_textures =
-            copy::wrap_shared_resource(&self.device, &resource, size, fmt, array_size);
+        let use_direct = want_direct && direct_eligible;
+        let source_textures = if use_direct {
+            copy::wrap_direct_resource(&self.device, &resource, size, fmt)
+        } else {
+            copy::wrap_shared_resource(&self.device, &resource, size, fmt, array_size)
+        };
         #[cfg(test)]
         {
             self.source_wraps += 1;
@@ -244,15 +296,47 @@ impl Importer {
         self.textures.push_back(CachedTexture {
             surface,
             key,
+            direct: use_direct,
+            direct_eligible,
             handle_live,
             size,
             format: fmt,
             array_size,
             last_import: import_gen,
-            _resource: resource,
+            resource,
             source_textures: source_textures.clone(),
         });
-        Ok((source_textures, array_size))
+        Ok(ResolvedTexture {
+            textures: source_textures,
+            array_size,
+            cache_hit: false,
+        })
+    }
+
+    fn touch_cached_texture(
+        &mut self,
+        i: usize,
+        import_gen: u64,
+        slice: u32,
+    ) -> Result<ResolvedTexture, String> {
+        let array_size = self.textures[i].array_size;
+        if slice >= array_size {
+            return Err(format!(
+                "shared texture array slice {slice} out of bounds for array size {array_size}"
+            ));
+        }
+        self.textures[i].last_import = import_gen;
+        let textures = self.textures[i].source_textures.clone();
+        if i + 1 < self.textures.len()
+            && let Some(entry) = self.textures.remove(i)
+        {
+            self.textures.push_back(entry);
+        }
+        Ok(ResolvedTexture {
+            textures,
+            array_size,
+            cache_hit: true,
+        })
     }
 
     pub(super) fn fence(
@@ -261,20 +345,31 @@ impl Importer {
         name: &str,
         role: acquire::FenceRole,
     ) -> Result<ID3D12Fence, String> {
+        self.fence_with_gate(surface, name, role).map(|(f, _)| f)
+    }
+
+    pub(super) fn fence_with_gate(
+        &mut self,
+        surface: usize,
+        name: &str,
+        role: acquire::FenceRole,
+    ) -> Result<(ID3D12Fence, Arc<FenceSignalGate>), String> {
         if let Some(i) = self
             .fences
             .iter()
             .position(|e| e.surface == surface && e.role == role && e.name == name)
         {
             let fence = self.fences[i].fence.clone();
+            let gate = self.fences[i].gate.clone();
             if i + 1 < self.fences.len()
                 && let Some(entry) = self.fences.remove(i)
             {
                 self.fences.push_back(entry);
             }
-            return Ok(fence);
+            return Ok((fence, gate));
         }
         let fence: ID3D12Fence = self.open(name)?;
+        let gate = Arc::new(FenceSignalGate::default());
         let mut retired = self.take_surface_fences(surface, role, Some(name));
         if self.fences.len() >= OPENED
             && let Some(evicted) = self.fences.pop_front()
@@ -288,9 +383,10 @@ impl Importer {
             role,
             name: name.to_owned(),
             fence: fence.clone(),
+            gate: gate.clone(),
             signaled: false,
         });
-        Ok(fence)
+        Ok((fence, gate))
     }
 
     fn open<T: DxWrapper>(&self, name: &str) -> Result<T, String> {

@@ -369,6 +369,10 @@ pub(super) fn needs_submit_tracking(imported: &Imported) -> bool {
     if matches!(imported.frame.source, Source::Decoded(..)) {
         return true;
     }
+    #[cfg(target_os = "windows")]
+    if let Source::Shared(t) = &imported.frame.source && t.is_direct_sampled() {
+        return true;
+    }
     #[cfg(target_os = "linux")]
     if matches!(imported.frame.source, Source::Dmabuf(..)) {
         return true;

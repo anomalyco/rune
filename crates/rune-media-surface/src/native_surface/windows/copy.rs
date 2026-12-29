@@ -15,6 +15,10 @@ use std::sync::{Arc, Weak};
 pub(super) enum CachedSourceTextures {
     Single(rune_gpu::Texture),
     Biplanar([rune_gpu::Texture; 2]),
+    /// Direct-sampled shader-resource wrapper(s) kept in
+    /// `NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE`. Single-plane formats repeat the same
+    /// handle in both slots; biplanar formats hold `[luma, chroma]`.
+    Direct([rune_gpu::Texture; 2]),
 }
 
 pub(super) struct CopySlot {
@@ -180,6 +184,36 @@ pub(super) fn wrap_shared_resource(
     CachedSourceTextures::Biplanar([src_y, src_uv])
 }
 
+/// Wraps an opened, validated, single-slice shared `ID3D12Resource` for direct shader sampling
+/// without a pooled copy.
+///
+/// The wrapper starts and stays in `NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE` (matching
+/// DX12 bind-group tracking and [`super::Importer::import_decoded`]): a shared resource in
+/// `D3D12_RESOURCE_STATE_COMMON` is implicitly promoted to a read-only shader-resource state on
+/// `ExecuteCommandLists` and implicitly decays back to `COMMON` afterward, so Rune emits no
+/// explicit transition barrier on it.
+pub(super) fn wrap_direct_resource(
+    device: &rune_gpu::Device,
+    resource: &ID3D12Resource,
+    size: [u32; 2],
+    fmt: Format,
+) -> CachedSourceTextures {
+    let [width, height] = size;
+    let (plane_formats, biplanar) = format::copy_plane_formats(fmt);
+    let initial_state = rune_gpu::win_com::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        | rune_gpu::win_com::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    if !biplanar {
+        let desc = pipeline::descriptor(width, height, plane_formats[0]);
+        let tex = device.texture_from_d3d12(resource.clone(), &desc, initial_state);
+        return CachedSourceTextures::Direct([tex.clone(), tex]);
+    }
+    let y_desc = pipeline::descriptor(width, height, plane_formats[0]);
+    let uv_desc = pipeline::descriptor(width / 2, height / 2, plane_formats[1]);
+    let y = device.texture_from_d3d12_plane(resource.clone(), &y_desc, initial_state, 0);
+    let uv = device.texture_from_d3d12_plane(resource.clone(), &uv_desc, initial_state, 1);
+    CachedSourceTextures::Direct([y, uv])
+}
+
 /// Encodes copy command(s) from cached `source` (`array_slice` of `array_size`) into `owned` on
 /// `encoder`, supporting single-plane (`BGRA8`/`RGBA16F`) and biplanar (`NV12`/`P010`) textures.
 pub(super) fn encode_resource_copy(
@@ -259,6 +293,9 @@ pub(super) fn encode_resource_copy(
                 owned[1].as_image_copy(),
                 copy_extent(cw, ch),
             );
+        }
+        CachedSourceTextures::Direct(_) => {
+            debug_assert!(false, "direct-sampled wrapper passed to encode_resource_copy");
         }
     }
 }

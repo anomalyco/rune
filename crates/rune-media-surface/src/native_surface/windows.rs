@@ -11,10 +11,14 @@
 //!   internal locks, and may execute concurrently or out of order with a late subscriber's
 //!   initial delivery — read [`adapter_luid`] for the latest value).
 //!
-//! Rune copies a pushed frame into a pooled texture of its own the first time it draws it, so the
-//! shared texture is read once, in one short submission. When the frame names a release fence or
-//! attaches [`SharedTexture::on_release`], Rune signals/fires it after that copy completes on the
-//! GPU; the producer may write the texture again once released.
+//! By default, Rune copies a pushed frame into a pooled texture of its own the first time it draws
+//! it, so the shared texture is read once, in one short submission. When the frame names a release
+//! fence or attaches [`SharedTexture::on_release`], Rune signals/fires it after that copy completes
+//! on the GPU; the producer may write the texture again once released. Producers keeping a 2–3
+//! texture ring can opt into [`SharedTexture::direct_sample`] to sample eligible single-slice
+//! `BGRA8`, `RGBA16F`, `NV12`, and `P010` textures directly on D3D12 without the pooled copy, with
+//! release-on-retire timing and transparent copy fallback for ineligible resources. Both paths are
+//! fence-only (native D3D12 does not acquire `IDXGIKeyedMutex`).
 
 #![allow(unsafe_code)]
 
@@ -23,6 +27,7 @@ mod cache;
 mod copy;
 mod d3d11;
 mod device;
+mod direct;
 pub(crate) mod format;
 mod shared;
 
@@ -36,6 +41,7 @@ pub use device::{
     DecodedPlanes, VideoFences, device_generation, presenting_device, wait_presenting_device,
 };
 pub(crate) use device::{PendingAdapterNotify, note_adapter, release_decoded, release_removed_device};
+pub(crate) use direct::ImportedShared;
 pub use shared::SharedTexture;
 
 use super::*;
@@ -60,6 +66,7 @@ struct PendingSignal {
     surface: usize,
     name: String,
     fence: ID3D12Fence,
+    gate: Arc<direct::FenceSignalGate>,
     value: u64,
 }
 
@@ -68,6 +75,9 @@ pub(crate) struct Importer {
     /// Queue used for shared copies and raw `ID3D12CommandQueue::Signal` calls, kept so
     /// evicted or dropped signaled fences can be retired behind a wgpu submission.
     queue: Option<rune_gpu::Queue>,
+    /// Weakly referenced by direct-sampled frames' release fences when an earlier copy-path queue
+    /// signal is still in flight on the same fence.
+    fence_sink: Arc<direct::DirectFenceSink>,
     textures: VecDeque<CachedTexture>,
     fences: VecDeque<CachedFence>,
     /// Per-surface monotonic import counter (keyed by `NativeSurface::key()`).
@@ -100,6 +110,8 @@ pub(crate) struct Importer {
     submits: usize,
     #[cfg(test)]
     source_wraps: usize,
+    #[cfg(test)]
+    copies_encoded: usize,
 }
 
 impl Drop for Importer {
@@ -107,9 +119,11 @@ impl Drop for Importer {
         self.pending_copy = None;
         self.pending_waits.clear();
         self.pending_signals.clear();
-        self.pending_releases.clear();
         self.pending_leases.clear();
+        self.pending_releases.clear();
+        self.fence_sink.clear_queue();
         let mut retired = std::mem::take(&mut self.pending_retire);
+        retired.extend(self.fence_sink.take_retired());
         let fences = std::mem::take(&mut self.fences);
         retired.extend(
             fences
@@ -126,9 +140,16 @@ impl Importer {
         if device.try_raw_d3d12_device().is_none() {
             return Err("shared textures need Rune's D3D12 backend".into());
         }
+        #[cfg(test)]
+        let in_flight_fences = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fence_sink = Arc::new(direct::DirectFenceSink::new(
+            #[cfg(test)]
+            in_flight_fences.clone(),
+        ));
         Ok(Self {
             device: device.clone(),
             queue: None,
+            fence_sink,
             textures: VecDeque::new(),
             fences: VecDeque::new(),
             import_counts: Vec::new(),
@@ -142,11 +163,13 @@ impl Importer {
             pending_signals: Vec::new(),
             needs_poll: false,
             #[cfg(test)]
-            in_flight_fences: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            in_flight_fences,
             #[cfg(test)]
             submits: 0,
             #[cfg(test)]
             source_wraps: 0,
+            #[cfg(test)]
+            copies_encoded: 0,
         })
     }
 
@@ -212,70 +235,115 @@ impl Importer {
         queue: &rune_gpu::Queue,
         surface: usize,
         frame: &SharedTexture,
-    ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
-        let copied = self.import_batched(queue, surface, frame, 0);
+    ) -> Result<fence::ImportStep<ImportedShared>, String> {
+        let imported = self.import_batched(queue, surface, frame, 0);
         let errors = self.flush_batch(Some(queue));
         if let Some((_, err)) = errors.into_iter().find(|(s, _)| *s == surface) {
             return Err(err);
         }
-        copied
+        imported
     }
 
-    /// Encodes `frame`'s copy into the shared batch encoder and defers acquire wait, submission,
-    /// and release fence signaling until `finish_batch` / `flush_batch`.
+    /// Resolves `frame` for direct sampling (when requested and eligible) or encodes its copy into
+    /// the shared batch encoder, deferring acquire waits, copy submission, and copy-path release
+    /// fence signaling until `finish_batch` / `flush_batch`.
     pub(crate) fn import_batched(
         &mut self,
         queue: &rune_gpu::Queue,
         surface: usize,
         frame: &SharedTexture,
         frame_gen: u64,
-    ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
+    ) -> Result<fence::ImportStep<ImportedShared>, String> {
         self.queue = Some(queue.clone());
+        self.fence_sink.set_queue(queue);
         let wait = self.prepare_acquire(surface, frame.acquire())?;
         let wait = match wait {
             fence::ImportStep::Deferred(step) => return Ok(fence::ImportStep::Deferred(step)),
             fence::ImportStep::Ready(w) => w,
         };
         let import_gen = self.next_import_gen(surface);
-        let release = frame.take_release();
-        let slot_lease = frame.take_slot_lease();
         let fence = match frame.release_info() {
-            Some((name, value)) => Some((
-                self.fence(surface, name, acquire::FenceRole::Release)?,
-                name.to_owned(),
-                value,
-            )),
+            Some((name, value)) => {
+                match self.fence_with_gate(surface, name, acquire::FenceRole::Release) {
+                    Ok((fence, gate)) => Some((fence, gate, name.to_owned(), value)),
+                    Err(err) => {
+                        if !frame.is_direct_sampled() {
+                            drop(frame.take_slot_lease());
+                            drop(frame.take_release());
+                        }
+                        return Err(err);
+                    }
+                }
+            }
             None => {
                 let retired = self.take_surface_fences(surface, acquire::FenceRole::Release, None);
                 self.pending_retire.extend(retired);
                 None
             }
         };
-        let copied = self.encode_copy(surface, import_gen, frame_gen, frame);
-        if copied.is_ok() {
-            if let Some(guard) = release {
-                self.pending_releases.push(guard);
+        match self.resolve_or_copy(surface, import_gen, frame_gen, frame) {
+            Ok((imported, true)) => {
+                // Direct-sampled: keep `on_release` and `slot_lease` inside `frame` (`Arc<Frame>`)
+                // so they stay alive across repaints and fire only after the frame is retired and
+                // every GPU submission sampling it has completed.
+                let direct_fence = fence.map(|(fence, gate, _name, value)| {
+                    direct::DirectReleaseFence::new(
+                        fence,
+                        value,
+                        gate,
+                        Arc::downgrade(&self.fence_sink),
+                    )
+                });
+                frame.mark_direct_sampled(direct_fence);
+                self.queue_acquire_wait(wait);
+                Ok(fence::ImportStep::Ready(imported))
             }
-            if let Some(lease) = slot_lease {
-                self.pending_leases.push(lease);
-            }
-            if let Some(w) = wait {
-                if w.name.is_none() {
-                    self.pending_retire
-                        .push(self.wrap_retained(w.fence.clone()));
+            Ok((imported, false)) => {
+                if let Some(guard) = frame.take_release() {
+                    self.pending_releases.push(guard);
                 }
-                self.pending_waits.push(w);
+                if let Some(lease) = frame.take_slot_lease() {
+                    self.pending_leases.push(lease);
+                }
+                self.queue_acquire_wait(wait);
+                if let Some((fence, gate, name, value)) = fence {
+                    self.pending_signals.push(PendingSignal {
+                        surface,
+                        name,
+                        fence,
+                        gate,
+                        value,
+                    });
+                }
+                Ok(fence::ImportStep::Ready(imported))
+            }
+            Err(err) => {
+                if !frame.is_direct_sampled() {
+                    drop(frame.take_slot_lease());
+                    drop(frame.take_release());
+                    if let Some((fence, gate, name, value)) = fence {
+                        self.pending_signals.push(PendingSignal {
+                            surface,
+                            name,
+                            fence,
+                            gate,
+                            value,
+                        });
+                    }
+                }
+                Err(err)
             }
         }
-        if let Some((fence, name, value)) = fence {
-            self.pending_signals.push(PendingSignal {
-                surface,
-                name,
-                fence,
-                value,
-            });
+    }
+
+    fn queue_acquire_wait(&mut self, wait: Option<acquire::PendingWait>) {
+        if let Some(w) = wait {
+            if w.name.is_none() {
+                self.pending_retire
+                    .push(self.wrap_retained(w.fence.clone()));
+            }
+            self.pending_waits.push(w);
         }
-        copied.map(fence::ImportStep::Ready)
     }
 
     fn prepare_acquire(
@@ -373,22 +441,27 @@ impl Importer {
         let encoder = self.pending_copy.take();
         let waits = std::mem::take(&mut self.pending_waits);
         let mut retired = std::mem::take(&mut self.pending_retire);
+        retired.extend(self.fence_sink.take_retired());
         let releases = std::mem::take(&mut self.pending_releases);
         let leases = std::mem::take(&mut self.pending_leases);
         let signals = std::mem::take(&mut self.pending_signals);
         let mut errors = Vec::new();
         let mut submitted_retire = false;
-        if let Some(encoder) = encoder {
+        // Issue producer acquire waits even when there is no copy encoder (direct-sampled frames
+        // are read by the caller's subsequent render submission on the same queue).
+        if !waits.is_empty() {
             let (waited_named, wait_errs) = acquire::issue_queue_waits(queue.as_ref(), waits);
             errors.extend(wait_errs);
             for (s, n, f) in waited_named {
                 self.mark_fence_signaled(s, acquire::FenceRole::Acquire, &n, f, &mut retired);
             }
+        }
+        if let Some(encoder) = encoder {
             if !retired.is_empty() || !releases.is_empty() || !leases.is_empty() {
                 encoder.on_submitted_work_done(move || {
                     drop(retired);
-                    drop(releases);
                     drop(leases);
+                    drop(releases);
                 });
                 submitted_retire = true;
             }
@@ -400,7 +473,7 @@ impl Importer {
                 }
             }
         } else {
-            drop((waits, releases, leases));
+            drop((leases, releases));
             if !retired.is_empty() {
                 submitted_retire = retire_fences_on(&self.device, queue.as_ref(), retired);
                 #[cfg(test)]
@@ -422,8 +495,8 @@ impl Importer {
                     ));
                     continue;
                 };
-                if let Err(e) = q.signal_d3d12_fence(&sig.fence, sig.value) {
-                    errors.push((sig.surface, format!("signal release fence: {e}")));
+                if let Err(err) = sig.gate.signal_on_queue(q, &sig.fence, sig.value) {
+                    errors.push((sig.surface, err));
                     continue;
                 }
                 // If the surface was evicted (e.g. copy failed) after opening this fence, retire
@@ -463,13 +536,14 @@ impl Importer {
         }
     }
 
-    fn encode_copy(
+    /// Returns `(imported, is_direct_sampled)`.
+    fn resolve_or_copy(
         &mut self,
         surface: usize,
         import_gen: u64,
         frame_gen: u64,
         frame: &SharedTexture,
-    ) -> Result<([rune_gpu::Texture; 2], Option<Arc<()>>), String> {
+    ) -> Result<(ImportedShared, bool), String> {
         let fmt = frame.format();
         if matches!(fmt, Format::P010Video | Format::P010Full)
             && !pipeline::supports_16bit_unorm(&self.device)
@@ -495,7 +569,19 @@ impl Importer {
                     .into(),
             );
         }
-        let (source_textures, array_size) = self.texture(surface, import_gen, frame)?;
+        let resolved = self.texture(surface, import_gen, frame, frame.wants_direct_sample())?;
+        if let copy::CachedSourceTextures::Direct(textures) = resolved.textures {
+            let reusable =
+                matches!(frame.source(), shared::SharedSource::Named(_)) || resolved.cache_hit;
+            return Ok((
+                ImportedShared {
+                    textures,
+                    lease: None,
+                    reusable,
+                },
+                true,
+            ));
+        }
         let (owned, lease) = copy::acquire_copy_slot(
             &self.device,
             &mut self.copies,
@@ -513,13 +599,25 @@ impl Importer {
         });
         copy::encode_resource_copy(
             encoder,
-            &source_textures,
+            &resolved.textures,
             frame.size(),
-            array_size,
+            resolved.array_size,
             frame.array_slice_index(),
             &owned,
         );
-        Ok((owned, lease))
+        #[cfg(test)]
+        {
+            self.copies_encoded += 1;
+        }
+        let reusable = lease.is_some();
+        Ok((
+            ImportedShared {
+                textures: owned,
+                lease,
+                reusable,
+            },
+            false,
+        ))
     }
 }
 
@@ -598,6 +696,10 @@ impl Importer {
         self.source_wraps
     }
 
+    pub(super) fn copies_encoded_count(&self) -> usize {
+        self.copies_encoded
+    }
+
     pub(super) fn cached_decoded_planes(
         &self,
         planes: &DecodedPlanes,
@@ -613,5 +715,7 @@ impl Importer {
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod direct_tests;
 #[cfg(test)]
 mod yuv_tests;
