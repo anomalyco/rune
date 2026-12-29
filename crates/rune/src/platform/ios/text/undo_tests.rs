@@ -271,3 +271,69 @@ fn runtime_edit_action_undo_and_redo_work_and_respect_secure_and_read_only() {
     assert!(!rt.can_perform_edit_action(EditAction::Undo));
     assert!(!rt.can_perform_edit_action(EditAction::Redo));
 }
+
+#[test]
+fn app_shake_yields_to_undo_redo_prompt_and_cooldown() {
+    use super::undo::should_forward_app_shake;
+    let mut state = UndoGestureState::default();
+
+    // Non-shake subtype is ignored.
+    assert!(!should_forward_app_shake(&state, 0, 1.0, false, false));
+    // Active undo or redo history keeps shake-to-undo priority.
+    assert!(!should_forward_app_shake(&state, UI_EVENT_SUBTYPE_MOTION_SHAKE, 1.0, true, false));
+    assert!(!should_forward_app_shake(&state, UI_EVENT_SUBTYPE_MOTION_SHAKE, 1.0, false, true));
+
+    // No undo/redo history forwards to App::on_shake and respects cooldown once noted.
+    assert!(should_forward_app_shake(&state, UI_EVENT_SUBTYPE_MOTION_SHAKE, 1.0, false, false));
+    state.note_shake(1.0);
+    assert!(!should_forward_app_shake(
+        &state,
+        UI_EVENT_SUBTYPE_MOTION_SHAKE,
+        1.0 + SHAKE_COOLDOWN_SECS * 0.5,
+        false,
+        false,
+    ));
+    assert!(should_forward_app_shake(
+        &state,
+        UI_EVENT_SUBTYPE_MOTION_SHAKE,
+        1.0 + SHAKE_COOLDOWN_SECS,
+        false,
+        false,
+    ));
+
+    // While a shake-to-undo alert is open, app shake is suppressed even if history cleared.
+    let _ = step_undo(
+        &mut state,
+        UndoEvent::MotionEnded {
+            subtype: UI_EVENT_SUBTYPE_MOTION_SHAKE,
+            now_secs: 5.0,
+            can_undo: true,
+            can_redo: false,
+        },
+    );
+    assert!(matches!(state.shake, ShakePhase::Prompting { .. }));
+    assert!(!should_forward_app_shake(&state, UI_EVENT_SUBTYPE_MOTION_SHAKE, 10.0, false, false));
+    let _ = step_undo(&mut state, UndoEvent::ShakeResolved(ShakeChoice::Cancel));
+    assert!(should_forward_app_shake(&state, UI_EVENT_SUBTYPE_MOTION_SHAKE, 10.0, false, false));
+}
+
+#[test]
+fn ios_screenshot_event_emits_only_when_attached_and_foreground() {
+    use crate::platform::ios::machine::{Effect, Event, State, step};
+    let mut s = State::default();
+    assert!(step(&mut s, Event::Screenshot).is_empty());
+
+    let _ = step(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert_eq!(Vec::from_iter(step(&mut s, Event::Screenshot)), vec![Effect::Screenshot]);
+
+    let _ = step(&mut s, Event::Backgrounded);
+    assert!(step(&mut s, Event::Screenshot).is_empty());
+}

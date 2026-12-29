@@ -80,6 +80,9 @@ pub(in crate::platform::ios) trait IosApp {
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind);
     /// Scrolls the focused or primary vertical scrollable container to the top.
     fn scroll_to_top(&mut self) -> bool;
+    fn has_on_screenshot(&self) -> bool;
+    fn shake(&mut self) -> bool;
+    fn screenshot(&mut self) -> bool;
     fn will_terminate(&mut self);
     fn touch(
         &mut self,

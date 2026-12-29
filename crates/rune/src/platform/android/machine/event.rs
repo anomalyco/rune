@@ -103,6 +103,13 @@ pub(crate) enum Event {
     /// Android `ACTION_TIMEZONE_CHANGED`, `ACTION_TIME_CHANGED`, or `ACTION_DATE_CHANGED`.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     ClockChanged(crate::ClockChangeKind),
+    /// Device shake detected by `RuneDeviceSignals` while `App::on_shake` is subscribed.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Shake,
+    /// Screenshot detected by `Activity.registerScreenCaptureCallback` (API 34+) while
+    /// `App::on_screenshot` is subscribed.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Screenshot,
     /// Activity destroyed permanently (`isChangingConfigurations == false`, or parked host abandoned).
     Destroy,
 }
@@ -195,5 +202,9 @@ pub(crate) enum Effect {
     TrimMemory(TrimMemoryAction),
     /// Deliver a wall-clock or time-zone change notification to every initialized page.
     ClockChanged(crate::ClockChangeKind),
+    /// Deliver a device shake to the topmost visible page subscribed to `App::on_shake`.
+    Shake,
+    /// Deliver a screenshot event to the topmost visible page subscribed to `App::on_screenshot`.
+    Screenshot,
     Shutdown,
 }

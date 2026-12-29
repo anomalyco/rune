@@ -86,6 +86,7 @@ pub(super) struct ViewInner {
     haptics: HapticEngine,
     pub(super) native_views: crate::native_view::ios::NativeViews,
     observers: Vec<Retained<AnyObject>>,
+    screenshot_observer: Option<Retained<AnyObject>>,
     network_monitor: Option<crate::platform::network::apple::AppleNetworkWatch>,
     scroll_top: top::ScrollToTopSentinel,
     active_picker: Option<ActiveModalPicker>,
@@ -338,6 +339,11 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     app.connect_waker(waker.clone());
     // SAFETY: main-thread UIKit setup on the freshly created `RuneView`.
     let mut observers = unsafe { lifecycle::register_observers(Arc::clone(&slot)) };
+    let mut screenshot_observer = None;
+    if app.has_on_screenshot() {
+        // SAFETY: main-thread UIKit setup; removed on hide and teardown.
+        unsafe { lifecycle::sync_screenshot_observer(&mut screenshot_observer, &slot, true) };
+    }
     let net_slot = Arc::clone(&slot);
     let net_last = std::sync::Mutex::new(Option::<crate::NetworkStatus>::None);
     let network_monitor = crate::platform::network::apple::AppleNetworkWatch::new(Arc::new(move |status| {
@@ -423,6 +429,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             haptics: HapticEngine::default(),
             native_views,
             observers,
+            screenshot_observer,
             network_monitor,
             scroll_top,
             active_picker: None,

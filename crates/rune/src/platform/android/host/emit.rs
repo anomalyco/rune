@@ -192,6 +192,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_back_intercept: Option<(LocalRef, jmethodID, bool)> = None;
+    let mut pending_device_signals: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_color_scheme: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_first_frame: Option<(LocalRef, jmethodID)> = None;
     let mut pending_render_error: Option<(LocalRef, jmethodID, String)> = None;
@@ -650,6 +651,12 @@ pub(super) fn dispatch_with_target(
                         }
                     }
                 }
+                Effect::Shake | Effect::Screenshot => {
+                    let handled = if matches!(effect, Effect::Shake) { host.stack.dispatch_shake() } else { host.stack.dispatch_screenshot() };
+                    if handled && host.state.can_draw() {
+                        for next in machine::step(&mut host.state, Event::Wake) { apply_schedule(env, host, next); }
+                    }
+                }
                 Effect::Shutdown => {
                     #[cfg(feature = "accessibility")]
                     host.a11y.reset_throttle();
@@ -677,6 +684,7 @@ pub(super) fn dispatch_with_target(
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_pointer_icon = host.take_pointer_icon_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
+            pending_device_signals = host.take_device_signals_sync(env);
             pending_color_scheme = host.take_color_scheme_sync(env);
             if pending_render_error.is_none() {
                 pending_render_error = host.take_render_error_notify(env);
@@ -704,6 +712,7 @@ pub(super) fn dispatch_with_target(
             call_void_int(env, obj.obj(), method, icon_type);
         }
         super::apply_bool_sync(env, pending_back_intercept);
+        super::apply_int_sync(env, pending_device_signals);
         super::apply_int_sync(env, pending_color_scheme);
     }
 

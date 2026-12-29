@@ -421,7 +421,7 @@ pub(in crate::platform::ios) unsafe fn handle_motion_ended(
         return false;
     }
     let mut pending = PendingSelectionUi::default();
-    let handled = {
+    let (handled, needs_wake) = {
         let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
             return false;
         };
@@ -441,13 +441,29 @@ pub(in crate::platform::ios) unsafe fn handle_motion_ended(
             },
         );
         let mut shook = false;
+        let mut wake = false;
         for eff in effs {
             if let UndoEffect::PresentShakeAlert { can_undo, can_redo } = eff {
                 pending.shake_present = Some((can_undo, can_redo));
                 shook = true;
             }
         }
-        shook
+        if !shook
+            && inner.state.can_draw()
+            && undo::should_forward_app_shake(
+                &inner.undo_gestures,
+                subtype,
+                now_secs,
+                can_undo,
+                can_redo,
+            )
+            && inner.app.shake()
+        {
+            inner.undo_gestures.note_shake(now_secs);
+            shook = true;
+            wake = true;
+        }
+        (shook, wake)
     };
     if !pending.is_empty() {
         unsafe {
@@ -459,6 +475,10 @@ pub(in crate::platform::ios) unsafe fn handle_motion_ended(
                 (*cell).slot.is_alive(),
             );
         }
+    }
+    if needs_wake {
+        // SAFETY: `view` is a strongly retained live `RuneView` on UIKit's main thread.
+        unsafe { step_view_retained(&view, Event::Wake) };
     }
     handled
 }

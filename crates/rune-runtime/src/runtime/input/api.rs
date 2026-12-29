@@ -317,6 +317,20 @@ impl<S: 'static> Runtime<S> {
         /// assert_eq!(rt.state.len(), 3);
         /// ```
         driver pub fn back_gesture(&mut self, event: crate::BackGestureEvent) -> bool;
+        /// Dispatches a device shake event to [`App::on_shake`](crate::App::on_shake).
+        ///
+        /// Returns `true` when a handler was registered and ran (and `false` when unset or while
+        /// the runtime is showing a caught panic). On iOS and Android the host calls this
+        /// automatically when subscribed; desktop and web hosts never send it, and tests may call
+        /// it directly.
+        driver pub fn shake(&mut self) -> bool;
+        /// Dispatches a screenshot-taken event to [`App::on_screenshot`](crate::App::on_screenshot).
+        ///
+        /// Returns `true` when a handler was registered and ran (and `false` when unset or while
+        /// the runtime is showing a caught panic). On iOS and Android 14+ the host calls this
+        /// automatically when subscribed; desktop and web hosts never send it, and tests may call
+        /// it directly.
+        driver pub fn screenshot(&mut self) -> bool;
         #[cfg(any(all(target_os = "ios", feature = "accessibility"), any(test, feature = "test-helpers")))]
         driver #[doc(hidden)] pub fn perform_magic_tap_node(&mut self, target: rune_a11y::NodeId) -> bool;
 

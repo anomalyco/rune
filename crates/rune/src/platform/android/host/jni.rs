@@ -93,6 +93,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         methods.extend(selection_jni::native_methods());
         methods.extend(super::insets::native_methods());
         methods.extend(super::back::native_methods());
+        methods.extend(super::signals::native_methods());
         methods.extend(super::saved_state::native_methods());
         methods.extend(spell_jni::native_methods());
         methods.extend(super::inspect::native_methods());
@@ -260,14 +261,14 @@ unsafe extern "system" fn native_init(
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
         crate::app::saved_state::clear_pending();
-        let (pending_exclude_from_capture, pending_translucent, pending_back_intercept, pending_color_scheme, should_settle) = HOST.with(|slot| {
+        let (pending_exclude_from_capture, pending_translucent, pending_back_intercept, pending_device_signals, pending_color_scheme, should_settle) = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(host) = borrow.as_mut() else {
-                return (None, None, None, None, false);
+                return (None, None, None, None, None, false);
             };
             host.stack.pump();
             super::inspect::maybe_bind_host(host);
-            (host.take_exclude_from_capture_sync(env), host.take_surface_translucent_sync(env), host.take_back_gesture_intercept_sync(env), host.take_color_scheme_sync(env), host.has_initial)
+            (host.take_exclude_from_capture_sync(env), host.take_surface_translucent_sync(env), host.take_back_gesture_intercept_sync(env), host.take_device_signals_sync(env), host.take_color_scheme_sync(env), host.has_initial)
         });
         if should_settle {
             crate::open_url::incoming::settle();
@@ -280,6 +281,7 @@ unsafe extern "system" fn native_init(
         unsafe {
             super::apply_bool_sync(env, pending_translucent);
             super::apply_bool_sync(env, pending_back_intercept);
+            super::apply_int_sync(env, pending_device_signals);
             super::apply_int_sync(env, pending_color_scheme);
         }
     })
@@ -626,6 +628,7 @@ unsafe extern "system" fn native_reattach(
         let mut pending_exclude_from_capture = None;
         let mut pending_translucent = None;
         let mut pending_back_intercept = None;
+        let mut pending_device_signals = None;
         let mut pending_color_scheme = None;
         let reattached = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
@@ -657,6 +660,7 @@ unsafe extern "system" fn native_reattach(
             pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
+            pending_device_signals = host.take_device_signals_sync(env);
             pending_color_scheme = host.take_color_scheme_sync(env);
             true
         });
@@ -680,6 +684,7 @@ unsafe extern "system" fn native_reattach(
         unsafe {
             super::apply_bool_sync(env, pending_translucent);
             super::apply_bool_sync(env, pending_back_intercept);
+            super::apply_int_sync(env, pending_device_signals);
             super::apply_int_sync(env, pending_color_scheme);
         }
         if reattached { JNI_TRUE } else { JNI_FALSE }

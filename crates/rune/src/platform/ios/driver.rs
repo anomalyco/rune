@@ -470,6 +470,9 @@ impl IosApp for BoxedApp {
     fn notify_network_path_change(&mut self) { self.state.notify_network_path_change(); }
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) { self.state.notify_clock_change(kind); }
     fn scroll_to_top(&mut self) -> bool { self.state.scroll_to_top() }
+    fn has_on_screenshot(&self) -> bool { self.state.has_on_screenshot() }
+    fn shake(&mut self) -> bool { self.state.shake() }
+    fn screenshot(&mut self) -> bool { self.state.screenshot() }
     fn will_terminate(&mut self) { self.will_terminate_impl(); }
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry) { self.state.dispatch_window_platform_pointer(id, phase, x, y, time_secs, telemetry); }
 

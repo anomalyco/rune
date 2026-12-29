@@ -421,4 +421,56 @@ impl PageStack {
         }
         (dirty, wake_after_secs)
     }
+
+    /// Bitmask of opt-in device signals subscribed by any visible page in this activity
+    /// (`1 = App::on_shake`, `2 = App::on_screenshot`).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn device_signal_mask(&self) -> i32 {
+        self.visible_stack.iter().fold(0, |mask, &slot| {
+            mask | self
+                .slots
+                .get(slot)
+                .and_then(Option::as_deref)
+                .map_or(0, AndroidPage::device_signal_mask)
+        })
+    }
+
+    /// Dispatches a device shake to the topmost visible page that registered `App::on_shake`.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn dispatch_shake(&mut self) -> bool {
+        let mut handled = false;
+        for idx in (0..self.visible_stack.len()).rev() {
+            let slot = self.visible_stack[idx];
+            if let Some(Some(page)) = self.slots.get_mut(slot)
+                && page.dispatch_shake()
+            {
+                handled = true;
+                break;
+            }
+        }
+        if handled {
+            _ = self.pump();
+        }
+        handled
+    }
+
+    /// Dispatches a screenshot notification to the topmost visible page that registered
+    /// `App::on_screenshot`.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn dispatch_screenshot(&mut self) -> bool {
+        let mut handled = false;
+        for idx in (0..self.visible_stack.len()).rev() {
+            let slot = self.visible_stack[idx];
+            if let Some(Some(page)) = self.slots.get_mut(slot)
+                && page.dispatch_screenshot()
+            {
+                handled = true;
+                break;
+            }
+        }
+        if handled {
+            _ = self.pump();
+        }
+        handled
+    }
 }

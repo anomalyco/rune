@@ -134,6 +134,17 @@ impl<S: 'static> HostRuntime<S> {
         }
     }
 
+    #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
+    #[inline]
+    #[doc(hidden)] pub fn device_signal_mask(&self) -> i32 {
+        let (shake, shot) = match self {
+            Self::Owned(rt) => (rt.hooks.on_shake.is_some(), rt.hooks.on_screenshot.is_some()),
+            Self::Shared(rt) => (rt.has_on_shake(), rt.has_on_screenshot()),
+            Self::Transitioning => (false, false),
+        };
+        i32::from(shake) | (i32::from(shot) << 1)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn is_shared_stale(&self) -> bool {
         match self {

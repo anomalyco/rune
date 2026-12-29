@@ -102,6 +102,20 @@ open class RuneView @JvmOverloads constructor(
     private var firstFramePresented = false
     private var lastRenderError: String? = null
     private var backGestureInterceptEnabled = false
+    private val deviceSignals = RuneDeviceSignals(
+        context = context,
+        findActivity = { findActivity(context) },
+        onShake = {
+            if (!detached && !destroyed && isAttachedToWindow) {
+                nativeShake()
+            }
+        },
+        onScreenshot = {
+            if (!detached && !destroyed && isAttachedToWindow) {
+                nativeScreenshot()
+            }
+        },
+    )
     private var currentColorScheme: Int = COLOR_SCHEME_SYSTEM
     private var colorSchemeApplied = false
     private var currentPointerIconType: Int = POINTER_ICON_ARROW
@@ -2967,11 +2981,14 @@ open class RuneView @JvmOverloads constructor(
     }
 
     fun onStart() {
-        if (!detached) nativeStart()
+        if (detached) return
+        deviceSignals.onStart()
+        nativeStart()
     }
 
     fun onResume() {
         if (detached) return
+        deviceSignals.onResume()
         spellChecker?.onResume()
         voteHighRefreshRate(holder.surface)
         registerAccessibilityObservers()
@@ -2989,6 +3006,7 @@ open class RuneView @JvmOverloads constructor(
     }
 
     fun onPause() {
+        deviceSignals.onPause()
         mousePrimaryPressed = false
         clearRefreshRateVote(holder.surface)
         selectionOverlay?.dismissAll()
@@ -2997,6 +3015,7 @@ open class RuneView @JvmOverloads constructor(
     }
 
     fun onStop() {
+        deviceSignals.onStop()
         if (!detached) nativeStop()
     }
 
@@ -3091,6 +3110,19 @@ open class RuneView @JvmOverloads constructor(
         if (detached || backGestureInterceptEnabled == enabled) return
         backGestureInterceptEnabled = enabled
         onBackGestureInterceptChanged?.invoke(enabled)
+    }
+
+    /**
+     * Called by Rust (UI thread) whenever the opt-in device-signal subscription mask changes
+     * (`1 = App::on_shake`, `2 = App::on_screenshot`).
+     */
+    fun setDeviceSignalMask(mask: Int) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { setDeviceSignalMask(mask) }
+            return
+        }
+        if (detached || destroyed) return
+        deviceSignals.setMask(mask)
     }
 
     /**
@@ -3261,6 +3293,7 @@ open class RuneView @JvmOverloads constructor(
 
     private fun teardownViewCallbacks() {
         detached = true
+        deviceSignals.teardown()
         unregisterClockReceiver()
         unregisterComponentCallbacks()
         mousePrimaryPressed = false
@@ -3447,6 +3480,8 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeReattach(token: Long): Boolean
     private external fun nativeTrimMemory(level: Int)
     private external fun nativeClockChanged(kind: Int)
+    private external fun nativeShake()
+    private external fun nativeScreenshot()
     private external fun nativeDestroy()
     private external fun nativeConfigureInspectSocket(endpoint: String?)
     private external fun nativeFilePickResult(

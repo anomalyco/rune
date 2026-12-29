@@ -100,6 +100,7 @@ impl<S: 'static> AndroidDrawTarget for TypedAndroidDrawTarget<'_, S> {
     fn release_compositor_gpu(&mut self);
     fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool;
     fn has_back_gesture_handler(&self) -> bool;
+    fn device_signal_mask(&self) -> i32;
     fn connect_shared(&mut self, wake: Waker);
     fn set_shared_visible(&self, visible: bool);
     fn has_shared_updates(&self) -> bool;
@@ -171,31 +172,14 @@ struct TypedAndroidPageState<S: 'static> {
 }
 
 impl<S: 'static> AndroidPageState for TypedAndroidPageState<S> {
-    fn is_started(&self) -> bool {
-        self.rt.is_some()
-    }
-
-    fn has_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    fn core(&self) -> Option<&RuntimeCore> {
-        self.rt.as_ref().map(HostRuntime::core)
-    }
-
-    fn core_mut(&mut self) -> Option<&mut RuntimeCore> {
-        self.rt.as_mut().map(HostRuntime::core_mut)
-    }
-
+    fn is_started(&self) -> bool { self.rt.is_some() }
+    fn has_pending(&self) -> bool { self.pending.is_some() }
+    fn core(&self) -> Option<&RuntimeCore> { self.rt.as_ref().map(HostRuntime::core) }
+    fn core_mut(&mut self) -> Option<&mut RuntimeCore> { self.rt.as_mut().map(HostRuntime::core_mut) }
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        if let Some(rt) = &mut self.rt {
-            rt.with_driver(f);
-        }
+        if let Some(rt) = &mut self.rt { rt.with_driver(f); }
     }
-
-    fn has_compositor(&self) -> bool {
-        self.compositor.is_some()
-    }
+    fn has_compositor(&self) -> bool { self.compositor.is_some() }
 
     #[cfg(target_os = "android")]
     fn compositor_animating(&self) -> bool {
@@ -223,6 +207,14 @@ impl<S: 'static> AndroidPageState for TypedAndroidPageState<S> {
             ) => runtime_config.on_back_gesture.is_some(),
             Some(PendingPage::SharedSecondary { spec, .. }) => spec.on_back_gesture.is_some(),
             None => false,
+        }
+    }
+    fn device_signal_mask(&self) -> i32 {
+        if let Some(rt) = &self.rt { return rt.device_signal_mask(); }
+        match &self.pending {
+            Some(PendingPage::Owned { runtime_config: c, .. } | PendingPage::PrimaryShared { runtime_config: c, .. }) =>
+                i32::from(c.on_shake.is_some()) | (i32::from(c.on_screenshot.is_some()) << 1),
+            _ => 0,
         }
     }
 

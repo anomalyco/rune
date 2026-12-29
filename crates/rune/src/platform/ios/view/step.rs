@@ -414,6 +414,7 @@ unsafe fn run_event(
             // SAFETY: main-thread teardown of `NSNotificationCenter` observers and sentinel.
             unsafe {
                 lifecycle::remove_observers(&mut inner.observers);
+                lifecycle::remove_screenshot_observer(&mut inner.screenshot_observer);
                 inner.scroll_top.teardown();
             }
             inner.native_views.detach_all();
@@ -532,7 +533,11 @@ unsafe fn run_event(
                         queue.push_back(Event::Wake);
                     }
                 }
-                Effect::SetVisible(visible) => inner.app.set_visible(visible),
+                Effect::SetVisible(visible) => {
+                    inner.app.set_visible(visible);
+                    // SAFETY: main-thread `NSNotificationCenter` sync for opt-in screenshot hook.
+                    unsafe { lifecycle::sync_screenshot_observer(&mut inner.screenshot_observer, slot, visible && inner.app.has_on_screenshot()) };
+                }
                 Effect::SetActive(active) => inner.app.set_active(active),
                 Effect::TrimMemory { all, memory_warning } => {
                     inner.text_sessions.detach_layout_refs();
@@ -551,6 +556,7 @@ unsafe fn run_event(
                         queue.push_back(Event::Wake);
                     }
                 }
+                Effect::Screenshot => if inner.app.screenshot() { queue.push_back(Event::Wake); },
                 Effect::WillTerminate => inner.app.will_terminate(),
                 Effect::Touch {
                     id,
@@ -775,6 +781,7 @@ unsafe fn run_event(
                         inner.display_link.invalidate();
                         inner.scroll_top.teardown();
                         lifecycle::remove_observers(&mut inner.observers);
+                        lifecycle::remove_screenshot_observer(&mut inner.screenshot_observer);
                     }
                     inner.app.shutdown();
                 }
