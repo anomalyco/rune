@@ -7,9 +7,51 @@ use super::sanitize_output_scale;
 use super::temporal::{CadenceClock, GradeCadence};
 use crate::grade::GradeChain;
 use crate::lock::lock;
+use crate::native_surface::{ImportedSurface, NativeSurface, SurfaceFrameOverride};
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Conditional `Send` bound matching `SurfaceRendererBackend`'s cross-thread contract: required on
+/// non-Apple native targets and relaxed on Apple and `wasm32`.
+#[cfg(not(any(target_vendor = "apple", target_arch = "wasm32")))]
+#[doc(hidden)]
+pub trait GraderSend: Send {}
+
+#[cfg(not(any(target_vendor = "apple", target_arch = "wasm32")))]
+impl<T: Send + ?Sized> GraderSend for T {}
+
+#[cfg(any(target_vendor = "apple", target_arch = "wasm32"))]
+#[doc(hidden)]
+pub trait GraderSend {}
+
+#[cfg(any(target_vendor = "apple", target_arch = "wasm32"))]
+impl<T: ?Sized> GraderSend for T {}
+
+/// Type-erased [`PlayerGrader`](super::PlayerGrader) interface returned by [`new_player_grader`],
+/// so `rune-host`'s surface renderer never statically references `PlayerGrader`, `GradeRunner`, or
+/// grading WGSL shaders unless an app calls [`Player::set_grade_chain`](super::super::Player::set_grade_chain).
+#[doc(hidden)]
+pub trait PlayerGraderBackend: GraderSend {
+    fn begin_prepare(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue);
+    fn prepare_surface(
+        &mut self,
+        surface: &NativeSurface,
+        imported: &ImportedSurface,
+    ) -> Option<SurfaceFrameOverride>;
+    fn end_prepare(&mut self);
+    fn clear_entries(&mut self);
+    fn encode(&mut self, encoder: &mut rune_gpu::CommandEncoder);
+    fn note_submitted(&mut self);
+    fn trim_unused(&mut self);
+    fn residency(&self) -> (u64, u64, u32);
+}
+
+type GraderFactory = fn(&rune_gpu::Device, &rune_gpu::Queue) -> Box<dyn PlayerGraderBackend>;
+
+/// Populated on the first non-identity [`Player::set_grade_chain`](super::super::Player::set_grade_chain)
+/// so apps that never grade video dead-strip `PlayerGrader` and `GradeRunner`.
+static GRADER_FACTORY: OnceLock<GraderFactory> = OnceLock::new();
 
 /// Process-wide count of live `Player` instances holding a non-identity [`GradeChain`].
 static ACTIVE_GRADED_PLAYERS: AtomicUsize = AtomicUsize::new(0);
@@ -19,6 +61,22 @@ static ACTIVE_GRADED_PLAYERS: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 pub fn any_grade_active() -> bool {
     ACTIVE_GRADED_PLAYERS.load(Ordering::Acquire) > 0
+}
+
+/// Constructs a [`PlayerGraderBackend`] once at least one [`Player`](super::super::Player) has
+/// attached a non-identity [`GradeChain`]. Returns `None` if grading has never been activated.
+#[doc(hidden)]
+#[must_use]
+pub fn new_player_grader(
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+) -> Option<Box<dyn PlayerGraderBackend>> {
+    GRADER_FACTORY.get().map(|factory| factory(device, queue))
+}
+
+#[cfg(test)]
+pub(in crate::video) fn grader_factory_registered() -> bool {
+    GRADER_FACTORY.get().is_some()
 }
 
 struct GradeSlotInner {
@@ -84,6 +142,11 @@ impl GradeSlot {
         if prev_temporal && !next_temporal {
             inner.flush_epoch = inner.flush_epoch.wrapping_add(1);
             inner.cadence_clock.reset();
+        }
+        if next_active {
+            // Register before publishing `ACTIVE_GRADED_PLAYERS` so any renderer observing
+            // `any_grade_active() == true` is guaranteed to see the factory.
+            let _ = GRADER_FACTORY.get_or_init(|| super::new_boxed_player_grader);
         }
         let prev_active = self.active.swap(next_active, Ordering::AcqRel);
         match (prev_active, next_active) {

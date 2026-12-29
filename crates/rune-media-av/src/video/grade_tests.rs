@@ -36,6 +36,7 @@ fn player_grade_chain_defaults_identity_and_idempotence() {
     player.set_grade_chain(Some(active.clone()));
     assert!(player.shared.has_active_grade());
     assert!(any_grade_active());
+    assert!(super::grade::grader_factory_registered());
     let r2 = player.surface().revision();
     assert!(r2 > r1);
 

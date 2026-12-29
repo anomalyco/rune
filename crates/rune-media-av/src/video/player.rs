@@ -8,7 +8,7 @@ use super::control::{Control, Shared};
 use super::phases::{Event, step};
 use super::MediaRequest;
 use super::source::{MediaSource, MediaStream};
-use super::{BACKEND, HEADLESS, WakerSlot, backend, headless_clock, playback_enabled};
+use super::{BACKEND, WakerSlot, backend, headless_clock, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::NativeSurface;
 use std::path::PathBuf;
@@ -258,7 +258,7 @@ impl Player {
             backend::created(&shared);
         }
         if kind == Kind::Audio && !playback_enabled() {
-            HEADLESS.with_borrow_mut(|h| h.audio.push(Arc::downgrade(&shared)));
+            super::register_headless_audio(&shared);
         }
         Self { surface: NativeSurface::with_video_source(shared.clone()), shared }
     }

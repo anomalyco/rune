@@ -50,6 +50,7 @@ use self::android as backend;
 mod audio_track;
 #[cfg(test)]
 mod audio_track_tests;
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 mod chapters;
 mod control;
 #[cfg(all(
@@ -96,6 +97,7 @@ mod live_segments;
 mod player;
 mod probe;
 mod source;
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 mod stream_info;
 mod text_track;
 mod thumbnails;
@@ -181,7 +183,7 @@ pub(crate) use control::Seek;
 pub use control::Shared;
 pub use control::Snapshot;
 #[doc(hidden)]
-pub use grade::{PlayerGrader, any_grade_active};
+pub use grade::{GraderSend, PlayerGrader, PlayerGraderBackend, any_grade_active, new_player_grader};
 pub use grade::{GradeCadence, MAX_GRADE_OUTPUT_SCALE, MAX_GRADE_SUBFRAMES, MIN_GRADE_OUTPUT_SCALE};
 pub use player::Clock;
 pub use player::Kind;
@@ -472,40 +474,55 @@ pub fn surface_shared(surface: &NativeSurface) -> Option<Arc<Shared>> {
     any.downcast::<Shared>().ok()
 }
 
-/// Headless: the clock of the runtime stepping on this thread, and the audio clips made here.
-#[derive(Default)]
-struct Headless {
-    clock: Option<f64>,
-    audio: Vec<Weak<Shared>>,
+rune_core::tls::thread_local! {
+    /// Headless: the clock of the runtime stepping on this thread (also read by `recorder`).
+    static HEADLESS_CLOCK: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 
 rune_core::tls::thread_local! {
-    static HEADLESS: std::cell::RefCell<Headless> = std::cell::RefCell::default();
+    /// Headless: audio clips made on this thread that follow [`HEADLESS_CLOCK`].
+    static HEADLESS_AUDIO: std::cell::RefCell<Vec<Weak<Shared>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A headless runtime starts a frame at `clock`: audio clips made on this thread follow it,
-/// and the app's waker hears one end.
-#[doc(hidden)]
-pub fn headless_frame(clock: f64) {
-    let clips: Vec<Arc<Shared>> = HEADLESS.with_borrow_mut(|h| {
-        h.clock = Some(clock);
-        h.audio.retain(|w| w.strong_count() > 0);
-        h.audio.iter().filter_map(Weak::upgrade).collect()
+/// Set on the first headless [`Player::audio`] creation so apps that never make an audio player do
+/// not link `Shared::follow_clock`, `Shared::open_now`, or container metadata parsers through
+/// [`headless_frame`] (mirroring `recorder::HEADLESS_HOOKS`).
+static HEADLESS_AUDIO_HOOK: OnceLock<fn()> = OnceLock::new();
+
+pub(super) fn register_headless_audio(shared: &Arc<Shared>) {
+    let _ = HEADLESS_AUDIO_HOOK.get_or_init(|| follow_headless_audio);
+    HEADLESS_AUDIO.with_borrow_mut(|audio| audio.push(Arc::downgrade(shared)));
+}
+
+fn follow_headless_audio() {
+    let clips: Vec<Arc<Shared>> = HEADLESS_AUDIO.with_borrow_mut(|audio| {
+        audio.retain(|w| w.strong_count() > 0);
+        audio.iter().filter_map(Weak::upgrade).collect()
     });
     for clip in clips {
         clip.follow_clock();
     }
 }
 
+/// A headless runtime starts a frame at `clock`: audio clips made on this thread follow it,
+/// and the app's waker hears one end.
+#[doc(hidden)]
+pub fn headless_frame(clock: f64) {
+    HEADLESS_CLOCK.with(|c| c.set(Some(clock)));
+    if let Some(follow) = HEADLESS_AUDIO_HOOK.get() {
+        follow();
+    }
+}
+
 /// A new runtime on this thread starts its clock at 0, replacing an earlier runtime's.
 #[doc(hidden)]
 pub fn headless_reset() {
-    HEADLESS.with_borrow_mut(|h| h.clock = Some(0.0));
+    HEADLESS_CLOCK.with(|c| c.set(Some(0.0)));
 }
 
 /// Never panics, so destructors can ask (`None` while the thread's storage is torn down).
 pub(crate) fn headless_clock() -> Option<f64> {
-    HEADLESS.try_with(|h| h.try_borrow().ok().and_then(|h| h.clock)).ok().flatten()
+    HEADLESS_CLOCK.try_with(std::cell::Cell::get).ok().flatten()
 }
 
 #[cfg(test)]

@@ -179,6 +179,9 @@ impl Shared {
                 }
                 res
             };
+            // On `wasm32-unknown-unknown`, `backend::probe` always returns `Err`, so skip linking
+            // the MP4/MKV/Ogg chapter and stream-info container parsers behind the fn-ptr call.
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             let (chapters, video_streams) = if meta.is_ok() {
                 let ch = super::chapters::read_source_chapters(&self.source);
                 let vs = if self.kind == Kind::Video {
@@ -195,11 +198,14 @@ impl Shared {
                 c.open(meta);
                 c.chapters_loaded = true;
                 c.video_streams_loaded = true;
-                if !chapters.is_empty() {
-                    c.set_chapters(chapters);
-                }
-                if !video_streams.is_empty() {
-                    c.merge_video_streams(video_streams);
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                {
+                    if !chapters.is_empty() {
+                        c.set_chapters(chapters);
+                    }
+                    if !video_streams.is_empty() {
+                        c.merge_video_streams(video_streams);
+                    }
                 }
             }
             drop(native);
@@ -587,6 +593,7 @@ impl Control {
 
     /// Merges missing video stream fields from `streams` into cached metadata, bumping
     /// `generation` on change.
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
     pub(super) fn merge_video_streams(&mut self, streams: Vec<super::VideoStreamInfo>) -> bool {
         if self.kind == Kind::Audio || streams.is_empty() {
             return false;
@@ -602,6 +609,7 @@ impl Control {
     }
 
     /// Replaces cached chapter markers with the normalized list, bumping `generation` on change.
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
     pub(super) fn set_chapters(&mut self, chapters: Vec<super::Chapter>) -> bool {
         let chapters = super::chapters::normalize(chapters);
         if self.chapters != chapters {
