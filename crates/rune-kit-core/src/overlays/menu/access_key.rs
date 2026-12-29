@@ -6,9 +6,10 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rune::{
-    Color, El, Key, KeyEvent, KeyHandler, Modifier, Mods, Span, StateAccess, TextStyle, Tx,
-    TxHandler, text,
+    ChordKey, Color, El, Key, KeyEvent, KeyHandler, Modifier, Mods, PhysicalKeyCode, Shortcut,
+    Span, StateAccess, TextStyle, Tx, TxHandler, text,
 };
+use rune_unicode::Script;
 
 use super::super::overlay::trigger_key;
 use super::menubar::{MenubarShared, OpenChangeFn, focus_slot_menu};
@@ -162,8 +163,8 @@ pub(super) fn access_key_text(
     e
 }
 
-/// Extracts a single non-whitespace character from `ev`, optionally falling back to `key_base`.
-pub(super) fn single_char_key(ev: &KeyEvent, key_base: Option<char>) -> Option<char> {
+/// Extracts a single non-whitespace, non-control character from `ev.key`.
+fn single_char_key(ev: &KeyEvent) -> Option<char> {
     if let Key::Text(t) = &ev.key {
         let mut chars = t.chars();
         if let (Some(c), None) = (chars.next(), chars.next())
@@ -173,7 +174,76 @@ pub(super) fn single_char_key(ev: &KeyEvent, key_base: Option<char>) -> Option<c
             return Some(c);
         }
     }
-    key_base.filter(|c| !c.is_whitespace() && !c.is_control())
+    None
+}
+
+fn is_non_latin_char(c: char) -> bool {
+    !c.is_ascii() && rune_unicode::script(c) != Script::Latin
+}
+
+/// Returns the unshifted US-layout printable character for `code`, reusing [`Shortcut`]'s
+/// physical key table (the same mapping backing `Chord::matches_tx`).
+fn physical_us_char(code: PhysicalKeyCode) -> Option<char> {
+    let shortcut = Shortcut::from_physical_key(code, Mods::default()).ok()?;
+    match shortcut.to_chord().key() {
+        ChordKey::Char(c) if !c.is_whitespace() && !c.is_control() => Some(c),
+        _ => None,
+    }
+}
+
+/// Returns the US-layout fallback character for a non-Latin key press (such as Greek, Cyrillic,
+/// or multi-scalar Indic/Arabic text) when `AltGr` is inactive and neither the typed text nor
+/// `tx.key_base()` is ASCII or Latin-script, so AZERTY, QWERTZ, Dvorak, and accented Latin
+/// layouts keep their logical characters.
+fn non_latin_physical_fallback(
+    ev: &KeyEvent,
+    tx: &Tx,
+    printable_base: Option<char>,
+    allow_key_base: bool,
+) -> Option<char> {
+    if tx.key_modifier_state().alt_graph() {
+        return None;
+    }
+    if tx.key_base().is_some_and(|b| !is_non_latin_char(b)) {
+        return None;
+    }
+    let typed_non_latin = match &ev.key {
+        Key::Text(t) => {
+            !t.is_empty()
+                && t.chars().all(|c| !c.is_whitespace() && !c.is_control() && is_non_latin_char(c))
+        }
+        _ => allow_key_base && printable_base.is_some_and(is_non_latin_char),
+    };
+    if !typed_non_latin {
+        return None;
+    }
+    tx.physical_key().and_then(physical_us_char)
+}
+
+/// Ordered mnemonic candidates for `ev`: the typed logical character first, then `tx.key_base()`
+/// when `allow_key_base` is `true` (for `Alt+<key>` chords), and finally the US-layout physical
+/// key fallback for non-Latin layouts. Callers try each candidate in order so a matching
+/// non-Latin access key always takes precedence over the physical-key fallback.
+fn mnemonic_candidates(ev: &KeyEvent, tx: &Tx, allow_key_base: bool) -> [Option<char>; 3] {
+    let logical = single_char_key(ev);
+    let printable_base = tx.key_base().filter(|c| !c.is_whitespace() && !c.is_control());
+    let base = if allow_key_base { printable_base.filter(|&b| logical != Some(b)) } else { None };
+    let physical = non_latin_physical_fallback(ev, tx, printable_base, allow_key_base)
+        .filter(|&p| logical != Some(p) && base != Some(p));
+    [logical, base, physical]
+}
+
+fn find_matching_target(targets: &[MnemonicTarget], ch: char) -> Option<(usize, bool)> {
+    let mut first: Option<usize> = None;
+    for (i, t) in targets.iter().enumerate() {
+        if chars_match_ci(t.key, ch) {
+            if let Some(idx) = first {
+                return Some((idx, true));
+            }
+            first = Some(i);
+        }
+    }
+    first.map(|idx| (idx, false))
 }
 
 pub(super) fn is_lone_alt_release(ev: &KeyEvent) -> bool {
@@ -216,22 +286,11 @@ pub(super) fn wire_menu_mnemonics(surface: El, targets: Vec<MnemonicTarget>) -> 
         if !is_plain_mnemonic_key(ev, tx) {
             return false;
         }
-        let Some(ch) = single_char_key(ev, None) else {
-            return false;
-        };
-        let mut first: Option<usize> = None;
-        let mut has_multiple = false;
-        for (i, t) in targets.iter().enumerate() {
-            if chars_match_ci(t.key, ch) {
-                if first.is_none() {
-                    first = Some(i);
-                } else {
-                    has_multiple = true;
-                    break;
-                }
-            }
-        }
-        let Some(first_idx) = first else {
+        let Some((ch, first_idx, has_multiple)) = mnemonic_candidates(ev, tx, false)
+            .into_iter()
+            .flatten()
+            .find_map(|ch| find_matching_target(&targets, ch).map(|(idx, multi)| (ch, idx, multi)))
+        else {
             return false;
         };
         if !has_multiple {
@@ -301,6 +360,19 @@ pub(super) fn find_matching_slot(
     first
 }
 
+fn find_matching_slot_for_event<'a>(
+    slots: &'a [EnabledSlot],
+    current_slot_idx: Option<usize>,
+    ev: &KeyEvent,
+    tx: &Tx,
+    allow_key_base: bool,
+) -> Option<&'a EnabledSlot> {
+    mnemonic_candidates(ev, tx, allow_key_base)
+        .into_iter()
+        .flatten()
+        .find_map(|ch| find_matching_slot(slots, current_slot_idx, ch))
+}
+
 /// Handles lone Alt release, plain `F10`, and `Alt+<char>` activation chords for [`super::Menubar`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_menubar_activation_key(
@@ -338,8 +410,8 @@ pub(super) fn handle_menubar_activation_key(
         return true;
     }
     if is_alt_mnemonic_chord(ev, tx)
-        && let Some(ch) = single_char_key(ev, tx.key_base())
-        && let Some(target) = find_matching_slot(slots, shared.live_open.get(), ch)
+        && let Some(target) =
+            find_matching_slot_for_event(slots, shared.live_open.get(), ev, tx, true)
     {
         if tx.key_repeat() {
             return true;
@@ -379,8 +451,7 @@ pub(super) fn handle_closed_menubar_key(
         return true;
     }
     if is_plain_mnemonic_key(ev, tx)
-        && let Some(ch) = single_char_key(ev, None)
-        && let Some(target) = find_matching_slot(slots, None, ch)
+        && let Some(target) = find_matching_slot_for_event(slots, None, ev, tx, false)
     {
         if !tx.key_repeat() {
             tx.set_keyboard_cues(true);
