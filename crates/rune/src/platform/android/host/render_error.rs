@@ -276,6 +276,7 @@ impl Host {
                 let srgb_blend = self.stack.top_srgb_blend();
                 let transparent = self.stack.top_transparent();
                 let present_mode = self.stack.top_present_mode();
+                let features = self.stack.compositor_features();
                 let (res, gpu_replaced) = if let Some(surface) = &mut self.surface {
                     let prev_gpu_gen = surface.gpu_generation();
                     // SAFETY: `self.native_window` is live until `detach_surface` / drop.
@@ -287,6 +288,7 @@ impl Host {
                             srgb_blend,
                             transparent,
                             present_mode,
+                            features,
                         )
                     };
                     (res, surface.gpu_generation() != prev_gpu_gen)
@@ -300,6 +302,7 @@ impl Host {
                             srgb_blend,
                             transparent,
                             present_mode,
+                            features,
                         )
                     }
                     .map(|(surface, size, applied_scale)| {

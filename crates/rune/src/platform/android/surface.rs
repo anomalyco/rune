@@ -433,10 +433,11 @@ impl AndroidSurface {
         srgb_blend: bool,
         transparent: bool,
         present_mode: Option<rune_gpu::PresentMode>,
+        features: rune_gpu::Features,
     ) -> Result<(Self, (f32, f32), f32), String> {
         // SAFETY: caller upholds `from_native_window`'s safety contract.
         let acquired = unsafe {
-            super::prewarm::gpu_and_surface_configured(native_window, transparent, |gpu, surface| {
+            super::prewarm::gpu_and_surface_configured(native_window, transparent, features, |gpu, surface| {
                 Self::configure_surface_on(gpu, surface, viewport, scale, srgb_blend, transparent, present_mode)
             })
         }?;
@@ -577,6 +578,7 @@ impl AndroidSurface {
     /// # Safety
     /// `native_window` must be a valid `ANativeWindow *` outliving the attached surface until
     /// the next [`Self::detach_surface`] or drop.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn attach_native_window(
         &mut self,
         native_window: *mut c_void,
@@ -585,6 +587,7 @@ impl AndroidSurface {
         srgb_blend: bool,
         transparent: bool,
         present_mode: Option<rune_gpu::PresentMode>,
+        features: rune_gpu::Features,
     ) -> Result<((f32, f32), f32), String> {
         self.wait_present();
         telemetry::flush_shared_display_timing(&self.display_timing);
@@ -600,6 +603,7 @@ impl AndroidSurface {
                 self.has_presented,
                 native_window,
                 transparent,
+                features,
                 |gpu, surface| {
                     Self::configure_surface_on(gpu, surface, viewport, scale, srgb_blend, transparent, present_mode)
                 },

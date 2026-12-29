@@ -177,6 +177,7 @@ impl AnyWindowSpec {
     #[doc(hidden)] pub fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool {
         self.inner().wants_mobile_prewarm(env_cpu_first)
     }
+    #[cfg(any(target_os = "android", test, feature = "test-hooks"))] #[doc(hidden)] pub fn compositor_features(&self) -> rune_gpu::Features { self.inner().compositor_features() }
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn android_render_policy(&self) -> crate::platform::target_hooks::AndroidRenderPolicy {
         self.inner().android_render_policy()
@@ -238,6 +239,7 @@ trait ErasedWindow {
     fn start(self: Box<Self>, inherited: crate::app::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>>;
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool;
+    #[cfg(any(target_os = "android", test, feature = "test-hooks"))] fn compositor_features(&self) -> rune_gpu::Features { rune_gpu::Features::empty() }
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     fn android_render_policy(&self) -> crate::platform::target_hooks::AndroidRenderPolicy { Default::default() }
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
@@ -385,6 +387,7 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool {
         wants_mobile_prewarm_core(self.spec.app.cpu_first, self.spec.app.gpu.is_some(), env_cpu_first)
     }
+    #[cfg(any(target_os = "android", test, feature = "test-hooks"))] fn compositor_features(&self) -> rune_gpu::Features { self.spec.app.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features()) }
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     fn android_render_policy(&self) -> crate::platform::target_hooks::AndroidRenderPolicy {
         crate::platform::target_hooks::AndroidRenderPolicy::from_app(&self.spec.app)
@@ -449,6 +452,7 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool {
         wants_mobile_prewarm_core(crate::CpuFirst::Auto, false, env_cpu_first)
     }
+    #[cfg(any(target_os = "android", test, feature = "test-hooks"))] fn compositor_features(&self) -> rune_gpu::Features { self.spec.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features()) }
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     fn into_android_page(self: Box<Self>, _subscribe: &mut dyn FnMut(crate::platform::target_hooks::MobileIncomingSinks)) -> crate::platform::target_hooks::ErasedAndroidPage {
         let ErasedShared { spec, shared_state, handle } = *self;

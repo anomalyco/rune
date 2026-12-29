@@ -94,6 +94,7 @@ impl<S: 'static> AndroidDrawTarget for TypedAndroidDrawTarget<'_, S> {
     fn core_mut(&mut self) -> Option<&mut RuntimeCore>;
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
     fn has_compositor(&self) -> bool;
+    fn compositor_features(&self) -> rune_gpu::Features;
     #[cfg(target_os = "android")]
     fn compositor_animating(&self) -> bool;
     #[cfg(target_os = "android")]
@@ -180,6 +181,7 @@ impl<S: 'static> AndroidPageState for TypedAndroidPageState<S> {
         if let Some(rt) = &mut self.rt { rt.with_driver(f); }
     }
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
+    fn compositor_features(&self) -> rune_gpu::Features { self.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features()) }
 
     #[cfg(target_os = "android")]
     fn compositor_animating(&self) -> bool {
