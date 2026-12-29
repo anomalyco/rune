@@ -367,10 +367,11 @@ fn descendants_that_drag_for_themselves_keep_their_press() {
     assert!(rt.state.pager_drags.is_empty());
 
     // 4. text_input keeps mouse drag (selects text, pager never claims).
-    rt.pointer_move(10.0, 100.0);
-    rt.pointer_down(10.0, 100.0);
-    rt.pointer_move(80.0, 100.0);
-    rt.pointer_up(80.0, 100.0);
+    // Drag on the first line (y = 80..~97); multi-line clicks below the last line snap to EOF.
+    rt.pointer_move(10.0, 90.0);
+    rt.pointer_down(10.0, 90.0);
+    rt.pointer_move(80.0, 90.0);
+    rt.pointer_up(80.0, 90.0);
     rt.frame(0.0);
     assert!(rt.state.pager_drags.is_empty(), "mouse drag on text_input must not claim pager");
     assert!(!rt.state.edit.selected().is_empty(), "mouse drag on text_input must select text");
