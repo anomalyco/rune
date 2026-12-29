@@ -31,3 +31,16 @@ for rel in \
     web/first/Inter-Regular.ttf web/first/Inter-Medium.ttf web/first/Inter-SemiBold.ttf; do
     cp "$rel" "$text_assets/$rel"
 done
+# Pre-pack the unhinted full Inter faces as raw RFC 1951 DEFLATE level-9 streams for non-macOS
+# native and WASI targets (`default_fonts.rs`).
+python3 - "$text_assets/web" <<'PY'
+import pathlib, sys, zlib
+web_dir = pathlib.Path(sys.argv[1])
+for name in ("Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf"):
+    raw = (web_dir / name).read_bytes()
+    comp = zlib.compressobj(9, zlib.DEFLATED, -15)
+    packed = comp.compress(raw) + comp.flush()
+    assert zlib.decompress(packed, -15) == raw
+    (web_dir / f"{name}.deflate").write_bytes(packed)
+    print(f"web/{name}.deflate: {len(raw)} -> {len(packed)} bytes")
+PY

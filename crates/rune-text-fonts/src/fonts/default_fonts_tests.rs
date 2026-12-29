@@ -200,7 +200,11 @@ mod crate_local_assets {
         verify_font_assets_parity(&local_assets, Some(&workspace_assets))
             .expect("crate-local font assets and workspace parity check must pass");
 
-        let native_files = ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf"];
+        let native_files = if cfg!(target_os = "macos") {
+            ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf"]
+        } else {
+            ["web/Inter-Regular.ttf", "web/Inter-Medium.ttf", "web/Inter-SemiBold.ttf"]
+        };
         assert_eq!(super::super::DEFAULT_FONTS.len(), native_files.len());
         for (embedded, rel) in super::super::DEFAULT_FONTS.iter().zip(native_files) {
             let on_disk = fs::read(local_assets.join(rel)).expect("read local native Inter font");
@@ -604,7 +608,13 @@ mod crate_local_assets {
     fn packed_native_inter_inflates_byte_for_byte_and_shrinks_binary_payload() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let local_assets = manifest_dir.join("assets");
-        let native_files = ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf"];
+        let mac_files = ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf"];
+        let unhinted_files = ["web/Inter-Regular.ttf", "web/Inter-Medium.ttf", "web/Inter-SemiBold.ttf"];
+        let (native_files, other_files) = if cfg!(target_os = "macos") {
+            (mac_files, unhinted_files)
+        } else {
+            (unhinted_files, mac_files)
+        };
 
         let mut raw_total = 0usize;
         let mut packed_total = 0usize;
@@ -698,6 +708,31 @@ mod crate_local_assets {
             packed_total < raw_total * 6 / 10,
             "expected total packed Inter bytes ({packed_total}) to save over 40% vs raw ({raw_total})",
         );
+
+        for rel in other_files {
+            let on_disk = fs::read(local_assets.join(rel)).expect("read sibling Inter font");
+            let packed = fs::read(local_assets.join(format!("{rel}.deflate")))
+                .expect("read sibling Inter deflate stream");
+            let mut out = Vec::with_capacity(on_disk.len());
+            let consumed = rune_deflate::inflate_raw_stream(&packed, 0, &mut out, 1_048_576)
+                .expect("sibling Inter deflate stream must inflate cleanly");
+            assert_eq!(consumed, packed.len(), "trailing bytes in {rel}.deflate");
+            assert_eq!(out, on_disk, "sibling {rel}.deflate must match {rel} byte-for-byte");
+        }
+
+        for i in 0..3 {
+            let font = rune_font::FontRef::from_index(super::super::native_inter_bytes(i), 0)
+                .expect("valid bundled Inter face");
+            if cfg!(target_os = "macos") {
+                let post = font.table_data(rune_font::Tag::new(*b"post")).expect("post table");
+                assert_eq!(&post[..4], &[0, 2, 0, 0], "macOS Inter must keep post v2 glyph names");
+            } else {
+                assert!(!font.has_hinting(), "non-macOS bundled Inter[{i}] must be unhinted");
+                for tag in [b"fpgm", b"prep", b"cvt "] {
+                    assert!(font.table_data(rune_font::Tag::new(*tag)).is_none(), "unexpected {tag:?}");
+                }
+            }
+        }
     }
 
     #[test]

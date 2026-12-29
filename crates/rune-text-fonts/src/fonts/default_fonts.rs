@@ -130,12 +130,24 @@ macro_rules! static_bytes {
     };
 }
 
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+// macOS keeps the full `assets/Inter-*.ttf` faces because CoreGraphics' y-autohinter looks up
+// `'o'` and `'X'` by `post` format 2 glyph name. Every other native/WASI target embeds the
+// unhinted `assets/web/Inter-*.ttf` copies (identical cmap, metrics, advances, shaping, and design
+// outlines, without TrueType hints or glyph names) so `WindfoilChromium`, `WindfoilRgb`, and
+// DirectWrite draw Inter's design outlines instead of stretching small sizes vertically (#13540).
+#[cfg(all(target_os = "macos", feature = "embedded-sans"))]
 static_bytes!(PACKED_NATIVE_INTER_REGULAR, include_bytes!("../../assets/Inter-Regular.ttf.deflate"));
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+#[cfg(all(target_os = "macos", feature = "embedded-sans"))]
 static_bytes!(PACKED_NATIVE_INTER_MEDIUM, include_bytes!("../../assets/Inter-Medium.ttf.deflate"));
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+#[cfg(all(target_os = "macos", feature = "embedded-sans"))]
 static_bytes!(PACKED_NATIVE_INTER_SEMIBOLD, include_bytes!("../../assets/Inter-SemiBold.ttf.deflate"));
+
+#[cfg(all(not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_REGULAR, include_bytes!("../../assets/web/Inter-Regular.ttf.deflate"));
+#[cfg(all(not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_MEDIUM, include_bytes!("../../assets/web/Inter-Medium.ttf.deflate"));
+#[cfg(all(not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_SEMIBOLD, include_bytes!("../../assets/web/Inter-SemiBold.ttf.deflate"));
 
 /// Pre-packed raw RFC 1951 DEFLATE level-9 payloads of the three native bundled Inter faces
 /// (Regular, Medium, SemiBold).
@@ -147,17 +159,26 @@ pub const PACKED_NATIVE_INTER: [&[u8]; 3] = [
 ];
 
 /// Exact uncompressed byte lengths of [`PACKED_NATIVE_INTER`] (Regular, Medium, SemiBold), kept in
-/// sync with `assets/Inter-*.ttf` by
-/// `packed_native_inter_inflates_byte_for_byte_and_shrinks_binary_payload`.
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+/// sync with `assets/Inter-*.ttf` (macOS) and `assets/web/Inter-*.ttf` (other native/WASI targets)
+/// by `packed_native_inter_inflates_byte_for_byte_and_shrinks_binary_payload`.
+#[cfg(all(target_os = "macos", feature = "embedded-sans"))]
 pub const UNPACKED_NATIVE_INTER_LENS: [usize; 3] = [411_640, 417_300, 419_744];
+#[cfg(all(not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+pub const UNPACKED_NATIVE_INTER_LENS: [usize; 3] = [292_856, 297_888, 297_952];
 
-#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
 static_bytes!(DEFAULT_INTER_REGULAR, include_bytes!("../../assets/Inter-Regular.ttf"));
-#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
 static_bytes!(DEFAULT_INTER_MEDIUM, include_bytes!("../../assets/Inter-Medium.ttf"));
-#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
 static_bytes!(DEFAULT_INTER_SEMIBOLD, include_bytes!("../../assets/Inter-SemiBold.ttf"));
+
+#[cfg(all(any(test, feature = "test-hooks"), not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+static_bytes!(DEFAULT_INTER_REGULAR, include_bytes!("../../assets/web/Inter-Regular.ttf"));
+#[cfg(all(any(test, feature = "test-hooks"), not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+static_bytes!(DEFAULT_INTER_MEDIUM, include_bytes!("../../assets/web/Inter-Medium.ttf"));
+#[cfg(all(any(test, feature = "test-hooks"), not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+static_bytes!(DEFAULT_INTER_SEMIBOLD, include_bytes!("../../assets/web/Inter-SemiBold.ttf"));
 
 /// Raw uncompressed native Inter bytes for unit tests that pass `&'static [u8]` font slices
 /// directly (`measure/tests.rs`, `layout/shaper_tests.rs`, `default_fonts_tests.rs`). Never

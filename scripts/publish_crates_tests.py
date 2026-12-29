@@ -320,7 +320,7 @@ class PublishCratesTests(unittest.TestCase):
         default_fonts_rs = (
             self.stage_dir / "src" / "crates" / "rune-text-fonts" / "src" / "fonts" / "default_fonts.rs"
         ).read_text(encoding="utf-8")
-        self.assertEqual(default_fonts_rs.count('include_bytes!("../../assets/'), 10)
+        self.assertEqual(default_fonts_rs.count('include_bytes!("../../assets/'), 16)
         self.assertEqual(default_fonts_rs.count("../../../rune/assets/"), 0)
 
     def test_consumer_smoke_manifest_and_source(self) -> None:
