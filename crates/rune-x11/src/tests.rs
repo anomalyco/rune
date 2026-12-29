@@ -355,6 +355,83 @@ fn xi2_generic_events_respect_libxcb_byte32_full_sequence_splice() {
         }
         other => panic!("unexpected {other:?}"),
     }
+
+    // 3. XIDeviceChangedEvent (DeviceChanged = 1) with ValuatorClass (44B) + ScrollClass (24B),
+    // respecting libxcb's byte-32 full_sequence splice vs raw wire Event::parse.
+    let mut dc = vec![0u8; 36 + 44 + 24];
+    dc[0] = 35;
+    dc[1] = 131;
+    wr_u16(&mut dc, 2, 99); // sequence
+    wr_u32(&mut dc, 4, (44 + 24) / 4); // extra 4-byte words
+    wr_u16(&mut dc, 8, 1); // XI_DeviceChanged
+    wr_u16(&mut dc, 10, 2); // deviceid (master)
+    wr_u32(&mut dc, 12, 7777); // time
+    wr_u16(&mut dc, 16, 2); // num_classes = 2
+    wr_u16(&mut dc, 18, 7); // sourceid (slave)
+    dc[20] = xinput::ChangeReason::SLAVE_SWITCH.0;
+    wr_u32(&mut dc, 32, 0xDEAD_BEEF); // libxcb full_sequence sentinel — MUST be skipped!
+    // class 0: ValuatorClass (type 2, len = 11 words = 44 bytes) at offset 36
+    wr_u16(&mut dc, 36, 2);
+    wr_u16(&mut dc, 38, 11);
+    wr_u16(&mut dc, 40, 7); // sourceid
+    wr_u16(&mut dc, 42, 3); // number
+    wr_u32(&mut dc, 44, 412); // label atom
+    wr_i32(&mut dc, 48, -100); // min.integral
+    wr_i32(&mut dc, 56, 100); // max.integral
+    wr_i32(&mut dc, 64, 45); // value.integral = 45.5
+    wr_u32(&mut dc, 68, 0x8000_0000); // value.frac
+    wr_u32(&mut dc, 72, 1000); // resolution
+    dc[76] = 0; // mode = Relative
+    // class 1: ScrollClass (type 3, len = 6 words = 24 bytes) at offset 80
+    wr_u16(&mut dc, 80, 3);
+    wr_u16(&mut dc, 82, 6);
+    wr_u16(&mut dc, 84, 7); // sourceid
+    wr_u16(&mut dc, 86, 3); // number
+    wr_u16(&mut dc, 88, xinput::ScrollType::VERTICAL.0);
+    wr_i32(&mut dc, 96, 15); // increment = 15.0
+
+    match parse_xcb_event(&dc, &exts).expect("parse XI_DeviceChanged (xcb)") {
+        Event::XinputDeviceChanged(ev) => {
+            assert_eq!(ev.sequence, 99);
+            assert_eq!(ev.deviceid, 2);
+            assert_eq!(ev.time, 7777);
+            assert_eq!(ev.sourceid, 7);
+            assert_eq!(ev.reason, xinput::ChangeReason::SLAVE_SWITCH);
+            assert_eq!(ev.classes.len(), 2);
+            let val = ev.classes[0].data.as_valuator().expect("valuator class");
+            assert_eq!(val.number, 3);
+            assert_eq!(val.label, 412);
+            assert_eq!(val.min.integral, -100);
+            assert_eq!(val.max.integral, 100);
+            assert_eq!(val.value, xinput::Fp3232 { integral: 45, frac: 0x8000_0000 });
+            assert_eq!(val.resolution, 1000);
+            assert_eq!(val.mode, 0);
+            let scroll = ev.classes[1].data.as_scroll().expect("scroll class");
+            assert_eq!(scroll.number, 3);
+            assert_eq!(scroll.scroll_type, xinput::ScrollType::VERTICAL);
+            assert_eq!(scroll.increment.integral, 15);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Raw wire XI_DeviceChanged has no 4-byte full_sequence splice at bytes 32..36.
+    let mut dc_wire = Vec::with_capacity(32 + 44 + 24);
+    dc_wire.extend_from_slice(&dc[..32]);
+    dc_wire.extend_from_slice(&dc[36..]);
+    match Event::parse(&dc_wire, &exts).expect("parse XI_DeviceChanged (wire)") {
+        Event::XinputDeviceChanged(ev) => {
+            assert_eq!(ev.reason, xinput::ChangeReason::SLAVE_SWITCH);
+            assert_eq!(
+                ev.classes[0].data.as_valuator().expect("valuator").value,
+                xinput::Fp3232 { integral: 45, frac: 0x8000_0000 },
+            );
+            assert_eq!(ev.classes[1].data.as_scroll().expect("scroll").increment.integral, 15);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Truncated XI_DeviceChanged fails cleanly.
+    assert_eq!(parse_xcb_event(&dc[..dc.len() - 4], &exts), Err(ParseError::InsufficientData));
 }
 
 #[test]
@@ -395,25 +472,34 @@ fn extension_events_and_replies_decode_correctly() {
     assert_eq!(oi.modes, vec![1001]);
     assert_eq!(oi.name, b"DP-1");
 
-    // XIQueryDevice ScrollClass parsing
-    let mut qd = vec![0u8; 32 + 12 + 4 + 8 + 24];
+    // XIQueryDevice ValuatorClass + ScrollClass parsing
+    let mut qd = vec![0u8; 32 + 12 + 4 + 8 + 44 + 24];
     wr_u16(&mut qd, 8, 1); // num_infos = 1
     wr_u16(&mut qd, 32, 5); // deviceid = 5
-    wr_u16(&mut qd, 38, 2); // num_classes = 2 (1 dummy + 1 scroll)
+    wr_u16(&mut qd, 38, 3); // num_classes = 3 (1 dummy + 1 valuator + 1 scroll)
     wr_u16(&mut qd, 40, 4); // name_len = 4
     qd[44..48].copy_from_slice(b"mice");
     // class 0: unknown type 99, len = 2 words (8 bytes)
     wr_u16(&mut qd, 48, 99);
     wr_u16(&mut qd, 50, 2);
-    // class 1: ScrollClass type 3, len = 6 words (24 bytes)
-    wr_u16(&mut qd, 56, 3);
-    wr_u16(&mut qd, 58, 6);
+    // class 1: ValuatorClass type 2, len = 11 words (44 bytes)
+    wr_u16(&mut qd, 56, 2);
+    wr_u16(&mut qd, 58, 11);
     wr_u16(&mut qd, 60, 5); // sourceid
     wr_u16(&mut qd, 62, 3); // number
-    wr_u16(&mut qd, 64, xinput::ScrollType::VERTICAL.0);
-    wr_i32(&mut qd, 72, 15); // increment = 15.0
+    wr_i32(&mut qd, 84, -30); // value.integral = -30.0
+    // class 2: ScrollClass type 3, len = 6 words (24 bytes)
+    wr_u16(&mut qd, 100, 3);
+    wr_u16(&mut qd, 102, 6);
+    wr_u16(&mut qd, 104, 5); // sourceid
+    wr_u16(&mut qd, 106, 3); // number
+    wr_u16(&mut qd, 108, xinput::ScrollType::VERTICAL.0);
+    wr_i32(&mut qd, 116, 15); // increment = 15.0
     let parsed_qd = xinput::parse_xi_query_device(&qd).expect("parse XIQueryDevice");
-    let scroll = parsed_qd.infos[0].classes[1].data.as_scroll().expect("scroll class");
+    let valuator = parsed_qd.infos[0].classes[1].data.as_valuator().expect("valuator class");
+    assert_eq!(valuator.number, 3);
+    assert_eq!(valuator.value.integral, -30);
+    let scroll = parsed_qd.infos[0].classes[2].data.as_scroll().expect("scroll class");
     assert_eq!(scroll.number, 3);
     assert_eq!(scroll.scroll_type, xinput::ScrollType::VERTICAL);
     assert_eq!(scroll.increment.integral, 15);

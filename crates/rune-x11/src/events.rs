@@ -432,12 +432,20 @@ fn parse_generic_event(
     let tail = if has_xcb_full_sequence { 36usize } else { 32usize };
 
     match evtype {
-        1 => Ok(Event::XinputDeviceChanged(xinput::DeviceChangedEvent {
-            sequence,
-            deviceid: rd_u16(buf, 10)?,
-            time: rd_u32(buf, 12)?,
-            sourceid: rd_u16(buf, 18)?,
-        })),
+        1 => {
+            let num_classes = usize::from(rd_u16(buf, 16)?);
+            let sourceid = rd_u16(buf, 18)?;
+            let reason = xinput::ChangeReason(rd_u8(buf, 20)?);
+            let (classes, _) = xinput::parse_device_classes(buf, tail, num_classes)?;
+            Ok(Event::XinputDeviceChanged(xinput::DeviceChangedEvent {
+                sequence,
+                deviceid: rd_u16(buf, 10)?,
+                time: rd_u32(buf, 12)?,
+                sourceid,
+                reason,
+                classes,
+            }))
+        }
         11 => Ok(Event::XinputHierarchy(xinput::HierarchyEvent {
             sequence,
             deviceid: rd_u16(buf, 10)?,

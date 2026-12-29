@@ -138,6 +138,25 @@ impl ScrollType {
     pub const HORIZONTAL: Self = Self(2);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChangeReason(pub u8);
+
+impl ChangeReason {
+    pub const SLAVE_SWITCH: Self = Self(1);
+    pub const DEVICE_CHANGE: Self = Self(2);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValuatorClass {
+    pub number: u16,
+    pub label: u32,
+    pub min: Fp3232,
+    pub max: Fp3232,
+    pub value: Fp3232,
+    pub resolution: u32,
+    pub mode: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollClass {
     pub number: u16,
@@ -148,16 +167,25 @@ pub struct ScrollClass {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceClassData {
+    Valuator(ValuatorClass),
     Scroll(ScrollClass),
     Other,
 }
 
 impl DeviceClassData {
     #[inline]
+    pub fn as_valuator(&self) -> Option<&ValuatorClass> {
+        match self {
+            Self::Valuator(v) => Some(v),
+            Self::Scroll(_) | Self::Other => None,
+        }
+    }
+
+    #[inline]
     pub fn as_scroll(&self) -> Option<&ScrollClass> {
         match self {
             Self::Scroll(s) => Some(s),
-            Self::Other => None,
+            Self::Valuator(_) | Self::Other => None,
         }
     }
 }
@@ -276,12 +304,14 @@ pub struct HierarchyEvent {
     pub time: Timestamp,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceChangedEvent {
     pub sequence: u16,
     pub deviceid: DeviceId,
     pub time: Timestamp,
     pub sourceid: DeviceId,
+    pub reason: ChangeReason,
+    pub classes: Vec<DeviceClass>,
 }
 
 impl XcbConn {
@@ -361,6 +391,61 @@ fn parse_xi_query_version(buf: &[u8]) -> Result<XIQueryVersionReply, ParseError>
     Ok(XIQueryVersionReply { major_version: rd_u16(buf, 8)?, minor_version: rd_u16(buf, 10)? })
 }
 
+pub(crate) fn parse_device_classes(
+    buf: &[u8],
+    mut pos: usize,
+    num_classes: usize,
+) -> Result<(Vec<DeviceClass>, usize), ParseError> {
+    if num_classes == 0 {
+        return Ok((Vec::new(), pos));
+    }
+    if pos > buf.len() {
+        return Err(ParseError::InsufficientData);
+    }
+    let mut classes = Vec::with_capacity(check_capacity(buf.len() - pos, num_classes, 8)?);
+    for _ in 0..num_classes {
+        if buf.len().saturating_sub(pos) < 8 {
+            return Err(ParseError::InsufficientData);
+        }
+        let ctype = rd_u16(buf, pos)?;
+        let clen_words = usize::from(rd_u16(buf, pos + 2)?);
+        let clen_bytes = clen_words.checked_mul(4).ok_or(ParseError::InsufficientData)?;
+        if clen_bytes < 8 || buf.len().saturating_sub(pos) < clen_bytes {
+            return Err(ParseError::InsufficientData);
+        }
+        let sourceid = rd_u16(buf, pos + 4)?;
+        let data = if ctype == 2 && clen_bytes >= 44 {
+            // ValuatorClass (type == 2): number@6, label@8, min@12..20, max@20..28,
+            // value@28..36, resolution@36..40, mode@40
+            DeviceClassData::Valuator(ValuatorClass {
+                number: rd_u16(buf, pos + 6)?,
+                label: rd_u32(buf, pos + 8)?,
+                min: Fp3232 { integral: rd_i32(buf, pos + 12)?, frac: rd_u32(buf, pos + 16)? },
+                max: Fp3232 { integral: rd_i32(buf, pos + 20)?, frac: rd_u32(buf, pos + 24)? },
+                value: Fp3232 { integral: rd_i32(buf, pos + 28)?, frac: rd_u32(buf, pos + 32)? },
+                resolution: rd_u32(buf, pos + 36)?,
+                mode: rd_u8(buf, pos + 40)?,
+            })
+        } else if ctype == 3 && clen_bytes >= 24 {
+            // ScrollClass (type == 3): number@6, scroll_type@8, flags@12, increment@16..24
+            DeviceClassData::Scroll(ScrollClass {
+                number: rd_u16(buf, pos + 6)?,
+                scroll_type: ScrollType(rd_u16(buf, pos + 8)?),
+                flags: rd_u32(buf, pos + 12)?,
+                increment: Fp3232 {
+                    integral: rd_i32(buf, pos + 16)?,
+                    frac: rd_u32(buf, pos + 20)?,
+                },
+            })
+        } else {
+            DeviceClassData::Other
+        };
+        classes.push(DeviceClass { type_: ctype, sourceid, data });
+        pos += clen_bytes;
+    }
+    Ok((classes, pos))
+}
+
 pub(crate) fn parse_xi_query_device(buf: &[u8]) -> Result<XIQueryDeviceReply, ParseError> {
     if buf.len() < 32 {
         return Err(ParseError::InsufficientData);
@@ -384,36 +469,12 @@ pub(crate) fn parse_xi_query_device(buf: &[u8]) -> Result<XIQueryDeviceReply, Pa
         let name = buf.get(pos..name_end).ok_or(ParseError::InsufficientData)?.to_vec();
         let name_padded = (name_len + 3) & !3;
         pos = pos.checked_add(name_padded).ok_or(ParseError::InsufficientData)?;
-
-        let mut classes = Vec::with_capacity(check_capacity(buf.len() - pos, num_classes, 8)?);
-        for _ in 0..num_classes {
-            if buf.len().saturating_sub(pos) < 8 {
-                return Err(ParseError::InsufficientData);
-            }
-            let ctype = rd_u16(buf, pos)?;
-            let clen_words = usize::from(rd_u16(buf, pos + 2)?);
-            let clen_bytes = clen_words.checked_mul(4).ok_or(ParseError::InsufficientData)?;
-            if clen_bytes < 8 || buf.len().saturating_sub(pos) < clen_bytes {
-                return Err(ParseError::InsufficientData);
-            }
-            let sourceid = rd_u16(buf, pos + 4)?;
-            let data = if ctype == 3 && clen_bytes >= 24 {
-                // ScrollClass (type == 3): number@6, scroll_type@8, flags@12, increment@16..24
-                DeviceClassData::Scroll(ScrollClass {
-                    number: rd_u16(buf, pos + 6)?,
-                    scroll_type: ScrollType(rd_u16(buf, pos + 8)?),
-                    flags: rd_u32(buf, pos + 12)?,
-                    increment: Fp3232 {
-                        integral: rd_i32(buf, pos + 16)?,
-                        frac: rd_u32(buf, pos + 20)?,
-                    },
-                })
-            } else {
-                DeviceClassData::Other
-            };
-            classes.push(DeviceClass { type_: ctype, sourceid, data });
-            pos += clen_bytes;
+        if pos > buf.len() {
+            return Err(ParseError::InsufficientData);
         }
+
+        let (classes, next_pos) = parse_device_classes(buf, pos, num_classes)?;
+        pos = next_pos;
         infos.push(XIDeviceInfo { deviceid, type_, attachment, enabled, name, classes });
     }
     Ok(XIQueryDeviceReply { infos })

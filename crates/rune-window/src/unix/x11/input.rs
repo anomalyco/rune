@@ -126,59 +126,118 @@ pub(crate) struct DeviceValuators {
     pub(crate) sources: FxHashMap<u16, MouseScrollSource>,
 }
 
-impl DeviceValuators {
-    /// Queries XI2 device classes to discover horizontal/vertical scroll valuators and classify
-    /// each scrolling slave pointer as a wheel, touchpad, or unknown source.
-    pub(crate) fn refresh(&mut self, xconn: &XConnection) {
-        self.scroll.clear();
-        self.sources.clear();
-        if xconn.xi2_opcode().is_none() {
-            return;
+fn find_valuator_value(classes: &[xinput::DeviceClass], number: u16) -> Option<f64> {
+    classes.iter().find_map(|c| {
+        let val = c.data.as_valuator()?;
+        if val.number == number {
+            let v = fp3232_to_f64(val.value);
+            v.is_finite().then_some(v)
+        } else {
+            None
         }
-        let xcb = xconn.xcb();
-        let Ok(cookie) = xcb.xinput_xi_query_device(0u16 /* XIAllDevices */) else {
-            return;
-        };
-        let Ok(reply) = cookie.reply() else {
-            return;
-        };
-        let mut candidates = Vec::new();
-        for info in reply.infos {
-            let mut has_scroll = false;
-            let mut has_touch_class = false;
-            for class in info.classes {
-                if class.type_ == XI_TOUCH_CLASS {
-                    has_touch_class = true;
-                }
-                if let Some(scroll) = class.data.as_scroll() {
-                    let axis = match scroll.scroll_type {
-                        xinput::ScrollType::HORIZONTAL => ScrollAxis::Horizontal,
-                        xinput::ScrollType::VERTICAL => ScrollAxis::Vertical,
-                        _ => continue,
-                    };
-                    let inc = fp3232_to_f64(scroll.increment);
-                    if inc.is_finite() && inc != 0.0 {
-                        has_scroll = true;
-                        self.scroll.insert(
-                            (info.deviceid, scroll.number),
-                            ValuatorInfo { axis, increment: inc, last_value: None },
-                        );
-                    }
+    })
+}
+
+impl DeviceValuators {
+    /// Replaces scroll valuator entries for `device_id` from `classes`, seeding each scroll
+    /// valuator's `last_value` from its matching `ValuatorClass` position. Returns
+    /// `(has_scroll, has_touch_class)`.
+    pub(crate) fn update_device_classes(
+        &mut self,
+        device_id: u16,
+        classes: &[xinput::DeviceClass],
+    ) -> (bool, bool) {
+        self.scroll.retain(|&(dev, _), _| dev != device_id);
+        let mut has_scroll = false;
+        let mut has_touch_class = false;
+        for class in classes {
+            if class.type_ == XI_TOUCH_CLASS {
+                has_touch_class = true;
+            }
+            if let Some(scroll) = class.data.as_scroll() {
+                let axis = match scroll.scroll_type {
+                    xinput::ScrollType::HORIZONTAL => ScrollAxis::Horizontal,
+                    xinput::ScrollType::VERTICAL => ScrollAxis::Vertical,
+                    _ => continue,
+                };
+                let inc = fp3232_to_f64(scroll.increment);
+                if inc.is_finite() && inc != 0.0 {
+                    has_scroll = true;
+                    let last_value = find_valuator_value(classes, scroll.number);
+                    self.scroll.insert(
+                        (device_id, scroll.number),
+                        ValuatorInfo { axis, increment: inc, last_value },
+                    );
                 }
             }
+        }
+        (has_scroll, has_touch_class)
+    }
+
+    /// Rebuilds the scroll valuator map from an `XIQueryDevice` reply, seeding each scroll
+    /// valuator's `last_value` from its matching `ValuatorClass` position, and returns
+    /// `(device_id, has_touch_class)` candidates for source classification.
+    pub(crate) fn apply_query_device_infos(
+        &mut self,
+        infos: &[xinput::XIDeviceInfo],
+    ) -> Vec<(u16, bool)> {
+        self.scroll.clear();
+        self.sources.clear();
+        let mut candidates = Vec::new();
+        for info in infos {
+            let (has_scroll, has_touch_class) =
+                self.update_device_classes(info.deviceid, &info.classes);
             if has_scroll && matches!(info.type_, XI_SLAVE_POINTER | XI_FLOATING_SLAVE) {
                 candidates.push((info.deviceid, has_touch_class));
             }
         }
+        candidates
+    }
+
+    /// Applies an inline `XI_DeviceChanged` event to its target device (`sourceid`, falling back
+    /// to `deviceid` when `sourceid == 0`) without disturbing unrelated devices. Returns
+    /// `Some((device_id, has_touch_class))` when the device needs `XIListProperties` source
+    /// classification (newly scrolling device or `XIDeviceChange`).
+    pub(crate) fn apply_device_changed_event(
+        &mut self,
+        ev: &xinput::DeviceChangedEvent,
+    ) -> Option<(u16, bool)> {
+        let target_id = if ev.sourceid != 0 { ev.sourceid } else { ev.deviceid };
+        let was_known = self.scroll.keys().any(|&(dev, _)| dev == target_id);
+        let (has_scroll, has_touch_class) = self.update_device_classes(target_id, &ev.classes);
+        if !has_scroll {
+            self.sources.remove(&target_id);
+            None
+        } else if !was_known || ev.reason == xinput::ChangeReason::DEVICE_CHANGE {
+            Some((target_id, has_touch_class))
+        } else {
+            None
+        }
+    }
+
+    /// Updates `last_value` for every tracked scroll valuator from a fresh `XIQueryDevice` reply,
+    /// falling back to `None` for any valuator missing from the reply so stale positions cannot
+    /// produce a jump delta.
+    pub(crate) fn sync_positions_from_infos(&mut self, infos: &[xinput::XIDeviceInfo]) {
+        for (&(dev, num), val) in &mut self.scroll {
+            val.last_value = infos
+                .iter()
+                .find(|info| info.deviceid == dev)
+                .and_then(|info| find_valuator_value(&info.classes, num));
+        }
+    }
+
+    fn classify_device_sources(&mut self, xconn: &XConnection, candidates: &[(u16, bool)]) {
         if candidates.is_empty() {
             return;
         }
+        let xcb = xconn.xcb();
         // Pipeline atom lookups and `XIListProperties` calls into a single X11 round trip.
         let touchpad_cookies = TOUCHPAD_PROP_NAMES.map(|name| xcb.intern_atom(true, name).ok());
         let wheel_cookies = WHEEL_PROP_NAMES.map(|name| xcb.intern_atom(true, name).ok());
         let prop_cookies: Vec<_> = candidates
-            .into_iter()
-            .map(|(id, has_touch)| (id, has_touch, xcb.xinput_xi_list_properties(id).ok()))
+            .iter()
+            .map(|&(id, has_touch)| (id, has_touch, xcb.xinput_xi_list_properties(id).ok()))
             .collect();
         let atoms = ScrollPropertyAtoms {
             touchpad: touchpad_cookies.map(resolve_existing_atom),
@@ -190,21 +249,66 @@ impl DeviceValuators {
             let source = classify_scroll_source(has_touch, props, &atoms);
             if source != MouseScrollSource::Unknown {
                 self.sources.insert(id, source);
+            } else {
+                self.sources.remove(&id);
             }
+        }
+    }
+
+    /// Queries XI2 device classes to discover horizontal/vertical scroll valuators, seed their
+    /// current positions, and classify each scrolling slave pointer as a wheel, touchpad, or
+    /// unknown source.
+    pub(crate) fn refresh(&mut self, xconn: &XConnection) {
+        self.scroll.clear();
+        self.sources.clear();
+        if xconn.xi2_opcode().is_none() {
+            return;
+        }
+        let Ok(cookie) = xconn.xcb().xinput_xi_query_device(0u16 /* XIAllDevices */) else {
+            return;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return;
+        };
+        let candidates = self.apply_query_device_infos(&reply.infos);
+        self.classify_device_sources(xconn, &candidates);
+    }
+
+    /// Handles `XI_DeviceChanged` using its inline class list (avoiding a synchronous
+    /// `XIQueryDevice` round-trip that would race with an immediately following `XI_Motion`).
+    pub(crate) fn on_device_changed(
+        &mut self,
+        ev: &xinput::DeviceChangedEvent,
+        xconn: &XConnection,
+    ) {
+        if let Some(candidate) = self.apply_device_changed_event(ev) {
+            self.classify_device_sources(xconn, &[candidate]);
+        }
+    }
+
+    /// Re-syncs tracked scroll valuator positions from the X server when the pointer enters a
+    /// window so the first scroll step after entry is preserved without jumping across scrolls
+    /// performed outside the window. Falls back to clearing saved positions if `XIQueryDevice`
+    /// fails.
+    pub(crate) fn sync_on_enter(&mut self, xconn: &XConnection) {
+        if self.scroll.is_empty() {
+            return;
+        }
+        if xconn.xi2_opcode().is_some()
+            && let Ok(cookie) = xconn.xcb().xinput_xi_query_device(0u16 /* XIAllDevices */)
+            && let Ok(reply) = cookie.reply()
+        {
+            self.sync_positions_from_infos(&reply.infos);
+            return;
+        }
+        for val in self.scroll.values_mut() {
+            val.last_value = None;
         }
     }
 
     #[inline]
     pub(crate) fn source_of(&self, sourceid: u16) -> MouseScrollSource {
         self.sources.get(&sourceid).copied().unwrap_or(MouseScrollSource::Unknown)
-    }
-
-    pub(crate) fn reset_device(&mut self, device_id: u16) {
-        for ((dev, _), val) in &mut self.scroll {
-            if *dev == device_id {
-                val.last_value = None;
-            }
-        }
     }
 }
 

@@ -829,3 +829,134 @@ fn translate_ime_event_keeps_next_preedit_after_commit_without_restart() {
     assert!(translate_ime_event(&mut composing, WIN, ImeEvent::Update("다".into(), 3), true, false).is_none());
     assert!(!composing.contains(&WIN));
 }
+
+#[test]
+fn xi2_scroll_valuators_preserve_first_step_across_startup_slave_switch_and_enter() {
+    use crate::event::MouseScrollSource;
+    use rune_x11::xinput::{
+        ChangeReason, DeviceChangedEvent, DeviceClass, DeviceClassData, ScrollClass, ScrollType,
+        ValuatorClass, XIDeviceInfo,
+    };
+
+    const MASTER_PTR: u16 = 2;
+    const POINTER_SLAVE: u16 = 6;
+    const WHEEL_SLAVE: u16 = 7;
+    const XI_SLAVE_POINTER: u16 = 3;
+
+    let valuator = |sourceid: u16, number: u16, val: i32| DeviceClass {
+        type_: 2,
+        sourceid,
+        data: DeviceClassData::Valuator(ValuatorClass {
+            number,
+            label: 0,
+            min: fp(0),
+            max: fp(0),
+            value: fp(val),
+            resolution: 0,
+            mode: 0,
+        }),
+    };
+    let scroll = |sourceid: u16, number: u16, scroll_type: ScrollType, inc: i32| DeviceClass {
+        type_: 3,
+        sourceid,
+        data: DeviceClassData::Scroll(ScrollClass {
+            number,
+            scroll_type,
+            flags: 0,
+            increment: fp(inc),
+        }),
+    };
+    let make_infos = |h_val: i32, v_val: i32| {
+        vec![
+            XIDeviceInfo {
+                deviceid: POINTER_SLAVE,
+                type_: XI_SLAVE_POINTER,
+                attachment: MASTER_PTR,
+                enabled: true,
+                name: b"xwayland-relative-pointer".to_vec(),
+                classes: vec![valuator(POINTER_SLAVE, 0, 0), valuator(POINTER_SLAVE, 1, 0)],
+            },
+            // Put ScrollClass before ValuatorClass on vertical axis to verify order independence.
+            XIDeviceInfo {
+                deviceid: WHEEL_SLAVE,
+                type_: XI_SLAVE_POINTER,
+                attachment: MASTER_PTR,
+                enabled: true,
+                name: b"xwayland-pointer".to_vec(),
+                classes: vec![
+                    valuator(WHEEL_SLAVE, 2, h_val),
+                    scroll(WHEEL_SLAVE, 2, ScrollType::HORIZONTAL, 15),
+                    scroll(WHEEL_SLAVE, 3, ScrollType::VERTICAL, 15),
+                    valuator(WHEEL_SLAVE, 3, v_val),
+                ],
+            },
+        ]
+    };
+
+    let mut valuators = DeviceValuators::default();
+    let candidates = valuators.apply_query_device_infos(&make_infos(0, 120));
+    assert_eq!(candidates, vec![(WHEEL_SLAVE, false)]);
+    valuators.sources.insert(WHEEL_SLAVE, MouseScrollSource::Wheel);
+
+    // 1. First two wheel steps right after startup: first step must NOT be dropped.
+    let v_mask = [1u32 << 3];
+    assert_eq!(decode_xi_scroll_valuators(WHEEL_SLAVE, &v_mask, &[fp(135)], &mut valuators), (0.0, -1.0));
+    assert_eq!(decode_xi_scroll_valuators(WHEEL_SLAVE, &v_mask, &[fp(150)], &mut valuators), (0.0, -1.0));
+
+    // 2. XWayland pointer move -> slave switch to pointer-only slave, then wheel turn -> slave
+    // switch back to wheel slave carrying pre-motion position 150. Neither drops the next step or
+    // requires reclassifying the known wheel device.
+    let to_pointer = DeviceChangedEvent {
+        sequence: 1,
+        deviceid: MASTER_PTR,
+        time: 10,
+        sourceid: POINTER_SLAVE,
+        reason: ChangeReason::SLAVE_SWITCH,
+        classes: vec![valuator(POINTER_SLAVE, 0, 10), valuator(POINTER_SLAVE, 1, 20)],
+    };
+    assert_eq!(valuators.apply_device_changed_event(&to_pointer), None);
+    assert_eq!(valuators.scroll[&(WHEEL_SLAVE, 3)].last_value, Some(150.0));
+    assert_eq!(valuators.source_of(WHEEL_SLAVE), MouseScrollSource::Wheel);
+
+    let to_wheel = DeviceChangedEvent {
+        sequence: 2,
+        deviceid: MASTER_PTR,
+        time: 11,
+        sourceid: WHEEL_SLAVE,
+        reason: ChangeReason::SLAVE_SWITCH,
+        classes: vec![
+            valuator(WHEEL_SLAVE, 2, 0),
+            scroll(WHEEL_SLAVE, 2, ScrollType::HORIZONTAL, 15),
+            valuator(WHEEL_SLAVE, 3, 150),
+            scroll(WHEEL_SLAVE, 3, ScrollType::VERTICAL, 15),
+        ],
+    };
+    assert_eq!(valuators.apply_device_changed_event(&to_wheel), None);
+    assert_eq!(valuators.source_of(WHEEL_SLAVE), MouseScrollSource::Wheel);
+    assert_eq!(decode_xi_scroll_valuators(WHEEL_SLAVE, &v_mask, &[fp(165)], &mut valuators), (0.0, -1.0));
+    assert_eq!(decode_xi_scroll_valuators(WHEEL_SLAVE, &v_mask, &[fp(180)], &mut valuators), (0.0, -1.0));
+
+    // 3. Pointer leaves window, user scrolls +50 steps outside (180 -> 930) and +2 horizontal
+    // steps (0 -> 30), then pointer re-enters. Syncing from XIQueryDevice prevents both a 51-step
+    // jump and dropping the first step after entry.
+    valuators.sync_positions_from_infos(&make_infos(30, 930));
+    assert_eq!(decode_xi_scroll_valuators(WHEEL_SLAVE, &v_mask, &[fp(945)], &mut valuators), (0.0, -1.0));
+    assert_eq!(decode_xi_scroll_valuators(WHEEL_SLAVE, &v_mask, &[fp(960)], &mut valuators), (0.0, -1.0));
+    assert_eq!(decode_xi_scroll_valuators(WHEEL_SLAVE, &[1u32 << 2], &[fp(45)], &mut valuators), (-1.0, 0.0));
+
+    // 4. Newly hotplugged scroll device via XI_DeviceChanged requests classification and seeds
+    // position immediately; missing device on sync_positions_from_infos clears to None safely.
+    let hotplug = DeviceChangedEvent {
+        sequence: 3,
+        deviceid: MASTER_PTR,
+        time: 20,
+        sourceid: 9,
+        reason: ChangeReason::SLAVE_SWITCH,
+        classes: vec![valuator(9, 3, 60), scroll(9, 3, ScrollType::VERTICAL, 15)],
+    };
+    assert_eq!(valuators.apply_device_changed_event(&hotplug), Some((9, false)));
+    assert_eq!(decode_xi_scroll_valuators(9, &v_mask, &[fp(75)], &mut valuators), (0.0, -1.0));
+    valuators.sync_positions_from_infos(&make_infos(45, 960));
+    assert_eq!(valuators.scroll[&(9, 3)].last_value, None);
+    assert_eq!(valuators.scroll[&(WHEEL_SLAVE, 3)].last_value, Some(960.0));
+}
