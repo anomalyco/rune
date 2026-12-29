@@ -23,6 +23,7 @@ fn bare_player(kind: Kind) -> Player {
         notified: AtomicU64::new(0),
         native: Mutex::new(backend::Native::default()),
         text_tracks: TextTrackSlot::default(),
+        grade: Default::default(),
         backend: &BACKEND,
     });
     Player { surface: NativeSurface::with_video_source(shared.clone()), shared }

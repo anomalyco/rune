@@ -142,6 +142,7 @@ pub(super) fn create_media_stream(stream: JsValue) -> Player {
         waker: WakerSlot::default(),
         notified: AtomicU64::new(0),
         native: Mutex::new(Native { live_stream: slot, ..Native::default() }),
+        grade: Default::default(),
         backend: &BACKEND,
     });
     register_enable_hook();
@@ -167,6 +168,7 @@ pub(super) fn create_custom(
             custom: custom::CustomSourceSlot::Pending(attach),
             ..Native::default()
         }),
+        grade: Default::default(),
         backend: &BACKEND,
     });
     register_enable_hook();

@@ -115,7 +115,7 @@ pub use hdr::{
 #[doc(hidden)]
 pub use pipeline::Building;
 #[doc(hidden)]
-pub use pipeline::ImportedToken;
+pub use pipeline::{ImportedToken, SurfaceFrameOverride, SurfaceOverrideFn};
 pub use pipeline::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, ImportResidency,
     ImportedSurface, SurfaceImporter, SurfaceRenderer, external_texture_descriptor,

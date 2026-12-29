@@ -128,6 +128,7 @@ fn bare_audio() -> Arc<Shared> {
         notified: AtomicU64::new(0),
         native: Mutex::new(backend::Native::default()),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))] text_tracks: Default::default(),
+        grade: Default::default(),
         backend: &BACKEND,
     })
 }
@@ -151,6 +152,7 @@ fn bare_video() -> Arc<Shared> {
         notified: AtomicU64::new(0),
         native: Mutex::new(backend::Native::default()),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))] text_tracks: Default::default(),
+        grade: Default::default(),
         backend: &BACKEND,
     })
 }

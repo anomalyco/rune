@@ -21,6 +21,7 @@ fn make_shared(kind: Kind, url: &str) -> Arc<Shared> {
         native: Mutex::new(crate::video::backend::Native::default()),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         text_tracks: Default::default(),
+        grade: Default::default(),
         backend: &crate::video::BACKEND,
     })
 }

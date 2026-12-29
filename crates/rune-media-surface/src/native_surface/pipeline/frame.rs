@@ -238,6 +238,19 @@ impl SurfaceRenderer {
         draws: &[SurfaceDraw],
         viewport: (u32, u32),
     ) {
+        self.prepare_with_overrides(device, queue, draws, viewport, None);
+    }
+
+    /// Like [`Self::prepare`], optionally substituting a pre-rendered GPU texture per draw.
+    #[doc(hidden)]
+    pub fn prepare_with_overrides(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        draws: &[SurfaceDraw],
+        viewport: (u32, u32),
+        mut overrides: Option<&mut super::SurfaceOverrideFn<'_>>,
+    ) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             *self.queries_used.get_mut() = false;
@@ -311,14 +324,19 @@ impl SurfaceRenderer {
                     p.binding.get_mut().unwrap_or_else(|e| e.into_inner()).binds.retain(|(tex, _, _)| &tex[0] != retired);
                 }
             }
-            let f = &imported.frame;
-            let display = f.meta.display;
-            let upright = display.display_size();
-            let crop = display.crop();
+            let ov = overrides.as_deref_mut().and_then(|cb| {
+                cb(&d.surface, &ImportedSurface { imported: imported.clone(), mirrored, revision: imported_revision })
+            });
+            let meta = super::post::SampledMeta::resolve(&imported.frame, mirrored, ov.as_ref());
+            let ov_planes = ov.as_ref().map(|o| [o.texture.clone(), o.texture.clone()]);
+            let sample_textures = ov_planes.as_ref().unwrap_or(&imported.textures);
+            let ov_tex = ov.map(|o| o.texture);
+            let has_override = ov_tex.is_some();
+            let upright = meta.upright;
             let image = super::super::place::image_rect(d.rect, upright, d.fit, d.place);
             let filter = d.filter;
             let sampler = match filter { ImageFilter::Linear => &self.sampler, ImageFilter::Nearest => &self.sampler_nearest };
-            let exact = display.sample_aspect().is_square()
+            let exact = meta.square_sar
                 && (image[2] - upright[0] as f32).abs() < 0.001
                 && (image[3] - upright[1] as f32).abs() < 0.001
                 && (image[0] - image[0].round()).abs() < 0.001
@@ -326,7 +344,7 @@ impl SurfaceRenderer {
             // Under Nearest, zero source dimensions keep `video.wgsl`'s tap count at 1x1 so
             // downscaling also point-samples once at mip level 0 instead of averaging taps.
             let sampling_dims = match filter {
-                ImageFilter::Linear => [crop.width as f32, crop.height as f32],
+                ImageFilter::Linear => meta.crop_size,
                 ImageFilter::Nearest => [0.0, 0.0],
             };
             let u = Uniforms {
@@ -337,8 +355,8 @@ impl SurfaceRenderer {
                 clip: d.clip,
                 fade: d.fade,
                 color: {
-                    let mut c = color_uniform(f.format, f.color, self.srgb_blend, d.opacity);
-                    if f.premultiplied_alpha {
+                    let mut c = color_uniform(meta.format, meta.color, self.srgb_blend, d.opacity);
+                    if meta.premultiplied_alpha {
                         c[1] += COLOR_FLAG_PREMULTIPLIED as f32;
                     }
                     c
@@ -347,11 +365,11 @@ impl SurfaceRenderer {
                     if exact { 1.0 } else { 0.0 },
                     sampling_dims[0],
                     sampling_dims[1],
-                    if mirrored { 1.0 } else { 0.0 },
+                    if meta.mirrored { 1.0 } else { 0.0 },
                 ],
-                orient: f.orient.0.map(f32::from),
-                hdr: hdr::hdr_uniform(f.color.transfer, f.hdr_peak_nits, effective_headroom),
-                crop: display.crop_pixel_rect(),
+                orient: meta.orient,
+                hdr: hdr::hdr_uniform(meta.color.transfer, meta.hdr_peak_nits, effective_headroom),
+                crop: meta.crop_px,
             };
             let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u.to_words());
             // The same draw with a new picture keeps its uniform buffer, and its bind group too
@@ -378,7 +396,7 @@ impl SurfaceRenderer {
                 let uniform_changed = binding.uniform_cache.update_full(uniform_bytes, staging_lost);
                 if should_replace_uniform(*p.uniform_encoded_epoch.get_mut(), submit_epoch, uniform_changed) {
                     binding.uniform = create_uniform_buffer(device, &uniform_bytes);
-                    binding.bind = bind_group(device, &self.layout, sampler, &binding.uniform, &imported.textures);
+                    binding.bind = bind_group(device, &self.layout, sampler, &binding.uniform, sample_textures);
                     binding.binds.clear();
                     *p.uniform_encoded_epoch.get_mut() = UNENCODED_EPOCH;
                 } else {
@@ -390,9 +408,11 @@ impl SurfaceRenderer {
                         );
                     }
                     let prev_filter = p.filter;
-                    let textures_changed = !Arc::ptr_eq(&p.imported, &imported) && p.imported.textures != imported.textures;
+                    let textures_changed = super::post::textures_changed(&p.imported, p.override_tex.as_ref(), &imported, ov_tex.as_ref());
                     if prev_filter != filter || textures_changed {
-                        let same_stream = p.imported.frame.size == imported.frame.size
+                        let same_stream = p.override_tex.is_none()
+                            && !has_override
+                            && p.imported.frame.size == imported.frame.size
                             && p.imported.frame.format == imported.frame.format
                             && std::mem::discriminant(&p.imported.frame.source) == std::mem::discriminant(&imported.frame.source);
                         if !same_stream { binding.binds.clear(); }
@@ -402,9 +422,9 @@ impl SurfaceRenderer {
                                 .position(|(t, flt, _)| *flt == filter && *t == imported.textures)
                                 .and_then(|i| binding.binds.remove(i))
                                 .map(|entry| entry.2)
-                                .unwrap_or_else(|| bind_group(device, &self.layout, sampler, &binding.uniform, &imported.textures))
+                                .unwrap_or_else(|| bind_group(device, &self.layout, sampler, &binding.uniform, sample_textures))
                         } else {
-                            bind_group(device, &self.layout, sampler, &binding.uniform, &imported.textures)
+                            bind_group(device, &self.layout, sampler, &binding.uniform, sample_textures)
                         };
                         let prev_exported = self.staging.as_deref().is_some_and(|e| e.byte_rings.is_exported(key, &p.imported.textures[0]));
                         let old = std::mem::replace(&mut binding.bind, next_bind);
@@ -416,12 +436,13 @@ impl SurfaceRenderer {
                 }
                 if p.surface.key() != d.surface.key() { p.surface_id = d.surface.id(); }
                 p.imported = imported;
+                p.override_tex = ov_tex;
                 p.before = d.before_instance;
                 p.surface = d.surface.clone();
                 p.filter = filter;
             } else {
                 let uniform = create_uniform_buffer(device, &uniform_bytes);
-                let bind = bind_group(device, &self.layout, sampler, &uniform, &imported.textures);
+                let bind = bind_group(device, &self.layout, sampler, &uniform, sample_textures);
                 let p = Prepared {
                     drawn: std::sync::atomic::AtomicBool::new(false),
                     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -434,6 +455,7 @@ impl SurfaceRenderer {
                         binds: std::collections::VecDeque::new(),
                     }),
                     imported,
+                    override_tex: ov_tex,
                     surface: d.surface.clone(),
                     surface_id: d.surface.id(),
                     rect: d.rect,
@@ -466,7 +488,7 @@ impl SurfaceRenderer {
                 d.clip,
                 [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
             );
-            let effective_delta = (imported_revision == revision)
+            let effective_delta = (!has_override && imported_revision == revision)
                 .then_some(byte_delta)
                 .flatten();
             tracked.push(TrackedSurfaceDraw::from_prepared(
@@ -657,7 +679,8 @@ impl SurfaceRenderer {
                     let device = self.importer.device();
                     let next_uniform = create_uniform_buffer(device, &binding.uniform_cache.bytes);
                     let sampler = match p.filter { ImageFilter::Linear => &self.sampler, ImageFilter::Nearest => &self.sampler_nearest };
-                    let next_bind = bind_group(device, &self.layout, sampler, &next_uniform, &p.imported.textures);
+                    let ov_planes = p.override_tex.as_ref().map(|t| [t.clone(), t.clone()]);
+                    let next_bind = bind_group(device, &self.layout, sampler, &next_uniform, ov_planes.as_ref().unwrap_or(&p.imported.textures));
                     retired = Some((
                         std::mem::replace(&mut binding.uniform, next_uniform),
                         std::mem::replace(&mut binding.bind, next_bind),

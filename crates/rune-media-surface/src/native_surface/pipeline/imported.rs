@@ -242,6 +242,20 @@ impl ImportedSurface {
         self.imported.logical_plane_bytes().0
     }
 
+    /// Optional HDR peak luminance in nits carried by the underlying frame.
+    #[doc(hidden)]
+    #[inline]
+    pub fn hdr_peak_nits(&self) -> Option<f32> {
+        self.imported.frame.hdr_peak_nits
+    }
+
+    /// Whether the underlying frame's RGB channels are premultiplied by alpha.
+    #[doc(hidden)]
+    #[inline]
+    pub fn premultiplied_alpha(&self) -> bool {
+        self.imported.frame.premultiplied_alpha
+    }
+
     /// Returns a non-owning token matching this exact imported frame while it remains alive.
     #[doc(hidden)]
     #[inline]
