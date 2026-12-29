@@ -8,9 +8,9 @@ use rune_core::android_ffi::{
     JNI_FALSE, JNIEnv, jbyte, jbyteArray, jclass, jlong, jlongArray, jobject, jobjectArray, jsize,
 };
 use rune_media_av::video::android_bridge::{
-    AndroidAudioFocusState, AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus,
-    STATUS_FLAG_BUFFERING, check_plane_bounds, color_info_from_media_format,
-    validate_frame_dimensions,
+    AndroidActiveAudioTrack, AndroidAudioFocusState, AndroidAudioTrack, AndroidDecodedFrame,
+    AndroidFramePixels, AndroidSessionStatus, STATUS_FLAG_BUFFERING, check_plane_bounds,
+    color_info_from_media_format, validate_frame_dimensions,
 };
 
 use super::super::bridge::{LocalRef, from_jstring, jni_clear_exception, to_jstring_ref};
@@ -230,6 +230,97 @@ pub(super) unsafe fn parse_frame_packet(
                 v_pixel_stride,
             },
         })
+    }
+}
+
+const MAX_AUDIO_TRACKS: usize = 128;
+const ACTIVE_AUDIO_TRACK_PENDING: jlong = -2;
+
+pub(super) fn decode_active_audio_track(raw: jlong) -> AndroidActiveAudioTrack {
+    if raw == ACTIVE_AUDIO_TRACK_PENDING {
+        AndroidActiveAudioTrack::Pending
+    } else if let Ok(id) = u64::try_from(raw) {
+        AndroidActiveAudioTrack::Track(id)
+    } else {
+        AndroidActiveAudioTrack::None
+    }
+}
+
+pub(super) unsafe fn parse_audio_tracks(
+    env: *mut JNIEnv,
+    arr: jobjectArray,
+) -> (Vec<AndroidAudioTrack>, AndroidActiveAudioTrack) {
+    if arr.is_null() {
+        return (Vec::new(), AndroidActiveAudioTrack::None);
+    }
+    // SAFETY: `env` and `arr` are valid JNI handles for `Object[2]` (`long[]`, `String[]`).
+    unsafe {
+        let Some(get_len) = (**env).GetArrayLength else {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        };
+        let Some(get_elem) = (**env).GetObjectArrayElement else {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        };
+        let len = get_len(env, arr);
+        if jni_clear_exception(env) || len < 2 {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        }
+        let meta_obj = LocalRef::adopt(env, get_elem(env, arr, 0));
+        if jni_clear_exception(env) || meta_obj.obj().is_null() {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        }
+        let strs_obj = LocalRef::adopt(env, get_elem(env, arr, 1));
+        if jni_clear_exception(env) || strs_obj.obj().is_null() {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        }
+        let meta_len_raw = get_len(env, meta_obj.obj());
+        if jni_clear_exception(env) || meta_len_raw < 1 {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        }
+        let strs_len_raw = get_len(env, strs_obj.obj());
+        if jni_clear_exception(env) || strs_len_raw < 0 {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        }
+        let Ok(meta_len) = usize::try_from(meta_len_raw) else {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        };
+        let Ok(strs_len) = usize::try_from(strs_len_raw) else {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        };
+        let count = ((meta_len - 1) / 3).min(strs_len / 3).min(MAX_AUDIO_TRACKS);
+        let Some(meta) = read_long_array(env, meta_obj.obj(), 1 + count * 3) else {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        };
+        let active = decode_active_audio_track(meta[0]);
+        let mut tracks = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = 1 + i * 3;
+            let Ok(id) = u64::try_from(meta[base]) else { continue };
+            let channels = u32::try_from(meta[base + 1]).ok().filter(|&ch| ch > 0);
+            let is_default = meta[base + 2] != 0;
+            let sbase = (i * 3) as jsize;
+            let mime_ref = LocalRef::adopt(env, get_elem(env, strs_obj.obj(), sbase));
+            if jni_clear_exception(env) {
+                break;
+            }
+            let lang_ref = LocalRef::adopt(env, get_elem(env, strs_obj.obj(), sbase + 1));
+            if jni_clear_exception(env) {
+                break;
+            }
+            let label_ref = LocalRef::adopt(env, get_elem(env, strs_obj.obj(), sbase + 2));
+            if jni_clear_exception(env) {
+                break;
+            }
+            let mime = if mime_ref.obj().is_null() {
+                String::new()
+            } else {
+                from_jstring(env, mime_ref.obj()).unwrap_or_default()
+            };
+            let language = (!lang_ref.obj().is_null()).then(|| from_jstring(env, lang_ref.obj())).flatten();
+            let label = (!label_ref.obj().is_null()).then(|| from_jstring(env, label_ref.obj())).flatten();
+            tracks.push(AndroidAudioTrack { id, mime, language, label, channels, is_default });
+        }
+        (tracks, active)
     }
 }
 

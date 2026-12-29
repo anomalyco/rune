@@ -22,12 +22,14 @@ use rune_core::android_ffi::{
     JNI_FALSE, JNI_TRUE, JNIEnv, jclass, jint, jlong, jmethodID, jobject, jvalue,
 };
 use rune_media_av::video::android_bridge::{
-    AndroidDecodedFrame, AndroidOpenSpec, AndroidPlayerFactory, AndroidPlayerSession,
-    AndroidSessionStatus, AndroidSourceSpec, install_android_player_factory,
+    AndroidActiveAudioTrack, AndroidAudioTrack, AndroidDecodedFrame, AndroidOpenSpec,
+    AndroidPlayerFactory, AndroidPlayerSession, AndroidSessionStatus, AndroidSourceSpec,
+    install_android_player_factory,
 };
 
 use self::marshal::{
-    parse_frame_packet, parse_status_longs, take_exception_message, to_string_array,
+    decode_active_audio_track, parse_audio_tracks, parse_frame_packet, parse_status_longs,
+    take_exception_message, to_string_array,
 };
 use self::stream::{
     native_stream_cancel, native_stream_close, native_stream_read, native_stream_size,
@@ -88,6 +90,9 @@ struct MediaClassCache {
     seek_to: jmethodID,
     restart: jmethodID,
     take_frame: jmethodID,
+    get_audio_tracks: jmethodID,
+    get_active_audio_track: jmethodID,
+    select_audio_track: jmethodID,
     pause_for_background: jmethodID,
     close: jmethodID,
 }
@@ -178,6 +183,9 @@ pub(super) unsafe fn register_media_natives(env: *mut JNIEnv) {
         let seek_to = method_id(env, cls, c"seekTo", c"(JZ)V");
         let restart = method_id(env, cls, c"restart", c"(F)V");
         let take_frame = method_id(env, cls, c"takeFrame", c"()[Ljava/lang/Object;");
+        let get_audio_tracks = method_id(env, cls, c"getAudioTracks", c"()[Ljava/lang/Object;");
+        let get_active_audio_track = method_id(env, cls, c"getActiveAudioTrack", c"()J");
+        let select_audio_track = method_id(env, cls, c"selectAudioTrack", c"(I)Z");
         let pause_for_background = method_id(env, cls, c"pauseForBackground", c"()V");
         let close = method_id(env, cls, c"close", c"()V");
 
@@ -223,6 +231,9 @@ pub(super) unsafe fn register_media_natives(env: *mut JNIEnv) {
             seek_to,
             restart,
             take_frame,
+            get_audio_tracks,
+            get_active_audio_track,
+            select_audio_track,
             pause_for_background,
             close,
         };
@@ -543,6 +554,88 @@ impl AndroidPlayerSession for JniPlayerSession {
             }
         })
         .flatten()
+    }
+
+    fn audio_tracks(&self) -> (Vec<AndroidAudioTrack>, AndroidActiveAudioTrack) {
+        if self.closed.load(Ordering::Acquire) {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        }
+        let Some(cache) = MEDIA_CLASS.get() else {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        };
+        if cache.get_audio_tracks.is_null() {
+            return (Vec::new(), AndroidActiveAudioTrack::None);
+        }
+        with_jni_env(|env| {
+            // SAFETY: `env` is attached and `self.obj` is a live global ref until `Drop`.
+            unsafe {
+                let Some(call) = (**env).CallObjectMethodA else {
+                    return (Vec::new(), AndroidActiveAudioTrack::None);
+                };
+                let arr = LocalRef::adopt(
+                    env,
+                    call(env, self.obj, cache.get_audio_tracks, ptr::null()),
+                );
+                if jni_clear_exception(env) || arr.obj().is_null() {
+                    return (Vec::new(), AndroidActiveAudioTrack::None);
+                }
+                parse_audio_tracks(env, arr.obj())
+            }
+        })
+        .unwrap_or((Vec::new(), AndroidActiveAudioTrack::None))
+    }
+
+    fn active_audio_track(&self) -> AndroidActiveAudioTrack {
+        if self.closed.load(Ordering::Acquire) {
+            return AndroidActiveAudioTrack::None;
+        }
+        let Some(cache) = MEDIA_CLASS.get() else {
+            return AndroidActiveAudioTrack::None;
+        };
+        if cache.get_active_audio_track.is_null() {
+            return AndroidActiveAudioTrack::None;
+        }
+        with_jni_env(|env| {
+            // SAFETY: `env` is attached and `self.obj` is a live global ref until `Drop`.
+            unsafe {
+                let Some(call) = (**env).CallLongMethodA else {
+                    return AndroidActiveAudioTrack::None;
+                };
+                let raw = call(env, self.obj, cache.get_active_audio_track, ptr::null());
+                if jni_clear_exception(env) {
+                    return AndroidActiveAudioTrack::None;
+                }
+                decode_active_audio_track(raw)
+            }
+        })
+        .unwrap_or(AndroidActiveAudioTrack::None)
+    }
+
+    fn select_audio_track(&self, id: u64) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(track_index) = jint::try_from(id) else {
+            return false;
+        };
+        let Some(cache) = MEDIA_CLASS.get() else {
+            return false;
+        };
+        if cache.select_audio_track.is_null() {
+            return false;
+        }
+        let args = [jvalue { i: track_index }];
+        with_jni_env(|env| {
+            // SAFETY: `env` is attached and `self.obj` is a live global ref until `Drop`.
+            unsafe {
+                let Some(call) = (**env).CallBooleanMethodA else {
+                    return false;
+                };
+                let ok = call(env, self.obj, cache.select_audio_track, args.as_ptr());
+                !jni_clear_exception(env) && ok != JNI_FALSE
+            }
+        })
+        .unwrap_or(false)
     }
 
     fn pause_for_background(&self) {

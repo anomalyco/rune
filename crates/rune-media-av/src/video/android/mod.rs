@@ -5,6 +5,9 @@
 //! contracts (`bridge`) compile on every test target so Linux CI exercises YUV_420_888 conversion,
 //! bounds checks, PTS sync/clamping, and lifecycle state transitions without an Android emulator.
 
+mod audio_tracks;
+#[cfg(test)]
+mod audio_tracks_tests;
 pub mod bridge;
 mod focus;
 #[cfg(test)]
@@ -55,6 +58,7 @@ use std::sync::{Arc, Weak};
 pub(crate) struct Native {
     pub(super) session: Option<Box<dyn AndroidPlayerSession>>,
     pub(super) plane_pool: Option<PlaneBufferPool>,
+    pub(super) audio_tracks: audio_tracks::AndroidAudioTrackSync,
 }
 
 #[cfg(target_os = "android")]
@@ -148,6 +152,7 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
             volume,
             wake,
         })?;
+        self.native.audio_tracks = audio_tracks::AndroidAudioTrackSync::default();
         if let Some(old_session) = self.native.session.replace(session) {
             self.deferred_close.sessions.push(old_session);
         }
@@ -158,6 +163,7 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
     }
 
     fn stop_session(&mut self) {
+        self.native.audio_tracks = audio_tracks::AndroidAudioTrackSync::default();
         if let Some(session) = self.native.session.take() {
             self.deferred_close.sessions.push(session);
         }
@@ -242,6 +248,12 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
             .session
             .as_ref()
             .map_or(AndroidAudioFocusState::Active, |s| s.status().audio_focus)
+    }
+
+    fn sync_audio_tracks(&mut self, c: &mut super::Control) {
+        if let Some(session) = self.native.session.as_deref() {
+            audio_tracks::sync(c, &mut self.native.audio_tracks, session, self.shared.audio.is_some());
+        }
     }
 
     fn take_frame(&mut self) -> Option<Result<(PooledByteFrame, Orient, f64), String>> {

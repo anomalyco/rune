@@ -542,6 +542,7 @@ pub(crate) trait AndroidMediaHost {
     fn audio_focus(&self) -> AndroidAudioFocusState {
         AndroidAudioFocusState::Active
     }
+    fn sync_audio_tracks(&mut self, _c: &mut Control) {}
     fn take_frame(&mut self) -> Option<Result<(Self::Frame, Orient, f64), String>>;
     fn push_frame(&mut self, frame: Self::Frame, orient: Orient, frame_id: u64) -> Result<(), String>;
 }
@@ -634,6 +635,8 @@ pub(crate) fn run_android_turn(
     if !c.stage.ready() {
         return true;
     }
+
+    host.sync_audio_tracks(c);
 
     let mut frame_landed = None;
     if c.kind == Kind::Video && push_video && !host.seeking() {

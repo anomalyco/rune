@@ -495,6 +495,57 @@ private fun testPairedPlaybackHelpers() {
     ) { "do not sample audio position while seeking" }
 }
 
+private fun testAudioTrackSelectionHelpers() {
+    assertEq(pickInitialAudioTrackIndex(emptyList()), -1, "empty list -> -1")
+    val t1 = RuneAudioTrackEntry(1, "audio/mp4a-latm", "eng", "English", 2, isDefault = false)
+    val t2 = RuneAudioTrackEntry(3, "audio/mp4a-latm", "jpn", "Japanese", 2, isDefault = true)
+    assertEq(pickInitialAudioTrackIndex(listOf(t1, t2)), 3, "prefers default track")
+    val t2NoDef = t2.copy(isDefault = false)
+    assertEq(pickInitialAudioTrackIndex(listOf(t1, t2NoDef)), 1, "falls back to first track")
+
+    val tracks = listOf(t1, t2)
+    assertEq(
+        decideAudioTrackSwitch(tracks, 3, -1, -1, 3, ready = true, hasError = false),
+        AudioTrackSwitchDecision.NO_OP,
+        "already active is no-op",
+    )
+    assertEq(
+        decideAudioTrackSwitch(tracks, 3, -1, -1, 1, ready = true, hasError = false),
+        AudioTrackSwitchDecision.SWITCH,
+        "known different track switches",
+    )
+    assertEq(
+        decideAudioTrackSwitch(tracks, 3, 1, -1, 3, ready = true, hasError = false),
+        AudioTrackSwitchDecision.SWITCH,
+        "switching back while another switch is in flight queues switch",
+    )
+    assertEq(
+        decideAudioTrackSwitch(tracks, 3, 1, -1, 1, ready = true, hasError = false),
+        AudioTrackSwitchDecision.NO_OP,
+        "re-requesting in-flight track is no-op",
+    )
+    assertEq(
+        decideAudioTrackSwitch(tracks, 3, -1, -1, 99, ready = true, hasError = false),
+        AudioTrackSwitchDecision.REJECT,
+        "unknown track rejected",
+    )
+    assertEq(
+        decideAudioTrackSwitch(tracks, 3, -1, -1, 1, ready = false, hasError = false),
+        AudioTrackSwitchDecision.REJECT,
+        "not ready rejected",
+    )
+    assertEq(
+        decideAudioTrackSwitch(tracks, 3, -1, -1, 1, ready = true, hasError = true),
+        AudioTrackSwitchDecision.REJECT,
+        "failed player rejected",
+    )
+
+    assertEq(encodeActiveAudioTrack(3, -1, -1), 3L, "settled active")
+    assertEq(encodeActiveAudioTrack(3, 1, -1), ACTIVE_AUDIO_TRACK_PENDING, "switching -> pending")
+    assertEq(encodeActiveAudioTrack(3, -1, 1), ACTIVE_AUDIO_TRACK_PENDING, "queued -> pending")
+    assertEq(encodeActiveAudioTrack(-1, -1, -1), -1L, "no active track")
+}
+
 fun main() {
     testFocusClassification()
     testClockTracksHeardPositionSmoothlyAcrossBurstWrites()
@@ -505,5 +556,6 @@ fun main() {
     testTrackSlotAppliesGainWhileWorkerWriteBlocks()
     testTrackSlotSerializesGainAgainstReplaceAndRelease()
     testPairedPlaybackHelpers()
-    println("RuneMediaAudioStateTest: all 9 tests passed")
+    testAudioTrackSelectionHelpers()
+    println("RuneMediaAudioStateTest: all 10 tests passed")
 }
