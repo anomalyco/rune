@@ -147,9 +147,17 @@ impl Hit {
 }
 
 #[doc(hidden)] pub fn hit(e: &crate::edit::TextEdit, l: TextFlow<'_>, x: f32, y: f32, s: f32, single: bool) -> Hit {
-    let h = (l.height() - 1e-3).max(0.0);
-    let ys = if single || x < 0.0 { (y * s).clamp(0.0, h) } else { (y * s).max(0.0) };
-    let at = l.hit(x * s, ys);
+    let height = l.height();
+    let h = (height - 1e-3).max(0.0);
+    let y_px = y * s;
+    let ys = if single || x < 0.0 { y_px.clamp(0.0, h) } else { y_px.max(0.0) };
+    let mut at = l.hit(x * s, ys);
+    if !single && y_px > height {
+        let (index, side) = l.line_edge_with_affinity(at.index, at.side, true);
+        at.index = index;
+        at.side = side;
+        at.before = None;
+    }
     Hit::from_display(e, at.index, at.side, at.before)
 }
 
