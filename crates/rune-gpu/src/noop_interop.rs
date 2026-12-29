@@ -52,6 +52,7 @@ mod vulkan_stubs {
         #[must_use] pub const fn has_external_fence_fd(&self) -> bool { false }
         #[must_use] pub const fn has_external_memory_dma_buf(&self) -> bool { false }
         #[must_use] pub const fn has_image_drm_format_modifier(&self) -> bool { false }
+        #[must_use] pub const fn has_image_format_list(&self) -> bool { false }
         #[must_use] pub const fn has_android_hardware_buffer(&self) -> bool { false }
         #[must_use] pub const fn has_sampler_ycbcr_conversion(&self) -> bool { false }
 
@@ -74,6 +75,19 @@ mod vulkan_stubs {
             desc: &TextureDescriptor<'_>,
             _drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
             _view_components: vk::ComponentMapping,
+            _initial_layout: vk::ImageLayout,
+        ) -> Texture {
+            self.create_texture(desc)
+        }
+
+        /// # Safety
+        /// No-op stub; returns a headless dummy texture.
+        pub unsafe fn texture_from_vk_image_plane(
+            &self,
+            _raw_image: vk::Image,
+            desc: &TextureDescriptor<'_>,
+            _drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+            _plane_aspect: vk::ImageAspectFlags,
             _initial_layout: vk::ImageLayout,
         ) -> Texture {
             self.create_texture(desc)

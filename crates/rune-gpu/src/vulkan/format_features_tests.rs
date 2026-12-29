@@ -1,8 +1,8 @@
 use super::VulkanError;
 use super::format_features::{
     DRM_FORMAT_MOD_INVALID, NORM16_FORMATS, can_query_dmabuf_modifiers,
-    has_importable_dmabuf_modifier, resolve_device_features, supports_16bit_norm_with,
-    validate_required_features,
+    has_importable_dmabuf_modifier, has_importable_sampled_planar_modifier,
+    resolve_device_features, supports_16bit_norm_with, validate_required_features,
 };
 use super::vk_ffi as vk;
 use crate::types::{Backends, DeviceDescriptor, Features, InstanceDescriptor};
@@ -128,6 +128,41 @@ fn has_importable_dmabuf_modifier_filters_invalid_and_handles_disjoint() {
         true
     }));
     assert_eq!(calls, 1);
+}
+
+#[test]
+fn has_importable_sampled_planar_modifier_requires_linear_and_mutable_flags() {
+    let sampled_only = vk::FormatFeatureFlags::SAMPLED_IMAGE;
+    let sampled_linear = sampled_only | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    let sampled_disjoint = sampled_linear | vk::FormatFeatureFlags::DISJOINT;
+    let base_flags = vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+
+    let bad = [
+        modifier_entry(DRM_FORMAT_MOD_INVALID, 2, sampled_disjoint),
+        modifier_entry(0, 0, sampled_linear),
+        modifier_entry(0, 5, sampled_disjoint),
+        modifier_entry(0, 2, sampled_only),
+        modifier_entry(0, 2, vk::FormatFeatureFlags::TRANSFER_SRC),
+    ];
+    assert!(!has_importable_sampled_planar_modifier(&bad, |_, _| {
+        panic!("unusable planar modifier must not be queried")
+    }));
+
+    let mut seen = Vec::new();
+    let non_disjoint = [modifier_entry(1, 2, sampled_linear)];
+    assert!(!has_importable_sampled_planar_modifier(&non_disjoint, |m, flags| {
+        seen.push((m, flags));
+        false
+    }));
+    assert_eq!(seen, vec![(1, base_flags)]);
+
+    seen.clear();
+    let disjoint = [modifier_entry(2, 2, sampled_disjoint)];
+    assert!(has_importable_sampled_planar_modifier(&disjoint, |m, flags| {
+        seen.push((m, flags));
+        flags == (base_flags | vk::ImageCreateFlags::DISJOINT)
+    }));
+    assert_eq!(seen, vec![(2, base_flags), (2, base_flags | vk::ImageCreateFlags::DISJOINT)]);
 }
 
 #[test]

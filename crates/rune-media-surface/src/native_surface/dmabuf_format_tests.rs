@@ -6,9 +6,9 @@ use super::dmabuf_format::{
     DRM_FORMAT_XVYU2101010, DRM_FORMAT_XYUV8888,
     ImportMode, ImportPlan, MAX_DMABUF_DIM, MAX_DMABUF_PLANES, ModifierProps, PlaneMeta,
     RawModifierCandidate, SUPPORTED_FORMATS, SWAP_RB_WGSL, VkFormatTag, barrier_aspects,
-    build_import_formats, check_format_features, checked_plane_span, filter_supported_modifiers,
-    format_fourcc, is_explicit_modifier, lookup_format, plan_import, plan_import_binding,
-    validate_buffer_planes,
+    build_import_formats, can_probe_biplanar_direct_sample, check_format_features,
+    checked_plane_span, filter_supported_modifiers, format_fourcc, is_explicit_modifier,
+    lookup_format, plan_import, plan_import_binding, validate_buffer_planes,
 };
 use super::{Format, Transfer};
 
@@ -111,6 +111,10 @@ fn supported_format_mappings_match_vulkan_and_wgpu_formats() {
         assert_eq!(spec.vk_format, vk);
         assert_eq!(spec.vk_format.can_direct_sample(), direct_ok);
         assert_eq!(spec.can_direct_sample(), direct_ok);
+        let planar_ok = planes == 2;
+        assert_eq!(spec.vk_format.can_direct_sample_planes(), planar_ok);
+        assert_eq!(spec.can_direct_sample_planes(), planar_ok);
+        assert_eq!(spec.can_any_direct_sample(), direct_ok || planar_ok);
         assert_eq!(spec.hal_format, hal);
         assert_eq!(spec.copy_formats, copy);
         assert_eq!(spec.surface_format(false), fmt_vid);
@@ -345,7 +349,7 @@ fn plan_import_prefers_direct_sample_and_falls_back_to_copy_cleanly() {
     ] {
         let spec = lookup_format(fourcc).unwrap();
         assert_eq!(
-            plan_import(spec, MOD_INTEL_Y_TILED, 1, true, &both_1, all_feats).unwrap(),
+            plan_import(spec, MOD_INTEL_Y_TILED, 1, true, &both_1, all_feats, false).unwrap(),
             ImportPlan {
                 binding: BindingPlan::SinglePlane,
                 mode: ImportMode::DirectSample { opaque_alpha: false },
@@ -353,7 +357,7 @@ fn plan_import_prefers_direct_sample_and_falls_back_to_copy_cleanly() {
         );
         // SAMPLED-only modifier (without TRANSFER_SRC) still imports directly.
         assert_eq!(
-            plan_import(spec, MOD_ARM_AFBC, 1, true, &sampled_only_1, all_feats).unwrap(),
+            plan_import(spec, MOD_ARM_AFBC, 1, true, &sampled_only_1, all_feats, false).unwrap(),
             ImportPlan {
                 binding: BindingPlan::SinglePlane,
                 mode: ImportMode::DirectSample { opaque_alpha: false },
@@ -361,7 +365,8 @@ fn plan_import_prefers_direct_sample_and_falls_back_to_copy_cleanly() {
         );
         // TRANSFER_SRC-only modifier falls back to Copy.
         assert_eq!(
-            plan_import(spec, DRM_FORMAT_MOD_LINEAR, 1, true, &copy_only_1, all_feats).unwrap(),
+            plan_import(spec, DRM_FORMAT_MOD_LINEAR, 1, true, &copy_only_1, all_feats, false)
+                .unwrap(),
             ImportPlan { binding: BindingPlan::SinglePlane, mode: ImportMode::Copy }
         );
     }
@@ -375,7 +380,7 @@ fn plan_import_prefers_direct_sample_and_falls_back_to_copy_cleanly() {
     ] {
         let spec = lookup_format(fourcc).unwrap();
         assert_eq!(
-            plan_import(spec, MOD_INTEL_Y_TILED, 1, true, &both_1, all_feats).unwrap(),
+            plan_import(spec, MOD_INTEL_Y_TILED, 1, true, &both_1, all_feats, false).unwrap(),
             ImportPlan {
                 binding: BindingPlan::SinglePlane,
                 mode: ImportMode::DirectSample { opaque_alpha: true },
@@ -383,15 +388,17 @@ fn plan_import_prefers_direct_sample_and_falls_back_to_copy_cleanly() {
         );
     }
 
-    // AR30/XR30 (R<->B swizzle) and NV12/P010 (biplanar YCbCr) always use Copy fallback.
+    // AR30/XR30 (R<->B swizzle) always use Copy fallback.
     for fourcc in [DRM_FORMAT_ARGB2101010, DRM_FORMAT_XRGB2101010] {
         let spec = lookup_format(fourcc).unwrap();
         assert_eq!(
-            plan_import(spec, MOD_INTEL_Y_TILED, 1, true, &both_1, all_feats).unwrap(),
+            plan_import(spec, MOD_INTEL_Y_TILED, 1, true, &both_1, all_feats, false).unwrap(),
             ImportPlan { binding: BindingPlan::SinglePlane, mode: ImportMode::Copy }
         );
         // SAMPLED-only modifier without TRANSFER_SRC cannot import AR30/XR30.
-        assert!(plan_import(spec, MOD_ARM_AFBC, 1, true, &sampled_only_1, all_feats).is_err());
+        assert!(
+            plan_import(spec, MOD_ARM_AFBC, 1, true, &sampled_only_1, all_feats, false).is_err()
+        );
     }
     let both_2 = [ModifierProps {
         modifier: MOD_INTEL_Y_TILED_CCS,
@@ -401,15 +408,49 @@ fn plan_import_prefers_direct_sample_and_falls_back_to_copy_cleanly() {
         supports_sampled_non_disjoint: true,
         supports_sampled_disjoint: true,
     }];
+    let copy_only_2 = [copy_props(DRM_FORMAT_MOD_LINEAR, 2, true, true)];
+    let sampled_only_2 = [sampled_props(MOD_ARM_AFBC, 2, true, true)];
+    // NV12/P010 direct-sample via per-plane views when probed, and fall back to Copy otherwise.
     for fourcc in [DRM_FORMAT_NV12, DRM_FORMAT_P010] {
         let spec = lookup_format(fourcc).unwrap();
         assert_eq!(
-            plan_import(spec, MOD_INTEL_Y_TILED_CCS, 2, true, &both_2, all_feats).unwrap(),
+            plan_import(spec, MOD_INTEL_Y_TILED_CCS, 2, true, &both_2, all_feats, false).unwrap(),
+            ImportPlan {
+                binding: BindingPlan::NonDisjointMultiPlane,
+                mode: ImportMode::DirectSamplePlanes,
+            }
+        );
+        assert_eq!(
+            plan_import(spec, MOD_INTEL_Y_TILED_CCS, 2, false, &both_2, all_feats, false).unwrap(),
+            ImportPlan {
+                binding: BindingPlan::DisjointMultiPlane,
+                mode: ImportMode::DirectSamplePlanes,
+            }
+        );
+        assert_eq!(
+            plan_import(spec, DRM_FORMAT_MOD_LINEAR, 2, true, &copy_only_2, all_feats, false)
+                .unwrap(),
             ImportPlan { binding: BindingPlan::NonDisjointMultiPlane, mode: ImportMode::Copy }
         );
         assert_eq!(
-            plan_import(spec, MOD_INTEL_Y_TILED_CCS, 2, false, &both_2, all_feats).unwrap(),
-            ImportPlan { binding: BindingPlan::DisjointMultiPlane, mode: ImportMode::Copy }
+            plan_import(spec, MOD_ARM_AFBC, 2, false, &sampled_only_2, all_feats, false).unwrap(),
+            ImportPlan {
+                binding: BindingPlan::DisjointMultiPlane,
+                mode: ImportMode::DirectSamplePlanes,
+            }
+        );
+        // prefer_copy(true) chooses Copy when TRANSFER_SRC is importable, and falls back to
+        // DirectSamplePlanes on SAMPLED-only modifiers instead of failing.
+        assert_eq!(
+            plan_import(spec, MOD_INTEL_Y_TILED_CCS, 2, true, &both_2, all_feats, true).unwrap(),
+            ImportPlan { binding: BindingPlan::NonDisjointMultiPlane, mode: ImportMode::Copy }
+        );
+        assert_eq!(
+            plan_import(spec, MOD_ARM_AFBC, 2, true, &sampled_only_2, all_feats, true).unwrap(),
+            ImportPlan {
+                binding: BindingPlan::NonDisjointMultiPlane,
+                mode: ImportMode::DirectSamplePlanes,
+            }
         );
     }
 
@@ -426,16 +467,41 @@ fn plan_import_prefers_direct_sample_and_falls_back_to_copy_cleanly() {
     }];
     let ab24 = lookup_format(DRM_FORMAT_ABGR8888).unwrap();
     assert_eq!(
-        plan_import(ab24, MOD_AMD_GFX11_TILED, 2, true, &asymmetric_2, all_feats).unwrap(),
+        plan_import(ab24, MOD_AMD_GFX11_TILED, 2, true, &asymmetric_2, all_feats, false).unwrap(),
         ImportPlan {
             binding: BindingPlan::NonDisjointMultiPlane,
             mode: ImportMode::DirectSample { opaque_alpha: false },
         }
     );
     assert_eq!(
-        plan_import(ab24, MOD_AMD_GFX11_TILED, 2, false, &asymmetric_2, all_feats).unwrap(),
+        plan_import(ab24, MOD_AMD_GFX11_TILED, 2, false, &asymmetric_2, all_feats, false).unwrap(),
         ImportPlan { binding: BindingPlan::DisjointMultiPlane, mode: ImportMode::Copy }
     );
+    assert_eq!(
+        plan_import(ab24, MOD_AMD_GFX11_TILED, 2, true, &asymmetric_2, all_feats, true).unwrap(),
+        ImportPlan { binding: BindingPlan::NonDisjointMultiPlane, mode: ImportMode::Copy }
+    );
+    assert_eq!(
+        plan_import(ab24, MOD_ARM_AFBC, 1, true, &sampled_only_1, all_feats, true).unwrap(),
+        ImportPlan {
+            binding: BindingPlan::SinglePlane,
+            mode: ImportMode::DirectSample { opaque_alpha: false },
+        }
+    );
+    let nv12 = lookup_format(DRM_FORMAT_NV12).unwrap();
+    assert_eq!(
+        plan_import(nv12, MOD_AMD_GFX11_TILED, 2, false, &asymmetric_2, all_feats, false).unwrap(),
+        ImportPlan { binding: BindingPlan::DisjointMultiPlane, mode: ImportMode::Copy }
+    );
+}
+
+#[test]
+fn biplanar_direct_sample_probe_requires_all_vulkan_prerequisites() {
+    assert!(can_probe_biplanar_direct_sample(true, true, true, true));
+    assert!(!can_probe_biplanar_direct_sample(false, true, true, true));
+    assert!(!can_probe_biplanar_direct_sample(true, false, true, true));
+    assert!(!can_probe_biplanar_direct_sample(true, true, false, true));
+    assert!(!can_probe_biplanar_direct_sample(true, true, true, false));
 }
 
 #[test]
@@ -465,20 +531,30 @@ fn feature_gating_controls_import_formats_and_plan_binding() {
     assert!(base_pairs.contains(&(DRM_FORMAT_ABGR16161616F, DRM_FORMAT_MOD_LINEAR)));
     assert!(!base_pairs.iter().any(|(f, _)| *f == DRM_FORMAT_NV12 || *f == DRM_FORMAT_P010));
 
-    // SAMPLED-only modifier is advertised ONLY for direct-sampleable formats, never AR30/XR30/NV12/P010.
+    // SAMPLED-only modifier is advertised for direct-sampleable formats (including NV12/P010 when
+    // per-plane sampling was probed as supported), never AR30/XR30.
     let sampled_only = [sampled_props(MOD_ARM_AFBC, 1, true, false)];
+    let sampled_only_2 = [sampled_props(MOD_ARM_AFBC, 2, true, false)];
     let all_feats = base_features()
         | rune_gpu::Features::TEXTURE_FORMAT_NV12
         | rune_gpu::Features::TEXTURE_FORMAT_P010
         | rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM;
-    let sampled_pairs = build_import_formats(all_feats, |_| sampled_only.as_slice());
-    assert_eq!(sampled_pairs.len(), 10);
+    let sampled_pairs = build_import_formats(all_feats, |tag| {
+        if tag.can_direct_sample_planes() {
+            sampled_only_2.as_slice()
+        } else {
+            sampled_only.as_slice()
+        }
+    });
+    assert_eq!(sampled_pairs.len(), 12);
     assert!(sampled_pairs.contains(&(DRM_FORMAT_XYUV8888, MOD_ARM_AFBC)));
     assert!(sampled_pairs.contains(&(DRM_FORMAT_XVYU2101010, MOD_ARM_AFBC)));
     assert!(sampled_pairs.contains(&(DRM_FORMAT_ARGB8888, MOD_ARM_AFBC)));
     assert!(sampled_pairs.contains(&(DRM_FORMAT_XRGB8888, MOD_ARM_AFBC)));
+    assert!(sampled_pairs.contains(&(DRM_FORMAT_NV12, MOD_ARM_AFBC)));
+    assert!(sampled_pairs.contains(&(DRM_FORMAT_P010, MOD_ARM_AFBC)));
     assert!(!sampled_pairs.iter().any(|(f, _)| {
-        matches!(*f, DRM_FORMAT_ARGB2101010 | DRM_FORMAT_XRGB2101010 | DRM_FORMAT_NV12 | DRM_FORMAT_P010)
+        matches!(*f, DRM_FORMAT_ARGB2101010 | DRM_FORMAT_XRGB2101010)
     }));
 
     let nv12_spec = lookup_format(DRM_FORMAT_NV12).unwrap();

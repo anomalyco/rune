@@ -33,10 +33,25 @@ impl ModifierProps {
     /// Whether this modifier can import `spec` via either direct sampling or copy fallback.
     pub(crate) const fn is_usable_for(&self, spec: &DmabufFormatSpec) -> bool {
         let copy_ok = self.supports_non_disjoint || self.supports_disjoint;
-        let sampled_ok = spec.can_direct_sample()
+        let sampled_ok = spec.can_any_direct_sample()
             && (self.supports_sampled_non_disjoint || self.supports_sampled_disjoint);
         copy_ok || sampled_ok
     }
+}
+
+/// Returns `true` when a Vulkan device satisfies the prerequisites to probe per-plane
+/// `MUTABLE_FORMAT | EXTENDED_USAGE` direct sampling for a biplanar YCbCr (`NV12`/`P010`) format.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const fn can_probe_biplanar_direct_sample(
+    has_sampler_ycbcr_conversion: bool,
+    has_image_format_list: bool,
+    plane0_sampled_linear: bool,
+    plane1_sampled_linear: bool,
+) -> bool {
+    has_sampler_ycbcr_conversion
+        && has_image_format_list
+        && plane0_sampled_linear
+        && plane1_sampled_linear
 }
 
 /// Filters and deduplicates driver-reported DRM modifiers, preserving first-seen order and
@@ -264,13 +279,18 @@ pub(crate) enum BindingPlan {
 /// Selected Vulkan import mode for a validated Linux dmabuf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImportMode {
-    /// Sample the imported `VkImage` directly in `SHADER_READ_ONLY_OPTIMAL`
-    /// (`rune_gpu::TextureUses::RESOURCE`) with zero intermediate GPU copy. Opaque `XRGB`/`XBGR`
-    /// formats force alpha to `1.0` via `VkImageView` component swizzle.
+    /// Sample a single-plane imported `VkImage` directly in `SHADER_READ_ONLY_OPTIMAL` with zero
+    /// intermediate GPU copy. Opaque `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView`
+    /// component swizzle.
     DirectSample { opaque_alpha: bool },
+    /// Sample a biplanar YCbCr (`NV12`/`P010`) imported `VkImage` directly in
+    /// `SHADER_READ_ONLY_OPTIMAL` via per-plane `PLANE_0`/`PLANE_1` `VkImageView`s
+    /// (`MUTABLE_FORMAT | EXTENDED_USAGE` + `VkImageFormatListCreateInfo`) with zero intermediate
+    /// GPU copy.
+    DirectSamplePlanes,
     /// Fallback: copy from a `TRANSFER_SRC`-only imported `VkImage` into a 3-slot pooled
-    /// `rune_gpu::Texture` (used for `NV12`/`P010`, `AR30`/`XR30` R<->B swizzle, or modifiers lacking
-    /// linear-filterable `SAMPLED_IMAGE` importability).
+    /// `rune_gpu::Texture` (used for `AR30`/`XR30` R<->B swizzle, `prefer_copy(true)` when
+    /// `TRANSFER_SRC` is importable, or modifiers/drivers lacking direct-sample support).
     Copy,
 }
 
@@ -300,9 +320,12 @@ const fn select_binding(
 
 /// Selects the lowest-cost legal Vulkan import mode and memory-binding strategy after validating
 /// device features, explicit modifier support, and exact `drmFormatModifierPlaneCount` match:
-/// 1. [`ImportMode::DirectSample`] when `spec.can_direct_sample()` and the modifier supports
-///    linear-filterable `SAMPLED_IMAGE` importability for the buffer's backing layout.
-/// 2. [`ImportMode::Copy`] when the modifier supports `TRANSFER_SRC` importability.
+/// - By default (`prefer_copy == false`), prefers [`ImportMode::DirectSample`] (single-plane) or
+///   [`ImportMode::DirectSamplePlanes`] (biplanar `NV12`/`P010`) when the modifier supports
+///   linear-filterable `SAMPLED_IMAGE` importability for the buffer's backing layout, and falls
+///   back to [`ImportMode::Copy`] when `TRANSFER_SRC` is importable.
+/// - When `prefer_copy == true`, prefers [`ImportMode::Copy`] when `TRANSFER_SRC` is importable,
+///   and falls back to direct sampling on `SAMPLED`-only modifiers instead of failing.
 pub(crate) fn plan_import(
     spec: &DmabufFormatSpec,
     modifier: u64,
@@ -310,6 +333,7 @@ pub(crate) fn plan_import(
     same_backing: bool,
     supported_modifiers: &[ModifierProps],
     device_features: rune_gpu::Features,
+    prefer_copy: bool,
 ) -> Result<ImportPlan, String> {
     check_format_features(spec, device_features)?;
     if !is_explicit_modifier(modifier) {
@@ -333,26 +357,31 @@ pub(crate) fn plan_import(
             spec.name, props.plane_count
         )));
     }
-    if spec.can_direct_sample()
-        && let Some(binding) = select_binding(
+    let direct_mode = if spec.can_direct_sample() {
+        Some(ImportMode::DirectSample { opaque_alpha: spec.opaque_alpha })
+    } else if spec.can_direct_sample_planes() {
+        Some(ImportMode::DirectSamplePlanes)
+    } else {
+        None
+    };
+    let direct_plan = direct_mode.and_then(|mode| {
+        select_binding(
             plane_count,
             same_backing,
             props.supports_sampled_non_disjoint,
             props.supports_sampled_disjoint,
         )
-    {
-        return Ok(ImportPlan {
-            binding,
-            mode: ImportMode::DirectSample { opaque_alpha: spec.opaque_alpha },
-        });
-    }
-    if let Some(binding) = select_binding(
+        .map(|binding| ImportPlan { binding, mode })
+    });
+    let copy_plan = select_binding(
         plane_count,
         same_backing,
         props.supports_non_disjoint,
         props.supports_disjoint,
-    ) {
-        return Ok(ImportPlan { binding, mode: ImportMode::Copy });
+    )
+    .map(|binding| ImportPlan { binding, mode: ImportMode::Copy });
+    if let Some(plan) = if prefer_copy { copy_plan.or(direct_plan) } else { direct_plan.or(copy_plan) } {
+        return Ok(plan);
     }
     if plane_count == 1 {
         Err(dmabuf_err(format_args!(
@@ -377,8 +406,16 @@ pub(crate) fn plan_import_binding(
     supported_modifiers: &[ModifierProps],
     device_features: rune_gpu::Features,
 ) -> Result<BindingPlan, String> {
-    plan_import(spec, modifier, plane_count, same_backing, supported_modifiers, device_features)
-        .map(|plan| plan.binding)
+    plan_import(
+        spec,
+        modifier,
+        plane_count,
+        same_backing,
+        supported_modifiers,
+        device_features,
+        false,
+    )
+    .map(|plan| plan.binding)
 }
 
 /// `VkImageAspectFlags` emitted in external acquire/release `VkImageMemoryBarrier`s.

@@ -433,6 +433,7 @@ impl VulkanDevice {
     #[must_use] pub fn has_external_fence_fd(&self) -> bool { self.shared.has_external_fence_fd }
     #[must_use] pub fn has_external_memory_dma_buf(&self) -> bool { self.shared.has_external_memory_dma_buf }
     #[must_use] pub fn has_image_drm_format_modifier(&self) -> bool { self.shared.has_image_drm_format_modifier }
+    #[must_use] pub fn has_image_format_list(&self) -> bool { self.shared.has_image_format_list }
     #[must_use] pub fn has_android_hardware_buffer(&self) -> bool { self.shared.has_android_hardware_buffer }
     #[must_use] pub fn has_dual_src_blend(&self) -> bool { self.shared.has_dual_src_blend }
     #[must_use] pub fn has_independent_blend(&self) -> bool { self.shared.has_independent_blend }
@@ -538,6 +539,7 @@ impl VulkanDevice {
                 usage: desc.usage,
                 view_formats: Arc::from(desc.view_formats),
                 view_components: vk::ComponentMapping::default(),
+                view_aspect: None,
                 subresource_states: Mutex::new(vec![init_state; subresources]),
                 transient_valid_aspects,
                 last_used_serial: AtomicU64::new(0),
@@ -604,32 +606,17 @@ impl VulkanDevice {
         view_components: vk::ComponentMapping,
         initial_layout: vk::ImageLayout,
     ) -> VulkanTexture {
-        let array_layers = if desc.dimension == TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers.max(1) };
-        let mip_levels = desc.mip_level_count.max(1);
-        let subresources = (mip_levels as usize).saturating_mul(array_layers as usize).max(1);
-        let init_state = super::state_for_layout(initial_layout);
-        VulkanTexture {
-            inner: Arc::new(VulkanTextureInner {
-                shared: Arc::clone(&self.shared),
-                raw: raw_image,
-                memory: TextureMemoryKind::External { drop_callback },
-                format: desc.format,
-                extent: desc.size,
-                mip_level_count: mip_levels,
-                array_layer_count: array_layers,
-                sample_count: desc.sample_count.max(1),
-                dimension: desc.dimension,
-                usage: desc.usage,
-                view_formats: Arc::from(desc.view_formats),
+        // SAFETY: caller upholds `raw_image`, `desc`, `view_components`, and `initial_layout`.
+        unsafe {
+            VulkanTexture::from_raw_external(
+                &self.shared,
+                raw_image,
+                desc,
+                drop_callback,
                 view_components,
-                subresource_states: Mutex::new(vec![init_state; subresources]),
-                transient_valid_aspects: super::texture::initial_transient_valid_aspects(
-                    desc.usage, desc.format, initial_layout, subresources,
-                ),
-                last_used_serial: AtomicU64::new(0),
-                swapchain_frame: None,
-                _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
-            }),
+                None,
+                initial_layout,
+            )
         }
     }
 
