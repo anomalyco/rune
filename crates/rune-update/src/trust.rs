@@ -115,7 +115,14 @@ impl MacCodesignPlan<'_> {
 
 /// Builds a macOS `codesign --verify -R` designated requirement for `bundle_id`, `certificate`,
 /// one or more trimmed allowed `teams`, and optional Apple notarization.
-#[cfg(any(all(target_os = "macos", feature = "in-app"), test))]
+#[cfg(any(
+    all(target_os = "macos", feature = "in-app"),
+    all(
+        feature = "macos-privileged-core",
+        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    ),
+    test
+))]
 pub(crate) fn build_certificate_requirement(
     bundle_id: &str,
     teams: &[&str],

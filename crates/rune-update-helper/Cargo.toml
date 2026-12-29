@@ -1,0 +1,28 @@
+[package]
+name = "rune-update-helper"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Opt-in macOS SMAppService privileged updater LaunchDaemon core (zero AppKit, CoreServices, or HTTP)."
+
+[features]
+default = []
+# Enables non-root sandbox owner policy and relaxed test-only verification hooks.
+test-hooks = []
+
+[dependencies]
+rune-json = { workspace = true }
+rune-update = { workspace = true, features = ["macos-privileged-core"] }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
+rune-sha = { workspace = true, default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, features = ["std"] }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dev-dependencies]
+rune-zstd = { workspace = true }
+rune-update = { workspace = true, features = ["macos-privileged-core", "ed25519-sign"] }
+
+[lints]
+workspace = true

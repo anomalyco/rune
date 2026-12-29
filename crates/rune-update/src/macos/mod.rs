@@ -31,6 +31,8 @@ pub mod bundle;
 mod bundle_tests;
 pub mod clone;
 pub mod ls_fallback;
+#[cfg(feature = "privileged-helper")]
+pub mod privileged;
 pub mod receipt;
 pub mod siblings;
 pub mod spawn;
@@ -46,6 +48,8 @@ pub use self::bundle::{
 pub use self::ls_fallback::drain_prev_pid_asn;
 pub use self::receipt::updates_disabled_by_policy;
 pub use self::supervisor::{SupervisorOptions, run_if_asked, run_if_asked_with, run_supervisor};
+#[cfg(feature = "privileged-helper")]
+pub use self::privileged::{HelperApprovalStatus, check_registration_precondition, open_login_items_settings};
 pub use self::warm::WarmConfig;
 
 /// Default external manual-download target suffix on macOS (`macos-arm64-dmg` / `macos-x64-dmg`).
@@ -183,6 +187,8 @@ pub struct MacPlatform {
     pub(crate) staged: Mutex<Option<Staged>>,
     last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
     pub(super) last_stage_allows_fallback: AtomicBool,
+    #[cfg(feature = "privileged-helper")]
+    privileged: Option<privileged::PrivilegedClientState>,
 }
 
 impl MacPlatform {
@@ -251,6 +257,8 @@ impl MacPlatform {
             staged: Mutex::new(None),
             last_install_failure: Mutex::new(None),
             last_stage_allows_fallback: AtomicBool::new(true),
+            #[cfg(feature = "privileged-helper")]
+            privileged: None,
         })
     }
 
@@ -279,6 +287,21 @@ impl MacPlatform {
     /// returning a typed [`ReplaceableError`] explaining why a manual download is required.
     pub fn replaceability(&self) -> Result<(), ReplaceableError> {
         bundle::check_replaceable_reason(&self.bundle.path, &self.config.app_name)
+    }
+
+    pub(super) fn can_use_privileged_for(&self, err: &ReplaceableError) -> bool {
+        #[cfg(feature = "privileged-helper")]
+        {
+            err.is_permission_denied()
+                && self.privileged.as_ref().is_some_and(|p| {
+                    p.refresh_status(&self.bundle.path) == HelperApprovalStatus::Approved
+                })
+        }
+        #[cfg(not(feature = "privileged-helper"))]
+        {
+            let _ = err;
+            false
+        }
     }
 
     pub(super) fn active_feed_channel(&self) -> String {
@@ -329,6 +352,10 @@ impl MacPlatform {
     /// Chooses the staging root: stages in a `0700` `.{app_slug}.updates-<uid>/` directory on the
     /// bundle's volume when it differs from `updates_dir` so `RENAME_SWAP` stays same-volume O(1).
     pub fn stage_root(&self) -> PathBuf {
+        #[cfg(feature = "privileged-helper")]
+        if self.uses_privileged_helper() {
+            return self.updates_dir.clone();
+        }
         receipt::resolve_stage_root(&self.bundle.path, &self.updates_dir, &self.config.app_slug)
     }
 
@@ -499,6 +526,8 @@ impl MacPlatform {
             .stderr(Stdio::null())
             .process_group(0);
 
+        #[cfg(feature = "privileged-helper")]
+        self.configure_privileged_handoff(&mut cmd, &staged.dir)?;
         warm::propagate_helper_env(&mut cmd, &self.config, &self.mac_config.warm);
         crate::apply::set_telemetry_env(&mut cmd, click_epoch_us, Some(verify_quick_us));
         cmd.spawn()
@@ -550,7 +579,9 @@ impl Platform for MacPlatform {
                 url: url.clone(),
             }));
         }
-        if let Err(why) = bundle::check_replaceable(&self.bundle.path, &self.config.app_name) {
+        if let Err(why) = bundle::check_replaceable_reason(&self.bundle.path, &self.config.app_name)
+            && !self.can_use_privileged_for(&why)
+        {
             eprintln!("updater: {why}; offering the download instead");
             let dmg_target = self.external_target_slug(plat);
             let url = engine

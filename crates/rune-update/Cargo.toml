@@ -42,6 +42,11 @@ native-dialog = ["dep:rune-win32"]
 authenticode = ["runtime", "dep:rune-win32"]
 win-install = ["dep:rune-json", "dep:rune-sha", "dep:rune-deflate", "dep:rune-core", "dep:rune-win32"]
 win-resources = []
+# Opt-in, UI-free protocol, requirement validation, file-only macOS swap primitives, and public
+# libxpc transport shared with the separate `rune-update-helper` LaunchDaemon crate.
+macos-privileged-core = ["runtime", "tar-zst", "ed25519", "dep:libc"]
+# Opt-in macOS SMAppService privileged-helper client, approval status API, and supervisor wiring.
+privileged-helper = ["in-app", "macos-privileged-core"]
 test-hooks = ["in-app"]
 
 [[bin]]

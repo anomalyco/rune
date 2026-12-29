@@ -61,6 +61,7 @@ members = [
     "crates/rune-unicode",
     "crates/rune-unix",
     "crates/rune-update",
+    "crates/rune-update-helper",
     "crates/rune-url",
     "crates/rune-vector",
     "crates/rune-vk-ffi",
@@ -297,6 +298,7 @@ rune-transfer = { path = "crates/rune-transfer", default-features = false }
 rune-unicode = { path = "crates/rune-unicode", default-features = false }
 rune-unix = { path = "crates/rune-unix" }
 rune-update = { path = "crates/rune-update", default-features = false }
+rune-update-helper = { path = "crates/rune-update-helper", default-features = false }
 rune-url = { path = "crates/rune-url" }
 rune-vector = { path = "crates/rune-vector", default-features = false }
 rune-vk-ffi = { path = "crates/rune-vk-ffi" }
@@ -497,6 +499,9 @@ opt-level = 0
 
 # Shard 4 and non-default crates (3).
 [profile.test.package.rune-update]
+opt-level = 0
+
+[profile.test.package.rune-update-helper]
 opt-level = 0
 
 [profile.test.package.rune-i18n]

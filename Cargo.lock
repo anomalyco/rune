@@ -2405,6 +2405,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-update-helper"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "rune-json",
+ "rune-sha",
+ "rune-update",
+ "rune-zstd",
+]
+
+[[package]]
 name = "rune-url"
 version = "0.1.0"
 dependencies = [
