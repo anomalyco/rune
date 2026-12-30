@@ -93,22 +93,52 @@ pub fn heif_release() -> bool {
     false
 }
 
+/// Decoded HEIF/HEIC still image plus the primary image's post-transform `[width, height]`.
+#[cfg(feature = "runtime")]
+pub(crate) struct HeifStill {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) gamut: crate::ColorGamut,
+    pub(crate) primary_size: [u32; 2],
+}
+
+#[cfg(feature = "runtime")]
+#[cold]
+#[inline(never)]
+fn disabled_error() -> HeifError {
+    #[cfg(feature = "heif")]
+    {
+        HeifError::CodecUnavailable("system libheif is not available on this target".into())
+    }
+    #[cfg(not(feature = "heif"))]
+    {
+        HeifError::FeatureDisabled
+    }
+}
+
 /// Returns the feature-disabled or target-unavailable error when HEIF/HEIC decoding is inactive.
 #[cfg(feature = "runtime")]
 #[cold]
 #[inline(never)]
-pub(crate) fn rgba_with_limits(
+pub(crate) fn rgba_for_resize(
     _: &[u8],
     _: crate::ImageLimits,
-) -> Result<(u32, u32, Vec<u8>, crate::ColorGamut), HeifError> {
-    #[cfg(feature = "heif")]
-    {
-        Err(HeifError::CodecUnavailable(
-            "system libheif is not available on this target".into(),
-        ))
-    }
-    #[cfg(not(feature = "heif"))]
-    {
-        Err(HeifError::FeatureDisabled)
-    }
+    _: Option<crate::mips::ResizeTarget>,
+) -> Result<HeifStill, HeifError> {
+    Err(disabled_error())
+}
+
+/// Returns the feature-disabled or target-unavailable error when HEIF/HEIC decoding is inactive.
+#[cfg(feature = "runtime")]
+#[cold]
+#[inline(never)]
+pub(crate) fn decode_still_alive(
+    _: &[u8],
+    _: crate::ImageLimits,
+    _: Option<crate::mips::ResizeTarget>,
+    _: crate::ImageLimits,
+    _: &dyn Fn() -> bool,
+) -> Option<Result<crate::Decoded, ImageError>> {
+    Some(Err(disabled_error().into()))
 }

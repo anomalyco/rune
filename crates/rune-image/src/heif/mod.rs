@@ -28,12 +28,16 @@ mod seq_backend;
 #[cfg(all(feature = "heif", any(unix, windows)))]
 mod codec;
 pub(crate) mod guard;
+mod thumb;
 #[cfg(test)]
 #[path = "sequence_tests.rs"]
 mod sequence_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "thumb_tests.rs"]
+mod thumb_tests;
 
 #[cfg(all(feature = "heif", any(unix, windows)))]
 #[cfg_attr(not(any(feature = "animated", test)), allow(unused_imports))]
@@ -165,22 +169,115 @@ pub fn heif_release() -> bool {
     }
 }
 
-/// Decodes a HEIF/HEIC still image to straight-alpha RGBA8 under `limits`, preserving Display P3
-/// when tagged and converting other embedded RGB ICC profiles to sRGB.
+/// Decoded HEIF/HEIC still image plus the primary image's post-transform `[width, height]`.
+///
+/// When a scaled or resized load selects an embedded `thmb` item, `width`/`height` describe the
+/// decoded thumbnail while `primary_size` retains the upright primary dimensions for target sizing
+/// and `preserve_intrinsic`.
+#[derive(Debug)]
+pub(crate) struct HeifStill {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) gamut: ColorGamut,
+    pub(crate) primary_size: [u32; 2],
+}
+
+/// Decodes a HEIF/HEIC still image to straight-alpha RGBA8 under `limits`, preferring the smallest
+/// qualifying embedded `thmb` item when `target` requests a smaller size, preserving Display P3
+/// when tagged, and converting other embedded RGB ICC profiles to sRGB.
 #[cfg(all(feature = "heif", any(unix, windows)))]
-pub(crate) fn rgba_with_limits(
+pub(crate) fn rgba_for_resize(
     bytes: &[u8],
     limits: ImageLimits,
-) -> Result<(u32, u32, Vec<u8>, ColorGamut), HeifError> {
+    target: Option<crate::mips::ResizeTarget>,
+) -> Result<HeifStill, HeifError> {
     if crate::header::heif_seq::is_heif_sequence(bytes) {
         match decode_sequence_first_frame(bytes, limits) {
-            Ok(frame) => return Ok(frame),
+            Ok((width, height, rgba, gamut)) => {
+                return Ok(HeifStill { width, height, rgba, gamut, primary_size: [width, height] });
+            }
             Err(HeifError::CodecUnavailable(_))
                 if crate::header::heif_seq::has_top_level_meta(bytes) => {}
             Err(err) => return Err(err),
         }
     }
-    codec::decode_heif(bytes, limits)
+    codec::decode_heif(bytes, limits, target)
+}
+
+/// Decodes a full-resolution HEIF/HEIC still image to straight-alpha RGBA8 under `limits`.
+#[cfg(test)]
+pub(crate) fn rgba_with_limits(
+    bytes: &[u8],
+    limits: ImageLimits,
+) -> Result<(u32, u32, Vec<u8>, ColorGamut), HeifError> {
+    rgba_for_resize(bytes, limits, None).map(|s| (s.width, s.height, s.rgba, s.gamut))
+}
+
+/// Decodes a HEIF/HEIC still into a [`crate::Decoded`] mip chain, downsampling to the target size
+/// computed from the primary image and preserving primary `intrinsic` dimensions when requested.
+pub(crate) fn decode_still_alive(
+    bytes: &[u8],
+    src_limits: ImageLimits,
+    resize: Option<crate::mips::ResizeTarget>,
+    limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<crate::Decoded, ImageError>> {
+    let still = match rgba_for_resize(bytes, src_limits, resize) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e.into())),
+    };
+    finish_still_alive(still, resize, limits, alive)
+}
+
+fn finish_still_alive(
+    still: HeifStill,
+    resize: Option<crate::mips::ResizeTarget>,
+    limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<crate::Decoded, ImageError>> {
+    if !alive() {
+        return None;
+    }
+    if let Some(target) = resize {
+        let [pw, ph] = still.primary_size;
+        let (nw, nh) = target.dimensions(pw, ph);
+        if !limits.fits(nw, nh, 4) {
+            return Some(Err(ImageError("image exceeds pixel budget".into())));
+        }
+        let (rw, rh, rgba) = match crate::mips::downsample_rgba_to_with_max_source_alive(
+            still.width,
+            still.height,
+            still.rgba,
+            nw,
+            nh,
+            limits.max_source_side(),
+            alive,
+        )? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let intrinsic = target.preserve_intrinsic.then_some([pw as f32, ph as f32]);
+        crate::mips::mip_chain_from_owned_alive(
+            rw,
+            rh,
+            rgba,
+            intrinsic,
+            still.gamut,
+            limits.mips(),
+            alive,
+        )
+    } else {
+        crate::mips::mip_chain_from_owned_alive(
+            still.width,
+            still.height,
+            still.rgba,
+            None,
+            still.gamut,
+            limits.mips(),
+            alive,
+        )
+    }
 }
 
 /// Decodes frame 0 of a HEIF/HEIC image sequence as straight-alpha RGBA8 under `limits`.
@@ -233,20 +330,22 @@ fn fit_to_canvas(
 }
 
 #[cfg(all(feature = "heif", not(any(unix, windows))))]
-pub(crate) fn rgba_with_limits(
+pub(crate) fn rgba_for_resize(
     _: &[u8],
     _: ImageLimits,
-) -> Result<(u32, u32, Vec<u8>, ColorGamut), HeifError> {
+    _: Option<crate::mips::ResizeTarget>,
+) -> Result<HeifStill, HeifError> {
     Err(HeifError::CodecUnavailable(
         "system libheif is not available on this target".into(),
     ))
 }
 
 #[cfg(not(feature = "heif"))]
-pub(crate) fn rgba_with_limits(
+pub(crate) fn rgba_for_resize(
     _: &[u8],
     _: ImageLimits,
-) -> Result<(u32, u32, Vec<u8>, ColorGamut), HeifError> {
+    _: Option<crate::mips::ResizeTarget>,
+) -> Result<HeifStill, HeifError> {
     Err(HeifError::FeatureDisabled)
 }
 

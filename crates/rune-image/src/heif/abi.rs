@@ -191,7 +191,7 @@ impl LibHeif {
     ///
     /// # Safety
     /// `F` must match `symbol`'s exact C ABI and must not outlive this `LibHeif` handle.
-    #[cfg(all(feature = "heif", not(target_vendor = "apple")))]
+    #[cfg(feature = "heif")]
     pub(super) unsafe fn lookup_symbol<F: Copy>(&self, symbol: &CStr) -> Option<F> {
         // SAFETY: `self.handle` is a live non-null library handle; caller checks `F`'s ABI.
         unsafe { sym_opt(self.handle, symbol) }

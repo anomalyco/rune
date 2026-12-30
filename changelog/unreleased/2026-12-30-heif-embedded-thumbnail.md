@@ -1,0 +1,1 @@
+- Decode qualifying embedded HEIF/HEIC `thmb` thumbnails for scaled, resized, `raster_rgba_contain`, and `raster_rgba_cover` loads when `heif` is enabled, verifying post-transform dimensions, aspect ratio, alpha parity, color metadata, and `ImageLimits` while preserving primary intrinsic dimensions and falling back to the primary image otherwise (#13690).

@@ -753,11 +753,7 @@ pub(crate) fn decode_alive(
         }
         if !alive() { return None; }
         if bmff::is_heif(&bytes) {
-            let (w, h, rgba, gamut) = match heif::rgba_with_limits(&bytes, src_limits) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e.into())),
-            };
-            return finish_rgba_decoded_alive(w, h, rgba, gamut, resize, limits, alive);
+            return heif::decode_still_alive(&bytes, src_limits, resize, limits, alive);
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if crate::header::webm_probe::is_webm(&bytes) {
