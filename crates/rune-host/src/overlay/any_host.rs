@@ -233,6 +233,7 @@ impl AnyHost for OverlayHost {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.core.after_hidden.sync = None;
+            self.core.clear_raw_handles();
             let _ = self.core.surface.take_live();
             let _ = self.core.surface.take_parked();
             crate::overlay::surface::clear_detached_render_tier(self.app.rt_mut());

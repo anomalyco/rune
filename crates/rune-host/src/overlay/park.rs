@@ -130,6 +130,7 @@ impl OverlayCore {
         self.surface.made(live);
         #[cfg(not(target_os = "macos"))]
         self.surface.park(Backing::Window(window));
+        self.sync_raw_handles();
         Some(())
     }
 
@@ -186,6 +187,7 @@ impl OverlayCore {
                 drop(alpha);
                 drop(surface);
                 self.surface.park(backing);
+                self.sync_raw_handles();
             }
         }
         // The device goes to the next surface rather than with this one; one another

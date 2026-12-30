@@ -193,6 +193,7 @@ impl OverlayCore {
             scale,
             size,
         });
+        self.sync_raw_handles();
         self.sync_window_backdrop(app.rt_mut(), false);
         crate::sync::lock_unpoisoned(&self.shared.failure).take();
         self.set_availability_notify(app, Availability::Available);
@@ -399,6 +400,7 @@ impl OverlayCore {
         let cpu = self.cpu.take();
         self.clear_screen_transform();
         if let Some(CpuOverlay { a11y, engine, window, .. }) = cpu {
+            self.clear_raw_handles();
             drop(a11y);
             drop(engine);
             self.drop_target.clear(Some(&window));

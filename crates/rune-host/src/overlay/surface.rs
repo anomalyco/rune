@@ -499,11 +499,13 @@ impl OverlayCore {
         } else {
             self.surface.park(Backing::Window(window));
         }
+        self.sync_raw_handles();
     }
 
     /// Drops the surface and every native owner of its window; the next show makes new ones.
     #[doc(hidden)] pub fn release(&mut self) {
         self.assert_no_live_frame_texture();
+        self.clear_raw_handles();
         self.cancel_pending_layer();
         // The surface must disappear before returning the adopted view or removing subclasses.
         // Keep winit's Window alive until after those native owners have unwound, too.

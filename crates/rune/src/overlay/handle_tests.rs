@@ -386,3 +386,111 @@ fn outside_handle_coalesces_latest_area_respects_close_and_delivers_press_callba
     assert_eq!(card2.outside_layer, Some(crate::WaylandLayer::Bottom));
     assert_eq!(card2.outside_hole_frame, crate::OutsideHoleFrame::Catcher);
 }
+#[test]
+fn with_raw_handle_and_with_raw_display_handle_return_err_when_unbound_or_disconnected() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<OverlayHandle<u32>>();
+
+    for handle in [OverlayHandle::<u32>::pending().1, OverlayHandle::<u32>::disconnected()] {
+        let mut window_called = false;
+        let mut display_called = false;
+        let window_err = handle.with_raw_handle(|raw| {
+            window_called = true;
+            format!("{:?}", raw.as_raw())
+        });
+        let display_err = handle.with_raw_display_handle(|raw| {
+            display_called = true;
+            format!("{:?}", raw.as_raw())
+        });
+        assert!(!window_called && !display_called);
+        assert_eq!(window_err, Err("overlay has no native surface".into()));
+        assert_eq!(display_err, Err("overlay has no native surface".into()));
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[allow(unsafe_code)]
+#[test]
+fn with_raw_handles_borrow_nest_reject_other_thread_and_clear_on_release_close_and_drop() {
+    use std::ptr::NonNull;
+    use winit::raw_window_handle::{
+        RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
+    };
+
+    let display_sentinel = 1u8;
+    let surface_a = 2u8;
+    let surface_b = 3u8;
+    let raw_display =
+        RawDisplayHandle::Wayland(WaylandDisplayHandle::new(NonNull::from(&display_sentinel).cast()));
+    let raw_surface_a =
+        RawWindowHandle::Wayland(WaylandWindowHandle::new(NonNull::from(&surface_a).cast()));
+    let raw_surface_b =
+        RawWindowHandle::Wayland(WaylandWindowHandle::new(NonNull::from(&surface_b).cast()));
+
+    let mut overlay = width_overlay("raw handles");
+    let handle = OverlayHandle { shared: overlay.shared.clone() };
+
+    // SAFETY: the sentinel addresses outlive every `clear`/`release`/`drop` below and are only
+    // compared via `as_raw()`, never dereferenced as Wayland objects.
+    unsafe { overlay.shared.core.raw_handles.set(Some((raw_display, raw_surface_a))) };
+
+    // Nested borrows on the owning thread succeed without deadlocking.
+    let nested = handle.with_raw_display_handle(|d| {
+        handle.with_raw_handle(|w| (d.as_raw(), w.as_raw()))
+    });
+    assert_eq!(nested, Ok(Ok((raw_display, raw_surface_a))));
+
+    // Off-thread borrows are rejected without invoking the callback.
+    let off_thread = handle.clone();
+    let (off_win, off_disp, called) = std::thread::spawn(move || {
+        let mut called = false;
+        let w = off_thread.with_raw_handle(|_| called = true);
+        let d = off_thread.with_raw_display_handle(|_| called = true);
+        (w, d, called)
+    })
+    .join()
+    .unwrap();
+    assert!(!called);
+    assert_eq!(off_win, Err("overlay raw handle must be borrowed on the UI thread".into()));
+    assert_eq!(off_disp, Err("overlay raw handle must be borrowed on the UI thread".into()));
+
+    // Replacing the published entry (e.g. after hide and recreate) returns the new surface.
+    // SAFETY: `display_sentinel` and `surface_b` outlive the subsequent `release()`.
+    unsafe { overlay.shared.core.raw_handles.set(Some((raw_display, raw_surface_b))) };
+    assert_eq!(handle.with_raw_handle(|w| w.as_raw()), Ok(raw_surface_b));
+
+    // `release()` clears the slot.
+    overlay.core.release();
+    assert_eq!(handle.with_raw_handle(|_| ()), Err("overlay has no native surface".into()));
+    assert_eq!(handle.with_raw_display_handle(|_| ()), Err("overlay has no native surface".into()));
+
+    // `sync_raw_handles()` with no backing surface clears any prior entry.
+    // SAFETY: `display_sentinel` and `surface_a` outlive the subsequent `sync_raw_handles()`.
+    unsafe { overlay.shared.core.raw_handles.set(Some((raw_display, raw_surface_a))) };
+    overlay.core.sync_raw_handles();
+    assert_eq!(handle.with_raw_handle(|_| ()), Err("overlay has no native surface".into()));
+
+    // `handle.close()` immediately blocks further borrows, including after calling `close()`
+    // inside a borrow callback (no deadlock).
+    // SAFETY: `display_sentinel` and `surface_a` outlive `handle.close()`.
+    unsafe { overlay.shared.core.raw_handles.set(Some((raw_display, raw_surface_a))) };
+    let seen = handle.with_raw_handle(|w| {
+        handle.close();
+        w.as_raw()
+    });
+    assert_eq!(seen, Ok(raw_surface_a));
+    assert_eq!(handle.with_raw_handle(|_| ()), Err("overlay has no native surface".into()));
+    assert_eq!(handle.with_raw_display_handle(|_| ()), Err("overlay has no native surface".into()));
+
+    // Dropping `OverlayCore` also clears the slot.
+    let dropped_overlay = width_overlay("raw handles drop");
+    let dropped_handle = OverlayHandle { shared: dropped_overlay.shared.clone() };
+    // SAFETY: `display_sentinel` and `surface_b` outlive `drop(dropped_overlay)`.
+    unsafe { dropped_overlay.shared.core.raw_handles.set(Some((raw_display, raw_surface_b))) };
+    drop(dropped_overlay);
+    assert_eq!(dropped_handle.with_raw_handle(|_| ()), Err("overlay has no native surface".into()));
+    assert_eq!(
+        dropped_handle.with_raw_display_handle(|_| ()),
+        Err("overlay has no native surface".into())
+    );
+}
