@@ -73,6 +73,18 @@ pub(crate) enum FieldTouchPhase {
     /// A short tap on a focused caret (or empty focused field) just lifted and is waiting for the
     /// next post-frame [`FieldTouchEvent::Sync`] to confirm Rune committed a tap on the same field.
     AwaitingCaretTapSync(PendingCaretTap),
+    /// Finger `touch_id` touched outside visible selection handles while a range selection was
+    /// active. Stays unclaimed so scrolls, drags, and multi-taps flow through Rune; on lift, the
+    /// next post-frame sync requests the edit menu only if the selection's revision changed.
+    PendingRangeTap {
+        touch_id: u64,
+        revision: u64,
+    },
+    /// A touch that began over an existing range selection just lifted and is waiting for the next
+    /// post-frame [`FieldTouchEvent::Sync`] to confirm a multi-tap updated the range.
+    AwaitingRangeTapSync {
+        revision: u64,
+    },
     /// User is dragging a collapsed text-field caret with finger `touch_id`.
     DraggingCaret {
         touch_id: u64,
@@ -274,6 +286,8 @@ impl FieldTouchState {
                 | FieldTouchPhase::PendingCaret { .. }
                 | FieldTouchPhase::PendingEmptyFieldTap { .. }
                 | FieldTouchPhase::AwaitingCaretTapSync(_)
+                | FieldTouchPhase::PendingRangeTap { .. }
+                | FieldTouchPhase::AwaitingRangeTapSync { .. }
         )
     }
 
@@ -285,7 +299,9 @@ impl FieldTouchState {
             FieldTouchPhase::Idle
             | FieldTouchPhase::PendingCaret { .. }
             | FieldTouchPhase::PendingEmptyFieldTap { .. }
-            | FieldTouchPhase::AwaitingCaretTapSync(_) => None,
+            | FieldTouchPhase::AwaitingCaretTapSync(_)
+            | FieldTouchPhase::PendingRangeTap { .. }
+            | FieldTouchPhase::AwaitingRangeTapSync { .. } => None,
             FieldTouchPhase::DraggingHandle { loupe, .. }
             | FieldTouchPhase::DraggingCaret { loupe, .. } => Some(loupe),
             FieldTouchPhase::FloatingCursor { current, .. } => Some(current),
@@ -361,7 +377,9 @@ pub(crate) fn step_field_touch(
     match event {
         FieldTouchEvent::TouchBegan { id, x, y, time_secs, menu_visible, allow_caret_tap } => {
             match state.phase {
-                FieldTouchPhase::Idle | FieldTouchPhase::AwaitingCaretTapSync(_) => {
+                FieldTouchPhase::Idle
+                | FieldTouchPhase::AwaitingCaretTapSync(_)
+                | FieldTouchPhase::AwaitingRangeTapSync { .. } => {
                     state.phase = FieldTouchPhase::Idle;
                     if let Some(snap) = state.snapshot.as_ref()
                         && let Some(handle) = hit_test_handle(snap, x, y)
@@ -402,12 +420,25 @@ pub(crate) fn step_field_touch(
                                 tap: make_tap(),
                             };
                         }
+                    } else if let Some(snap) = state.snapshot.as_ref()
+                        && matches!(
+                            snap.kind,
+                            TouchSelectionKind::FieldRange | TouchSelectionKind::SelectableRange
+                        )
+                        && x.is_finite()
+                        && y.is_finite()
+                    {
+                        state.phase = FieldTouchPhase::PendingRangeTap {
+                            touch_id: id,
+                            revision: snap.revision,
+                        };
                     }
                     state.touch_active = true;
                 }
-                // A second finger cancels a pending single-finger caret tap.
+                // A second finger cancels a pending single-finger caret or range tap.
                 FieldTouchPhase::PendingCaret { touch_id, .. }
                 | FieldTouchPhase::PendingEmptyFieldTap { touch_id, .. }
+                | FieldTouchPhase::PendingRangeTap { touch_id, .. }
                     if touch_id != id =>
                 {
                     state.phase = FieldTouchPhase::Idle;
@@ -502,6 +533,9 @@ pub(crate) fn step_field_touch(
                         FieldTouchPhase::Idle
                     };
                 }
+                FieldTouchPhase::PendingRangeTap { touch_id, revision } if touch_id == id => {
+                    state.phase = FieldTouchPhase::AwaitingRangeTapSync { revision };
+                }
                 _ => {}
             }
             state.touch_active = false;
@@ -521,6 +555,7 @@ pub(crate) fn step_field_touch(
                 }
                 FieldTouchPhase::PendingCaret { touch_id, .. }
                 | FieldTouchPhase::PendingEmptyFieldTap { touch_id, .. }
+                | FieldTouchPhase::PendingRangeTap { touch_id, .. }
                     if touch_id == id =>
                 {
                     state.phase = FieldTouchPhase::Idle;
@@ -595,20 +630,24 @@ pub(crate) fn step_field_touch(
             }
             let now_has_caret =
                 snapshot.is_some_and(|s| s.kind == TouchSelectionKind::FieldCaret);
-            let pending_tap = match state.phase {
+            let (pending_tap, pending_range_rev) = match state.phase {
                 FieldTouchPhase::AwaitingCaretTapSync(tap) => {
                     state.phase = FieldTouchPhase::Idle;
-                    Some(tap)
+                    (Some(tap), None)
+                }
+                FieldTouchPhase::AwaitingRangeTapSync { revision } => {
+                    state.phase = FieldTouchPhase::Idle;
+                    (None, Some(revision))
                 }
                 FieldTouchPhase::DraggingCaret { .. } if !now_has_caret => {
                     state.phase = FieldTouchPhase::Idle;
-                    None
+                    (None, None)
                 }
                 FieldTouchPhase::PendingCaret { .. }
                     if !now_has_caret || focus_changed || menu_opened =>
                 {
                     state.phase = FieldTouchPhase::Idle;
-                    None
+                    (None, None)
                 }
                 FieldTouchPhase::PendingEmptyFieldTap { .. }
                     if !now_has_caret
@@ -617,26 +656,36 @@ pub(crate) fn step_field_touch(
                         || snapshot.is_some_and(|s| s.can_select_all) =>
                 {
                     state.phase = FieldTouchPhase::Idle;
-                    None
+                    (None, None)
                 }
-                _ => None,
+                FieldTouchPhase::PendingRangeTap { .. } if !now_has_range || menu_opened => {
+                    state.phase = FieldTouchPhase::Idle;
+                    (None, None)
+                }
+                _ => (None, None),
             };
 
             let lost_range = state.had_range && !now_has_range;
-            // If a touch interaction (e.g. double-tap word selection) just created a new range
-            // selection while idle, ask for the edit menu.
-            let newly_selected_by_touch =
-                matches!(state.phase, FieldTouchPhase::Idle)
-                    && now_has_range
-                    && !state.had_range
-                    && (state.touch_active || rev_bumped);
+            // If a touch interaction just created a new range selection (e.g. double-tap word
+            // selection) while idle, or a completed touch updated an existing range (e.g.
+            // triple-tap paragraph selection, whose touch-down dismissed the prior menu), ask for
+            // the edit menu unless the runtime already queued one on this frame.
+            let newly_selected_by_touch = matches!(state.phase, FieldTouchPhase::Idle)
+                && !menu_opened
+                && now_has_range
+                && !state.had_range
+                && (state.touch_active || rev_bumped);
+            let range_updated_by_touch = !menu_opened
+                && now_has_range
+                && pending_range_rev
+                    .is_some_and(|rev| snapshot.is_some_and(|s| s.revision != rev));
             state.had_range = now_has_range;
 
             if lost_range {
                 effects.push(FieldTouchEffect::HideEditMenu);
             }
             effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
-            if newly_selected_by_touch {
+            if newly_selected_by_touch || range_updated_by_touch {
                 effects.push(FieldTouchEffect::RequestEditMenu);
             } else if let Some(tap) = pending_tap
                 && !menu_opened
@@ -662,6 +711,8 @@ pub(crate) fn step_field_touch(
                 | FieldTouchPhase::PendingCaret { .. }
                 | FieldTouchPhase::PendingEmptyFieldTap { .. }
                 | FieldTouchPhase::AwaitingCaretTapSync(_)
+                | FieldTouchPhase::PendingRangeTap { .. }
+                | FieldTouchPhase::AwaitingRangeTapSync { .. }
                 | FieldTouchPhase::DraggingCaret { .. } => {
                     state.phase = FieldTouchPhase::Idle;
                 }
