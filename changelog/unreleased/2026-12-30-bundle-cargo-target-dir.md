@@ -1,0 +1,1 @@
+- Resolve `rune bundle`'s effective Cargo target directory via `cargo metadata --no-deps --offline --format-version 1` when `--target-dir` is omitted, honoring `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, and `.cargo/config.toml` `[build] target-dir` for built binaries, macOS privileged updater helpers, and the default `<target-dir>/bundle` output directory (#13611).

@@ -367,10 +367,13 @@ pub fn resolve_or_build_helper_binary(
     let spec = build_helper_cargo_build_command(cfg, helper);
     run_command_spec(&spec, "cargo build (privileged updater helper)")?;
 
-    let mut candidate = cfg
-        .target_dir
-        .clone()
-        .unwrap_or_else(|| cfg.workspace_root.join("target"));
+    let cwd = std::env::current_dir().ok();
+    let mut candidate = crate::bundle::workspace::resolve_cargo_target_dir(
+        cfg.target_dir.as_deref(),
+        cfg.manifest_path.as_deref(),
+        &cfg.workspace_root,
+        cwd.as_deref(),
+    );
     if let Some(triple) = &cfg.target_triple {
         candidate = candidate.join(triple);
     }
