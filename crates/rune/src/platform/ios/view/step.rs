@@ -275,10 +275,10 @@ unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) -> Pe
                 &mut pending_large_content_teardown,
             )
         };
-        pending.pick = pending.pick.or(pick.pick);
-        pending.share = pending.share.or(pick.share);
-        pending.auth = pending.auth.or(pick.auth);
-        pending.look_up = pending.look_up.or(pick.look_up);
+        pending.pick = pending.pick.take().or(pick.pick);
+        pending.share = pending.share.take().or(pick.share);
+        pending.auth = pending.auth.take().or(pick.auth);
+        pending.look_up = pending.look_up.take().or(pick.look_up);
         suppress_option_ime = Some(inner.state.is_option_as_alt_held());
         true
     });

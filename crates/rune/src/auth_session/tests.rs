@@ -349,12 +349,15 @@ fn open_in_app_browser_validates_http_only_and_records_headless() {
     );
 }
 
-#[cfg(any(target_os = "android", not(target_arch = "wasm32")))]
+#[cfg(not(target_os = "android"))]
+#[path = "../platform/android/auth.rs"]
+mod android_auth;
+#[cfg(target_os = "android")]
+use crate::platform::android::auth as android_auth;
+
 #[test]
 fn android_decode_jni_status_validates_callback_scheme() {
-    use crate::platform::android::auth::{
-        STATUS_CANCELLED, STATUS_DONE, STATUS_FAILED, decode_jni_status,
-    };
+    use android_auth::{STATUS_CANCELLED, STATUS_DONE, STATUS_FAILED, decode_jni_status};
     assert_eq!(
         decode_jni_status(STATUS_DONE, Some("myapp://cb?code=1".into()), "myapp"),
         AuthResult::Done("myapp://cb?code=1".into())

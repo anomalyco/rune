@@ -1,6 +1,6 @@
 //! Platform-independent Android in-app auth-session JNI status decoding and native JNI bridge.
 
-use crate::auth_session::{AuthResult, matches_callback_scheme};
+use rune_el::auth_session::{AuthResult, matches_callback_scheme};
 
 #[cfg(target_os = "android")]
 pub(super) mod jni;
