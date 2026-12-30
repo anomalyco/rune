@@ -14,6 +14,12 @@ mod android_document {
     pub(super) mod document_file;
     mod document_tests;
 }
+#[cfg(all(test, unix, not(any(target_os = "android", target_os = "ios"))))]
+#[path = "platform/android"]
+mod android_logcat {
+    mod logcat;
+    mod logcat_tests;
+}
 #[cfg(all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows")))]
 pub mod embed;
 #[cfg(any(test, all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows"))))]

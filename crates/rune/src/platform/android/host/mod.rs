@@ -44,7 +44,7 @@ mod selection;
 mod signals;
 mod touch;
 
-pub use self::jni::jni_on_load;
+pub use self::jni::{jni_on_load, jni_on_load_with_options};
 #[cfg(test)]
 pub(super) use self::first_frame::FirstFrameLatch;
 #[cfg(test)]

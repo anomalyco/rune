@@ -13,7 +13,7 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `a11y.rs` (with `crates/rune/src/a11y/android/`): TalkBack `AccessibilityNodeProvider` and touch-exploration hover via Rune's owned `rune-a11y` Android JNI bridge (`jni-sys`).
   - `haptics.rs`: haptic feedback dispatch via `View.performHapticFeedback` and `HapticFeedbackConstants`.
   - `links.rs`: incoming `Intent.ACTION_VIEW` URL validation and strict UTF-16 JNI decoding into `App::on_open_url`.
-  - `logcat.rs`: forwards `stdout`, `stderr`, and Rust panics to Android logcat under tag `Rune`.
+  - `logcat.rs`: forwards Rust panics (`E/Rune`) and any `stdout`/`stderr` descriptor pointing at `/dev/null` (`I/Rune`) to Android logcat, leaving live host streams untouched (and supporting `rune::android_main!(start, redirect_stdio = false)` to opt out unconditionally).
 - **Embedded surface (`rune::embed::LayerHost`)**:
   - Accepts an `ANativeWindow *` via `LayerHost::from_native_window`.
   - Supports `LayerHost::detach_surface` and `LayerHost::attach_native_window` so the `Runtime<S>`, app state, and GPU device survive across Home/return surface destruction.

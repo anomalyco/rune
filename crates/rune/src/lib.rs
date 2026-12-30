@@ -1092,14 +1092,21 @@ pub use windows::{
 /// Exports the Android JNI entry point (`JNI_OnLoad`) for a Rune app compiled as a `cdylib`.
 ///
 /// Pass your app's entry function (typically `main`). When `dev.rune.RuneView` loads your shared
-/// library via `System.loadLibrary`, `JNI_OnLoad` installs logcat forwarding, binds `RuneView`'s
+/// library via `System.loadLibrary`, `JNI_OnLoad` installs the logcat panic hook and forwards any
+/// `stdout`/`stderr` descriptor currently pointing at `/dev/null` to logcat, binds `RuneView`'s
 /// native methods with `RegisterNatives`, and registers `entry` to run when `RuneView` initializes.
+///
+/// Pass `redirect_stdio = false` (e.g. `rune::android_main!(start, redirect_stdio = false);`) to
+/// skip `stdout`/`stderr` redirection unconditionally while keeping the `E/Rune` panic hook.
 ///
 /// Expands to nothing on non-Android targets so the same source compiles on desktop, web and iOS.
 /// Safe to invoke from crates with `#![forbid(unsafe_code)]`.
 #[macro_export]
 macro_rules! android_main {
-    ($entry:path) => {
+    ($entry:path $(,)?) => {
+        $crate::android_main!($entry, redirect_stdio = true);
+    };
+    ($entry:path, redirect_stdio = $redirect_stdio:expr $(,)?) => {
         #[cfg(target_os = "android")]
         const _: () = {
             #[unsafe(no_mangle)]
@@ -1108,8 +1115,9 @@ macro_rules! android_main {
                 _reserved: *mut ::std::ffi::c_void,
             ) -> i32 {
                 let entry: fn() = $entry;
+                let redirect_stdio: bool = $redirect_stdio;
                 // SAFETY: ART passes a valid `JavaVM*` to `JNI_OnLoad` when loading this library.
-                unsafe { $crate::__android::jni_on_load(vm, entry) }
+                unsafe { $crate::__android::jni_on_load_with_options(vm, entry, redirect_stdio) }
             }
         };
     };
