@@ -191,7 +191,7 @@ impl LibHeif {
     ///
     /// # Safety
     /// `F` must match `symbol`'s exact C ABI and must not outlive this `LibHeif` handle.
-    #[cfg(all(feature = "heif", not(target_vendor = "apple")))]
+    #[cfg(feature = "heif")]
     pub(super) unsafe fn lookup_symbol<F: Copy>(&self, symbol: &CStr) -> Option<F> {
         // SAFETY: `self.handle` is a live non-null library handle; caller checks `F`'s ABI.
         unsafe { sym_opt(self.handle, symbol) }
@@ -797,4 +797,70 @@ unsafe fn sym_opt<F: Copy>(handle: *mut c_void, symbol: &CStr) -> Option<F> {
     }
     // SAFETY: Caller guarantees `F` matches `symbol`'s exact C ABI and `ptr` is non-null.
     Some(unsafe { std::mem::transmute_copy::<*const c_void, F>(&ptr) })
+}
+
+#[cfg(test)]
+#[cfg(feature = "heif")]
+impl LibHeif {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_for_test(
+        have_decoder_for_format: HaveDecoderForFormatFn,
+        context_alloc: ContextAllocFn,
+        context_free: ContextFreeFn,
+        context_read_without_copy: Option<ContextReadFromMemoryFn>,
+        context_set_max_decoding_threads: Option<ContextSetMaxDecodingThreadsFn>,
+        context_set_max_image_size_limit: Option<ContextSetMaxImageSizeLimitFn>,
+        context_get_primary_image_handle: ContextGetPrimaryImageHandleFn,
+        image_handle_release: ImageHandleReleaseFn,
+        image_handle_get_width: ImageHandleIntFn,
+        image_handle_get_height: ImageHandleIntFn,
+        image_handle_get_ispe_width: Option<ImageHandleIntFn>,
+        image_handle_get_ispe_height: Option<ImageHandleIntFn>,
+        image_handle_has_alpha_channel: ImageHandleIntFn,
+        image_handle_is_premultiplied_alpha: Option<ImageHandleIntFn>,
+        image_handle_get_color_profile_type: Option<ImageHandleColorProfileTypeFn>,
+        image_handle_get_raw_color_profile_size: Option<ImageHandleRawColorProfileSizeFn>,
+        image_handle_get_raw_color_profile: Option<ImageHandleRawColorProfileFn>,
+        image_handle_get_nclx_color_profile: Option<ImageHandleNclxColorProfileFn>,
+        nclx_color_profile_free: Option<NclxColorProfileFreeFn>,
+        decode_image: DecodeImageFn,
+        image_release: ImageReleaseFn,
+        image_get_width: ImageChannelIntFn,
+        image_get_height: ImageChannelIntFn,
+        image_get_plane_readonly: ImageGetPlaneReadonlyFn,
+    ) -> Self {
+        Self {
+            handle: ptr::null_mut(),
+            initialized: false,
+            checked_formats: 0,
+            deinit: None,
+            have_decoder_for_format,
+            context_alloc,
+            context_free,
+            context_read_without_copy,
+            context_read_copy: None,
+            context_set_max_decoding_threads,
+            context_set_max_image_size_limit,
+            context_get_primary_image_handle,
+            image_handle_release,
+            image_handle_get_width,
+            image_handle_get_height,
+            image_handle_get_ispe_width,
+            image_handle_get_ispe_height,
+            image_handle_has_alpha_channel,
+            image_handle_is_premultiplied_alpha,
+            image_handle_get_color_profile_type,
+            image_handle_get_raw_color_profile_size,
+            image_handle_get_raw_color_profile,
+            image_handle_get_nclx_color_profile,
+            nclx_color_profile_free,
+            decoding_options_alloc: None,
+            decoding_options_free: None,
+            decode_image,
+            image_release,
+            image_get_width,
+            image_get_height,
+            image_get_plane_readonly,
+        }
+    }
 }

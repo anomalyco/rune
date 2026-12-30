@@ -93,14 +93,35 @@ pub fn heif_release() -> bool {
     false
 }
 
+/// Decode target mirrored from `heif/thumb.rs` when HEIF decoding is inactive.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ThumbnailTarget {
+    Resize(crate::mips::ResizeTarget),
+    Cover(u32),
+}
+
+/// Decoded HEIF pixel container mirrored from `heif/mod.rs` when HEIF decoding is inactive.
+#[cfg(feature = "runtime")]
+#[allow(dead_code)]
+pub(crate) struct DecodedHeif {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) gamut: crate::ColorGamut,
+    pub(crate) primary_size: (u32, u32),
+}
+
 /// Returns the feature-disabled or target-unavailable error when HEIF/HEIC decoding is inactive.
 #[cfg(feature = "runtime")]
 #[cold]
 #[inline(never)]
-pub(crate) fn rgba_with_limits(
+pub(crate) fn rgba_for_target_with_limits(
     _: &[u8],
+    _: Option<ThumbnailTarget>,
     _: crate::ImageLimits,
-) -> Result<(u32, u32, Vec<u8>, crate::ColorGamut), HeifError> {
+) -> Result<DecodedHeif, HeifError> {
     #[cfg(feature = "heif")]
     {
         Err(HeifError::CodecUnavailable(

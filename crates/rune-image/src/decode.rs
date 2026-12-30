@@ -614,30 +614,22 @@ pub(crate) fn decode_with_limits_alive(bytes: Arc<[u8]>, limits: ImageLimits, al
     decode_alive(EncodedBytes::Shared(bytes), None, limits, &crate::cache::SvgFontSnapshot::empty(), alive)
 }
 
-fn finish_rgba_decoded_alive(
-    w: u32,
-    h: u32,
-    rgba: Vec<u8>,
-    gamut: ColorGamut,
-    resize: Option<ResizeTarget>,
-    limits: ImageLimits,
-    alive: &dyn Fn() -> bool,
+pub(crate) fn finish_rgba_decoded_alive(
+    w: u32, h: u32, rgba: Vec<u8>, gamut: ColorGamut,
+    source_size: (u32, u32), resize: Option<ResizeTarget>, limits: ImageLimits, alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
-    if !alive() {
-        return None;
-    }
+    if !alive() { return None; }
     if let Some(target) = resize {
-        let (nw, nh) = target.dimensions(w, h);
-        if !limits.fits(nw, nh, 4) {
-            return Some(Err(over_budget()));
-        }
+        let (sw, sh) = source_size;
+        let (nw, nh) = target.dimensions(sw, sh);
+        if !limits.fits(nw, nh, 4) { return Some(Err(over_budget())); }
         let (rw, rh, rgba) = match downsample_rgba_to_with_max_source_alive(
             w, h, rgba, nw, nh, limits.max_source_side(), alive,
         )? {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        let intrinsic = target.preserve_intrinsic.then_some([w as f32, h as f32]);
+        let intrinsic = target.preserve_intrinsic.then_some([sw as f32, sh as f32]);
         mip_chain_from_owned_alive(rw, rh, rgba, intrinsic, gamut, limits.mips(), alive)
     } else {
         mip_chain_from_owned_alive(w, h, rgba, None, gamut, limits.mips(), alive)
@@ -686,14 +678,14 @@ pub(crate) fn decode_alive(
         #[cfg(not(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))))]
         let res = avif::rgba_with_limits(&bytes, src_limits).map(|(w, h, rgba)| (w, h, rgba, ColorGamut::Srgb));
         let (w, h, rgba, gamut) = match res { Ok(v) => v, Err(e) => return Some(Err(e)) };
-        return finish_rgba_decoded_alive(w, h, rgba, gamut, resize, limits, alive);
+        return finish_rgba_decoded_alive(w, h, rgba, gamut, (w, h), resize, limits, alive);
     }
     if jxl_probe::is_jxl(&bytes) {
         let (w, h, rgba) = match jxl::rgba_with_limits(&bytes, src_limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        return finish_rgba_decoded_alive(w, h, rgba, ColorGamut::Srgb, resize, limits, alive);
+        return finish_rgba_decoded_alive(w, h, rgba, ColorGamut::Srgb, (w, h), resize, limits, alive);
     }
     let raster = {
         let mut bytes = if bytes.starts_with(b"icns") {
@@ -715,7 +707,7 @@ pub(crate) fn decode_alive(
         {
             match animated::decode_first_frame_rgba(&bytes, src_limits) {
                 animated::AnimatedFirstFrame::Done(Ok((w, h, rgba, gamut))) => {
-                    return finish_rgba_decoded_alive(w, h, rgba, gamut, Some(target), limits, alive);
+                    return finish_rgba_decoded_alive(w, h, rgba, gamut, (w, h), Some(target), limits, alive);
                 }
                 animated::AnimatedFirstFrame::Done(Err(e)) => return Some(Err(e)),
                 animated::AnimatedFirstFrame::NotAnimated => {}
@@ -753,11 +745,18 @@ pub(crate) fn decode_alive(
         }
         if !alive() { return None; }
         if bmff::is_heif(&bytes) {
-            let (w, h, rgba, gamut) = match heif::rgba_with_limits(&bytes, src_limits) {
+            let decoded = match heif::rgba_for_target_with_limits(
+                &bytes,
+                resize.map(heif::ThumbnailTarget::Resize),
+                src_limits,
+            ) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e.into())),
             };
-            return finish_rgba_decoded_alive(w, h, rgba, gamut, resize, limits, alive);
+            return finish_rgba_decoded_alive(
+                decoded.width, decoded.height, decoded.rgba, decoded.gamut,
+                decoded.primary_size, resize, limits, alive,
+            );
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if crate::header::webm_probe::is_webm(&bytes) {
@@ -765,7 +764,7 @@ pub(crate) fn decode_alive(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e.into())),
             };
-            return finish_rgba_decoded_alive(w, h, rgba, gamut, resize, limits, alive);
+            return finish_rgba_decoded_alive(w, h, rgba, gamut, (w, h), resize, limits, alive);
         }
         match raster::decode_still_raster_with_limits(&bytes, limits, resize, alive) {
             Some(Ok(v)) => v,

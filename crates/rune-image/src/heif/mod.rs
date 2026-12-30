@@ -34,6 +34,24 @@ mod sequence_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+pub(crate) mod thumb;
+#[cfg(test)]
+#[path = "thumb_tests.rs"]
+mod thumb_tests;
+
+pub(crate) use thumb::ThumbnailTarget;
+
+/// Decoded straight-alpha RGBA8 HEIF/HEIC still pixels paired with the primary image's
+/// post-transform dimensions (which differ from `(width, height)` when an embedded `thmb` item
+/// satisfied a scaled/resized/cover/contain load).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DecodedHeif {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) gamut: ColorGamut,
+    pub(crate) primary_size: (u32, u32),
+}
 
 #[cfg(all(feature = "heif", any(unix, windows)))]
 #[cfg_attr(not(any(feature = "animated", test)), allow(unused_imports))]
@@ -165,22 +183,43 @@ pub fn heif_release() -> bool {
     }
 }
 
-/// Decodes a HEIF/HEIC still image to straight-alpha RGBA8 under `limits`, preserving Display P3
-/// when tagged and converting other embedded RGB ICC profiles to sRGB.
+/// Decodes a HEIF/HEIC still image to straight-alpha RGBA8 under `limits`, optionally using an
+/// eligible embedded `thmb` preview item when `target` is `Some` while reporting the primary
+/// image's post-transform dimensions in [`DecodedHeif::primary_size`].
 #[cfg(all(feature = "heif", any(unix, windows)))]
-pub(crate) fn rgba_with_limits(
+pub(crate) fn rgba_for_target_with_limits(
     bytes: &[u8],
+    target: Option<ThumbnailTarget>,
     limits: ImageLimits,
-) -> Result<(u32, u32, Vec<u8>, ColorGamut), HeifError> {
+) -> Result<DecodedHeif, HeifError> {
     if crate::header::heif_seq::is_heif_sequence(bytes) {
         match decode_sequence_first_frame(bytes, limits) {
-            Ok(frame) => return Ok(frame),
+            Ok((width, height, rgba, gamut)) => {
+                return Ok(DecodedHeif {
+                    width,
+                    height,
+                    rgba,
+                    gamut,
+                    primary_size: (width, height),
+                });
+            }
             Err(HeifError::CodecUnavailable(_))
                 if crate::header::heif_seq::has_top_level_meta(bytes) => {}
             Err(err) => return Err(err),
         }
     }
-    codec::decode_heif(bytes, limits)
+    codec::decode_heif_for_target(bytes, target, limits)
+}
+
+/// Decodes a HEIF/HEIC still image to straight-alpha RGBA8 under `limits`, preserving Display P3
+/// when tagged and converting other embedded RGB ICC profiles to sRGB.
+#[cfg(test)]
+pub(crate) fn rgba_with_limits(
+    bytes: &[u8],
+    limits: ImageLimits,
+) -> Result<(u32, u32, Vec<u8>, ColorGamut), HeifError> {
+    let decoded = rgba_for_target_with_limits(bytes, None, limits)?;
+    Ok((decoded.width, decoded.height, decoded.rgba, decoded.gamut))
 }
 
 /// Decodes frame 0 of a HEIF/HEIC image sequence as straight-alpha RGBA8 under `limits`.
@@ -233,20 +272,22 @@ fn fit_to_canvas(
 }
 
 #[cfg(all(feature = "heif", not(any(unix, windows))))]
-pub(crate) fn rgba_with_limits(
+pub(crate) fn rgba_for_target_with_limits(
     _: &[u8],
+    _: Option<ThumbnailTarget>,
     _: ImageLimits,
-) -> Result<(u32, u32, Vec<u8>, ColorGamut), HeifError> {
+) -> Result<DecodedHeif, HeifError> {
     Err(HeifError::CodecUnavailable(
         "system libheif is not available on this target".into(),
     ))
 }
 
 #[cfg(not(feature = "heif"))]
-pub(crate) fn rgba_with_limits(
+pub(crate) fn rgba_for_target_with_limits(
     _: &[u8],
+    _: Option<ThumbnailTarget>,
     _: ImageLimits,
-) -> Result<(u32, u32, Vec<u8>, ColorGamut), HeifError> {
+) -> Result<DecodedHeif, HeifError> {
     Err(HeifError::FeatureDisabled)
 }
 

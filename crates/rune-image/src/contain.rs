@@ -15,9 +15,7 @@ use crate::heif;
 use crate::icc;
 use crate::jxl;
 use crate::ktx2;
-use crate::mips;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
-use crate::mips::ResizeTarget;
+use crate::mips::{self, ResizeTarget};
 #[cfg(feature = "png")]
 use crate::scaled;
 use crate::{ColorGamut, ImageError, ImageLimits};
@@ -152,7 +150,20 @@ pub fn raster_rgba_contain(
                 }
             }
         }
-        heif::rgba_with_limits(bytes, limits.for_source_decode()).map_err(ImageError::from)?
+        let target = heif::ThumbnailTarget::Resize(ResizeTarget::contain(max_width, max_height));
+        let decoded =
+            heif::rgba_for_target_with_limits(bytes, Some(target), limits.for_source_decode())
+                .map_err(ImageError::from)?;
+        return finish_contain_with_source(
+            decoded.width,
+            decoded.height,
+            decoded.rgba,
+            decoded.gamut,
+            decoded.primary_size,
+            max_width,
+            max_height,
+            limits,
+        );
     } else {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if crate::header::webm_probe::is_webm(bytes) {
@@ -451,8 +462,22 @@ fn decode_png_for_contain(
 fn finish_contain(
     w: u32,
     h: u32,
+    rgba: Vec<u8>,
+    gamut: ColorGamut,
+    max_width: u32,
+    max_height: u32,
+    limits: ImageLimits,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    finish_contain_with_source(w, h, rgba, gamut, (w, h), max_width, max_height, limits)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_contain_with_source(
+    w: u32,
+    h: u32,
     mut rgba: Vec<u8>,
     gamut: ColorGamut,
+    source_size: (u32, u32),
     max_width: u32,
     max_height: u32,
     limits: ImageLimits,
@@ -465,7 +490,7 @@ fn finish_contain(
             "RGBA image dimensions or byte length are invalid".into(),
         ));
     }
-    let (out_w, out_h) = contain_dimensions(w, h, max_width, max_height);
+    let (out_w, out_h) = contain_dimensions(source_size.0, source_size.1, max_width, max_height);
     if !limits.fits(out_w, out_h, 4) {
         return Err(over_budget());
     }

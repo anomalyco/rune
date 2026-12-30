@@ -95,7 +95,13 @@ pub fn raster_rgba_cover(
         let (w, h, rgba) = jxl::rgba_with_limits(bytes, limits.for_source_decode())?;
         (w, h, rgba, ColorGamut::Srgb)
     } else if bmff::is_heif(bytes) {
-        heif::rgba_with_limits(bytes, limits.for_source_decode()).map_err(ImageError::from)?
+        let decoded = heif::rgba_for_target_with_limits(
+            bytes,
+            Some(heif::ThumbnailTarget::Cover(px)),
+            limits.for_source_decode(),
+        )
+        .map_err(ImageError::from)?;
+        (decoded.width, decoded.height, decoded.rgba, decoded.gamut)
     } else {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if crate::header::webm_probe::is_webm(bytes) {
