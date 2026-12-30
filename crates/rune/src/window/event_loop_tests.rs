@@ -411,3 +411,51 @@ fn launch_config_forwards_custom_app_fonts_and_defaults_to_empty() {
     let windows_cfg = LaunchConfig::for_windows(crate::RunOptions::default(), crate::CpuFirst::Auto);
     assert!(windows_cfg.fonts.is_empty());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn launch_config_defers_linux_gpu_prewarm_until_after_event_loop_build() {
+    let spec = || crate::AppSpec::new("test", (200.0, 100.0), || (), |_, _| crate::el());
+
+    let normal = LaunchConfig::for_app(&App::new(spec()));
+    assert_eq!(normal.prewarm_timing_for(false), PrewarmTiming::BeforeEventLoopBuild);
+    assert_eq!(normal.prewarm_timing_for(true), PrewarmTiming::AfterEventLoopBuild);
+    #[cfg(target_os = "linux")]
+    assert_eq!(normal.prewarm_timing(), PrewarmTiming::AfterEventLoopBuild);
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(normal.prewarm_timing(), PrewarmTiming::BeforeEventLoopBuild);
+
+    let windows = LaunchConfig::for_windows(crate::RunOptions::default(), crate::CpuFirst::Auto);
+    assert_eq!(windows.prewarm_timing_for(false), PrewarmTiming::BeforeEventLoopBuild);
+    assert_eq!(windows.prewarm_timing_for(true), PrewarmTiming::AfterEventLoopBuild);
+
+    let windowless = LaunchConfig::for_app(&App::new(spec()).windowless());
+    assert_eq!(windowless.prewarm_timing_for(false), PrewarmTiming::None);
+    assert_eq!(windowless.prewarm_timing_for(true), PrewarmTiming::None);
+    assert_eq!(windowless.prewarm_timing(), PrewarmTiming::None);
+
+    let accessory_windows = LaunchConfig::for_windows(crate::RunOptions { accessory: true }, crate::CpuFirst::Auto);
+    assert_eq!(accessory_windows.prewarm_timing_for(false), PrewarmTiming::None);
+    assert_eq!(accessory_windows.prewarm_timing_for(true), PrewarmTiming::None);
+
+    // Verify `run_configured` runs non-Linux prewarm before `builder.build()` and defers Linux
+    // prewarm until after `builder.build()` and `set_linux_display_handle(Some(...))`.
+    let src = include_str!("../../../rune-host/src/window/event_loop.rs").replace("\r\n", "\n");
+    let fn_start = src.find("fn run_configured(").expect("run_configured in event_loop.rs");
+    let body = &src[fn_start..];
+    let pre_build = body
+        .find("if config.prewarm_timing() == PrewarmTiming::BeforeEventLoopBuild")
+        .expect("pre-build prewarm branch");
+    let build = body.find("let event_loop = builder.build()").expect("builder.build() call");
+    let display_handle = body
+        .find("set_linux_display_handle(Some(event_loop.owned_display_handle()))")
+        .expect("Linux display-handle registration");
+    let post_build = body
+        .find("if config.prewarm_timing() == PrewarmTiming::AfterEventLoopBuild")
+        .expect("post-build Linux prewarm branch");
+    let run_app = body.find("let result = event_loop.run_app(&mut windows);").expect("event_loop.run_app call");
+    assert!(pre_build < build, "non-Linux prewarm must start before builder.build()");
+    assert!(build < display_handle, "builder.build() must precede set_linux_display_handle");
+    assert!(display_handle < post_build, "Linux prewarm must start after set_linux_display_handle");
+    assert!(post_build < run_app, "Linux prewarm must start before event_loop.run_app");
+}
