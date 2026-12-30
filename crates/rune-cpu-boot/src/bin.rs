@@ -543,9 +543,8 @@ pub(super) fn intersect(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
     (a.0.max(b.0), a.1.min(b.1))
 }
 
-/// Where on row `y` the clip is whole (`clip_alpha` is 1).
-pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
-    if clip.has_spatial() { return EMPTY; }
+/// Where on row `y` a local (spatial-free) clip is whole (`clip_alpha` is 1).
+fn local_clip_span(clip: &Clip, y: f32) -> (f32, f32) {
     let c = clip.rect;
     if !(c[2] > c[0] && c[3] > c[1]) { return EMPTY; }
     let inset = clip.inset();
@@ -557,32 +556,64 @@ pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
     }
 }
 
+/// Where on row `y` the clip is whole (`clip_alpha` is 1), including any spatial node clip/fade
+/// chain and cumulative opacity.
+pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
+    let mut span = local_clip_span(clip, y);
+    let Some((factors, len, opacity)) = clip.spatial_factors() else { return span; };
+    if opacity != 1.0 { return EMPTY; }
+    for k in 0..len {
+        span = intersect(span, local_clip_span(&factors[k], y));
+    }
+    span
+}
+
+/// Horizontal pixel-centre span on row `y` for a spatial-free clip where `clip.alpha([px, y])`
+/// is constant across `x`.
+fn local_clip_row_span(clip: &Clip, y: f32) -> (f32, f32) {
+    let c = clip.rect;
+    if !(c[2] > c[0] && c[3] > c[1]) {
+        return EMPTY;
+    }
+    let inset = clip.inset();
+    let edges = (c[0] + inset[0], c[2] - inset[2]);
+    match clip.radii {
+        None => edges,
+        Some(_) if (c[2] - c[0]) > 4_194_304.0 || (c[3] - c[1]) > 4_194_304.0 => EMPTY,
+        Some(radii) => intersect(edges, Solid { edges: c, radii, inset: 0.5 }.span(y)),
+    }
+}
+
 /// Horizontal pixel-centre span on row `y` where `clip.alpha([px, y])` is constant across `x`,
 /// paired with that constant row alpha (`1.0` when `y` is past top/bottom insets).
 ///
 /// Outside the horizontal interior or for an empty clip, returns `EMPTY`. For non-rounded clips
 /// the horizontal interior span `(c[0] + inset[0], c[2] - inset[2])` stays valid across every row
-/// including top/bottom `ScrollFade` strips (with `row_alpha = clip.vertical_alpha(y)`).
+/// including top/bottom `ScrollFade` strips (with `row_alpha = clip.vertical_alpha(y)`). Spatial
+/// node clip/fade chains intersect their per-node spans and multiply into `row_alpha`.
 #[inline]
 pub(super) fn clip_row_span(clip: &Clip, y: f32) -> ((f32, f32), f32) {
-    if clip.has_spatial() { return (EMPTY, 0.0); }
-    let c = clip.rect;
-    if !(c[2] > c[0] && c[3] > c[1]) {
+    let mut span = local_clip_row_span(clip, y);
+    let Some((factors, len, opacity)) = clip.spatial_factors() else {
+        let c = clip.rect;
+        if !(c[2] > c[0] && c[3] > c[1]) {
+            return (EMPTY, 0.0);
+        }
+        let inset = clip.inset();
+        let row_alpha = if y >= c[1] + inset[1] && y <= c[3] - inset[3] {
+            1.0
+        } else {
+            clip.vertical_alpha(y)
+        };
+        return (span, row_alpha);
+    };
+    if opacity <= 0.0 || opacity.is_nan() {
         return (EMPTY, 0.0);
     }
-    let inset = clip.inset();
-    let row_alpha = if y >= c[1] + inset[1] && y <= c[3] - inset[3] {
-        1.0
-    } else {
-        clip.vertical_alpha(y)
-    };
-    let edges = (c[0] + inset[0], c[2] - inset[2]);
-    let span = match clip.radii {
-        None => edges,
-        Some(_) if (c[2] - c[0]) > 4_194_304.0 || (c[3] - c[1]) > 4_194_304.0 => EMPTY,
-        Some(radii) => intersect(edges, Solid { edges: c, radii, inset: 0.5 }.span(y)),
-    };
-    (span, row_alpha)
+    for k in 0..len {
+        span = intersect(span, local_clip_row_span(&factors[k], y));
+    }
+    (span, clip.vertical_alpha(y))
 }
 
 /// The region a box kind paints in one colour, if it's opaque there: the interior of a

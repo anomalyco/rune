@@ -162,8 +162,8 @@ fn solid_breaks(s: &Solid, out: &mut Vec<u32>) {
     out.extend([row_from(y0 + s.inset), row_from(y0 + top), row_past(y1 - bottom), row_past(y1 - s.inset)]);
 }
 
-/// Where a clip's whole or row-constant span changes.
-fn clip_breaks(c: &Clip, out: &mut Vec<u32>) {
+/// Where one spatial-free clip's whole or row-constant span changes.
+fn clip_breaks_one(c: &Clip, out: &mut Vec<u32>) {
     let inset = c.inset();
     out.extend([row_from(c.rect[1] + inset[1]), row_past(c.rect[3] - inset[3])]);
     if let Some(radii) = c.radii {
@@ -171,6 +171,16 @@ fn clip_breaks(c: &Clip, out: &mut Vec<u32>) {
         out.extend([row_from(c.rect[1] + top), row_past(c.rect[3] - bottom)]);
         if inset[1] > 0.5 || inset[3] > 0.5 {
             out.extend([row_from(c.rect[1] + 0.5), row_past(c.rect[3] - 0.5)]);
+        }
+    }
+}
+
+/// Where a clip's whole or row-constant span changes, including its spatial mask chain.
+fn clip_breaks(c: &Clip, out: &mut Vec<u32>) {
+    clip_breaks_one(c, out);
+    if let Some((factors, len, _)) = c.spatial_factors() {
+        for f in &factors[..len] {
+            clip_breaks_one(f, out);
         }
     }
 }
@@ -260,20 +270,19 @@ impl Painter<'_, '_> {
                 }
             }
         }
-        // Fast single-segment path when no later occluder overlaps and a non-rounded clip is
-        // either completely whole or completely inside a vertical fade band across `r[1]..r[3]`.
-        if active.is_empty()
-            && !clip.has_spatial()
-            && clip.radii.is_none()
-            && clip.rect[2] > clip.rect[0]
-            && clip.rect[3] > clip.rect[1]
-        {
+        // Fast single-segment path when no later occluder overlaps: a clip is either completely
+        // whole or row-constant across `r[1]..r[3]` (including spatial node clip/fade chains),
+        // and a non-rounded solid's interior is whole for every row or outside them all.
+        if active.is_empty() {
             let (pa, pb) = (r[1] as f32 + 0.5, (r[3] - 1) as f32 + 0.5);
-            let inset = clip.inset();
-            let is_whole = pa >= clip.rect[1] + inset[1] && pb <= clip.rect[3] - inset[3];
-            let is_faded = pb < clip.rect[1] + inset[1] || pa > clip.rect[3] - inset[3];
-            if is_whole || is_faded {
-                let whole = (clip.rect[0] + inset[0], clip.rect[2] - inset[2]);
+            let whole_full = intersect(clip_span(clip, pa), clip_span(clip, pb));
+            let (whole, faded) = if whole_full.0 <= whole_full.1 {
+                (whole_full, false)
+            } else {
+                let row_span = intersect(clip_row_span(clip, pa).0, clip_row_span(clip, pb).0);
+                (row_span, true)
+            };
+            if whole.0 <= whole.1 {
                 let fast_solid = match solid {
                     None => Some((r[2], r[2])),
                     Some(s) if s.radii == [0.0; 4] => {
@@ -293,7 +302,7 @@ impl Painter<'_, '_> {
                         solid: sol,
                         whole,
                         vis: Ranges::single(r[0], r[2]),
-                        faded: !is_whole,
+                        faded,
                     });
                     return out;
                 }

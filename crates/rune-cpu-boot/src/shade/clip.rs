@@ -166,9 +166,22 @@ impl Clip {
         Self::of_spatial(nodes, sid, eff, stops)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn has_spatial(&self) -> bool {
         self.spatial.is_some()
+    }
+
+    /// The spatial mask chain decomposed into per-node local clips plus the cumulative node
+    /// opacity, or `None` when no spatial mask is attached.
+    pub(crate) fn spatial_factors(&self) -> Option<([Clip; 4], usize, f32)> {
+        let sp = self.spatial?;
+        let len = usize::from(sp.len);
+        let mut clips = [Clip::from_raw([0.0; 4], [0; 4], [0.0; 2]); 4];
+        for (slot, k) in clips.iter_mut().zip(0..len) {
+            *slot = Clip::from_raw(sp.clips[k], sp.fades[k], sp.stops);
+        }
+        Some((clips, len, sp.opacity))
     }
 
     #[inline]
@@ -313,17 +326,44 @@ impl Clip {
 
     /// Constant vertical clip alpha on scanline `y` (`top * bottom`), bit-identical to
     /// `self.alpha([px, y])` for every `px` where the left/right edges and any rounded corners
-    /// evaluate to `1.0`.
+    /// evaluate to `1.0`, including any attached spatial node mask chain and opacity.
     #[inline]
     pub(crate) fn vertical_alpha(&self, y: f32) -> f32 {
         let c = self.rect;
         if !(c[2] > c[0] && c[3] > c[1]) {
             return 0.0;
         }
-        if self.plain {
-            return clamp01(y - c[1] + 0.5) * clamp01(c[3] - y + 0.5);
+        let a = if self.plain {
+            clamp01(y - c[1] + 0.5) * clamp01(c[3] - y + 0.5)
+        } else {
+            self.edge_alpha(1, y - c[1]) * self.edge_alpha(3, c[3] - y)
+        };
+        let Some(sp) = self.spatial else { return a; };
+        if a <= 0.0 {
+            return 0.0;
         }
-        self.edge_alpha(1, y - c[1]) * self.edge_alpha(3, c[3] - y)
+        let mut sa = sp.opacity;
+        if sa <= 0.0 || sa.is_nan() {
+            return 0.0;
+        }
+        for k in 0..usize::from(sp.len) {
+            let f = sp.fades[k];
+            let factor = if f != [0; 4] {
+                Self::from_raw(sp.clips[k], f, sp.stops).vertical_alpha(y)
+            } else {
+                let c = sp.clips[k];
+                if c[2] > c[0] && c[3] > c[1] {
+                    clamp01(y - c[1] + 0.5) * clamp01(c[3] - y + 0.5)
+                } else {
+                    return 0.0;
+                }
+            };
+            sa *= factor;
+            if sa <= 0.0 || sa.is_nan() {
+                return 0.0;
+            }
+        }
+        a * sa
     }
 
     /// How far in from each edge (`[left, top, right, bottom]`) the clip is whole: a hard edge
