@@ -10,7 +10,7 @@ mod cold;
 use helpers::{apply_causal_pinned_deltas, merge_growth_order, rides_from_end};
 
 #[inline]
-fn slot_depth(tree: &types::TreeState, mut s: usize) -> usize {
+pub(crate) fn slot_depth(tree: &types::TreeState, mut s: usize) -> usize {
     let mut d = 0usize;
     let limit = tree.live_len();
     while d < limit && let Some(p) = tree.parent_of(s).filter(|&p| p != s) {
@@ -18,6 +18,25 @@ fn slot_depth(tree: &types::TreeState, mut s: usize) -> usize {
         s = p;
     }
     d
+}
+
+/// Orders `(slot, id)` growth stacks deepest-first (tie-breaking by descending slot) so inner
+/// stacks step and place before enclosing stacks read `nested_deficits`, even when sparse
+/// `SlotId`s are recycled out of pre-order.
+#[inline]
+pub(crate) fn sort_stacks_bottom_up(tree: &types::TreeState, order: &mut [(usize, NodeId)]) {
+    if order.len() <= 1 {
+        return;
+    }
+    let mut keyed: rune_core::SmallVec<(usize, usize, u64), 8> =
+        rune_core::SmallVec::with_capacity(order.len());
+    for &(ci, cid) in order.iter() {
+        keyed.push((slot_depth(tree, ci), ci, cid.0));
+    }
+    keyed.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (dst, &(_, ci, raw_id)) in order.iter_mut().zip(keyed.as_slice().iter()) {
+        *dst = (ci, NodeId(raw_id));
+    }
 }
 
 impl RuntimeCore {
@@ -170,6 +189,11 @@ impl RuntimeCore {
         let scale_changed = stack.pinned_scale != scale;
         if first || !existed || concealing || scale_changed {
             cold::reset_stack_state_cold(&mut stack, first || !existed || concealing, scale);
+            if (first || concealing || scale_changed || tx.commit.lands())
+                && !self.motion.ride_phase_base.is_empty()
+            {
+                self.motion.ride_phase_base.clear();
+            }
         }
         let sticky_viewport = std::iter::successors(self.tree.parent_of(c), |&p| self.tree.parent_of(p))
             .find(|&p| { let pn = self.tree.node(p); pn.scroll.is_some() && pn.scroll_axes.y() })
@@ -640,6 +664,16 @@ impl RuntimeCore {
         }
         if !causal_deltas.is_empty() {
             apply_causal_pinned_deltas(&order, causal_deltas, &mut stack.pinned_after, &mut local_spare, &mut local_avail);
+            if !stack.pinned_after.is_empty() {
+                cold::seed_new_ride_phase_bases_cold(
+                    &self.tree,
+                    &self.scene,
+                    causal_deltas,
+                    &stack.pinned_after,
+                    &mut self.motion.ride_phase_base,
+                    scale,
+                );
+            }
         }
         stack.layout_slots.retain(|id, _| new_set.contains(id));
         stack.prev_gap = stack.gap;

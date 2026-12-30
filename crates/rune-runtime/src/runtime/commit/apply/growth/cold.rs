@@ -599,3 +599,58 @@ impl RuntimeCore {
         }));
     }
 }
+
+/// Seeds `ride_phase_base` for newly mounted `El::ride_bottom` (`RowBottom::Move`) descendants of
+/// rows whose `pinned_after` just changed, stopping at nested scrollports and growth stacks.
+///
+/// A freshly mounted bottom-rider (such as a staged opening-tail body) has no prior painted pixel
+/// to preserve against the enclosing row's initial `pinned_after` delta; recording that delta as
+/// its baseline keeps it in its final resting pixel-snap phase throughout the rise so dropping
+/// `ride_bottom` at settle never snaps glyphs by ±1 device pixel at fractional scales, while still
+/// absorbing any subsequent `pinned_after` growth that occurs while it remains mounted.
+#[cold]
+#[inline(never)]
+pub(super) fn seed_new_ride_phase_bases_cold(
+    tree: &types::TreeState,
+    scene: &Scene,
+    deltas: &[(NodeId, f64)],
+    pinned_after: &HashMap<NodeId, f64>,
+    bases: &mut HashMap<NodeId, (f32, f64)>,
+    scale: f32,
+) {
+    let mut stack: rune_core::SmallVec<usize, 16> = rune_core::SmallVec::new();
+    for &(row_id, _) in deltas {
+        let Some(&after) = pinned_after.get(&row_id) else { continue };
+        if after.abs() <= 1e-9 {
+            continue;
+        }
+        let Some(ri) = tree.slot_of_id(row_id) else { continue };
+        if !tree.is_present(ri) {
+            continue;
+        }
+        stack.clear();
+        for ch in tree.children(ri) {
+            if tree.is_present(ch) {
+                stack.push(ch);
+            }
+        }
+        while let Some(k) = stack.pop() {
+            let n = tree.node(k);
+            if matches!(
+                n.cold.get().and_then(|c| c.ride_bottom),
+                Some(crate::el::RowBottom::Move { .. })
+            ) && !scene_access::contains_at(tree, scene, k, n.id)
+            {
+                bases.insert(n.id, (scale, after));
+            }
+            if n.scroll.is_some() || n.growth.is_some() {
+                continue;
+            }
+            for ch in tree.children(k) {
+                if tree.is_present(ch) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+}

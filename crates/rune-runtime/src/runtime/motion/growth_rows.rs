@@ -279,6 +279,7 @@ impl RuntimeCore {
             && self.scroll.fold_sections.is_empty()
             && self.motion.fold_headers.is_empty()
             && self.motion.ride_dy.is_empty()
+            && self.motion.ride_phase_base.is_empty()
         {
             return;
         }
@@ -307,9 +308,7 @@ impl RuntimeCore {
                 .keys()
                 .filter_map(|&cid| self.tree.slot_of_id(cid).map(|ci| (ci, cid))),
         );
-        if stack_order.len() > 1 {
-            rune_core::sort::small_sort_unstable_by(&mut stack_order, |a, b| b.0 < a.0);
-        }
+        crate::runtime::commit::apply::growth::sort_stacks_bottom_up(&self.tree, &mut stack_order);
         for &(ci, cid) in &stack_order {
             let Some(stack) = self.motion.stacks.get(&cid) else { continue };
             if stack.moving || stack.growing || !stack.slides.is_empty() {
@@ -562,7 +561,14 @@ impl RuntimeCore {
         if !self.paint.row_lifts().is_empty() {
             self.apply_row_lifts_cold();
         }
-        if self.tree.has_ride_bottom && (any_row_unsettled || !self.paint.row_after_phase_pt.is_empty()) {
+        if !self.motion.ride_phase_base.is_empty() {
+            self.retain_ride_phase_bases_cold();
+        }
+        if self.tree.has_ride_bottom
+            && (any_row_unsettled
+                || !self.paint.row_after_phase_pt.is_empty()
+                || !self.motion.ride_phase_base.is_empty())
+        {
             self.apply_ride_bottom_cold(n_nodes, any_row_unsettled);
         }
         if !self.motion.ride_dy.is_empty() {
@@ -650,6 +656,7 @@ impl RuntimeCore {
             || !self.motion.fold_headers.is_empty()
             || !self.scene.exiting().is_empty()
             || !self.motion.ride_dy.is_empty()
+            || !self.motion.ride_phase_base.is_empty()
         {
             return false;
         }

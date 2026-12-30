@@ -119,6 +119,7 @@ impl RuntimeCore {
         if !self.scroll.fold_sections.is_empty() { self.retain_fold_sections_cold(); }
         if !self.motion.fold_headers.is_empty() { self.retain_fold_headers_cold(false); }
         if !self.motion.ride_dy.is_empty() { self.apply_frozen_ride_dy_cold(n_nodes, false); }
+        if !self.motion.ride_phase_base.is_empty() { self.motion.ride_phase_base.clear(); }
     }
 
     #[cold] #[inline(never)]
@@ -216,6 +217,7 @@ impl RuntimeCore {
     /// so removing them mid-ride neither snaps them back nor pushes them with a shrinking row.
     #[cold] #[inline(never)]
     pub(super) fn apply_ride_bottom_cold(&mut self, n_nodes: usize, any_row_unsettled: bool) {
+        if self.paint.row_h.is_empty() { return; }
         for i in 0..n_nodes {
             let Some(ride) = self.tree.get_node(i).and_then(|n| n.cold.get()).and_then(|c| c.ride_bottom) else { continue };
             let id = self.tree.node(i).id;
@@ -254,7 +256,15 @@ impl RuntimeCore {
                         }
                         break;
                     };
-                    let phase_delta = (self.paint.row_after_phase_pt_at(anc) - self.paint.row_phase_pt_at(anc)) - carried_phase;
+                    let anc_delta = self.paint.row_after_phase_pt_at(anc) - self.paint.row_phase_pt_at(anc);
+                    let base = if self.motion.ride_phase_base.is_empty() {
+                        0.0
+                    } else {
+                        self.motion.ride_phase_base.get(&id).copied()
+                            .filter(|&(bs, _)| bs == self.env.scale)
+                            .map_or(0.0, |(_, b)| b)
+                    };
+                    let phase_delta = (anc_delta - base) - carried_phase;
                     if phase_delta.abs() > 1e-9 {
                         self.paint.ensure_row_phases(n_nodes);
                         self.paint.row_phase_pt[i] += phase_delta;
@@ -271,7 +281,7 @@ impl RuntimeCore {
                         if shift.abs() > 1e-4 {
                             self.paint.row_dy[i] += shift;
                             self.paint.mark_growth_dirty(i);
-                            if !self.paint.row_dy_exact.is_empty() || phase_delta.abs() > 1e-9 {
+                            if shift64 != 0.0 || !self.paint.row_dy_exact.is_empty() || phase_delta.abs() > 1e-9 {
                                 self.paint.ensure_row_phases(n_nodes);
                                 self.paint.row_dy_exact[i] += shift64;
                             }
@@ -286,6 +296,23 @@ impl RuntimeCore {
             }
             if let Some(total) = applied { self.motion.ride_dy.insert(id, total); } else { self.motion.ride_dy.remove(&id); }
         }
+    }
+
+    /// Drops `ride_phase_base` entries whose node unmounted, changed display scale, or no longer
+    /// carries `El::ride_bottom` (`RowBottom::Move`).
+    #[cold] #[inline(never)]
+    pub(super) fn retain_ride_phase_bases_cold(&mut self) {
+        let scale = self.env.scale;
+        let tree = &self.tree;
+        self.motion.ride_phase_base.retain(|&id, &mut (bs, _)| {
+            bs == scale
+                && tree.slot_of_id(id).is_some_and(|i| {
+                    matches!(
+                        tree.node(i).cold.get().and_then(|c| c.ride_bottom),
+                        Some(RowBottom::Move { .. })
+                    )
+                })
+        });
     }
 
     /// Restores frozen `El::ride_bottom` offsets for exiting nodes (even once stacks settle or
