@@ -500,6 +500,7 @@ fn scroll_disables_pixel_reuse_when_fade_stops_lcd_or_srgb_blend_changes() {
         bins: Bins::of(&s0),
         flags: s0.flags(),
         instances: f0,
+        spatial_nodes: Vec::new(),
         image_hashes: Vec::new(),
         atlas_resets: 0,
     };

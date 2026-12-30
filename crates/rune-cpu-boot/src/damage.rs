@@ -13,7 +13,7 @@ use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, interior};
 use super::image_stamps::{CropKey, ImageStamps};
 use super::raster::Exec;
 use super::shade::{Clip, is_slanted};
-use rune_paint::{INSTANCE_WORDS, Instance, Kind, shader_consts};
+use rune_paint::{INSTANCE_WORDS, Instance, Kind, SpatialNode, shader_consts};
 
 /// Minimum instance count before per-instance damage hashing splits across pool workers.
 const PARALLEL_HASH_MIN: usize = 2048;
@@ -61,8 +61,32 @@ fn base_hash(scene: &Scene<'_>) -> u64 {
     let stops = scene.fade_stops.map(f32::to_bits);
     let h = mix(mix(0, u64::from(clear[0]) | u64::from(clear[1]) << 32), u64::from(clear[2]) | u64::from(clear[3]) << 32);
     let h = mix(h, u64::from(stops[0]) | u64::from(stops[1]) << 32);
-    let h = mix(h, u64::from(scene.lcd) | (u64::from(scene.srgb_blend) << 1));
-    mix(h, crate::hash_spatial_nodes(scene.spatial_nodes))
+    mix(h, u64::from(scene.lcd) | (u64::from(scene.srgb_blend) << 1))
+}
+
+const _: () = assert!(std::mem::size_of::<SpatialNode>() % 8 == 0);
+
+/// Mixes the effective spatial node chain for `sid` (including all fields of every node the
+/// renderer reads up to the 4-level parent limit) into `h`, so a tile's hash changes whenever
+/// a spatial instance binned into it renders differently.
+#[inline]
+fn mix_spatial(nodes: &[SpatialNode], sid: u16, mut h: u64) -> u64 {
+    if sid == 0 {
+        return h;
+    }
+    let mut cur = sid;
+    for _ in 0..4 {
+        let node = crate::spatial_node_at(nodes, cur);
+        for w in bytemuck::bytes_of(&node).as_chunks::<8>().0 {
+            h = mix(h, u64::from_ne_bytes(*w));
+        }
+        let parent = ((node.meta >> 8) & 0xFF) as u16;
+        if parent == 0 || parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    h
 }
 
 /// Each tile's hash into `out`, from each instance's hash, made once into `each`.
@@ -209,6 +233,10 @@ fn instance_base(scene: &Scene<'_>, bins: &Bins, n: usize) -> u64 {
     let words: &[u32; INSTANCE_WORDS] = bytemuck::cast_ref(i);
     let mut h = 0;
     for w in words.as_chunks::<2>().0 { h = mix(h, u64::from(w[0]) | u64::from(w[1]) << 32); }
+    let sid = i.spatial_id();
+    if sid != 0 {
+        h = mix_spatial(scene.spatial_nodes, sid, h);
+    }
     let b = bins.bounds[n];
     h = mix(mix(h, (b[0] as u32 as u64) | (b[1] as u32 as u64) << 32), (b[2] as u32 as u64) | (b[3] as u32 as u64) << 32);
     match i.kind() {

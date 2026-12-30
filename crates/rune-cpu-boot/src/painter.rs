@@ -101,7 +101,7 @@ const fn next_generation(current: u64) -> u64 {
 /// Whether two scenes share every switch that alters rasterized pixels (`fade_stops` by bits).
 #[inline]
 pub(super) fn same_render_flags(a: super::Flags, b: super::Flags) -> bool {
-    a.dither == b.dither && a.lcd == b.lcd && a.srgb_blend == b.srgb_blend && a.fade_stops == b.fade_stops && a.spatial_hash == b.spatial_hash && a.sw_fx_hash == b.sw_fx_hash
+    a.dither == b.dither && a.lcd == b.lcd && a.srgb_blend == b.srgb_blend && a.fade_stops == b.fade_stops && a.sw_fx_hash == b.sw_fx_hash
 }
 
 /// What a frame painted.
@@ -252,6 +252,7 @@ impl CpuPainter {
         super::shrink_live(&mut self.each);
         if let Some(prev) = &mut self.prev {
             super::shrink_live(&mut prev.instances);
+            super::shrink_live(&mut prev.spatial_nodes);
             super::shrink_live(&mut prev.image_hashes);
         }
     }
@@ -371,6 +372,14 @@ impl CpuPainter {
         self.upload_plan_for(painted, size, painted.stride)
     }
 
+    /// Whether the spatial node table matches the previous painted frame byte for byte.
+    fn spatial_unchanged(&self, scene: &Scene<'_>) -> bool {
+        self.prev.as_ref().is_some_and(|p| {
+            bytemuck::cast_slice::<rune_paint::SpatialNode, u8>(&p.spatial_nodes)
+                == bytemuck::cast_slice::<rune_paint::SpatialNode, u8>(scene.spatial_nodes)
+        })
+    }
+
     /// Paints `scene` into `target`, which holds the frame this painter painted last unless
     /// `forget` was called since.
     pub fn paint(&mut self, scene: &Scene<'_>, target: &mut Target<'_>) -> Result<Painted, NeedsGpu> {
@@ -400,7 +409,7 @@ impl CpuPainter {
         // Try the bounded localized-patch fast path (unchanged, recolour, or local leaf update).
         let scene_flags = scene.flags();
         if self.flags == Some(scene_flags)
-            && !scene.has_active_spatial_nodes()
+            && self.spatial_unchanged(scene)
             && let Some(p) = self.localized_patch(scene, target, start, effect_hook.as_deref_mut())
         {
             return Ok(p);
@@ -551,6 +560,8 @@ impl CpuPainter {
             Some(prev) => {
                 prev.instances.clear();
                 prev.instances.extend_from_slice(scene.instances);
+                prev.spatial_nodes.clear();
+                prev.spatial_nodes.extend_from_slice(scene.spatial_nodes);
                 std::mem::swap(&mut prev.bins, &mut self.spare_bins);
                 scroll::Prev::collect_image_hashes(scene, &self.image_stamps, &mut prev.image_hashes);
                 prev.atlas_resets = scene.atlas_resets;
@@ -561,6 +572,7 @@ impl CpuPainter {
                 scroll::Prev::collect_image_hashes(scene, &self.image_stamps, &mut image_hashes);
                 self.prev = Some(scroll::Prev {
                     instances: scene.instances.to_vec(),
+                    spatial_nodes: scene.spatial_nodes.to_vec(),
                     bins: std::mem::take(&mut self.spare_bins),
                     image_hashes,
                     atlas_resets: scene.atlas_resets,
