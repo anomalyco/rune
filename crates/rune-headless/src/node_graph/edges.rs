@@ -178,6 +178,7 @@ pub(super) fn push_edge_overlays<'a>(
             let base = render_label(edge, EdgeLabelCtx { selected, interactive, scale })
                 .key(edge_label_el_key(&shared.graph_key, &edge.id))
                 .absolute(pill_rect[0], pill_rect[1])
+                .unmirrored()
                 .size(pill_w, pill_h)
                 .paint_order(5);
             if let Some(cb) = on_press {
@@ -247,6 +248,7 @@ pub(super) fn push_edge_overlays<'a>(
             let base = el()
                 .key(edge_el_key(&shared.graph_key, &edge.id))
                 .absolute(stop_rect[0], stop_rect[1])
+                .unmirrored()
                 .size(EDGE_STOP_SIZE, EDGE_STOP_SIZE)
                 .radius(EDGE_STOP_SIZE * 0.5)
                 .paint_order(4);

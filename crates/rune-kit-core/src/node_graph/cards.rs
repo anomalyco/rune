@@ -248,6 +248,7 @@ fn port_caption_el(
     match side {
         PortSide::Left => el()
             .absolute(10.0, ly - 8.0)
+            .unmirrored()
             .w(label_max_w)
             .h(16.0)
             .center_y()
@@ -255,6 +256,7 @@ fn port_caption_el(
             .child(t),
         PortSide::Right => row()
             .absolute(w - label_max_w - 10.0, ly - 8.0)
+            .unmirrored()
             .w(label_max_w)
             .h(16.0)
             .center_y()
@@ -263,6 +265,7 @@ fn port_caption_el(
             .child(t),
         PortSide::Top => el()
             .absolute((lx - label_max_w * 0.5).clamp(4.0, max_x), 32.0)
+            .unmirrored()
             .w(label_max_w)
             .h(14.0)
             .center()
@@ -270,6 +273,7 @@ fn port_caption_el(
             .child(t),
         PortSide::Bottom => el()
             .absolute((lx - label_max_w * 0.5).clamp(4.0, max_x), (h - 18.0).max(32.0))
+            .unmirrored()
             .w(label_max_w)
             .h(14.0)
             .center()

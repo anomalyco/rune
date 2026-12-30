@@ -281,3 +281,60 @@ fn canvas_guards_non_finite_padding_content_extents_and_inverted_scale_bounds() 
         assert!(close(inner[2], 1.0) && close(inner[3], 1.0), "inner size clamped to 1x1: {inner:?}");
     }
 }
+
+#[test]
+fn canvas_keeps_content_unmirrored_under_rtl_while_inheriting_direction() {
+    use rune::{Direction, row};
+
+    struct App {
+        zoom: ZoomPan,
+        dir: Direction,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let content = row()
+            .key("inner")
+            .child(el().key("first").size(30.0, 20.0))
+            .child(el().key("second").size(30.0, 20.0));
+        el().size(400.0, 300.0).dir(s.dir).child(
+            Canvas::new(|a: &mut App| &mut a.zoom, [200.0, 120.0], content)
+                .bounds(CanvasBounds::Unbounded)
+                .build(&s.zoom, [400.0, 300.0]),
+        )
+    }
+
+    fn rect_of(rt: &Runtime<App>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect
+    }
+
+    fn mount(dir: Direction) -> Runtime<App> {
+        let mut rt = Runtime::new(
+            App { zoom: ZoomPan::new_unbounded(), dir },
+            view,
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            s.zoom.zoom_at(1.25, [200.0, 150.0], tx);
+            s.zoom.pan_by([55.0, 20.0], tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    let ltr = mount(Direction::Ltr);
+    let rtl = mount(Direction::Rtl);
+    let ltr_inner = rect_of(&ltr, "inner");
+    let rtl_inner = rect_of(&rtl, "inner");
+    assert!(
+        ltr_inner.iter().zip(rtl_inner.iter()).all(|(a, b)| close(*a, *b)),
+        "canvas content shifted under RTL: ltr={ltr_inner:?} rtl={rtl_inner:?}"
+    );
+    assert!(rect_of(&ltr, "first")[0] < rect_of(&ltr, "second")[0]);
+    assert!(rect_of(&rtl, "first")[0] > rect_of(&rtl, "second")[0]);
+}
