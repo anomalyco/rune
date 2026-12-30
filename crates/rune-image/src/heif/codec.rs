@@ -20,23 +20,59 @@ use super::abi::{
     self, HEIF_CHANNEL_INTERLEAVED, HEIF_CHROMA_INTERLEAVED_RGB, HEIF_CHROMA_INTERLEAVED_RGBA,
     HEIF_COLOR_PROFILE_TYPE_NCLX, HEIF_COLOR_PROFILE_TYPE_PROF, HEIF_COLOR_PROFILE_TYPE_RICC,
     HEIF_COLORSPACE_RGB, HEIF_ERROR_OK, HeifColorProfileNclx, HeifImage, HeifImageHandle, LibHeif,
+    RawHeifError,
 };
 use super::guard::ScopedHandle;
+use super::thumb::{self, MAX_THUMBNAILS, ThumbCandidate};
 use super::{
-    HeifError, checked_handle_dims, checked_plane_len, checked_rgba_bytes_with,
+    HeifError, HeifStill, checked_handle_dims, checked_plane_len, checked_rgba_bytes_with,
     copy_rgb_rows_to_rgba, copy_rgba_rows,
 };
+use crate::mips::ResizeTarget;
 use crate::{ColorGamut, ImageLimits, icc};
 
 #[cfg(test)]
 #[path = "codec_tests.rs"]
 mod tests;
 
-/// Decodes the primary still image of a HEIF/HEIC container into straight-alpha RGBA8 under `limits`.
+type GetNumThumbnailsFn = unsafe extern "C" fn(*const HeifImageHandle) -> c_int;
+type GetThumbnailIdsFn = unsafe extern "C" fn(*const HeifImageHandle, *mut u32, c_int) -> c_int;
+type GetThumbnailFn =
+    unsafe extern "C" fn(*const HeifImageHandle, u32, *mut *mut HeifImageHandle) -> RawHeifError;
+
+/// Optional `libheif` 1.x thumbnail lookup entry points resolved from an already-loaded handle.
+struct ThumbApi {
+    get_count: GetNumThumbnailsFn,
+    get_ids: GetThumbnailIdsFn,
+    get_thumbnail: GetThumbnailFn,
+}
+
+impl ThumbApi {
+    fn resolve(lib: &LibHeif) -> Option<Self> {
+        // SAFETY: Each signature matches `libheif/heif.h` 1.x C ABI and does not outlive `lib`.
+        unsafe {
+            Some(Self {
+                get_count: lib.lookup_symbol(c"heif_image_handle_get_number_of_thumbnails")?,
+                get_ids: lib.lookup_symbol(c"heif_image_handle_get_list_of_thumbnail_IDs")?,
+                get_thumbnail: lib.lookup_symbol(c"heif_image_handle_get_thumbnail")?,
+            })
+        }
+    }
+}
+
+struct ColorMeta {
+    icc: Option<Vec<u8>>,
+    cicp: Option<ColorGamut>,
+    present: bool,
+}
+
+/// Decodes the primary still image (or a qualifying embedded `thmb` item when `target` shrinks it)
+/// of a HEIF/HEIC container into straight-alpha RGBA8 under `limits`.
 pub(super) fn decode_heif(
     bytes: &[u8],
     limits: ImageLimits,
-) -> Result<(u32, u32, Vec<u8>, ColorGamut), HeifError> {
+    target: Option<ResizeTarget>,
+) -> Result<HeifStill, HeifError> {
     if bytes.is_empty() {
         return Err(HeifError::InvalidInput("empty HEIF input".into()));
     }
@@ -121,33 +157,171 @@ pub(super) fn decode_heif(
     let raw_w = unsafe { (lib.image_handle_get_width)(*handle.get()) };
     // SAFETY: `*handle.get()` is a live `heif_image_handle`.
     let raw_h = unsafe { (lib.image_handle_get_height)(*handle.get()) };
-    checked_handle_dims(raw_w, raw_h, limits)?;
+    let (primary_w, primary_h, _) = checked_handle_dims(raw_w, raw_h, limits)?;
 
     // SAFETY: `*handle.get()` is a live `heif_image_handle`.
     let has_alpha = unsafe { (lib.image_handle_has_alpha_channel)(*handle.get()) } != 0;
+    let primary_color = read_color_metadata(&lib, *handle.get());
+
+    if let Some((need_w, need_h)) = thumb::required_thumbnail_size(primary_w, primary_h, target)
+        && let Some((width, height, rgba, gamut)) = try_decode_thumbnail(
+            &lib,
+            *handle.get(),
+            primary_w,
+            primary_h,
+            has_alpha,
+            &primary_color,
+            need_w,
+            need_h,
+            limits,
+        )
+    {
+        return Ok(HeifStill {
+            width,
+            height,
+            rgba,
+            gamut,
+            primary_size: [primary_w, primary_h],
+        });
+    }
+
+    let (w, h, mut rgba) = decode_handle_rgba(&lib, *handle.get(), has_alpha, limits)?;
+    let gamut = icc::apply_rgba(primary_color.icc.as_deref(), primary_color.cicp, &mut rgba);
+    Ok(HeifStill { width: w, height: h, rgba, gamut, primary_size: [w, h] })
+}
+
+/// Attempts to decode the smallest embedded `thmb` item covering `(need_w, need_h)` while matching
+/// the primary image's alpha presence, aspect ratio, and colour metadata consistency.
+///
+/// Returns `None` on any missing symbol, ineligible candidate, or thumbnail decode error so the
+/// caller falls back cleanly to decoding the primary image.
+#[allow(clippy::too_many_arguments)]
+fn try_decode_thumbnail(
+    lib: &LibHeif,
+    primary: *const HeifImageHandle,
+    primary_w: u32,
+    primary_h: u32,
+    primary_has_alpha: bool,
+    primary_color: &ColorMeta,
+    need_w: u32,
+    need_h: u32,
+    limits: ImageLimits,
+) -> Option<(u32, u32, Vec<u8>, ColorGamut)> {
+    let api = ThumbApi::resolve(lib)?;
+    // SAFETY: `primary` is a live `heif_image_handle`.
+    let total = unsafe { (api.get_count)(primary) };
+    if total <= 0 {
+        return None;
+    }
+    let cap = (total as usize).min(MAX_THUMBNAILS);
+    let mut ids = [0u32; MAX_THUMBNAILS];
+    // SAFETY: `primary` is live and `ids` has writable storage for `cap <= MAX_THUMBNAILS` IDs.
+    let written = unsafe { (api.get_ids)(primary, ids.as_mut_ptr(), cap as c_int) };
+    if written <= 0 {
+        return None;
+    }
+    let count = (written as usize).min(cap);
+
+    let mut best: Option<(u64, ScopedHandle<*mut HeifImageHandle, _>, ColorMeta)> = None;
+    for &id in &ids[..count] {
+        let mut thumb_ptr: *mut HeifImageHandle = ptr::null_mut();
+        // SAFETY: `primary` is live and `&mut thumb_ptr` is valid writable storage.
+        let err = unsafe { (api.get_thumbnail)(primary, id, &mut thumb_ptr) };
+        if err.code != HEIF_ERROR_OK || thumb_ptr.is_null() {
+            continue;
+        }
+        let thumb_handle = ScopedHandle::new(thumb_ptr, |ptr| {
+            // SAFETY: `ptr` was returned by `heif_image_handle_get_thumbnail` and is released once.
+            unsafe { (lib.image_handle_release)(ptr) };
+        });
+        let ispe = if let (Some(get_ispe_w), Some(get_ispe_h)) =
+            (lib.image_handle_get_ispe_width, lib.image_handle_get_ispe_height)
+        {
+            // SAFETY: `*thumb_handle.get()` is a live `heif_image_handle`.
+            let iw = unsafe { get_ispe_w(*thumb_handle.get()) };
+            // SAFETY: `*thumb_handle.get()` is a live `heif_image_handle`.
+            let ih = unsafe { get_ispe_h(*thumb_handle.get()) };
+            (iw > 0 && ih > 0).then_some((iw, ih))
+        } else {
+            None
+        };
+        // SAFETY: `*thumb_handle.get()` is a live `heif_image_handle`.
+        let raw_width = unsafe { (lib.image_handle_get_width)(*thumb_handle.get()) };
+        // SAFETY: `*thumb_handle.get()` is a live `heif_image_handle`.
+        let raw_height = unsafe { (lib.image_handle_get_height)(*thumb_handle.get()) };
+        // SAFETY: `*thumb_handle.get()` is a live `heif_image_handle`.
+        let has_alpha = unsafe { (lib.image_handle_has_alpha_channel)(*thumb_handle.get()) } != 0;
+
+        let candidate = ThumbCandidate { ispe, raw_width, raw_height, has_alpha };
+        let Some(area) = thumb::eligible_area(
+            candidate,
+            primary_w,
+            primary_h,
+            primary_has_alpha,
+            need_w,
+            need_h,
+            limits,
+        ) else {
+            continue;
+        };
+        if best.as_ref().is_some_and(|(best_area, _, _)| area >= *best_area) {
+            continue;
+        }
+        let thumb_color = read_color_metadata(lib, *thumb_handle.get());
+        if thumb::resolve_thumbnail_color(
+            thumb_color.icc.as_deref(),
+            thumb_color.cicp,
+            thumb_color.present,
+            primary_color.icc.as_deref(),
+            primary_color.cicp,
+        )
+        .is_none()
+        {
+            continue;
+        }
+        best = Some((area, thumb_handle, thumb_color));
+    }
+
+    let (_, thumb_handle, thumb_color) = best?;
+    let (icc_bytes, cicp_gamut) = thumb::resolve_thumbnail_color(
+        thumb_color.icc.as_deref(),
+        thumb_color.cicp,
+        thumb_color.present,
+        primary_color.icc.as_deref(),
+        primary_color.cicp,
+    )?;
+    let (tw, th, mut rgba) =
+        decode_handle_rgba(lib, *thumb_handle.get(), primary_has_alpha, limits).ok()?;
+    if tw < need_w || th < need_h || !thumb::aspect_matches(tw, th, primary_w, primary_h) {
+        return None;
+    }
+    let gamut = icc::apply_rgba(icc_bytes, cicp_gamut, &mut rgba);
+    Some((tw, th, rgba, gamut))
+}
+
+/// Decodes a live `heif_image_handle` into tightly packed straight-alpha RGBA8 under `limits`,
+/// applying the item's own `clap`/`irot`/`imir` transforms (via `NULL` decoding options).
+fn decode_handle_rgba(
+    lib: &LibHeif,
+    handle: *const HeifImageHandle,
+    has_alpha: bool,
+    limits: ImageLimits,
+) -> Result<(u32, u32, Vec<u8>), HeifError> {
     let premultiplied = has_alpha
         && lib.image_handle_is_premultiplied_alpha.is_some_and(|is_premul| {
-            // SAFETY: `*handle.get()` is a live `heif_image_handle`.
-            unsafe { is_premul(*handle.get()) != 0 }
+            // SAFETY: `handle` is a live `heif_image_handle`.
+            unsafe { is_premul(handle) != 0 }
         });
-    let (icc_profile, cicp_gamut) = read_color_metadata(&lib, *handle.get());
-
     let chroma = if has_alpha {
         HEIF_CHROMA_INTERLEAVED_RGBA
     } else {
         HEIF_CHROMA_INTERLEAVED_RGB
     };
     let mut img_ptr: *mut HeifImage = ptr::null_mut();
-    // SAFETY: `*handle.get()` is live, `&mut img_ptr` is valid writable storage, and NULL options
-    // applies container `irot`/`imir` transforms by default.
+    // SAFETY: `handle` is live, `&mut img_ptr` is valid writable storage, and NULL options
+    // applies container `clap`/`irot`/`imir` transforms by default.
     let decode_err = unsafe {
-        (lib.decode_image)(
-            *handle.get(),
-            &mut img_ptr,
-            HEIF_COLORSPACE_RGB,
-            chroma,
-            ptr::null(),
-        )
+        (lib.decode_image)(handle, &mut img_ptr, HEIF_COLORSPACE_RGB, chroma, ptr::null())
     };
     if decode_err.code != HEIF_ERROR_OK {
         return Err(abi::map_error(decode_err));
@@ -180,12 +354,10 @@ pub(super) fn decode_heif(
     // SAFETY: `plane_ptr` is non-null, belongs to `*img.get()` (alive until `img` drops), and
     // `libheif` initializes the active `0..w * bpp` bytes of every row `0..h` at stride `stride`
     // (inter-row padding is never sliced).
-    let mut rgba = unsafe {
+    let rgba = unsafe {
         copy_strided_plane_ptr(plane_ptr, w, h, stride, has_alpha, premultiplied, limits)?
     };
-
-    let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp_gamut, &mut rgba);
-    Ok((w, h, rgba, gamut))
+    Ok((w, h, rgba))
 }
 
 /// Unpacks a strided interleaved RGB8 or RGBA8 plane from `plane_ptr` into tightly packed
@@ -234,40 +406,40 @@ pub(super) unsafe fn copy_strided_plane_ptr(
 /// Reads optional embedded ICC (`rICC`/`prof`) or `nclx` colour metadata from `handle`.
 ///
 /// Missing, unsupported, oversized (> `MAX_PROFILE_BYTES`), or unreadable profiles degrade safely
-/// to `(None, None)`, matching `rune-image`'s ICC contract.
-fn read_color_metadata(
-    lib: &LibHeif,
-    handle: *const HeifImageHandle,
-) -> (Option<Vec<u8>>, Option<ColorGamut>) {
+/// to empty `icc`/`cicp`, matching `rune-image`'s ICC contract, while `present` records whether
+/// `libheif` reported any non-zero `colr` profile type (`heif_color_profile_type_not_present == 0`).
+fn read_color_metadata(lib: &LibHeif, handle: *const HeifImageHandle) -> ColorMeta {
     let Some(get_type) = lib.image_handle_get_color_profile_type else {
-        return (None, None);
+        return ColorMeta { icc: None, cicp: None, present: false };
     };
     // SAFETY: `handle` is a live `heif_image_handle`.
     let kind = unsafe { get_type(handle) };
+    let present = kind != 0;
+    let empty = || ColorMeta { icc: None, cicp: None, present };
     match kind {
         HEIF_COLOR_PROFILE_TYPE_RICC | HEIF_COLOR_PROFILE_TYPE_PROF => {
             let (Some(get_size), Some(get_raw)) = (
                 lib.image_handle_get_raw_color_profile_size,
                 lib.image_handle_get_raw_color_profile,
             ) else {
-                return (None, None);
+                return empty();
             };
             // SAFETY: `handle` is a live `heif_image_handle`.
             let size = unsafe { get_size(handle) };
             if size == 0 || size > icc::MAX_PROFILE_BYTES {
-                return (None, None);
+                return empty();
             }
             let mut buf = Vec::new();
             if buf.try_reserve_exact(size).is_err() {
-                return (None, None);
+                return empty();
             }
             buf.resize(size, 0);
             // SAFETY: `handle` is live and `buf` has `size` writable bytes matching `get_size`.
             let err = unsafe { get_raw(handle, buf.as_mut_ptr().cast::<c_void>()) };
             if err.code == HEIF_ERROR_OK {
-                (Some(buf), None)
+                ColorMeta { icc: Some(buf), cicp: None, present }
             } else {
-                (None, None)
+                empty()
             }
         }
         HEIF_COLOR_PROFILE_TYPE_NCLX => {
@@ -275,13 +447,13 @@ fn read_color_metadata(
                 lib.image_handle_get_nclx_color_profile,
                 lib.nclx_color_profile_free,
             ) else {
-                return (None, None);
+                return empty();
             };
             let mut nclx_ptr: *mut HeifColorProfileNclx = ptr::null_mut();
             // SAFETY: `handle` is live and `&mut nclx_ptr` is valid writable storage.
             let err = unsafe { get_nclx(handle, &mut nclx_ptr) };
             if err.code != HEIF_ERROR_OK || nclx_ptr.is_null() {
-                return (None, None);
+                return empty();
             }
             let nclx = ScopedHandle::new(nclx_ptr, |ptr| {
                 // SAFETY: `ptr` was allocated by `heif_image_handle_get_nclx_color_profile`.
@@ -298,8 +470,8 @@ fn read_color_metadata(
                 (Ok(p), Ok(t)) => icc::cicp_gamut(p, t, 0, true),
                 _ => None,
             };
-            (None, gamut)
+            ColorMeta { icc: None, cicp: gamut, present }
         }
-        _ => (None, None),
+        _ => empty(),
     }
 }

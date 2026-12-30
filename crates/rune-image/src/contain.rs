@@ -152,7 +152,20 @@ pub fn raster_rgba_contain(
                 }
             }
         }
-        heif::rgba_with_limits(bytes, limits.for_source_decode()).map_err(ImageError::from)?
+        let target = mips::ResizeTarget::contain(max_width, max_height);
+        let still = heif::rgba_for_resize(bytes, limits.for_source_decode(), Some(target))
+            .map_err(ImageError::from)?;
+        let (out_w, out_h) =
+            contain_dimensions(still.primary_size[0], still.primary_size[1], max_width, max_height);
+        return finish_contain_to(
+            still.width,
+            still.height,
+            still.rgba,
+            still.gamut,
+            out_w,
+            out_h,
+            limits,
+        );
     } else {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if crate::header::webm_probe::is_webm(bytes) {
@@ -451,10 +464,23 @@ fn decode_png_for_contain(
 fn finish_contain(
     w: u32,
     h: u32,
-    mut rgba: Vec<u8>,
+    rgba: Vec<u8>,
     gamut: ColorGamut,
     max_width: u32,
     max_height: u32,
+    limits: ImageLimits,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    let (out_w, out_h) = contain_dimensions(w, h, max_width, max_height);
+    finish_contain_to(w, h, rgba, gamut, out_w, out_h, limits)
+}
+
+fn finish_contain_to(
+    w: u32,
+    h: u32,
+    mut rgba: Vec<u8>,
+    gamut: ColorGamut,
+    out_w: u32,
+    out_h: u32,
     limits: ImageLimits,
 ) -> Result<(u32, u32, Vec<u8>), ImageError> {
     let expected = (w as usize)
@@ -465,7 +491,6 @@ fn finish_contain(
             "RGBA image dimensions or byte length are invalid".into(),
         ));
     }
-    let (out_w, out_h) = contain_dimensions(w, h, max_width, max_height);
     if !limits.fits(out_w, out_h, 4) {
         return Err(over_budget());
     }
