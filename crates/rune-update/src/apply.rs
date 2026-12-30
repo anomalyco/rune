@@ -530,7 +530,10 @@ fn run_if_asked_inner<D: FnOnce() -> Option<PathBuf>>(
         let is_cli = first.as_deref().and_then(|s| s.to_str()).is_some_and(|s| {
             matches!(
                 s,
-                "--apply-update" | "--install-linux" | "--uninstall-linux"
+                "--apply-update"
+                    | "--install-linux"
+                    | "--uninstall-linux"
+                    | crate::linux::deb::RELAUNCH_AFTER_FLAG
             )
         });
         if !is_cli {

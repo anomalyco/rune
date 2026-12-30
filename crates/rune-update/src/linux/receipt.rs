@@ -35,6 +35,7 @@ pub enum StagedKind {
     #[default]
     AppImage,
     Unpacked,
+    Deb,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -740,6 +741,9 @@ pub(super) fn inspect_persisted_stage(
             .and_then(|()| super::appimage::validate_appimage_header(&ready_dir.join(&r.payload))),
         StagedKind::Unpacked => {
             verify_ready_unpacked(&ready_dir, &r.payload, package_name, r.meta(), uid)
+        }
+        StagedKind::Deb => {
+            super::deb::verify_staged_deb_quick_named(&ready_dir, &r.payload, r.meta(), uid)
         }
     };
     match verified {

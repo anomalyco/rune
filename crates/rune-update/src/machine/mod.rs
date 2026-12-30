@@ -254,7 +254,7 @@ pub type Transition = (State, Vec<Effect>);
 
 pub(super) const NOT_READY: &str = "Update is not ready to install";
 pub(super) const STOPPED: &str = "Updater stopped";
-pub(super) const QUIT_CANCELLED: &str = "Update cancelled";
+pub(crate) const QUIT_CANCELLED: &str = "Update cancelled";
 pub(super) const EXTERNAL_UNAVAILABLE: &str = "External installer is unavailable";
 pub(super) const CHANNEL_CHANGED: &str = "Feed channel changed";
 

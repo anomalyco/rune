@@ -16,6 +16,7 @@ mod linux_codecs {
             let s = match self {
                 Self::AppImage => "appimage",
                 Self::Unpacked => "unpacked",
+                Self::Deb => "deb",
             };
             w.str(s).map_err(jerr)
         }
@@ -26,6 +27,7 @@ mod linux_codecs {
             match node.as_str() {
                 Some("appimage") => Ok(Self::AppImage),
                 Some("unpacked") => Ok(Self::Unpacked),
+                Some("deb") => Ok(Self::Deb),
                 Some(other) => Err(format!("unknown StagedKind '{other}'")),
                 None => Err("expected StagedKind string".to_owned()),
             }
