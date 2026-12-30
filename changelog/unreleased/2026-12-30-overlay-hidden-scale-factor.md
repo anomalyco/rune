@@ -1,0 +1,1 @@
+- Overlays (`rune-host`): record `ScaleFactorChanged` while hidden (updating `last_work_area`, runtime viewport scale, and `dirty` without recreating or reconfiguring a hidden surface or waking the event loop) and resolve the target display's scale and refitted size on the next show so overlays no longer size with a stale backing scale after display changes (#13649).

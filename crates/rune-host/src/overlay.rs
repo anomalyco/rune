@@ -594,6 +594,8 @@ impl Backing {
     #[doc(hidden)] pub cpu: Option<cpu::CpuOverlay>,
     /// Last resolved logical work area `(w, h)` of the overlay's target display.
     #[doc(hidden)] pub last_work_area: Option<(f32, f32)>,
+    /// Backing scale delivered by `ScaleFactorChanged` while hidden, applied on the next show.
+    #[doc(hidden)] pub pending_scale: Option<f32>,
     /// Wayland layer-shell non-blocking initial-configure state machine and pending surface.
     #[doc(hidden)] pub pending_layer: layer_configure::PendingLayer,
     /// Wayland layer-shell async resize configure state machine.

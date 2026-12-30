@@ -172,6 +172,7 @@ impl OverlayCore {
             #[cfg(target_os = "windows")]
             cpu: None,
             last_work_area: None,
+            pending_scale: None,
             pending_layer: layer_configure::PendingLayer::default(),
             wayland_resize: sizing::WaylandResize::Ready,
             staged_layer_deadline: None,

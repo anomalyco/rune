@@ -72,6 +72,130 @@ impl OverlayCore {
         }
     }
 
+    /// Handles the subset of window events that still update overlay state while hidden or fading
+    /// out, without delivering input, drawing, or waking an idle hidden overlay.
+    #[doc(hidden)] pub fn handle_hidden_window_event(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        event_loop: &ActiveEventLoop,
+        event: &WindowEvent,
+    ) {
+        if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = *event {
+            self.handle_scale_factor_changed(app, event_loop, scale_factor);
+        }
+    }
+
+    /// Handles `WindowEvent::ScaleFactorChanged` whether the overlay is shown, fading out, or
+    /// hidden.
+    #[doc(hidden)] pub fn handle_scale_factor_changed(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        event_loop: &ActiveEventLoop,
+        scale_factor: f64,
+    ) {
+        #[cfg(target_os = "linux")]
+        if !crate::window::is_wayland(event_loop) {
+            crate::platform::text_scale::refresh_x11_dpi();
+            if app.rt_mut().set_system_text_scale(crate::platform::text_scale::cached()) {
+                self.dirty = true;
+            }
+        }
+        let work_area = self
+            .sizing
+            .mode
+            .fits_any()
+            .then(|| self.target_metrics(event_loop).0)
+            .flatten();
+        self.apply_scale_factor_changed(app, scale_factor as f32, work_area);
+    }
+
+    /// Applies a backing-scale change and optional refreshed target `work_area`.
+    ///
+    /// While drawing (shown or fading out), rescales the live GPU or Windows CPU surface at once.
+    /// While hidden, records `pending_scale`, updates `last_work_area` and the runtime viewport
+    /// scale, and marks the overlay dirty for the next reveal without configuring or recreating a
+    /// surface, un-shrinking a hidden macOS drawable, or waking the event loop.
+    #[doc(hidden)] pub fn apply_scale_factor_changed(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        scale: f32,
+        work_area: Option<(f32, f32)>,
+    ) {
+        self.release_frame_hold();
+        let fits = self.sizing.mode.fits_any();
+        let area_changed = fits && work_area.is_some() && work_area != self.last_work_area;
+        if fits && work_area.is_some() {
+            self.last_work_area = work_area;
+        }
+        if !(scale.is_finite() && scale > 0.0) {
+            if area_changed {
+                self.dirty = true;
+            }
+            return;
+        }
+        if !self.presence.drawing() {
+            let prev = self.effective_scale(app.rt());
+            let rt_changed = (app.rt().window_scale() - scale).abs() > f32::EPSILON;
+            if (prev - scale).abs() > f32::EPSILON || rt_changed {
+                self.pending_scale = Some(scale);
+                if rt_changed {
+                    app.rt_mut().set_viewport(self.at.size, scale);
+                }
+                self.dirty = true;
+            } else if area_changed {
+                self.dirty = true;
+            }
+            return;
+        }
+        self.pending_scale = None;
+        if fits {
+            self.dirty = true;
+        }
+        if let Some(gpu) = self.gpu.clone() {
+            self.rescale(app, &gpu, scale);
+        }
+        #[cfg(target_os = "windows")]
+        if self.has_cpu() {
+            self.rescale_cpu(app, scale);
+        }
+    }
+
+    /// The overlay's current backing scale for sizing and layout, preferring any scale change
+    /// recorded while hidden over a not-yet-reconfigured live surface.
+    #[inline]
+    #[doc(hidden)] pub fn effective_scale(&self, rt: &RuntimeCore) -> f32 {
+        self.pending_scale
+            .or_else(|| self.live_scale())
+            .unwrap_or_else(|| rt.window_scale())
+    }
+
+    /// Consumes any backing scale recorded while hidden and returns the scale to apply on show.
+    #[doc(hidden)] pub fn take_show_scale(&mut self, window_scale: f32, moved: bool) -> f32 {
+        Self::resolve_show_scale(self.pending_scale.take(), window_scale, self.live_scale(), moved)
+    }
+
+    /// Resolves the backing scale to apply when showing a window-backed overlay.
+    ///
+    /// A `window_scale` that differs from `live_scale`, or was read after `place_window` moved the
+    /// overlay to a new origin, wins. When a stationary window still reports its old `live_scale`,
+    /// the recorded `pending` scale wins so a stale OS query on a hidden window cannot drop the
+    /// change.
+    #[doc(hidden)] pub fn resolve_show_scale(
+        pending: Option<f32>,
+        window_scale: f32,
+        live_scale: Option<f32>,
+        moved: bool,
+    ) -> f32 {
+        let valid = |s: f32| (s.is_finite() && s > 0.0).then_some(s);
+        match (pending.and_then(valid), valid(window_scale), live_scale.and_then(valid)) {
+            (Some(p), Some(w), Some(live)) if !moved && (w - live).abs() <= f32::EPSILON => p,
+            (_, Some(w), _) => w,
+            (Some(p), None, _) => p,
+            (None, None, Some(live)) => live,
+            (None, None, None) => 1.0,
+        }
+    }
+
     /// Routes one window event `AnyHost::window_event` passed on after its focus, theme and
     /// geometry handling; `input_enabled` is whether the overlay takes pointer input now.
     #[doc(hidden)] pub fn route_window_input(
@@ -116,26 +240,7 @@ impl OverlayCore {
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                #[cfg(target_os = "linux")]
-                if !crate::window::is_wayland(event_loop) {
-                    crate::platform::text_scale::refresh_x11_dpi();
-                    if app.rt_mut().set_system_text_scale(crate::platform::text_scale::cached()) {
-                        core.dirty = true;
-                    }
-                }
-                core.release_frame_hold();
-                if core.sizing.mode.fits_any() {
-                    let (area, _) = core.target_metrics(event_loop);
-                    if area.is_some() { core.last_work_area = area; }
-                    core.dirty = true;
-                }
-                if let Some(gpu) = core.gpu.clone() {
-                    core.rescale(app, &gpu, scale_factor as f32);
-                }
-                #[cfg(target_os = "windows")]
-                if core.has_cpu() {
-                    core.rescale_cpu(app, scale_factor as f32);
-                }
+                core.handle_scale_factor_changed(app, event_loop, scale_factor);
             }
             WindowEvent::RedrawRequested | WindowEvent::Resized(_) => {
                 // A new accent, scroller style or Linux portal preference asks every window to redraw.

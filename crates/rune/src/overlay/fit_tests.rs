@@ -290,4 +290,112 @@ fn cpu_layered_fitted_overlay_resizes_dib_atomically_before_present() {
     assert_eq!(engine.presenter().seam().updates[1].dirty, None);
 }
 
+#[test]
+fn hidden_scale_factor_change_records_pending_without_waking_or_creating_surface() {
+    fn half_pt_view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().child(el().size(680.0, 20.5))
+    }
+    let app = AppSpec::new("scale", (680.0, 100.0), || (), half_pt_view);
+    let spec = OverlaySpec::new("scale", app.size, half_pt_view)
+        .options(Default::default())
+        .fit_content_height();
+    let (mut overlay, _) = Overlay::new(spec, (), &app);
+    overlay.rt.wall_start = None;
+    overlay.rt.set_viewport((680.0, 100.0), 2.0);
+    overlay.fit_for_show();
+    assert_eq!(overlay.canvas_size, (680.0, 20.5));
+    overlay.rt.frame(0.0);
+    overlay.take_window_requests();
+    overlay.core.dirty = false;
+    overlay.core.idle = true;
+    assert!(!overlay.presence.shown() && !overlay.presence.drawing());
+    let deadline_before = overlay.wake_deadline();
 
+    for (scale, area, expected_h) in [
+        (1.0, (1440.0, 900.0), 21.0),
+        (2.0, (1728.0, 1117.0), 20.5),
+        (1.0, (1440.0, 900.0), 21.0),
+        (2.0, (1728.0, 1117.0), 20.5),
+    ] {
+        overlay.apply_scale_factor_changed(scale, Some(area));
+        assert_eq!(overlay.core.pending_scale, Some(scale));
+        assert_eq!(overlay.core.last_work_area, Some(area));
+        assert_eq!(overlay.rt.window_scale(), scale);
+        assert!(overlay.core.dirty, "retained surface must redraw before reveal");
+        assert!(overlay.core.idle, "hidden scale change must not wake an idle overlay");
+        assert_eq!(overlay.wake_deadline(), deadline_before);
+        assert!(overlay.core.surface.live().is_none(), "must not recreate a released surface");
+        assert!(overlay.core.gpu.is_none(), "must not acquire a GPU while hidden");
+        assert!(overlay.rt.stale(), "next show must re-measure at the new scale");
+
+        overlay.fit_for_show();
+        assert_eq!(overlay.canvas_size, (680.0, expected_h));
+        assert_eq!(overlay.core.at.size, (680.0, expected_h));
+        assert_eq!(overlay.rt.window_scale(), scale);
+        assert_eq!(overlay.core.take_show_scale(scale, false), scale);
+        assert_eq!(overlay.core.pending_scale, None);
+
+        overlay.rt.frame(0.0);
+        overlay.take_window_requests();
+        overlay.core.dirty = false;
+    }
+}
+
+#[test]
+fn hidden_scale_factor_change_ignores_unchanged_and_invalid_scales() {
+    let mut overlay = shown_once(2);
+    overlay.rt.set_viewport(overlay.canvas_size, 2.0);
+    overlay.rt.frame(0.0);
+    overlay.core.last_work_area = Some((1440.0, 900.0));
+    overlay.core.dirty = false;
+
+    overlay.apply_scale_factor_changed(2.0, Some((1440.0, 900.0)));
+    assert_eq!(overlay.core.pending_scale, None);
+    assert!(!overlay.core.dirty);
+
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        overlay.apply_scale_factor_changed(bad, None);
+        assert_eq!(overlay.core.pending_scale, None);
+        assert_eq!(overlay.rt.window_scale(), 2.0);
+        assert!(!overlay.core.dirty);
+    }
+
+    overlay.apply_scale_factor_changed(2.0, Some((1280.0, 800.0)));
+    assert_eq!(overlay.core.last_work_area, Some((1280.0, 800.0)));
+    assert_eq!(overlay.core.pending_scale, None);
+    assert!(overlay.core.dirty);
+}
+
+#[test]
+fn hidden_scale_factor_change_resolves_on_show_and_clears_on_release_or_draw() {
+    use super::super::OverlayCore;
+
+    assert_eq!(OverlayCore::resolve_show_scale(None, 2.0, Some(2.0), false), 2.0);
+    assert_eq!(OverlayCore::resolve_show_scale(Some(1.0), 1.0, Some(2.0), false), 1.0);
+    // Stationary hidden window still reporting its old live scale uses the pending scale.
+    assert_eq!(OverlayCore::resolve_show_scale(Some(1.0), 2.0, Some(2.0), false), 1.0);
+    // Moving onto another display during show trusts the newly placed window's scale.
+    assert_eq!(OverlayCore::resolve_show_scale(Some(1.0), 2.0, Some(2.0), true), 2.0);
+    assert_eq!(OverlayCore::resolve_show_scale(Some(1.0), 1.5, Some(2.0), false), 1.5);
+    assert_eq!(OverlayCore::resolve_show_scale(Some(1.0), f32::NAN, Some(2.0), false), 1.0);
+    assert_eq!(OverlayCore::resolve_show_scale(None, 0.0, Some(2.0), false), 2.0);
+    assert_eq!(OverlayCore::resolve_show_scale(None, 0.0, None, false), 1.0);
+
+    let mut overlay = shown_once(2);
+    overlay.apply_scale_factor_changed(1.5, None);
+    assert_eq!(overlay.core.pending_scale, Some(1.5));
+    overlay.core.release();
+    assert_eq!(overlay.core.pending_scale, None);
+    assert_eq!(overlay.rt.window_scale(), 1.5);
+
+    overlay.apply_scale_factor_changed(2.0, None);
+    assert_eq!(overlay.core.pending_scale, Some(2.0));
+    let now = crate::time::now();
+    overlay.presence = Presence::FadingOut {
+        until: now + Duration::from_millis(100),
+        length: Duration::from_millis(100),
+        occluded: false,
+    };
+    overlay.apply_scale_factor_changed(1.0, None);
+    assert_eq!(overlay.core.pending_scale, None);
+}

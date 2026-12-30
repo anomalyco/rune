@@ -406,7 +406,7 @@ impl super::OverlayCore {
             rt.host.content_limits = (None, None);
             rt.host.overlay_fit = None;
         } else {
-            let scale = self.live_scale().unwrap_or_else(|| rt.window_scale());
+            let scale = self.effective_scale(rt);
             rt.host.content_limits =
                 super::sizing::layout_limits(effective, self.last_work_area, scale, self.max_phys_dim());
         }

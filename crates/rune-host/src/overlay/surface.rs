@@ -190,6 +190,11 @@ impl OverlayCore {
                 let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(w);
                 live.compositor_pace.on_display_changed(hz, monitor);
             }
+            if (app.rt().window_scale() - scale).abs() > f32::EPSILON {
+                app.rt_mut().set_viewport(self.at.size, scale);
+                self.publish_screen_transform(app.rt());
+                self.dirty = true;
+            }
             return;
         }
         live.scale = scale;
@@ -563,6 +568,7 @@ impl OverlayCore {
         self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
         self.staged_layer_deadline = None;
         self.position_owner.step(input::PositionEvent::WindowReleased);
+        self.pending_scale = None;
         self.clear_screen_transform();
         crate::sync::lock_unpoisoned(&self.shared.native).0 = None;
     }

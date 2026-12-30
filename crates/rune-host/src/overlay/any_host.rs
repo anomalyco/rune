@@ -470,7 +470,9 @@ impl AnyHost for OverlayHost {
             }
             _ => {}
         }
-        if !core.presence.shown() { return; }
+        if !core.presence.shown() {
+            return core.handle_hidden_window_event(app, event_loop, &event);
+        }
         #[cfg(all(
             unix,
             not(target_os = "macos"),
