@@ -147,3 +147,131 @@ pub fn get() -> Option<WgslHookTable> {
 pub fn wgsl_hooks() -> Option<WgslHookTable> {
     get()
 }
+
+#[cfg_attr(
+    not(any(
+        all(target_vendor = "apple", feature = "metal-backend"),
+        target_os = "linux",
+        target_os = "android",
+        test,
+    )),
+    allow(dead_code)
+)]
+fn skip_ws_and_comments(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < b.len() && depth > 0 {
+                if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+#[cfg_attr(
+    not(any(
+        all(target_vendor = "apple", feature = "metal-backend"),
+        target_os = "linux",
+        target_os = "android",
+        test,
+    )),
+    allow(dead_code)
+)]
+fn read_ascii_ident(b: &[u8], start: usize) -> (&[u8], usize) {
+    if start >= b.len() || !(b[start].is_ascii_alphabetic() || b[start] == b'_') {
+        return (&[], start);
+    }
+    let mut i = start + 1;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        i += 1;
+    }
+    (&b[start..i], i)
+}
+
+/// Returns `true` when WGSL `source` begins with a global `enable` directive listing `target`
+/// (ignoring `//` line comments, nested `/* ... */` block comments, and sibling `requires` /
+/// `diagnostic` directives, and stopping at the first non-directive declaration token).
+#[cfg_attr(
+    not(any(
+        all(target_vendor = "apple", feature = "metal-backend"),
+        target_os = "linux",
+        target_os = "android",
+        test,
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn wgsl_enables_extension(source: &str, target: &[u8]) -> bool {
+    let b = source.as_bytes();
+    let mut i = 0usize;
+    loop {
+        i = skip_ws_and_comments(b, i);
+        if i >= b.len() {
+            return false;
+        }
+        if b[i] == b';' {
+            i += 1;
+            continue;
+        }
+        let (kw, next) = read_ascii_ident(b, i);
+        if kw.is_empty() {
+            return false;
+        }
+        i = next;
+        match kw {
+            b"enable" => loop {
+                i = skip_ws_and_comments(b, i);
+                if i < b.len() && b[i] == b';' {
+                    i += 1;
+                    break;
+                }
+                let (ext, after) = read_ascii_ident(b, i);
+                if ext.is_empty() {
+                    return false;
+                }
+                if ext == target {
+                    return true;
+                }
+                i = skip_ws_and_comments(b, after);
+                if i < b.len() && b[i] == b',' {
+                    i += 1;
+                } else if i < b.len() && b[i] == b';' {
+                    i += 1;
+                    break;
+                } else {
+                    return false;
+                }
+            },
+            b"requires" | b"diagnostic" => loop {
+                i = skip_ws_and_comments(b, i);
+                if i >= b.len() {
+                    return false;
+                }
+                let ch = b[i];
+                i += 1;
+                if ch == b';' {
+                    break;
+                }
+            },
+            _ => return false,
+        }
+    }
+}

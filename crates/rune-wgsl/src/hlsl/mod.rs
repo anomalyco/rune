@@ -65,6 +65,9 @@ pub fn emit_hlsl(module: &ValidatedModule, opts: &HlslOptions) -> Result<HlslOut
     if module.uses_view_index_in(opts.entry_point.as_deref()) {
         return Err(WgslError::msg("HLSL: @builtin(view_index) is not supported on this backend yet"));
     }
+    if module.enables_subgroups() {
+        return Err(WgslError::msg("HLSL: `enable subgroups;` is not supported on the SM 5.1 HLSL backend yet"));
+    }
     let mut w = HlslWriter::new(module, opts);
     w.write_module()?;
     let eps = module

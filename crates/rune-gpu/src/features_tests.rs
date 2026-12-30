@@ -146,6 +146,7 @@ fn apple_silicon_m3_and_m4_macos_offer_all_features_including_compression() {
         apple2: true,
         apple3: true,
         apple6: true,
+        apple7: true,
         apple9: true,
         mac2: true,
         metal3: true,
@@ -185,6 +186,7 @@ fn apple_silicon_m1_and_m2_macos_and_capture_proxy_offer_all_features() {
         apple2: true,
         apple3: true,
         apple6: true,
+        apple7: true,
         apple9: false,
         mac2: true,
         metal3: true,
@@ -225,6 +227,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
         apple2: true,
         apple3: true,
         apple6: true,
+        apple7: true,
         apple9: true,
         mac2: false,
         metal3: true,
@@ -256,6 +259,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
         apple2: true,
         apple3: true,
         apple6: true,
+        apple7: true,
         apple9: false,
         mac2: false,
         metal3: true,
@@ -276,6 +280,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
     // A12 (Apple5): supports ETC2, ASTC LDR, and ASTC 3D, but lacks ASTC HDR (Apple6+).
     let a12 = MetalCapabilities {
         apple6: false,
+        apple7: false,
         metal3: false,
         argument_buffers_tier2: false,
         ..a15
@@ -299,6 +304,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
         apple2: true,
         apple3: false,
         apple6: false,
+        apple7: false,
         apple9: false,
         mac2: false,
         metal3: false,
@@ -344,6 +350,7 @@ fn intel_amd_and_legacy_mac_gpus_never_falsely_advertise_unsupported_features() 
         apple2: false,
         apple3: false,
         apple6: false,
+        apple7: false,
         apple9: false,
         mac2: true,
         metal3: false,
@@ -401,6 +408,7 @@ fn paravirtual_gpu_and_low_msl_version_gating() {
         apple2: true,
         apple3: true,
         apple6: false,
+        apple7: false,
         apple9: false,
         mac2: false,
         metal3: false,
@@ -442,7 +450,16 @@ fn paravirtual_gpu_and_low_msl_version_gating() {
         ..MetalCapabilities::default()
     };
     assert!(!metal_features(old_msl).contains(F::SHADER_F16));
+    assert!(!metal_features(old_msl).contains(F::SUBGROUP));
     assert!(metal_features(old_msl).contains(F::FLOAT32_FILTERABLE | F::RG11B10UFLOAT_RENDERABLE));
+
+    // Apple6 (A13) lacks SIMD-scoped reductions; Apple7+ (A14/M1+), Mac2, and Metal3 offer SUBGROUP.
+    let a13 = MetalCapabilities { apple1: true, apple6: true, msl_version: (3, 0), ..MetalCapabilities::default() };
+    let a14 = MetalCapabilities { apple7: true, ..a13 };
+    assert!(!metal_features(a13).contains(F::SUBGROUP));
+    assert!(metal_features(a14).contains(F::SUBGROUP));
+    assert_eq!(super::metal_subgroup_size_range(true), (32, 32));
+    assert_eq!(super::metal_subgroup_size_range(false), (4, 64));
 }
 
 #[test]

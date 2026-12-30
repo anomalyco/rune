@@ -194,6 +194,12 @@ vk_out_struct!(PhysicalDeviceDrmPropertiesEXT, PHYSICAL_DEVICE_DRM_PROPERTIES_EX
 vk_out_struct!(PhysicalDevicePCIBusInfoPropertiesEXT, PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT, {
     pci_domain: u32, pci_bus: u32, pci_device: u32, pci_function: u32,
 });
+vk_out_struct!(PhysicalDeviceSubgroupProperties, PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, {
+    subgroup_size: u32,
+    supported_stages: ShaderStageFlags,
+    supported_operations: SubgroupFeatureFlags,
+    quad_operations_in_all_stages: Bool32,
+});
 vk_plain_struct!(PhysicalDeviceFeatures, {
     robust_buffer_access: Bool32, full_draw_index_uint32: Bool32, image_cube_array: Bool32,
     independent_blend: Bool32, geometry_shader: Bool32, tessellation_shader: Bool32,

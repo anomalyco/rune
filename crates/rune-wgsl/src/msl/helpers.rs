@@ -321,6 +321,8 @@ pub(super) fn msl_builtin_attr(b: &str) -> &'static str {
         "workgroup_id" => " [[threadgroup_position_in_grid]]",
         "local_invocation_index" => " [[thread_index_in_threadgroup]]",
         "num_workgroups" => " [[threadgroups_per_grid]]",
+        "subgroup_invocation_id" => " [[thread_index_in_simdgroup]]",
+        "subgroup_size" => " [[threads_per_simdgroup]]",
         // Unreachable for modules returned by `check::validate_module`.
         _ => "",
     }

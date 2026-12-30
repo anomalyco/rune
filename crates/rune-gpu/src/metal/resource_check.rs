@@ -14,6 +14,18 @@ pub(super) fn invalid_shader(shared: &Shared) -> ShaderModule {
     ShaderModule::Library { library: Err(message), entries: Vec::new() }
 }
 
+/// Rejects WGSL `enable subgroups;` when `Features::SUBGROUP` was not requested on the device.
+pub(super) fn reject_disabled_wgsl_subgroup(shared: &Shared, source: &str) -> Option<ShaderModule> {
+    if shared.device_features.contains(crate::types::Features::SUBGROUP)
+        || !crate::wgsl_hooks::wgsl_enables_extension(source, b"subgroups")
+    {
+        return None;
+    }
+    let message = "shader uses `enable subgroups;`, which requires `Features::SUBGROUP` on the Metal device".to_owned();
+    shared.report(ErrorFilter::Validation, message.clone());
+    Some(ShaderModule::Library { library: Err(message), entries: Vec::new() })
+}
+
 /// Validates texture extents, mip level count, sample count, and MSAA usage against Metal and
 /// device limits so invalid descriptors report a `Validation` error instead of panicking or
 /// triggering an unconditional `MTLTextureDescriptor` assertion abort.

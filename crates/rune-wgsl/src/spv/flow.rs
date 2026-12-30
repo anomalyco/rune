@@ -601,7 +601,7 @@ fn spv_builtin_id(name: &str, stage: WgslStage) -> Option<u32> {
         "local_invocation_id" => Some(BI_LOCAL_INVOCATION_ID),
         "workgroup_id" => Some(BI_WORKGROUP_ID),
         "local_invocation_index" => Some(BI_LOCAL_INVOCATION_INDEX),
-        _ => None,
+        _ => crate::spv::subgroup::builtin_id(name, stage),
     }
 }
 
@@ -645,7 +645,7 @@ fn validate_builtin_io(name: &str, sc: u32, ty: &Type) -> Result<(), WgslError> 
         "num_workgroups" if *ty != Type::Vec(3, Scalar::U32) => {
             Err(WgslError::msg("SPIR-V: @builtin(num_workgroups) requires type vec3<u32>"))
         }
-        _ => Ok(()),
+        _ => crate::spv::subgroup::validate_builtin_io(name, sc, ty),
     }
 }
 
@@ -684,6 +684,8 @@ pub(crate) fn emit_io_var(
             if stage == WgslStage::Fragment {
                 push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_FLAT]);
             }
+        } else {
+            crate::spv::subgroup::decorate_builtin(b, var_id, name, stage);
         }
     } else if let FieldBinding::Location { location, blend_src } = binding {
         push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_LOCATION, *location]);

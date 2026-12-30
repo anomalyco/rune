@@ -695,6 +695,7 @@ fn capabilities_uncached(raw: &MTLDevice) -> crate::features::MetalCapabilities 
         apple2: raw.supports_family(MTLGPUFamily::Apple2),
         apple3: raw.supports_family(MTLGPUFamily::Apple3),
         apple6: raw.supports_family(MTLGPUFamily::Apple6),
+        apple7: raw.supports_family(MTLGPUFamily::Apple7),
         apple9: raw.supports_family(MTLGPUFamily::Apple9),
         mac2: raw.supports_family(MTLGPUFamily::Mac2),
         metal3: raw.supports_family(MTLGPUFamily::Metal3),

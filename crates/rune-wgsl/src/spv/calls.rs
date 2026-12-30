@@ -616,7 +616,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let tid = self.b.intern_type(self.b.spv_type_for(&res_ty, false)?)?;
                 Val { id: self.emit_ext(tid, inst, &[a.id]), ty: res_ty }
             }
-            _ => return self.emit_ext_builtin_call(callee, args),
+            _ => {
+                if let Some(val) = self.emit_subgroup_builtin(callee, args)? {
+                    return Ok(Some(val));
+                }
+                return self.emit_ext_builtin_call(callee, args);
+            }
         };
         Ok(Some(val))
     }

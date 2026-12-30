@@ -228,6 +228,12 @@ pub(crate) fn create_shader_module_for_device(
             shared.features.contains(crate::types::Features::MULTIVIEW),
         )
     })
+    .and_then(|()| {
+        super::subgroup::check_spv_subgroup(
+            spirv,
+            shared.features.contains(crate::types::Features::SUBGROUP),
+        )
+    })
     .map_err(|msg| ShaderError::WgslCompile(msg.to_owned()))?;
     if needs_short_entry_point_workaround(shared.physical_properties.vendor_id)
         && let Some((rewritten, renames)) = rewrite_short_entry_points(spirv)

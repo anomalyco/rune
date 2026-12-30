@@ -672,10 +672,7 @@ impl VulkanDevice {
         wgsl: &str,
         constants: &[(&str, f64)],
     ) -> Result<VulkanShaderModule, VulkanError> {
-        let shader_f16 = super::shader_f16::ShaderF16Mode::from_features(self.shared.features).allows_arithmetic();
-        if !shader_f16 && super::shader_f16::wgsl_enables_f16(wgsl) {
-            return Err(VulkanError::Unsupported(super::shader_f16::F16_UNSUPPORTED_ERR));
-        }
+        let shader_f16 = super::subgroup::check_wgsl_features(self.shared.features, wgsl)?;
         let props = &self.shared.physical_properties;
         let bypass_builtin = super::spv_entry::needs_builtin_spv_bypass(
             props.vendor_id,

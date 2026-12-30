@@ -28,6 +28,7 @@ mod helper_scope;
 mod helpers;
 mod ptr_ident;
 mod stage_in;
+mod subgroup;
 mod texture;
 use bindings::{
     FnScope, PrivateGlobal, ResolvedGlobals, collect_fn_names, collect_top_level_names,

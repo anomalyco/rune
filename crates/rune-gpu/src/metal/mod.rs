@@ -299,6 +299,11 @@ fn info(device: &MTLDevice) -> crate::types::AdapterInfo {
         let mut info = crate::types::AdapterInfo::new(kind, crate::types::Backend::Metal);
         info.name = device.name().to_string();
         info.driver = "rune metal".into();
+        let is_physical_apple = device.supports_family(MTLGPUFamily::Apple1)
+            && !crate::features::is_paravirtual_metal_device_name(&info.name);
+        let (sg_min, sg_max) = crate::features::metal_subgroup_size_range(is_physical_apple);
+        info.subgroup_min_size = sg_min;
+        info.subgroup_max_size = sg_max;
         info
     })
 }
