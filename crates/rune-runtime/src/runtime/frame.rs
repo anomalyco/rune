@@ -363,6 +363,7 @@ impl RuntimeCore {
         }
         self.motion.clear_handovers();
         let _ = self.take_share_answers();
+        let _ = self.take_auth_session_answers();
         let _ = self.take_open_with_results();
         let _ = self.take_trash_answers();
         // A coarse headless step still polls at its timer deadlines, independent of FPS, as an

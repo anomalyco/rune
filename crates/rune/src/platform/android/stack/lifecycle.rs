@@ -15,6 +15,14 @@ use super::{AndroidPage, PageEntry, PageShellAction, PageStack};
 const MAX_PUMP_ROUNDS: usize = 16;
 
 impl PageStack {
+    /// Takes a pending `Tx::open_auth` request from the top visible page, if any.
+    #[cfg(target_os = "android")]
+    pub(in crate::platform::android) fn take_auth_session(&mut self) -> Option<crate::auth_session::Shown> {
+        let &top_slot = self.visible_stack.last()?;
+        let wake = self.waker.clone();
+        self.slots.get_mut(top_slot)?.as_mut()?.take_auth_session(&wake)
+    }
+
     fn key_is_open(&self, key: &str) -> bool {
         self.slots.iter().flatten().any(|p| p.key() == key)
     }
@@ -155,6 +163,7 @@ impl PageStack {
         page.cancel_file_dialogs();
         page.cancel_user_presence();
         page.cancel_shares();
+        page.cancel_auth_sessions();
         page.mark_closed();
         self.cancel_active_share_for_slot(slot);
         #[cfg(target_os = "android")]

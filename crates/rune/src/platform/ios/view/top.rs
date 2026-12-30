@@ -539,6 +539,8 @@ mod tests {
         fn take_share(&mut self, _waker: Waker) -> Option<crate::share::Shown> { None }
         fn take_look_up(&mut self) -> Option<crate::LookUpRequest> { None }
         fn cancel_shares(&mut self) {}
+        fn take_auth_session(&mut self, _waker: Waker) -> Option<crate::auth_session::Shown> { None }
+        fn cancel_auth_sessions(&mut self) {}
         fn current_system_chrome(&self) -> crate::SystemChrome { crate::SystemChrome::default() }
         fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome> { None }
         fn take_inspect_socket(&mut self) -> Option<String> { None }

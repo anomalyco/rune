@@ -588,6 +588,10 @@ impl RuntimeCore {
                 f(app.states(), result, one);
                 true
             }
+            Action::AuthSession(f, result) => {
+                f(app.states(), result, one);
+                true
+            }
             Action::UrlOpened(f, result) => {
                 f(app.states(), result, one);
                 true

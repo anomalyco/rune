@@ -516,8 +516,7 @@ impl Host {
                 if !native_dialogs { self.app.driver(|rt, app| { rt.refuse_offscreen_requests(app, false); }); }
                 self.app.popup_cancel(&mut self.popup);
                 self.app.file_dialog_cancel(&mut self.file_dialog);
-                if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
-                if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
+                self.app.cancel_registered_sheets();
                 return;
             }
             self.apply_pending_app_hide(false);
@@ -549,6 +548,7 @@ impl Host {
                 if self.app.popup_open(&mut self.popup, window, paints) && let Some(w) = shown { w.request_redraw(); }
                 if !self.file_dialog.virtual_dialogs() && self.file_dialog.open_core(self.app.rt_mut(), window.map(|w| &**w)) && let Some(w) = shown { w.request_redraw(); }
                 if crate::overlay::runtime_hooks::shell_presenters::share_show_in_window(self.app.rt_mut(), window.map(|w| &**w), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
+                if crate::runtime::hooks::auth_session_show_in_window(self.app.rt_mut(), window.map(|w| &**w as &dyn std::any::Any), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
                 #[cfg(target_os = "macos")]
                 if let Some(req) = self.app.rt_mut().host.take_look_up_requests().pop() && let Some(w) = shown { crate::platform::macos::lookup::show_definition_deferred(&w.window, req); }
                 if crate::runtime::hooks::user_presence_registered() && self.app.rt_mut().refuse_user_presence() && let Some(w) = shown { w.request_redraw(); }

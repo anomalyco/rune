@@ -11,6 +11,7 @@ macro_rules! eprintln {
 
 #[doc(hidden)] pub mod a11y;
 #[doc(hidden)] pub mod app_drag;
+#[doc(hidden)] pub mod auth_session;
 #[doc(hidden)] pub mod chrome;
 #[doc(hidden)] pub mod clipboard;
 #[cfg(not(feature = "text-edit"))]
@@ -197,6 +198,7 @@ pub use rune_transfer::drag_out::{
     DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile,
 };
 pub use rune_transfer::file_handle::{FileHandle, FileHandleProvider};
+pub use auth_session::{AuthResult, AuthSessionOptions};
 pub use edit::{
     Block, BudgetScope, Caret, Clause, CodeBlockStyle, DisplayMap, DisplaySpan, HtmlImage,
     HtmlOptions, HtmlPill, IMAGE_FALLBACK_LABEL, Ime, InputBudget, Key, KeyEvent, KeyModifierState,

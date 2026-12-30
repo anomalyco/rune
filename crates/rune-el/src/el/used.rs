@@ -46,6 +46,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[doc(hidden)] pub static USED_POPUP_MENU: AtomicBool = AtomicBool::new(false);
 /// Set by `Share` and `Tx::share` builders.
 #[doc(hidden)] pub static USED_SHARE: AtomicBool = AtomicBool::new(false);
+/// Set by `AuthSessionOptions` and `Tx::open_auth*` builders.
+#[doc(hidden)] pub static USED_AUTH_SESSION: AtomicBool = AtomicBool::new(false);
 /// Set by `UserPresenceOptions` and `Tx::request_user_presence` builders.
 #[doc(hidden)] pub static USED_USER_PRESENCE: AtomicBool = AtomicBool::new(false);
 /// Set by `El::native_view`, `El::native_view_under`, and `NativeView` hosting builders.
@@ -179,6 +181,12 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
     USED_SHARE.store(true, Ordering::Relaxed);
 }
 
+/// Marks the in-app authentication session subsystem used.
+#[inline(always)]
+#[doc(hidden)] pub fn mark_auth_session() {
+    USED_AUTH_SESSION.store(true, Ordering::Relaxed);
+}
+
 /// Marks the user-presence subsystem used.
 #[inline(always)]
 #[doc(hidden)] pub fn mark_user_presence() {
@@ -279,6 +287,12 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
 #[inline(always)]
 #[doc(hidden)] pub fn share_used() -> bool {
     USED_SHARE.load(Ordering::Relaxed)
+}
+
+/// Whether an in-app authentication session API has been used.
+#[inline(always)]
+#[doc(hidden)] pub fn auth_session_used() -> bool {
+    USED_AUTH_SESSION.load(Ordering::Relaxed)
 }
 
 /// Whether user-presence verification has been used.

@@ -224,6 +224,7 @@ impl Action {
             | Action::DropFormatRead(..)
             | Action::CopyImageDone(..)
             | Action::Shared(..)
+            | Action::AuthSession(..)
             | Action::UrlOpened(..)
             | Action::OpenWithDone(..)
             | Action::Trashed(..)

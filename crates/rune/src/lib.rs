@@ -82,6 +82,8 @@ pub(crate) mod a11y_host;
 #[cfg(feature = "full-runtime")]
 pub mod app_drag;
 #[cfg(feature = "full-runtime")]
+pub mod auth_session;
+#[cfg(feature = "full-runtime")]
 pub mod clipboard;
 #[cfg(feature = "full-runtime")]
 pub mod clock;
@@ -295,6 +297,8 @@ pub use app_drag::{
     ActiveAppDragInfo, AppDragId, AppDragPreview, DEFAULT_DRAG_PREVIEW_OPACITY, DragPayload,
     PayloadDragOutcome, PayloadHover, PayloadHoverPhase,
 };
+#[cfg(feature = "full-runtime")]
+pub use auth_session::{AuthResult, AuthSessionOptions};
 #[cfg(feature = "full-runtime")]
 pub use clipboard::{
     ClipboardChange, ClipboardContent, ClipboardHandoffOutcome, ClipboardImage, ClipboardOffer, ClipboardOfferToken, ClipboardOwner, ClipboardReadCancel, ClipboardReadError, ClipboardReadKind, ClipboardReadOptions, ClipboardReadRequest,

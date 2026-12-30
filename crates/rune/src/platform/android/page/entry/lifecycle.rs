@@ -133,6 +133,7 @@ impl TypedPage {
         #[cfg(any(target_os = "android", test))]
         {
             core.host.share_sheets = true;
+            core.host.auth_session_host = true;
         }
         let now = crate::time::now();
         core.wall_start = Some(now);

@@ -180,6 +180,8 @@ pub(in crate::platform::ios) trait IosApp {
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown>;
     fn take_look_up(&mut self) -> Option<crate::LookUpRequest>;
     fn cancel_shares(&mut self);
+    fn take_auth_session(&mut self, waker: Waker) -> Option<crate::auth_session::Shown>;
+    fn cancel_auth_sessions(&mut self);
     fn current_system_chrome(&self) -> crate::SystemChrome;
     fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome>;
     fn take_inspect_socket(&mut self) -> Option<String>;

@@ -46,8 +46,7 @@ impl Host {
                 .unwrap_or(crate::quit::After::Exit);
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
-            if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
-            if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
+            self.app.cancel_registered_sheets();
             crate::quit::cleanup::queue_pending_quit(after, crate::QuitReason::User, true);
             if self.app.rt().needs_commit()
                 && let Some(w) = self.shown_win()
@@ -140,8 +139,7 @@ impl Host {
         if !self.keep_running {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
-            if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
-            if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
+            self.app.cancel_registered_sheets();
             self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
             self.cancel_window_after_presented();
             self.app.rt_mut().reset_window_focus();
@@ -619,8 +617,7 @@ impl Host {
         self.app.rt_mut().cancel_timer_frame();
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
-        if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
-        if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
+        self.app.cancel_registered_sheets();
         self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
         self.cancel_window_after_presented();
         self.app.rt_mut().cancel_pointer();
@@ -687,8 +684,7 @@ impl Host {
                     state.app.run_on_close();
                     state.clipboard.flush_core(state.app.rt_mut());
                 }
-                if crate::runtime::hooks::share_registered() { state.app.share_cancel(); }
-                if crate::runtime::hooks::user_presence_registered() { state.app.user_presence_cancel(); }
+                state.app.cancel_registered_sheets();
                 state.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
                 state.app.rt_mut().cancel_pointer();
                 *state.startup_error = Some(format!("could not create the window {key}: {error}"));
@@ -748,8 +744,7 @@ impl Host {
     state.app.rt_mut().cancel_timer_frame();
     state.app.popup_cancel(state.popup);
     state.app.file_dialog_cancel(state.file_dialog);
-    if crate::runtime::hooks::share_registered() { state.app.share_cancel(); }
-    if crate::runtime::hooks::user_presence_registered() { state.app.user_presence_cancel(); }
+    state.app.cancel_registered_sheets();
     state.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
     state.app.rt_mut().cancel_pointer();
 

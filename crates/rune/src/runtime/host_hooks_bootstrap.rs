@@ -22,7 +22,7 @@ use rune_core::system_prefs::SystemScrollBars;
 ))]
 use rune_runtime::runtime::host_hooks::MediaHeadlessHooks;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-use rune_runtime::runtime::host_hooks::ShareHostHooks;
+use rune_runtime::runtime::host_hooks::{AuthSessionHostHooks, ShareHostHooks};
 use rune_runtime::runtime::host_hooks::{
     PlatformRuntimeHooks, SubtreeCpuHooks, WindowRuntimeHooks,
 };
@@ -97,6 +97,16 @@ fn share_show_in_window(
 ) -> bool {
     let window = window.and_then(downcast_window);
     crate::share::show_in_window_impl(rt, window, wake)
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn auth_session_show_in_window(
+    rt: &mut crate::runtime::RuntimeCore,
+    window: Option<&dyn Any>,
+    wake: crate::runtime::Waker,
+) -> bool {
+    let window = window.and_then(downcast_window);
+    crate::auth_session::show_in_window_impl(rt, window, wake)
 }
 
 #[cold]
@@ -250,6 +260,17 @@ pub(crate) fn ensure_share_host() -> &'static ShareHostHooks {
         show_in_window: share_show_in_window,
         #[cfg(target_os = "macos")]
         forget_native: crate::share::macos::forget,
+    })
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cold]
+#[inline(never)]
+pub(crate) fn ensure_auth_session_host() -> &'static AuthSessionHostHooks {
+    rune_runtime::runtime::host_hooks::register_auth_session_host(AuthSessionHostHooks {
+        show_in_window: auth_session_show_in_window,
+        #[cfg(target_os = "macos")]
+        forget_native: crate::auth_session::macos::forget,
     })
 }
 
@@ -454,6 +475,8 @@ pub(crate) fn register_bootstraps() {
     host_hooks::register_window_bootstrap(ensure_window);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     host_hooks::register_share_host_bootstrap(ensure_share_host);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    host_hooks::register_auth_session_host_bootstrap(ensure_auth_session_host);
     host_hooks::register_subtree_cpu_bootstrap(ensure_subtree_cpu);
     #[cfg(all(
         feature = "media",

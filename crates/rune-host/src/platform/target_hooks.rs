@@ -219,10 +219,14 @@ impl Default for WebGpuCanvasProfile {
     #[doc(hidden)] pub android_notify_opened: fn(),
     #[cfg(target_os = "android")]
     #[doc(hidden)] pub android_open_url: fn(&str) -> Result<(), String>,
+    #[cfg(target_os = "android")]
+    #[doc(hidden)] pub android_open_in_app_browser: fn(&str) -> Result<(), String>,
     #[cfg(target_os = "ios")]
     #[doc(hidden)] pub ios_register_remote_notifications: fn(),
     #[cfg(target_os = "ios")]
     #[doc(hidden)] pub ios_open_url: fn(&str, bool) -> Result<(), OpenUrlError>,
+    #[cfg(target_os = "ios")]
+    #[doc(hidden)] pub ios_open_in_app_browser: fn(&str) -> Result<(), OpenUrlError>,
 }
 
 #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
@@ -643,6 +647,15 @@ fn unregistered_web_promise() -> js_sys::Promise {
     }
 }
 
+#[cfg(target_os = "android")]
+#[inline]
+#[doc(hidden)] pub fn android_open_in_app_browser(url: &str) -> Result<(), String> {
+    match get() {
+        Some(hooks) => (hooks.android_open_in_app_browser)(url),
+        None => Err("android host is not registered".into()),
+    }
+}
+
 #[cfg(target_os = "ios")]
 static IOS_RUN: OnceLock<fn(ErasedIosApp) -> Result<(), String>> = OnceLock::new();
 
@@ -679,6 +692,15 @@ static IOS_RUN: OnceLock<fn(ErasedIosApp) -> Result<(), String>> = OnceLock::new
 #[doc(hidden)] pub fn ios_open_url(url: &str, redact_logs: bool) -> Result<(), OpenUrlError> {
     match get() {
         Some(hooks) => (hooks.ios_open_url)(url, redact_logs),
+        None => Err(OpenUrlError::Failed("iOS host is not registered".into())),
+    }
+}
+
+#[cfg(target_os = "ios")]
+#[inline]
+#[doc(hidden)] pub fn ios_open_in_app_browser(url: &str) -> Result<(), OpenUrlError> {
+    match get() {
+        Some(hooks) => (hooks.ios_open_in_app_browser)(url),
         None => Err(OpenUrlError::Failed("iOS host is not registered".into())),
     }
 }

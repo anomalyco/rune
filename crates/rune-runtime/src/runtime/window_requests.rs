@@ -310,6 +310,11 @@ use presentation::FitHold;
     #[doc(hidden)] pub share_sheets: bool,
     /// The system share sheet asked for (`Tx::share`) and not yet answered.
     #[doc(hidden)] pub sharing: rune_el::runtime_pods::share::Sharing,
+    /// True when the embedding host presents in-app auth sessions itself rather than refusing them.
+    #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "ios", target_os = "android")), allow(dead_code))]
+    #[doc(hidden)] pub auth_session_host: bool,
+    /// The in-app authentication session asked for (`Tx::open_auth`) and not yet answered.
+    #[doc(hidden)] pub auth_sessions: rune_el::runtime_pods::auth_session::AuthSessions,
     /// True when the embedding host presents user-presence prompts itself rather than refusing them.
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "android")), allow(dead_code))]
     #[doc(hidden)] pub user_presence_host: bool,
@@ -537,6 +542,8 @@ impl HostState {
             next_file_dialog: 0,
             share_sheets: false,
             sharing: Default::default(),
+            auth_session_host: false,
+            auth_sessions: Default::default(),
             user_presence_host: false,
             window_motion_moving: false,
             user_presence: Default::default(),

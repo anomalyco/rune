@@ -289,6 +289,7 @@ impl HostedWindow {
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
+        self.app.cancel_auth_sessions();
         self.app.cancel_user_presence();
         self.app.rt_mut().cancel_pointer();
         self.publish_visible();
@@ -306,6 +307,7 @@ impl HostedWindow {
             self.app.cancel_popups();
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
+            self.app.cancel_auth_sessions();
             self.app.cancel_user_presence();
             self.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             self.app.drop_compositor();
@@ -456,6 +458,7 @@ impl HostedWindow {
                     self.app.cancel_popups();
                     self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
                     self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
+                    self.app.rt_mut().refuse_auth_session("cannot open an authentication session while the window is hidden");
                     self.app.rt_mut().refuse_user_presence();
                 }
                 if self.app.rt().shell_request.is_none()

@@ -67,7 +67,7 @@ enum TokenWireOp {
 }
 
 fn link(url: &str) -> Link {
-    Link { url: url.into(), same_tab: false, redact_logs: false, opened: None }
+    Link { url: url.into(), same_tab: false, in_app: false, redact_logs: false, opened: None }
 }
 
 fn create_test_surface(conn: &Connection) -> (rune_wayland::globals::GlobalList, rune_wayland::EventQueue<SurfaceSetup>, WlCompositor, WlSurface) {

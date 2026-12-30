@@ -164,6 +164,7 @@ fn open_url_then_hands_the_app_each_open_result_on_a_later_frame() {
     let link = |url: &str, name: &'static str| Link {
         url: url.into(),
         same_tab: false,
+        in_app: false,
         redact_logs: false,
         opened: Some(opened(move |seen: &mut Seen, result, _| seen.push((name, result)))),
     };
@@ -293,12 +294,14 @@ fn link_debug_redacts_url_when_redact_logs_is_set() {
     let plain = Link {
         url: url.into(),
         same_tab: false,
+        in_app: false,
         redact_logs: false,
         opened: None,
     };
     let redacted = Link {
         url: url.into(),
         same_tab: false,
+        in_app: false,
         redact_logs: true,
         opened: None,
     };

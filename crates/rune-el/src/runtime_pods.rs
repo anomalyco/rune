@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth_session;
 pub mod frame;
 pub mod motion_gate;
 pub mod native_view;

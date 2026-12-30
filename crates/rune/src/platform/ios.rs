@@ -20,6 +20,8 @@
 mod accessibility;
 #[cfg(test)]
 mod background_poll_tests;
+#[cfg(target_os = "ios")]
+mod browser;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod chrome;
 #[cfg(test)]
@@ -135,5 +137,6 @@ pub(crate) fn ensure_target_host_hooks() {
     crate::platform::target_hooks::register(crate::platform::target_hooks::TargetHostHooks {
         ios_register_remote_notifications: remote_notification::register_remote_notifications,
         ios_open_url: links::open_url,
+        ios_open_in_app_browser: browser::open_in_app_browser,
     });
 }

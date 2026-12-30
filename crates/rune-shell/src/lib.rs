@@ -30,6 +30,7 @@ extern crate rune_window as winit;
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub(crate) use rune_host::*;
 
+pub mod auth_session;
 pub mod clipboard;
 pub mod credentials;
 #[cfg(feature = "desktop-shell")]

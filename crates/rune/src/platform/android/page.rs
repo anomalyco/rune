@@ -149,6 +149,9 @@ pub(super) trait AndroidPage {
     fn take_share(&mut self, wake: &Waker) -> ShareStep;
     fn cancel_shares(&mut self);
     #[cfg(target_os = "android")]
+    fn take_auth_session(&mut self, wake: &Waker) -> Option<crate::auth_session::Shown>;
+    fn cancel_auth_sessions(&mut self);
+    #[cfg(target_os = "android")]
     fn media_keys(&self) -> bool;
     #[cfg(target_os = "android")]
     fn text_input(&mut self, action: TextInputAction, env: StackEnv, wake: &Waker) -> bool;
@@ -540,6 +543,19 @@ impl AndroidPage for TypedPage {
     fn cancel_shares(&mut self) {
         self.state.with_driver(&mut |core, app| {
             core.cancel_shares(app);
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    fn take_auth_session(&mut self, wake: &Waker) -> Option<crate::auth_session::Shown> {
+        self.state.core_mut()?.take_auth_session(wake.clone())
+    }
+
+    fn cancel_auth_sessions(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            #[cfg(target_os = "android")]
+            super::auth::jni::forget_auth_sessions(&core.host.auth_sessions);
+            core.cancel_auth_sessions(app);
         });
     }
 

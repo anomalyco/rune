@@ -274,6 +274,11 @@ impl<S: 'static> Runtime<S> {
         /// Answers the pending system share sheet request in headless runs and tests.
         core_mut pub fn resolve_share(&mut self, result: crate::ShareResult) -> Result<(), crate::ShareError>;
         driver #[doc(hidden)] pub fn cancel_shares(&mut self);
+        /// The pending in-app authentication session from [`Tx::open_auth`], if one is open.
+        core pub fn auth_session(&self) -> Option<&rune_el::auth_session::AuthSessionOptions>;
+        /// Answers the pending in-app authentication session in headless runs and tests.
+        core_mut pub fn resolve_auth_session(&mut self, result: rune_el::auth_session::AuthResult) -> Result<(), String>;
+        driver #[doc(hidden)] pub fn cancel_auth_sessions(&mut self);
         #[cfg(any(test, feature = "test-helpers"))]
         core #[doc(hidden)] pub fn share_json(&self) -> Option<rune_json::Value>;
         core pub fn text_selection(&self) -> Option<(&str, std::ops::Range<usize>)>;

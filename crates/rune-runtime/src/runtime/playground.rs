@@ -128,6 +128,7 @@ impl RuntimeCore {
         self.cancel_popups(app);
         self.cancel_file_dialogs(app);
         self.cancel_shares(app);
+        self.cancel_auth_sessions(app);
         self.cancel_user_presence(app);
         if let Some(p) = app.playground_mut() {
             if was_open {
