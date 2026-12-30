@@ -1,0 +1,1 @@
+- Query the calling thread's Linux TID via `libc::syscall(libc::SYS_gettid)` instead of `libc::gettid()` in `platform::image_pages`, removing the `gettid@GLIBC_2.30` symbol requirement so Linux binaries run on glibc 2.28 systems such as RHEL 8 (#13613).

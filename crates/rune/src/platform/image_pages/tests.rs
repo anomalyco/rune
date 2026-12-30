@@ -354,3 +354,16 @@ fn live_os_image_and_held_pages_on_current_test_binary() {
         }
     }
 }
+
+#[test]
+fn linux_adapter_uses_sys_gettid_syscall_not_glibc_2_30_wrapper() {
+    let src = include_str!("../../../../rune-host/src/platform/image_pages/linux.rs");
+    assert!(
+        !src.contains("libc::gettid"),
+        "linux image_pages adapter must not call libc::gettid (requires glibc 2.30+)"
+    );
+    assert!(
+        src.contains("libc::syscall(libc::SYS_gettid)"),
+        "linux image_pages adapter should query the calling thread's TID via SYS_gettid"
+    );
+}

@@ -77,9 +77,16 @@ pub(super) fn probe_params(_has_list: bool) -> (u32, u32) {
 
 #[allow(unsafe_code)]
 pub(super) fn lower_priority() {
-    // SAFETY: lowers only this worker thread's niceness; a refusal leaves priority unchanged.
+    // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread's Linux TID without
+    // linking glibc 2.30's `gettid` wrapper; `setpriority` lowers only this worker thread's
+    // niceness, and a refusal leaves priority unchanged.
     unsafe {
-        let _ = libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+        let tid = libc::syscall(libc::SYS_gettid);
+        if let Ok(tid) = libc::id_t::try_from(tid)
+            && tid != 0
+        {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+        }
     }
 }
 
