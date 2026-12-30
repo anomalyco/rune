@@ -60,6 +60,9 @@ impl WebA11yActionsCoreExt for RuntimeCore {
             Some("a11y_press") => {
                 let Some(i) = self.live(path) else { return false };
                 if !self.allowed(i) { return false; }
+                if self.tree.node(i).a11y.more.as_deref().is_some_and(|m| m.proxy.actions.is_some()) {
+                    return !self.node_disabled(i) && self.queue_a11y_delegate(i, crate::a11y::Action::Click);
+                }
                 if self.tree.node(i).handlers.on_press.is_some() {
                     if self.node_press_disabled(i) { return false; }
                     self.frame.queue.push(Action::Press(path.to_owned(), crate::PointerButton::Primary, false, None, 0));

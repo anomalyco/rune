@@ -833,3 +833,55 @@ fn keyboard_reorder_unkeyed_outer_wrapper_shifts_hash_index_past_nested_same_id(
     let focused = rt.elements().into_iter().find(|e| e.focused).expect("focused after reorder");
     assert_eq!(focused.path, expected_after, "focus must shift to outer #1/t-a/pill, not inner t-a/pill");
 }
+
+#[test]
+fn decorated_tab_label_and_labelled_by_forward_to_pill() {
+    for orientation in [TabOrientation::Horizontal, TabOrientation::Vertical] {
+        fn view(orientation: &TabOrientation, _: &mut rune::Cx<TabOrientation>) -> El {
+            let k = Kit::neutral(true);
+            let mut strip = TabStrip::new("strip", *orientation)
+                .tabs([
+                    TabItem::new("a", "").closable(false).decorate(|slot, _| slot.label("Report")),
+                    TabItem::new("b", "Short").closable(false).decorate(|slot, _| slot.label("Full title")),
+                    TabItem::new("c", "Kept").closable(false).decorate(|slot, _| slot),
+                    TabItem::new("d", "").closable(false).decorate(|slot, _| slot.labelled_by("ext-lbl")),
+                    TabItem::new("e", "Short").closable(false).decorate(|slot, _| slot.labelled_by("ext-lbl-2")),
+                ])
+                .active(Some("a"))
+                .overflow_chevrons(false)
+                .on_select(|_: &mut TabOrientation, _, _| {});
+            if *orientation == TabOrientation::Horizontal {
+                strip = strip.viewport_width(Some(480.0));
+            }
+            col()
+                .size(480.0, 200.0)
+                .child(rune::text("Referenced").key("ext-lbl"))
+                .child(rune::text("Override ref").key("ext-lbl-2"))
+                .child(strip.build(&k))
+        }
+
+        let mut rt = Runtime::new(orientation, view, (480.0, 200.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        for (id, expected) in [("a", "Report"), ("b", "Full title"), ("c", "Kept")] {
+            let slot_key = format!("t-{id}");
+            let slot = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(slot_key.as_str())).expect("slot");
+            assert_eq!(slot.label, None, "{orientation:?}: {slot_key} slot label must be cleared");
+            let pill = child_of(&rt, &slot_key, "pill");
+            assert_eq!(pill.role, "tab");
+            assert_eq!(pill.label.as_deref(), Some(expected), "{orientation:?}: {slot_key}/pill label");
+        }
+
+        let tree = rt.accessibility_json();
+        for name in ["Report", "Full title", "Kept", "Referenced", "Override ref"] {
+            assert!(find_a11y_by_role(&tree, "tab", Some(name)).is_some(), "{orientation:?}: missing tab {name}");
+        }
+
+        let unnamed: Vec<_> = rt
+            .a11y_audit()
+            .into_iter()
+            .filter(|issue| issue.rule == rune::A11yAuditRule::UnnamedControl)
+            .collect();
+        assert!(unnamed.is_empty(), "{orientation:?}: unexpected UnnamedControl issues: {unnamed:?}");
+    }
+}

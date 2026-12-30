@@ -651,3 +651,173 @@ fn hrefless_link_preserves_link_role_in_web_mirror() {
     assert_eq!(url.kind, "link");
     assert_eq!(url.href.as_deref(), Some("https://example.com"));
 }
+
+#[test]
+fn semantic_paragraph_and_delegated_link_mirror_update_and_dispatch() {
+    use crate::a11y::Action as Ak;
+
+    struct State {
+        para: &'static str,
+        link_label: &'static str,
+        link_x: f32,
+        link_clickable: bool,
+        log: Vec<(String, Ak)>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let link_actions: &[Ak] = if s.link_clickable { &[Ak::Click] } else { &[] };
+        let overlay = crate::el()
+            .key("overlay")
+            .role("group")
+            .label("Canvas")
+            .size(400.0, 240.0)
+            .on_a11y_action(|st: &mut State, key, action, _| {
+                st.log.push((key.to_owned(), action));
+                true
+            })
+            .child(
+                crate::el()
+                    .key("para")
+                    .role("paragraph")
+                    .label(s.para)
+                    .description("Body note")
+                    .a11y_actions(&[])
+                    .absolute(10.0, 12.0)
+                    .size(200.0, 32.0)
+                    .child(
+                        crate::el()
+                            .key("del-link")
+                            .role("link")
+                            .label(s.link_label)
+                            .description("Opens section")
+                            .a11y_actions(link_actions)
+                            .absolute(s.link_x, 4.0)
+                            .size(90.0, 20.0),
+                    ),
+            )
+            .child(
+                crate::text("Trailing")
+                    .key("after-para")
+                    .font(crate::tok::type_::BODY)
+                    .absolute(212.0, 12.0)
+                    .size(80.0, 20.0),
+            )
+            .child(
+                crate::el()
+                    .key("dis-link")
+                    .role("link")
+                    .label("Disabled")
+                    .disabled(true)
+                    .a11y_actions(&[Ak::Click])
+                    .absolute(10.0, 60.0)
+                    .size(80.0, 20.0),
+            )
+            .child(
+                crate::el()
+                    .key("inert-link")
+                    .role("link")
+                    .label("No click")
+                    .a11y_actions(&[])
+                    .absolute(10.0, 90.0)
+                    .size(80.0, 20.0),
+            )
+            .child(crate::el().key("empty-para").role("paragraph").absolute(10.0, 120.0).size(100.0, 16.0))
+            .child(crate::el().key("blank-para").role("paragraph").label("   ").absolute(10.0, 140.0).size(100.0, 16.0))
+            .child(crate::text("Zero").key("zero-para").role("paragraph").label("Zero").absolute(10.0, 160.0).size(0.0, 0.0))
+            .child(crate::el().key("zero-el-para").role("paragraph").label("Zero").absolute(10.0, 168.0).size(0.0, 0.0))
+            .child(crate::el().key("empty-link").role("link").a11y_actions(&[Ak::Click]).absolute(10.0, 180.0).size(80.0, 16.0));
+        crate::col()
+            .size(400.0, 300.0)
+            .child(overlay)
+            .child(crate::el().key("plain-link").role("link").label("Standalone").size(90.0, 20.0))
+    }
+
+    let mut rt = Runtime::new(
+        State { para: "First paragraph.", link_label: "Read more", link_x: 8.0, link_clickable: true, log: Vec::new() },
+        view,
+        (400.0, 300.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+
+    let items = rt.web_a11y_items();
+    let find = |key: &str| {
+        let suffix = format!("/{key}");
+        items.iter().find(|it| it.path == key || it.path.ends_with(&suffix))
+    };
+
+    let para = find("para").expect("labelled paragraph mirrored");
+    assert_eq!(para.kind, "text");
+    assert_eq!(patch::item_tag(para).as_ref(), "p");
+    assert_eq!(para.role, None);
+    assert_eq!(para.text, "First paragraph.");
+    assert_eq!(para.description, "Body note");
+    assert_eq!(para.rect, [10.0, 12.0, 200.0, 32.0]);
+    assert_eq!(para.font_size, 14.0);
+    assert_eq!(para.id.as_deref(), Some("para"));
+
+    let after = find("after-para").expect("sibling text stays separate from semantic paragraph");
+    assert_eq!(after.text, "Trailing");
+
+    let del = find("del-link").expect("delegated link mirrored");
+    assert_eq!(del.kind, "button");
+    assert_eq!(del.role, Some("link"));
+    assert_eq!(del.href, None);
+    assert_eq!(del.text, "Read more");
+    assert_eq!(del.description, "Opens section");
+    assert_eq!(del.rect, [18.0, 16.0, 90.0, 20.0]);
+    assert!(!del.disabled);
+
+    let dis = find("dis-link").expect("disabled link mirrored");
+    assert_eq!((dis.kind, dis.role, dis.disabled), ("button", Some("link"), true));
+
+    let inert = find("inert-link").expect("labelled link with empty actions mirrored");
+    assert_eq!((inert.kind, inert.role), ("button", Some("link")));
+
+    let plain = find("plain-link").expect("standalone labelled link mirrored");
+    assert_eq!((plain.kind, plain.role, plain.text.as_str()), ("button", Some("link"), "Standalone"));
+
+    for omitted in ["empty-para", "blank-para", "zero-para", "zero-el-para", "empty-link"] {
+        assert!(find(omitted).is_none(), "{omitted} must not be mirrored");
+    }
+
+    let (del_path, dis_path, inert_path, plain_path, para_path) = (
+        del.path.clone(),
+        dis.path.clone(),
+        inert.path.clone(),
+        plain.path.clone(),
+        para.path.clone(),
+    );
+    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &del_path })));
+    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &dis_path })));
+    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &inert_path })));
+    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &plain_path })));
+    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &para_path })));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, vec![("del-link".to_owned(), Ak::Click)]);
+
+    // Incremental mirror cache matches a fresh full walk across label, bounds, and action updates.
+    let mut mirror = A11yMirror::default();
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    rt.update(|s, tx| {
+        s.para = "Updated paragraph.";
+        s.link_label = "Open section";
+        s.link_x = 24.0;
+        s.link_clickable = false;
+        tx.instant();
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+    let cached: Vec<A11yItem> = mirror.tree_cache.items().iter().map(|ci| {
+        let mut it = (*ci.item).clone();
+        it.parent = ci.parent;
+        it
+    }).collect();
+    assert_eq!(cached, rt.web_a11y_items());
+    let updated_para = cached.iter().find(|it| it.path.ends_with("/para")).expect("updated para");
+    assert_eq!(updated_para.text, "Updated paragraph.");
+    let updated_link = cached.iter().find(|it| it.path.ends_with("/del-link")).expect("updated del-link");
+    assert_eq!((updated_link.text.as_str(), updated_link.rect), ("Open section", [34.0, 16.0, 90.0, 20.0]));
+    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &del_path })));
+}
