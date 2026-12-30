@@ -3,16 +3,23 @@
 //! paragraphs), caret rects, multi-line selection rects, RTL runs, trailing newlines, hit-testing,
 //! and end-to-end integration against real Parley layout via `RuntimeCore::focused_field_lines`.
 
-use crate::edit::{ImeText, TextEdit};
+use crate::edit::{Ime, ImeText, TextEdit};
+use crate::platform::ios::field_touch::{
+    FieldTouchEffect, FieldTouchEvent, FieldTouchPhase, FieldTouchState, step_field_touch,
+};
+use crate::runtime::KeyboardEdit;
 use crate::runtime::selection::field_lines::FieldLine;
 use crate::{Cx, El, Env, Runtime, TextStyle, col, text_input};
 
 use super::doc::{DocKind, TextDoc};
 use super::geometry::{
     CARET_WIDTH, SelectionRect, caret_rect_for_position, character_range_at_point,
-    closest_position_to_point, first_rect_for_range, selection_rects_for_range,
+    closest_field_byte_to_point, closest_position_to_point, first_rect_for_range,
+    selection_rects_for_range,
 };
-use super::session::{SessionManager, sample_runtime};
+use super::session::{
+    SessionEffect, SessionManager, sample_runtime, sample_runtime_for, select_caret_field_byte,
+};
 
 fn windowed_doc(text: &str, base_start: usize, sel: std::ops::Range<usize>) -> TextDoc {
     let ime = ImeText {
@@ -294,4 +301,247 @@ fn focused_field_lines_and_session_snapshot_answer_geometry_from_real_runtime() 
     rt.frame(0.0);
     let sec_snap = sample_runtime(rt.core_mut());
     assert!(sec_snap.lines.is_empty(), "secure field must never expose line geometry");
+}
+
+#[test]
+fn closest_field_byte_and_select_caret_cross_paragraph_window() {
+    // "ab\r\n\ncd\nef":
+    //   line 0: "ab\r\n" (0..4)
+    //   line 1: "\n"     (4..5, empty paragraph)
+    //   line 2: "cd\n"   (5..8)
+    //   line 3: "ef"     (8..10)
+    let full = b"ab\r\n\ncd\nef";
+    let lines = vec![
+        synthetic_line(0..4, [10.0, 0.0, 20.0, 20.0], &[1, 1, 2], &[10.0, 10.0, 0.0], false),
+        synthetic_line(4..5, [10.0, 20.0, 0.0, 20.0], &[1], &[0.0], false),
+        synthetic_line(5..8, [10.0, 40.0, 20.0, 20.0], &[1, 1, 1], &[10.0, 10.0, 0.0], false),
+        synthetic_line(8..10, [10.0, 60.0, 20.0, 20.0], &[1, 1], &[10.0, 10.0], false),
+    ];
+    let mut doc = windowed_doc("cd", 5, 2..2);
+
+    // `UITextInput` position query stays clamped to the active paragraph window.
+    assert_eq!(closest_position_to_point(&doc, &lines, (18.0, 10.0), None), 0);
+    assert_eq!(closest_position_to_point(&doc, &lines, (28.0, 70.0), None), 2);
+
+    // Full-field hit-test reaches earlier and later paragraphs and stops before `\r\n` / `\n`.
+    assert_eq!(closest_field_byte_to_point(&doc, &lines, Some(full), (12.0, 10.0)), Some(0));
+    assert_eq!(closest_field_byte_to_point(&doc, &lines, Some(full), (200.0, 10.0)), Some(2));
+    assert_eq!(closest_field_byte_to_point(&doc, &lines, Some(full), (200.0, 30.0)), Some(4));
+    assert_eq!(closest_field_byte_to_point(&doc, &lines, Some(full), (28.0, 70.0)), Some(10));
+
+    // Empty lines, non-finite points, and non-plain docs return `None`.
+    assert_eq!(closest_field_byte_to_point(&doc, &[], Some(full), (12.0, 10.0)), None);
+    assert_eq!(closest_field_byte_to_point(&doc, &lines, Some(full), (f32::NAN, 10.0)), None);
+    let mut sec = TextDoc::new(DocKind::SecureField, false, true, None, None, true);
+    let mut app = TextDoc::new(DocKind::AppEditor, false, true, None, None, false);
+    assert_eq!(closest_field_byte_to_point(&sec, &lines, Some(full), (12.0, 10.0)), None);
+    assert_eq!(closest_field_byte_to_point(&app, &lines, Some(full), (12.0, 10.0)), None);
+    assert!(select_caret_field_byte(&mut sec, 1).is_empty());
+    assert!(select_caret_field_byte(&mut app, 1).is_empty());
+
+    // In-window moves update `doc` synchronously and deduplicate unchanged positions.
+    assert!(select_caret_field_byte(&mut doc, 7).is_empty());
+    assert_eq!(
+        select_caret_field_byte(&mut doc, 6),
+        vec![KeyboardEdit::Ime(Ime::Select(6..6))]
+    );
+    assert_eq!(doc.selected_range_utf16(), (1, 1));
+
+    // Out-of-window moves emit `Ime::Select` for the full-field byte offset while keeping `doc`'s
+    // shadow selection valid until the next post-frame reconcile.
+    assert_eq!(
+        select_caret_field_byte(&mut doc, 1),
+        vec![KeyboardEdit::Ime(Ime::Select(1..1))]
+    );
+    assert_eq!(doc.selected_range_utf16(), (1, 1));
+
+    // Dragging out of the window mid-composition finishes composition before selecting.
+    let _ = doc.set_marked_text("x", (1, 1));
+    assert!(doc.is_composing());
+    assert_eq!(
+        select_caret_field_byte(&mut doc, 1),
+        vec![
+            KeyboardEdit::FinishComposition,
+            KeyboardEdit::Ime(Ime::Select(1..1)),
+        ]
+    );
+    assert!(!doc.is_composing());
+}
+
+#[test]
+fn caret_drag_moves_across_paragraphs_and_shifts_session_window_in_runtime() {
+    #[derive(Default)]
+    struct S {
+        note: TextEdit,
+    }
+
+    fn view(s: &S, _cx: &mut Cx<S>) -> El {
+        col().size(400.0, 300.0).child(
+            text_input(&s.note, TextStyle::new(16.0, 400.0).lh(22.0))
+                .key("note")
+                .label("Note")
+                .w(320.0)
+                .h(200.0)
+                .on_edit(|s: &mut S| &mut s.note),
+        )
+    }
+
+    let text = "alpha bravo\n\ncharlie delta\necho";
+    let mut note = TextEdit::new(text);
+    note.set_selection(text.len(), text.len());
+    let mut rt = Runtime::new(S { note }, view, (400.0, 300.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("note", false));
+    rt.frame(0.0);
+
+    let mut mgr = SessionManager::default();
+    let _ = mgr.sync(sample_runtime(rt.core_mut()));
+    let active = mgr.active().expect("active session");
+    let sid = active.id;
+    assert_eq!(active.doc.text(), "echo");
+    assert_eq!(active.doc.base_start(), 27);
+    let lines = active.all_lines().into_owned();
+    assert_eq!(lines.len(), 4, "expected 4 paragraph lines, got {lines:?}");
+
+    let mut ft = FieldTouchState::default();
+    let touch_snap = rt.core().touch_selection_snapshot().expect("caret snapshot");
+    let _ = step_field_touch(
+        &mut ft,
+        FieldTouchEvent::Sync {
+            snapshot: Some(touch_snap),
+            focus_gen: rt.core().focus_gen(),
+            menu_opened: false,
+        },
+    );
+    let caret_x = touch_snap.start.x;
+    let caret_y = (touch_snap.start.top + touch_snap.start.bottom) * 0.5;
+    let _ = step_field_touch(
+        &mut ft,
+        FieldTouchEvent::TouchBegan {
+            id: 1,
+            x: caret_x,
+            y: caret_y,
+            time_secs: 1.0,
+            menu_visible: false,
+            allow_caret_tap: true,
+        },
+    );
+
+    let drag_to = |rt: &mut Runtime<S>,
+                   mgr: &mut SessionManager,
+                   ft: &mut FieldTouchState,
+                   x: f32,
+                   y: f32| {
+        let effs = step_field_touch(ft, FieldTouchEvent::TouchMoved { id: 1, x, y });
+        let target = effs
+            .into_iter()
+            .find_map(|e| match e {
+                FieldTouchEffect::MoveFloatingCursor { target } => Some(target),
+                _ => None,
+            })
+            .expect("caret drag emits MoveFloatingCursor");
+        let byte = mgr
+            .active_for(sid)
+            .and_then(|s| s.closest_field_byte_to_point(target))
+            .expect("full-field hit byte");
+        let outcome = mgr
+            .mutate(sid, |doc| select_caret_field_byte(doc, byte))
+            .expect("active session mutation");
+        for edit in outcome.edits {
+            rt.core_mut().queue_keyboard_edit(outcome.target.clone(), edit);
+        }
+        rt.frame(0.0);
+        let snap = sample_runtime_for(rt.core_mut(), mgr.active());
+        let sync_out = mgr.sync(snap);
+        let _ = step_field_touch(
+            ft,
+            FieldTouchEvent::Sync {
+                snapshot: rt.core().touch_selection_snapshot(),
+                focus_gen: rt.core().focus_gen(),
+                menu_opened: false,
+            },
+        );
+        assert!(
+            matches!(ft.phase, FieldTouchPhase::DraggingCaret { touch_id: 1, .. }),
+            "cross-paragraph sync must keep DraggingCaret active"
+        );
+        (byte, sync_out)
+    };
+
+    // Drag from line 3 ("echo") up to the first line ("alpha bravo").
+    let l0 = &lines[0].rect;
+    let (b0, out0) = drag_to(&mut rt, &mut mgr, &mut ft, l0[0] + 1.0, l0[1] + l0[3] * 0.5);
+    assert!(b0 <= 1, "expected hit near start of first paragraph, got {b0}");
+    assert_eq!(rt.state.note.range(), (b0, b0));
+    assert!(out0.effects.contains(&SessionEffect::NotifyDocumentChanged { id: sid }));
+    assert_eq!(mgr.active().unwrap().doc.base_start(), 0);
+    assert_eq!(mgr.active().unwrap().doc.text(), "alpha bravo");
+
+    // Drag onto the blank second line past its right edge: lands on byte 12, not 13 ("charlie").
+    let l1 = &lines[1].rect;
+    let (b1, _) = drag_to(&mut rt, &mut mgr, &mut ft, l1[0] + 200.0, l1[1] + l1[3] * 0.5);
+    assert_eq!(b1, 12);
+    assert_eq!(rt.state.note.range(), (12, 12));
+    assert_eq!(mgr.active().unwrap().doc.base_start(), 12);
+    assert_eq!(mgr.active().unwrap().doc.text(), "");
+
+    // Drag back down to the end of line 3 ("echo").
+    let l3 = &lines[3].rect;
+    let (b3, _) = drag_to(&mut rt, &mut mgr, &mut ft, l3[0] + l3[2] + 40.0, l3[1] + l3[3] * 0.5);
+    assert_eq!(b3, text.len());
+    assert_eq!(rt.state.note.range(), (text.len(), text.len()));
+    assert_eq!(mgr.active().unwrap().doc.text(), "echo");
+}
+
+#[test]
+fn lazy_session_closest_field_byte_crosses_paragraphs() {
+    #[derive(Default)]
+    struct S {
+        note: TextEdit,
+    }
+
+    fn view(s: &S, _cx: &mut Cx<S>) -> El {
+        col().size(400.0, 8000.0).child(
+            text_input(&s.note, TextStyle::new(14.0, 400.0).lh(20.0))
+                .key("note")
+                .label("Note")
+                .w(320.0)
+                .h(7000.0)
+                .on_edit(|s: &mut S| &mut s.note),
+        )
+    }
+
+    let mut body = String::new();
+    for i in 0..300 {
+        if i == 1 {
+            body.push('\n');
+        } else {
+            body.push_str(&format!("line {i:03}\n"));
+        }
+    }
+    let mut note = TextEdit::new(&body);
+    note.set_selection(body.len(), body.len());
+    let mut rt = Runtime::new(S { note }, view, (400.0, 8000.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("note", false));
+    rt.frame(0.0);
+
+    let mut mgr = SessionManager::default();
+    let _ = mgr.sync(sample_runtime(rt.core_mut()));
+    let active = mgr.active().expect("active session");
+    assert!(active.is_lazy_lines(), "300-line field should use LazyFieldLines");
+    assert_eq!(active.doc.base_start(), body.len());
+
+    let all = active.all_lines();
+    let l0 = all[0].rect;
+    let l1 = all[1].rect;
+    assert_eq!(
+        active.closest_field_byte_to_point((l0[0] + 1.0, l0[1] + l0[3] * 0.5)),
+        Some(0)
+    );
+    // Blank line 1 ("line 000\n" is 9 bytes) must stop at byte 9, before its `\n`.
+    assert_eq!(
+        active.closest_field_byte_to_point((l1[0] + 200.0, l1[1] + l1[3] * 0.5)),
+        Some(9)
+    );
 }

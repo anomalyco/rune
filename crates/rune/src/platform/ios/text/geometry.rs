@@ -80,8 +80,11 @@ fn line_trailing_x(line: &FieldLine) -> f32 {
 }
 
 /// Whether cluster byte span `b0..b1` represents a line-breaking newline (`\n` or `\r\n`) inside
-/// `doc`.
-fn is_line_break_cluster(doc: &TextDoc, b0: usize, b1: usize) -> bool {
+/// `full_bytes` (when the session retained the full field's display bytes) or `doc`'s active window.
+fn is_line_break_cluster(doc: &TextDoc, full_bytes: Option<&[u8]>, b0: usize, b1: usize) -> bool {
+    if let Some(bytes) = full_bytes {
+        return matches!(bytes.get(b0..b1), Some(b"\n" | b"\r\n"));
+    }
     let base = doc.base_start();
     let Some(l0) = b0.checked_sub(base) else {
         return false;
@@ -310,34 +313,28 @@ fn closest_line(lines: &[FieldLine], point: (f32, f32)) -> Option<&FieldLine> {
     best.map(|(line, _, _)| line)
 }
 
-/// Computes the closest UTF-16 position to `point` (`UITextInput.closestPositionToPoint:` and
-/// `closestPositionToPoint:withinRange:`).
-pub(crate) fn closest_position_to_point(
+/// Computes the closest full-field UTF-8 byte offset to `point` across `lines` for a `PlainField`,
+/// without clamping to `doc`'s current paragraph window.
+///
+/// `full_bytes` is the session's retained display-byte snapshot when available, used to skip
+/// trailing `\n` / `\r\n` clusters on paragraphs outside `doc`'s active window.
+pub(crate) fn closest_field_byte_to_point(
     doc: &TextDoc,
     lines: &[FieldLine],
+    full_bytes: Option<&[u8]>,
     point: (f32, f32),
-    clamp_range: Option<(usize, usize)>,
-) -> usize {
-    let clamp = |pos: usize| -> usize {
-        let pos = pos.min(doc.utf16_len());
-        match clamp_range {
-            Some((a, b)) => pos.clamp(a.min(b), a.max(b)),
-            None => pos,
-        }
-    };
+) -> Option<usize> {
     if doc.kind() != DocKind::PlainField
         || lines.is_empty()
         || !point.0.is_finite()
         || !point.1.is_finite()
     {
-        return clamp(doc.selected_range_utf16().1);
+        return None;
     }
 
-    let Some(line) = closest_line(lines, point) else {
-        return clamp(doc.selected_range_utf16().1);
-    };
+    let line = closest_line(lines, point)?;
     if line.lengths.is_empty() {
-        return clamp(doc.offset_of_clamped(line.range.start).unwrap_or(0));
+        return Some(line.range.start);
     }
 
     let px = point.0;
@@ -348,8 +345,7 @@ pub(crate) fn closest_position_to_point(
 
     for k in 0..line.lengths.len() {
         let next = cur + usize::from(line.lengths[k]);
-        let is_break = is_line_break_cluster(doc, cur, next);
-        if is_break {
+        if is_line_break_cluster(doc, full_bytes, cur, next) {
             cur = next;
             continue;
         }
@@ -381,6 +377,27 @@ pub(crate) fn closest_position_to_point(
     if !saw_content_cluster {
         best_byte = line.range.start;
     }
+    Some(best_byte)
+}
+
+/// Computes the closest UTF-16 position to `point` (`UITextInput.closestPositionToPoint:` and
+/// `closestPositionToPoint:withinRange:`).
+pub(crate) fn closest_position_to_point(
+    doc: &TextDoc,
+    lines: &[FieldLine],
+    point: (f32, f32),
+    clamp_range: Option<(usize, usize)>,
+) -> usize {
+    let clamp = |pos: usize| -> usize {
+        let pos = pos.min(doc.utf16_len());
+        match clamp_range {
+            Some((a, b)) => pos.clamp(a.min(b), a.max(b)),
+            None => pos,
+        }
+    };
+    let Some(best_byte) = closest_field_byte_to_point(doc, lines, None, point) else {
+        return clamp(doc.selected_range_utf16().1);
+    };
     clamp(doc.offset_of_clamped(best_byte).unwrap_or(0))
 }
 
@@ -408,7 +425,7 @@ pub(crate) fn character_range_at_point(
         let mut cur = line.range.start;
         for k in 0..line.lengths.len() {
             let next = cur + usize::from(line.lengths[k]);
-            if !is_line_break_cluster(doc, cur, next) {
+            if !is_line_break_cluster(doc, None, cur, next) {
                 let left = line.rect[0] + line.positions[k];
                 let right = left + line.widths[k].max(0.0);
                 if px >= left && px <= right {

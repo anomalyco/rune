@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::edit::ImeText;
+use crate::edit::{Ime, ImeText};
 use crate::runtime::selection::field_lines::{FieldLine, FieldLinesStamp};
 use crate::runtime::selection::field_lines_lazy::{FocusedFieldLinesOrLazy, WeakParagraphLayout};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, RuntimeCore};
@@ -183,6 +183,19 @@ impl ActiveSession {
         match &self.lines_lazy {
             Some(lazy) => lazy.closest_position_to_point(&self.doc, point, clamp_range),
             None => geometry::closest_position_to_point(&self.doc, &self.lines, point, clamp_range),
+        }
+    }
+
+    /// Closest full-field UTF-8 byte offset to `point`, without clamping to `self.doc`'s current
+    /// paragraph window.
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn closest_field_byte_to_point(&self, point: (f32, f32)) -> Option<usize> {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.closest_field_byte_to_point(&self.doc, point),
+            None => {
+                let full_bytes = self.lines_reuse.as_ref().map(|(_, b)| b.as_ref());
+                geometry::closest_field_byte_to_point(&self.doc, &self.lines, full_bytes, point)
+            }
         }
     }
 
@@ -386,6 +399,24 @@ pub(crate) fn sample_runtime_for(
             }
         }
     }
+}
+
+/// Moves a `PlainField` session's caret to a full-field UTF-8 byte offset.
+///
+/// In-window offsets update `doc` synchronously via [`TextDoc::set_selected_range`]. Offsets
+/// outside `doc`'s current paragraph window finish any open composition and emit
+/// [`Ime::Select`] directly so the next post-frame reconcile shifts the window to follow.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub(crate) fn select_caret_field_byte(doc: &mut TextDoc, field_byte: usize) -> Vec<KeyboardEdit> {
+    if doc.kind() != DocKind::PlainField {
+        return Vec::new();
+    }
+    if let Some(pos) = doc.offset_of(field_byte) {
+        return doc.set_selected_range(pos, pos);
+    }
+    let mut edits = doc.unmark_text();
+    edits.push(KeyboardEdit::Ime(Ime::Select(field_byte..field_byte)));
+    edits
 }
 
 fn doc_kind_for(target: &KeyboardTarget, traits: TextTraits) -> DocKind {
