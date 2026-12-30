@@ -14,6 +14,11 @@ use crate::runtime::selection::touch_ui::{
 /// diameter).
 pub(crate) const HANDLE_HIT_RADIUS_PT: f32 = 22.0;
 
+/// Minimum movement in logical points before a touch on a selection handle begins dragging it,
+/// letting single taps and triple-taps on short words pass through to Rune while still claiming
+/// drags ahead of Rune's 8 pt touch/scroll slop.
+pub(crate) const HANDLE_DRAG_SLOP_PT: f32 = 4.0;
+
 /// Minimum movement in logical points before a touch on a collapsed caret begins dragging it,
 /// letting taps, double-taps, and long-presses pass through to Rune.
 pub(crate) const CARET_DRAG_SLOP_PT: f32 = 4.0;
@@ -47,6 +52,13 @@ pub(crate) enum FieldTouchPhase {
     /// No handle drag or floating cursor active.
     #[default]
     Idle,
+    /// Finger `touch_id` touched inside a selection handle's 44 pt hit target and has not yet
+    /// moved past [`HANDLE_DRAG_SLOP_PT`].
+    PendingHandle {
+        touch_id: u64,
+        handle: Handle,
+        origin: (f32, f32),
+    },
     /// User grabbed a selection drag handle with finger `touch_id`.
     DraggingHandle {
         touch_id: u64,
@@ -280,6 +292,7 @@ impl FieldTouchState {
         !matches!(
             self.phase,
             FieldTouchPhase::Idle
+                | FieldTouchPhase::PendingHandle { .. }
                 | FieldTouchPhase::PendingCaret { .. }
                 | FieldTouchPhase::PendingEmptyFieldTap { .. }
                 | FieldTouchPhase::AwaitingCaretTapSync(_)
@@ -292,6 +305,7 @@ impl FieldTouchState {
     pub(crate) fn loupe_point(&self) -> Option<(f32, f32)> {
         match self.phase {
             FieldTouchPhase::Idle
+            | FieldTouchPhase::PendingHandle { .. }
             | FieldTouchPhase::PendingCaret { .. }
             | FieldTouchPhase::PendingEmptyFieldTap { .. }
             | FieldTouchPhase::AwaitingCaretTapSync(_) => None,
@@ -375,14 +389,12 @@ pub(crate) fn step_field_touch(
                     if let Some(snap) = state.snapshot.as_ref()
                         && let Some(handle) = hit_test_handle(snap, x, y)
                     {
-                        state.phase = FieldTouchPhase::DraggingHandle {
+                        state.phase = FieldTouchPhase::PendingHandle {
                             touch_id: id,
                             handle,
-                            loupe: (x, y),
+                            origin: (x, y),
                         };
-                        effects.push(FieldTouchEffect::HideEditMenu);
-                        effects.push(FieldTouchEffect::GrabHandle { handle, x, y });
-                        effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
+                        state.touch = TouchStatus::Active;
                         return effects;
                     }
                     if let Some(snap) = state.snapshot.as_ref()
@@ -414,8 +426,9 @@ pub(crate) fn step_field_touch(
                     }
                     state.touch = TouchStatus::Active;
                 }
-                // A second finger cancels a pending single-finger caret tap.
-                FieldTouchPhase::PendingCaret { touch_id, .. }
+                // A second finger cancels a pending single-finger handle grab or caret tap.
+                FieldTouchPhase::PendingHandle { touch_id, .. }
+                | FieldTouchPhase::PendingCaret { touch_id, .. }
                 | FieldTouchPhase::PendingEmptyFieldTap { touch_id, .. }
                     if touch_id != id =>
                 {
@@ -429,6 +442,24 @@ pub(crate) fn step_field_touch(
                 return effects;
             }
             match state.phase {
+                FieldTouchPhase::PendingHandle { touch_id, handle, origin } if touch_id == id => {
+                    if !within_slop(origin, x, y, HANDLE_DRAG_SLOP_PT) {
+                        state.phase = FieldTouchPhase::DraggingHandle {
+                            touch_id,
+                            handle,
+                            loupe: (x, y),
+                        };
+                        state.touch = TouchStatus::Idle;
+                        effects.push(FieldTouchEffect::HideEditMenu);
+                        effects.push(FieldTouchEffect::GrabHandle {
+                            handle,
+                            x: origin.0,
+                            y: origin.1,
+                        });
+                        effects.push(FieldTouchEffect::DragHandle { x, y });
+                        effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
+                    }
+                }
                 FieldTouchPhase::DraggingHandle { touch_id, handle, .. } if touch_id == id => {
                     state.phase = FieldTouchPhase::DraggingHandle {
                         touch_id,
@@ -487,6 +518,9 @@ pub(crate) fn step_field_touch(
                     effects.push(FieldTouchEffect::RequestEditMenu);
                     return effects;
                 }
+                FieldTouchPhase::PendingHandle { touch_id, .. } if touch_id == id => {
+                    state.phase = FieldTouchPhase::Idle;
+                }
                 FieldTouchPhase::PendingCaret { touch_id, origin, started_at, tap }
                     if touch_id == id =>
                 {
@@ -528,7 +562,8 @@ pub(crate) fn step_field_touch(
                     effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
                     return effects;
                 }
-                FieldTouchPhase::PendingCaret { touch_id, .. }
+                FieldTouchPhase::PendingHandle { touch_id, .. }
+                | FieldTouchPhase::PendingCaret { touch_id, .. }
                 | FieldTouchPhase::PendingEmptyFieldTap { touch_id, .. }
                     if touch_id == id =>
                 {
@@ -609,6 +644,10 @@ pub(crate) fn step_field_touch(
                     state.phase = FieldTouchPhase::Idle;
                     Some(tap)
                 }
+                FieldTouchPhase::PendingHandle { .. } if !now_has_range || focus_changed => {
+                    state.phase = FieldTouchPhase::Idle;
+                    None
+                }
                 FieldTouchPhase::DraggingCaret { .. } if !now_has_caret => {
                     state.phase = FieldTouchPhase::Idle;
                     None
@@ -675,6 +714,7 @@ pub(crate) fn step_field_touch(
                     effects.push(FieldTouchEffect::ReleaseHandle);
                 }
                 FieldTouchPhase::FloatingCursor { .. }
+                | FieldTouchPhase::PendingHandle { .. }
                 | FieldTouchPhase::PendingCaret { .. }
                 | FieldTouchPhase::PendingEmptyFieldTap { .. }
                 | FieldTouchPhase::AwaitingCaretTapSync(_)

@@ -1,0 +1,1 @@
+- iOS (`rune`): wait for a 4 pt drag slop before claiming a touch on a text-selection handle, so single taps and triple-taps on short words (whose handles overlap the word) pass through to select the paragraph or collapse the selection instead of dragging a handle (#13617).

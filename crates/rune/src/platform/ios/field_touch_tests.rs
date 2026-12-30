@@ -10,8 +10,8 @@ use crate::{Cx, El, Env, Runtime, TextEdit, TextStyle, TouchPhase, col, text, te
 use super::edit_menu::{EditMenuNode, EditMenuPlan};
 use super::field_touch::{
     CARET_DRAG_SLOP_PT, CARET_TAP_MAX_SECS, EMPTY_FIELD_TAP_SLOP_PT, FieldTouchEffect,
-    FieldTouchEvent, FieldTouchPhase, FieldTouchState, HANDLE_HIT_RADIUS_PT, hit_test_caret,
-    hit_test_handle, step_field_touch,
+    FieldTouchEvent, FieldTouchPhase, FieldTouchState, HANDLE_DRAG_SLOP_PT, HANDLE_HIT_RADIUS_PT,
+    hit_test_caret, hit_test_handle, step_field_touch,
 };
 
 fn began(id: u64, x: f32, y: f32, time_secs: f64) -> FieldTouchEvent {
@@ -345,10 +345,35 @@ fn dragging_handle_hides_menu_tracks_loupe_and_reopens_menu_on_release() {
     let snap = range_snapshot(50.0, 150.0, 1);
     let _ = step_field_touch(&mut state, sync(Some(snap), 1));
 
-    // Grab end handle: claims touch, hides edit menu, starts drag, activates loupe.
-    let effs: Vec<_> = step_field_touch(&mut state, began(7, 150.0, 62.0, 1.0)).into_iter().collect();
+    // A tap inside the handle hit target stays unclaimed until movement passes HANDLE_DRAG_SLOP_PT
+    // so single taps and triple-taps on short words reach Rune.
+    let effs = step_field_touch(&mut state, began(6, 150.0, 62.0, 0.5));
+    assert!(effs.is_empty());
+    assert!(matches!(state.phase, FieldTouchPhase::PendingHandle { handle: Handle::End, .. }));
+    assert!(!state.claims_touch(6));
+    assert!(!state.is_manipulating());
+    let effs = step_field_touch(
+        &mut state,
+        FieldTouchEvent::TouchMoved { id: 6, x: 150.0 + HANDLE_DRAG_SLOP_PT * 0.5, y: 62.0 },
+    );
+    assert!(effs.is_empty());
+    assert!(!state.claims_touch(6));
+    let effs = step_field_touch(&mut state, ended(6, 151.0, 62.0, 0.55));
+    assert!(effs.is_empty());
+    assert_eq!(state.phase, FieldTouchPhase::Idle);
+
+    // Moving past slop claims the touch, hides the menu, grabs at origin, drags, and activates loupe.
+    let effs = step_field_touch(&mut state, began(7, 150.0, 62.0, 1.0));
+    assert!(effs.is_empty());
+    assert!(!state.claims_touch(7));
+    let effs: Vec<_> = step_field_touch(
+        &mut state,
+        FieldTouchEvent::TouchMoved { id: 7, x: 170.0, y: 58.0 },
+    )
+    .into_iter()
+    .collect();
     assert!(state.claims_touch(7));
-    assert_eq!(state.loupe_point(), Some((150.0, 62.0)));
+    assert_eq!(state.loupe_point(), Some((170.0, 58.0)));
     assert!(state.is_manipulating());
     assert!(effs.contains(&FieldTouchEffect::HideEditMenu));
     assert!(effs.contains(&FieldTouchEffect::GrabHandle {
@@ -356,6 +381,7 @@ fn dragging_handle_hides_menu_tracks_loupe_and_reopens_menu_on_release() {
         x: 150.0,
         y: 62.0,
     }));
+    assert!(effs.contains(&FieldTouchEffect::DragHandle { x: 170.0, y: 58.0 }));
 
     // Unrelated finger does not disturb active handle drag.
     let effs = step_field_touch(&mut state, FieldTouchEvent::TouchMoved { id: 99, x: 10.0, y: 10.0 });
@@ -374,12 +400,27 @@ fn dragging_handle_hides_menu_tracks_loupe_and_reopens_menu_on_release() {
     assert!(effs.contains(&FieldTouchEffect::ReleaseHandle));
     assert!(effs.contains(&FieldTouchEffect::RequestEditMenu));
 
-    // Touch cancellation releases handle WITHOUT reopening the edit menu.
+    // Cancelling an active drag releases the handle WITHOUT reopening the edit menu.
     let _ = step_field_touch(&mut state, began(8, 50.0, 40.0, 2.0));
+    let _ = step_field_touch(&mut state, FieldTouchEvent::TouchMoved { id: 8, x: 30.0, y: 40.0 });
+    assert!(state.claims_touch(8));
     let effs: Vec<_> = step_field_touch(&mut state, FieldTouchEvent::TouchCancelled { id: 8 }).into_iter().collect();
     assert_eq!(state.phase, FieldTouchPhase::Idle);
     assert!(effs.contains(&FieldTouchEffect::ReleaseHandle));
     assert!(!effs.contains(&FieldTouchEffect::RequestEditMenu));
+
+    // Cancelling before slop (or a second finger / losing the range) drops PendingHandle without ReleaseHandle.
+    let _ = step_field_touch(&mut state, began(9, 50.0, 40.0, 3.0));
+    let effs = step_field_touch(&mut state, FieldTouchEvent::TouchCancelled { id: 9 });
+    assert!(effs.is_empty());
+    assert_eq!(state.phase, FieldTouchPhase::Idle);
+    let _ = step_field_touch(&mut state, began(10, 50.0, 40.0, 4.0));
+    let _ = step_field_touch(&mut state, began(11, 200.0, 40.0, 4.02));
+    assert_eq!(state.phase, FieldTouchPhase::Idle);
+    let _ = step_field_touch(&mut state, began(12, 50.0, 40.0, 5.0));
+    let effs: Vec<_> = step_field_touch(&mut state, sync(None, 1)).into_iter().collect();
+    assert_eq!(state.phase, FieldTouchPhase::Idle);
+    assert!(!effs.contains(&FieldTouchEffect::ReleaseHandle));
 }
 
 #[test]
@@ -478,17 +519,29 @@ fn long_press_selects_word_and_handle_drag_extends_selection_through_runtime() {
     let _ = step_field_touch(&mut ft, sync(Some(snap), rt.core().focus_gen()));
     let end = snap.end.expect("end handle");
     let effs = step_field_touch(&mut ft, began(2, end.x, end.bottom, 1.0));
+    assert!(effs.is_empty());
+    assert!(!ft.claims_touch(2));
+    rt.frame.test_clock_mut().unwrap().seek(1.0);
+    rt.touch(2, TouchPhase::Started, end.x, end.bottom, 1.0);
+
+    // Drag end handle rightward past slop: cancel Rune's in-flight touch BEFORE grabbing the
+    // handle (matching `callbacks::route_touch`), then drag to expand the selection.
+    let drag_x = fx + 80.0;
+    let effs: Vec<_> = step_field_touch(
+        &mut ft,
+        FieldTouchEvent::TouchMoved { id: 2, x: drag_x, y: word_y },
+    )
+    .into_iter()
+    .collect();
     assert!(ft.claims_touch(2));
-    assert!(Vec::from_iter(effs).as_slice().contains(&FieldTouchEffect::GrabHandle {
+    assert!(effs.contains(&FieldTouchEffect::GrabHandle {
         handle: Handle::End,
         x: end.x,
         y: end.bottom,
     }));
+    assert!(effs.contains(&FieldTouchEffect::DragHandle { x: drag_x, y: word_y }));
+    rt.touch(2, TouchPhase::Cancelled, 0.0, 0.0, 1.1);
     assert!(rt.core_mut().touch_handle_grab(Handle::End, end.x, end.bottom));
-
-    // Drag end handle rightward toward the middle of the field.
-    let drag_x = fx + 80.0;
-    let _ = step_field_touch(&mut ft, FieldTouchEvent::TouchMoved { id: 2, x: drag_x, y: word_y });
     let moved = {
         let (core, mut app) = rt.split_mut();
         core.touch_handle_drag(&mut app, drag_x, word_y)
@@ -499,7 +552,7 @@ fn long_press_selects_word_and_handle_drag_extends_selection_through_runtime() {
     rt.core_mut().touch_handle_release();
     let effs = step_field_touch(&mut ft, ended(2, drag_x, word_y, 1.2));
     assert!(Vec::from_iter(effs).as_slice().contains(&FieldTouchEffect::RequestEditMenu));
-    rt.resolve_popup(None).expect("cancel text menu");
+    assert!(!rt.core().front_is_text_menu());
 }
 
 #[test]
@@ -708,8 +761,11 @@ fn range_to_range_touch_update_reopens_edit_menu_except_while_dragging_or_cancel
     assert!(!effs.contains(&FieldTouchEffect::RequestEditMenu));
 }
 
-#[test]
-fn triple_tap_long_word_selects_paragraph_and_reopens_edit_menu() {
+fn assert_triple_tap_selects_paragraph(
+    word_range: std::ops::Range<usize>,
+    expected_word: &str,
+    expect_inside_handle: bool,
+) {
     #[derive(Default)]
     struct S {
         draft: TextEdit,
@@ -741,8 +797,7 @@ fn triple_tap_long_word_selects_paragraph_and_reopens_edit_menu() {
     rt.frame(0.0);
 
     let rect = rt.presented("draft").expect("draft box").0;
-    let wr = rt.core().text_range_rects("draft", 12..27)[0];
-    assert!(wr[2] > HANDLE_HIT_RADIUS_PT * 2.0, "word must be wider than two handle radii: {wr:?}");
+    let wr = rt.core().text_range_rects("draft", word_range)[0];
     let word_x = wr[0] + wr[2] * 0.5;
     let word_y = wr[1] + wr[3] * 0.5;
     let mut ft = FieldTouchState::default();
@@ -813,10 +868,16 @@ fn triple_tap_long_word_selects_paragraph_and_reopens_edit_menu() {
 
     // Tap 1: place caret inside "extraordinarily".
     let _ = tap(&mut rt, &mut ft, 2, word_x, word_y, 2.0, false);
-    // Tap 2: select "extraordinarily" and request the edit menu.
+    // Tap 2: select the word and request the edit menu.
     let effs2 = tap(&mut rt, &mut ft, 3, word_x, word_y, 2.2, false);
-    assert_eq!(rt.state.draft.selected(), "extraordinarily");
+    assert_eq!(rt.state.draft.selected(), expected_word);
     assert!(effs2.contains(&FieldTouchEffect::RequestEditMenu));
+    let snap = rt.core().touch_selection_snapshot().expect("word range snapshot");
+    assert_eq!(
+        hit_test_handle(&snap, word_x, word_y).is_some(),
+        expect_inside_handle,
+        "unexpected handle hit state for {expected_word:?} (rect={wr:?})"
+    );
     let opened = {
         let (core, mut app) = rt.split_mut();
         core.open_selection_text_menu(&mut app)
@@ -835,4 +896,14 @@ fn triple_tap_long_word_selects_paragraph_and_reopens_edit_menu() {
         effs3.contains(&FieldTouchEffect::RequestEditMenu),
         "triple-tap paragraph selection must reopen the edit menu: {effs3:?}"
     );
+}
+
+#[test]
+fn triple_tap_long_word_selects_paragraph_and_reopens_edit_menu() {
+    assert_triple_tap_selects_paragraph(12..27, "extraordinarily", false);
+}
+
+#[test]
+fn triple_tap_short_word_selects_paragraph_and_reopens_edit_menu() {
+    assert_triple_tap_selects_paragraph(6..11, "bravo", true);
 }
