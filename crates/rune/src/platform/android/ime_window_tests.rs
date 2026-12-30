@@ -150,8 +150,8 @@ fn mid_composition_queries_answer_from_pre_composition_window() {
     assert_eq!(idle, WindowSync::NONE);
 }
 
-struct EditorState {
-    edit: TextEdit,
+pub(super) struct EditorState {
+    pub(super) edit: TextEdit,
     secret: TextEdit,
     readonly: TextEdit,
 }
@@ -185,14 +185,14 @@ fn editor_view(s: &EditorState, _: &mut Cx<EditorState>) -> El {
         )
 }
 
-struct TestHost {
-    rt: Runtime<EditorState>,
-    ime_window: ImeWindow,
+pub(super) struct TestHost {
+    pub(super) rt: Runtime<EditorState>,
+    pub(super) ime_window: ImeWindow,
     machine: State,
 }
 
 impl TestHost {
-    fn new(initial: &str) -> Self {
+    pub(super) fn new(initial: &str) -> Self {
         let edit = TextEdit::new(initial);
         let mut secret = TextEdit::new("top-secret");
         secret.set_secure(true);
@@ -222,13 +222,13 @@ impl TestHost {
         }
     }
 
-    fn focus_at(&mut self, y: f32) -> (Vec<Effect>, WindowSync) {
+    pub(super) fn focus_at(&mut self, y: f32) -> (Vec<Effect>, WindowSync) {
         self.rt.pointer_down(260.0, y);
         self.rt.pointer_up(260.0, y);
         self.step_frame()
     }
 
-    fn step_frame(&mut self) -> (Vec<Effect>, WindowSync) {
+    pub(super) fn step_frame(&mut self) -> (Vec<Effect>, WindowSync) {
         let _ = machine::step(&mut self.machine, Event::Frame);
         self.rt.frame(0.016);
         let core = self.rt.core_mut();
@@ -256,11 +256,11 @@ impl TestHost {
         (effects, window_sync)
     }
 
-    fn ime_edit(&mut self, edit: ImeEdit) -> bool {
+    pub(super) fn ime_edit(&mut self, edit: ImeEdit) -> bool {
         apply_ime_edit(self.rt.core_mut(), &mut self.ime_window, edit)
     }
 
-    fn set_selection(&mut self, a: usize, b: usize) {
+    pub(super) fn set_selection(&mut self, a: usize, b: usize) {
         self.rt.state.edit.set_selection(a, b);
         self.rt.invalidate();
         let _ = self.step_frame();
@@ -847,7 +847,7 @@ fn navigation_keys_finish_composing_region_at_visible_cursor() {
     // duplicating or misplacing "wonderful".
     compose_at(&mut h, 7, 6, 15);
     assert_eq!(h.rt.state.edit.preedit(), Some(("wonderful", Some((1, 1)))));
-    let non_nav = TextInputAction::key_down(KeyEvent::from(Key::Text("x".into())), false);
+    let non_nav = TextInputAction::key_down(KeyEvent::from(Key::Function(5)), false);
     assert!(!finish_before_text_input(h.rt.core_mut(), &mut h.ime_window, &non_nav));
     assert!(h.ime_window.is_composing());
 

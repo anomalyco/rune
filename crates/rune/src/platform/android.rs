@@ -65,6 +65,8 @@ pub(crate) mod ime_window;
 #[cfg(test)]
 mod ime_sync_tests;
 #[cfg(test)]
+mod ime_composing_caret_tests;
+#[cfg(test)]
 mod ime_window_tests;
 pub(crate) mod input;
 #[cfg(test)]
