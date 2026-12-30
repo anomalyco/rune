@@ -68,6 +68,8 @@ mod software_fx_tests;
 #[cfg(test)]
 mod spatial_damage_tests;
 #[cfg(test)]
+mod spatial_scroll_tests;
+#[cfg(test)]
 mod spatial_span_tests;
 #[cfg(test)]
 mod tests;

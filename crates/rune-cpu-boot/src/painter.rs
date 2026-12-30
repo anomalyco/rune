@@ -458,7 +458,7 @@ impl CpuPainter {
         let clear_changed = self.clear != scene.clear.map(f32::to_bits);
         let atlas_reset = self.resets != scene.atlas_resets;
         let planning = rune_core::time::now();
-        let mut shift = if all || resized || clear_changed || atlas_reset || scene.has_active_spatial_nodes() || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, &mut self.scroll_scratch)) };
+        let mut shift = if all || resized || clear_changed || atlas_reset || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, &mut self.scroll_scratch)) };
         let touched = |s: &scroll::Shift<'_>, t: usize| {
             let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
             tx * TILE_W < s.rect[2] && (tx + 1) * TILE_W > s.rect[0] && ty * TILE_H < s.rect[3] && (ty + 1) * TILE_H > s.rect[1]
