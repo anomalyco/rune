@@ -24,7 +24,9 @@ use super::machine::{
     WindowToken,
 };
 use rune_el::app_drag::AppDragId;
+use rune_transfer::drag_out::DragOutcome;
 use crate::machine::Effects;
+use crate::platform::wayland::drag_source::machine::SourceAction;
 
 /// Prefix for Rune's private in-process Wayland `app_drag` MIME types (RFC 2045 token chars only).
 #[doc(hidden)] pub const APP_DRAG_MIME_PREFIX: &str = "application/x-rune-app-drag-";
@@ -34,6 +36,20 @@ use crate::machine::Effects;
 
 /// Preferred Wayland DnD action for private `app_drag` offers (`move`).
 #[doc(hidden)] pub const APP_DRAG_PREFERRED_ACTION: u32 = DND_ACTION_MOVE;
+
+/// Resolves the `wl_data_source.set_actions` bitmask for a v3+ `app_drag` session.
+///
+/// When dual `El::drag_out` offers are attached, preserves `external_actions` (so a copy-only item
+/// never advertises `move` to external apps) whenever it intersects [`APP_DRAG_ACTIONS`];
+/// otherwise adds `DND_ACTION_COPY` so Rune-to-Rune drops keep a valid action intersection.
+#[inline]
+#[doc(hidden)] pub const fn resolve_source_actions(external_actions: Option<u32>) -> u32 {
+    match external_actions {
+        Some(mask) if mask & APP_DRAG_ACTIONS != 0 => mask,
+        Some(mask) => mask | DND_ACTION_COPY,
+        None => APP_DRAG_ACTIONS,
+    }
+}
 
 static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -62,6 +78,9 @@ static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
     /// Wayland source ended without a drop on any registered Rune window.
     /// `outside == true` reports `ReleasedOutside { screen: None }`; `false` reports `Cancelled`.
     End { drag_id: AppDragId, outside: bool },
+    /// A dual-drag source's external `drag_out` offer was accepted and finished by an external
+    /// client (not a registered Rune window).
+    ExternalDrop { drag_id: AppDragId, outcome: DragOutcome },
 }
 
 /// Live incoming `wl_data_offer` matched to our active private `app_drag` MIME.
@@ -87,6 +106,13 @@ static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
     #[doc(hidden)] pub origin_surface: SurfaceId,
     #[doc(hidden)] pub origin_token: WindowToken,
     #[doc(hidden)] pub manager_version: u32,
+    /// `Some(offered_actions)` when dual `El::drag_out` MIME offers are advertised alongside the
+    /// private in-process token; `None` for private-only `app_drag` sessions.
+    #[doc(hidden)] pub external_actions: Option<u32>,
+    /// Latest `wl_data_source.action` selected by the compositor (protocol v3+).
+    #[doc(hidden)] pub source_action: SourceAction,
+    /// True once a background writer serving an external dual-drag MIME offer failed.
+    #[doc(hidden)] pub transfer_failed: bool,
     #[doc(hidden)] pub offer: Option<ActiveOffer>,
 }
 
@@ -184,6 +210,8 @@ impl State {
         origin_token: WindowToken,
         serial: u32,
         manager_version: u32,
+        /// `Some(dnd_action_mask)` when dual `El::drag_out` MIME offers share this source.
+        external_actions: Option<u32>,
     },
     /// Incoming `wl_data_device.enter` carrying our active private MIME.
     OfferEnter {
@@ -207,6 +235,10 @@ impl State {
     OfferReplaced { seat: u32 },
     /// Incoming `wl_data_device.drop` on `seat` while owning its offer.
     OfferDrop { seat: u32 },
+    /// Incoming `wl_data_source.action` update for `drag_id` (v3+).
+    SourceAction { drag_id: AppDragId, mask: u32 },
+    /// A background pipe writer serving an external dual-drag MIME offer failed.
+    ExternalWriteFailed { drag_id: AppDragId },
     /// Incoming `wl_data_source.cancelled` for `drag_id`.
     SourceCancelled { drag_id: AppDragId },
     /// Incoming `wl_data_source.dnd_finished` for `drag_id` (v3+).
@@ -277,6 +309,7 @@ fn tear_down_offer(effects: &mut Effects<Effect>, drag_id: AppDragId, offer: Act
             origin_token,
             serial,
             manager_version,
+            external_actions,
         } => {
             if matches!(state, State::Active(s) if s.drag_id == drag_id) {
                 return Effects::none();
@@ -294,7 +327,8 @@ fn tear_down_offer(effects: &mut Effects<Effect>, drag_id: AppDragId, offer: Act
                     effects.push(Effect::DestroySource(prev.drag_id));
                 }
             }
-            let actions_mask = (manager_version >= 3).then_some(APP_DRAG_ACTIONS);
+            let actions_mask =
+                (manager_version >= 3).then_some(resolve_source_actions(external_actions));
             *state = State::Active(ActiveSession {
                 drag_id,
                 mime: mime.clone(),
@@ -302,6 +336,9 @@ fn tear_down_offer(effects: &mut Effects<Effect>, drag_id: AppDragId, offer: Act
                 origin_surface,
                 origin_token,
                 manager_version,
+                external_actions,
+                source_action: SourceAction::None,
+                transfer_failed: false,
                 offer: None,
             });
             effects.push(Effect::StartDrag {
@@ -344,10 +381,16 @@ fn tear_down_offer(effects: &mut Effects<Effect>, drag_id: AppDragId, offer: Act
                     mime: Some(session.mime.clone()),
                 });
                 if version >= 3 {
+                    let source_actions = resolve_source_actions(session.external_actions);
+                    let preferred = if source_actions & APP_DRAG_PREFERRED_ACTION != 0 {
+                        APP_DRAG_PREFERRED_ACTION
+                    } else {
+                        DND_ACTION_COPY
+                    };
                     effects.push(Effect::SetActions {
                         offer,
                         actions: APP_DRAG_ACTIONS,
-                        preferred: APP_DRAG_PREFERRED_ACTION,
+                        preferred,
                     });
                 }
                 effects.push(Effect::EnqueueStep {
@@ -448,6 +491,22 @@ fn tear_down_offer(effects: &mut Effects<Effect>, drag_id: AppDragId, offer: Act
                 Effects::none()
             }
         },
+        Event::SourceAction { drag_id, mask } => {
+            if let State::Active(session) = state
+                && session.drag_id == drag_id
+            {
+                session.source_action = SourceAction::from_wayland_mask(mask);
+            }
+            Effects::none()
+        }
+        Event::ExternalWriteFailed { drag_id } => {
+            if let State::Active(session) = state
+                && session.drag_id == drag_id
+            {
+                session.transfer_failed = true;
+            }
+            Effects::none()
+        }
         Event::SourceCancelled { drag_id } => match std::mem::take(state) {
             State::Active(session) if session.drag_id == drag_id => {
                 let mut effects = Effects::none();
@@ -477,17 +536,32 @@ fn tear_down_offer(effects: &mut Effects<Effect>, drag_id: AppDragId, offer: Act
                 Effects::two(Effect::DestroySource(drag_id), Effect::Flush)
             }
             State::Active(session) if session.drag_id == drag_id => {
-                // Only reachable if an external wildcard client accepted and finished our private
-                // MIME; conclude the in-app drag as ReleasedOutside so it can never hang.
                 let mut effects = Effects::none();
                 if let Some(offer) = session.offer {
                     tear_down_offer(&mut effects, drag_id, offer, true);
                 }
                 effects.push(Effect::DestroySource(drag_id));
+                let step = match session.external_actions {
+                    Some(offered_actions) => {
+                        let outcome = if session.transfer_failed {
+                            DragOutcome::Cancelled
+                        } else if session.manager_version >= 3 {
+                            session.source_action.finished_outcome(offered_actions)
+                        } else {
+                            DragOutcome::Copied
+                        };
+                        AppDragStep::ExternalDrop { drag_id, outcome }
+                    }
+                    None => {
+                        // Only reachable if an external wildcard client accepted and finished our
+                        // private MIME; conclude as ReleasedOutside so it can never hang.
+                        AppDragStep::End { drag_id, outside: true }
+                    }
+                };
                 effects.push(Effect::EnqueueStep {
                     surface: session.origin_surface,
                     token: session.origin_token,
-                    step: AppDragStep::End { drag_id, outside: true },
+                    step,
                 });
                 effects.push(Effect::Flush);
                 effects

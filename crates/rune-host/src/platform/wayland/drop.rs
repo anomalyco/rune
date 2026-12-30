@@ -20,7 +20,8 @@
 #[doc(hidden)] pub use app_drag::AppDragStep;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[doc(hidden)] pub use wire::{
-    ClipboardHold, DropTarget, begin_app_drag, begin_drag, cancel_offer_read,
+    ClipboardHold, DropTarget, ExternalAppDrag, begin_app_drag, begin_drag, can_begin_app_drag,
+    cancel_offer_read,
     dispatch_pending_clipboard, ensure_clipboard_for_display_ptr, ensure_clipboard_for_event_loop, ensure_clipboard_for_window,
     finish_drop, has_active_drag, has_clipboard, has_pending_promised_feedback,
     has_pending_wayland_events, has_viewporter, hold_clipboard,

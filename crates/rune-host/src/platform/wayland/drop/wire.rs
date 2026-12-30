@@ -62,7 +62,8 @@ mod promised;
 #[doc(hidden)] pub use promised::{has_pending_promised_feedback, next_feedback_deadline, poll_feedback_timeouts, set_feedback};
 use app_drag::AppDragWire;
 #[doc(hidden)] pub use app_drag::{
-    begin_app_drag, is_app_drag_hovering_window, owns_active_app_drag, sync_app_drag, take_app_drag,
+    ExternalAppDrag, begin_app_drag, can_begin_app_drag, is_app_drag_hovering_window,
+    owns_active_app_drag, sync_app_drag, take_app_drag,
 };
 use clipboard::{ClipboardWorker, OwnedClipboard};
 #[doc(hidden)] pub use clipboard::{
@@ -668,6 +669,7 @@ impl Controller {
         }
         let dispatch_err = self.queue.dispatch_pending(&mut self.state).is_err();
         self.state.drag_source.pump_writers(&self.state.wakers, &mut self.state.needs_flush);
+        self.state.pump_app_drag_writers();
         self.state.reply_pending.store(false, Ordering::Release);
         let mut reaped = 0usize;
         for _ in 0..64 {
