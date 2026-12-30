@@ -18,6 +18,7 @@ mod look;
 mod machine;
 mod markers;
 mod navigation;
+mod node_drag;
 mod ports;
 mod routing;
 mod scratch;
@@ -133,6 +134,8 @@ mod labels_tests;
 mod look_tests;
 #[cfg(test)]
 mod multigraph_tests;
+#[cfg(test)]
+mod node_drag_tests;
 #[cfg(test)]
 mod ports_tests;
 #[cfg(test)]
