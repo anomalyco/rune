@@ -6,18 +6,18 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 
 - **64-bit `#[cfg(target_pointer_width = "64")] const _` size locks:**
   - `El == 160 B` (`crates/rune/src/el.rs`)
-  - `Node == 144 B` (`crates/rune/src/runtime/types.rs`)
+  - `Node == 144 B` (`crates/rune-runtime/src/runtime/types.rs`)
   - `Visual == 32 B` (`crates/rune/src/el.rs`)
   - `LayoutStyle` (`CompactStyle`) `== 48 B` (`crates/rune-layout/src/style/mod.rs`)
   - `CompactCache == 56 B` (`crates/rune-layout/src/cache/mod.rs`), `BoxLayout == 32 B` and `SlotMeta == 8 B` (`crates/rune-layout/src/store/slot.rs`)
-  - `NodeCold <= 160 B` (`crates/rune/src/runtime/types/node_cold.rs`)
-  - `TextSpec == 112 B` and `TextCold <= 96 B` (`crates/rune/src/el/text_spec.rs`)
+  - `NodeCold <= 160 B` (`crates/rune-runtime/src/runtime/types/node_cold.rs`)
+  - `TextSpec == 112 B` and `TextCold <= 96 B` (`crates/rune-el/src/el/text_spec.rs`)
   - `Entry<Rc<Layout<Ink>>> == 32 B` (`crates/rune-text/src/layout/cache.rs`)
-  - `Glyph <= 40 B` (`crates/rune-text/src/atlas/glyph_cache.rs`)
   - `AtlasGlyph <= 16 B` (`crates/rune-text/src/atlas.rs`)
 - **Unconditional `const _` size locks:**
   - `Instance == 128 B` (`crates/rune-paint/src/instance.rs`)
-  - `GlyphQuad == 56 B` (`crates/rune/src/runtime/paint/quads.rs`)
+  - `Glyph == 16 B` (`crates/rune-text/src/engine/shaped.rs`)
+  - `GlyphQuad == 56 B` (`crates/rune-runtime-paint/src/runtime/paint/quads.rs`)
 - **Unit-test size locks:**
   - `Tx <= 400 B` (`crates/rune/src/el/handlers/*_tests.rs`)
   - `Inh <= 96 B` (`crates/rune/src/runtime/paint/{screen_scale,color_matrix}_tests.rs`)
@@ -36,21 +36,21 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 
 ## Trim Cadence, Memo Retention & Staging
 
-- **Three-tier trim cadence (`crates/rune/src/window/state/rest.rs`):**
+- **Three-tier trim cadence (`crates/rune-host/src/window/state/rest.rs`):**
   - `TrimUnused` (`SUSTAINED_TRIM_AFTER = 30 s` continuous active drawing, zero extra idle timers): runs soft trims (including 4x-hysteresis `ImageAtlas` shelf shrink, movable high-`y` slot compaction, `> 1.15x -> 1.0625x` active `Uploads` shadow shrink, unconditional `promoted` scratch release, and 4x-hysteresis `Renderer::instances` shrink), demotes quiet `>= 1 s` (`SHADOW_QUIET_AFTER`) `Uploads` `Shadow -> Hashes` and compact-glyph CPU shadows and clears `loop_units`, while preserving warm-switch caches, compiled render pipelines, and `VkPipelineCache`. The first trim after 60 s without compilation releases shader modules and DX12 shader blobs.
   - `GiveBackUnused` (`REST_AFTER = 10 s` idle / `PRESSED_AFTER = 1 s` low-mem): evicts cold caches, flushes and releases `wgpu::PipelineCache`, runs `App::on_rest`, and shrinks swap and scratch buffers.
   - `GiveBackAll` / `release_hidden`: drops GPU targets and CPU backing while preserving IDs, focus, scroll and timers.
-- **Launch prewarm (`crates/rune/src/window/event_loop.rs`, `crates/rune/src/app/run.rs`):**
+- **Launch prewarm (`crates/rune-host/src/window/event_loop.rs`, `crates/rune-host/src/app/run.rs`):**
   - `opens_at_launch()` skips `prewarm_gpu()` on windowless launches (`discard_prewarm()` handles headless runs).
   - `RunOptions { accessory: true }` suppresses macOS foreground warm-launch; a windowed accessory app still prewarms the GPU.
   - `run_windows_with_cpu_first` / `try_run_windows_with_cpu_first` thread a macOS `CpuFirst` prewarm hint through `prewarm::start_for` so `CpuFirst::Only` skips Metal `prewarm_gpu()` and `CpuFirst::Off` matches `RUNE_CPU_FIRST=off`.
-- **`PaintKeep` buffers (`crates/rune/src/runtime/paint/keep.rs`):**
+- **`PaintKeep` buffers (`crates/rune-runtime-paint/src/runtime/paint/keep.rs`):**
   - Gate verification buffers behind `#[cfg(debug_assertions)]`.
   - Call `reserve(len)` (never `capacity()`) in `keep_swap`.
-- **`MemoCache` (`crates/rune/src/memo.rs`, `memo/retention.rs`, `memo/built.rs`):**
+- **`MemoCache` (`crates/rune-el/src/memo.rs`, `memo/retention.rs`, `memo/built.rs`):**
   - Deduplicate shared `TextSpec`/`Cold<*>` boxes via `ptr_eq` on nested placeholders.
   - Count closure boxes (`CLOSURE_BOX_BYTES`), `Entry::reads`, and `TextRare` in byte accounting.
-  - Keep `has_pixels` strictly separate from `has_surface`: both skip cold retention on unmount, and separating them ensures surface-only (`NativeSurface`) memos do not trigger `RuntimeCore::drop_images()` (`crates/rune/src/runtime/rest.rs`; when real image memos trigger `drop_images()`, it clears the entire memo cache).
+  - Keep `has_pixels` strictly separate from `has_surface`: both skip cold retention on unmount, and separating them ensures surface-only (`NativeSurface`) memos do not trigger `RuntimeCore::drop_images()` (`crates/rune-runtime/src/runtime/rest.rs`; when real image memos trigger `drop_images()`, it clears the entire memo cache).
 - **Staging (`crates/rune-staging/src/lib.rs`, `oversized.rs`, `ring.rs`, `trim.rs`):**
   - Normal ring caps: `KEEP_CHUNKS = 8` / `KEEP_BYTES = 2 MiB` with smallest/oldest displacement on return so stale 128 KiB chunks never block 1–2 MiB reuse; after `ACTIVE_SMALL_FLUSHES = 12` consecutive small (`<= 128 KiB` staged) flushes (or on `Event::SoftTrim` / `Event::TrimAll` via `trim.rs`), `ring.rs` tightens retention to `ACTIVE_SMALL_KEEP_BYTES = 256 KiB` (`2 × 128 KiB` double-buffered chunks) with per-chunk cap `SMALL_ACTIVE_CHUNK_MAX = 128 KiB` (preferring smallest chunks and invalidating late `> 128 KiB` burst returns); idle `Staging::trim_oversized` retains at most `IDLE_KEEP_CHUNKS = 1` / `IDLE_KEEP_BYTES = 128 KiB`.
   - Oversized pool (`> 2 MiB`): state machine `Cold -> SeenOnce -> Pooled -> IdleCounting` with `OVERSIZED_KEEP_BYTES = 20 MiB` cap and `OVERSIZED_IDLE_FLUSHES = 12` TTL.
@@ -78,7 +78,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 ### Common
 
 - **Default suballocation range:** `GpuMemoryPolicy::MemoryUsage` defaults `GpuOnly` suballocation blocks to `4..8 MiB` (`MEMORY_USAGE_BLOCK_SIZE` in `crates/rune-gpu/src/memory.rs`); `Performance` and `Manual` intentionally support other block sizes.
-- **Deferred partial damage:** Defer allocating the full-window `"last frame"` damage texture until 2 consecutive matching partial frames (`crates/rune/src/render/damaged/retained.rs`).
+- **Deferred partial damage:** Defer allocating the full-window `"last frame"` damage texture until 2 consecutive matching partial frames (`crates/rune-render-core/src/damaged/retained.rs`).
 - **Shader module teardown:** Drop `wgpu::ShaderModule`s on idle `give_back()`, `clear_for_park()`, and post-startup settle. During active `trim_unused()`, drop them once the device has gone 60 s without new shader or pipeline compilation. Cache hits do not reset this clock. Keep compiled pipelines and layouts ready for reuse. Never drop modules inside `take_pinned()`/`wait_pinned()`, which would force startup `effect_warm` to recompile the uber shader.
 - **Locks, workers & occlusion skips:** Drop GPU/COM handles outside mutexes, join background compiler/cache workers on `Drop` ahead of `wgpu::Device`, and keep `changes_layer_structure` / `Occlusion::rebuild` skip paths intact.
 
@@ -87,7 +87,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 - **Zero-blit steady frames:** Avoid opening `MTLBlitCommandEncoder` on steady frames — it reserves an unmapped ~42–135 MiB AGX blit pool in `phys_footprint`. Tag every blit call with `reason: &'static str` under `RUNE_GPU_LOG=1` and route texture restores/copies through `textureLoad` render passes.
 - **Shared textures (`MTLStorageMode::Shared`):**
   - Use `MTLStorageMode::Shared` (`replaceRegion`) on physical Apple Silicon (excluding `Apple Paravirtual`) for sampled textures and `R8Unorm` Windfoil `COPY_DST | RENDER_ATTACHMENT` atlases.
-  - Omit `COPY_SRC` on Windfoil atlases except tests/`RUNE_FILL_DRIFT`, attach `LazyInit::initialized` for `StoreOp::Discard`, keep colour render targets `Private`, and keep `Renderer::outline_texture` (`crates/rune/src/render/outlines.rs`) and `Renderer::image_texture` (`crates/rune/src/render/pipelines.rs`) off `COPY_SRC` (non-Apple targets add `COPY_SRC` for GPU-to-GPU row copy on growth).
+  - Omit `COPY_SRC` on Windfoil atlases except tests/`RUNE_FILL_DRIFT`, attach `LazyInit::initialized` for `StoreOp::Discard`, keep colour render targets `Private`, and keep `Renderer::outline_texture` (`crates/rune-render-core/src/outlines.rs`) and `Renderer::image_texture` (`crates/rune-render-core/src/pipelines.rs`) off `COPY_SRC` (non-Apple targets add `COPY_SRC` for GPU-to-GPU row copy on growth).
 - **Events & idle buffer spares:** Never call `wait_texture_idle` on external `MTLEvent`s; trim idle buffer spares after `SPARE_IDLE_COOLDOWN` (2 s) / `PollType::Wait`.
 - **Surfaces & HDR budgets:** Keep macOS main windows at 3 drawables (`desired_maximum_frame_latency = 2`, capped to 2 during launch via `LaunchDrawables` so Metal only allocates the third drawable lazily when active scrolling needs it) across all display refresh rates, including 60 Hz, with `CAMetalLayer.framebufferOnly = true` (AFBC lossless compression). Never default 60 Hz macOS main windows to 2 drawables (`desired_maximum_frame_latency = 1`): because WindowServer holds one drawable through VSync scanout and compositor handoff while the next is queued/rendering, capping a 60 Hz window to 2 drawables blocks `nextDrawable()` for 11–14 ms and drops continuous trackpad scrolling to 30 Hz (`33.3 ms`). Explicit `.frame_latency(1)` remains available for auxiliary windows. Scale SDR (4 B/px) vs HDR (8 B/px) layer cache and spare budgets by bytes-per-pixel.
 

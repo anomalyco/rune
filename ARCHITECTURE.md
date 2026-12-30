@@ -71,7 +71,7 @@ rune-core ─────────┼─────────────�
 
 ## Single-thread frame model and background work
 
-Unlike the general two-thread target in [`PLAN.md`](PLAN.md) §3, Rune has no general render thread today. Input dispatch, `poll`, view functions, `rune-layout` layout, default animation sampling, and instance painting run synchronously on the caller's thread (the platform UI/main thread in windowed apps, or the calling thread in headless runs and tests). Two narrower paths already run on worker threads: Android Vulkan command-buffer submit and present (`crates/rune/src/platform/android/surface.rs`) and plain macOS overlay submit and present on the wgpu path (`crates/rune/src/overlay/frame.rs`).
+Unlike the general two-thread target in [`PLAN.md`](PLAN.md) §3, Rune has no general render thread today. Input dispatch, `poll`, view functions, `rune-layout` layout, default animation sampling, and instance painting run synchronously on the caller's thread (the platform UI/main thread in windowed apps, or the calling thread in headless runs and tests). Two narrower paths already run on worker threads: Android Vulkan command-buffer submit and present (`crates/rune/src/platform/android/surface.rs`) and plain macOS overlay submit and present on the wgpu path (`crates/rune-host/src/overlay/frame.rs`).
 
 Views still never run just to animate. A view returns target styles and structure on commits; between commits, retained tracks, scroll physics, growth stacks, live bindings, and reveals advance without calling the view function.
 
@@ -81,16 +81,16 @@ Slow or blocking work stays off the UI thread through dedicated mechanisms:
 - **Latest-wins requests** (`crates/rune-core/src/latest.rs`): `rune::Latest` runs debounced queries (such as search) on a bounded shared worker pool, drops stale results, and wakes the UI thread through a `Waker` so `poll` delivers only the latest answer.
 - **Image decoding** (`crates/rune-image/src/lib.rs`): image decode jobs run on `rune_core::task::spawn` rather than on the UI thread.
 - **Media pipelines** (`crates/rune-media-surface/src/`, `crates/rune-media-av/src/`): video/audio decoding, audio output, and native-surface completion run on background threads.
-- **GPU prewarming** (`crates/rune/src/render/prewarm.rs`, `crates/rune/src/render/warm.rs`): `prewarm_gpu` creates the GPU device and compiles pipelines on a background thread while the OS window loop starts up.
+- **GPU prewarming** (`crates/rune-host/src/render/prewarm.rs`, `crates/rune-host/src/render/warm.rs`): `prewarm_gpu` creates the GPU device and compiles pipelines on a background thread while the OS window loop starts up.
 
 ## One frame: OS event to present
 
-In a native app, `crates/rune/src/window/event_loop.rs` owns the `winit` event loop and routes OS events, timer wakes, and `Waker` notifications into each host. Each drawn frame runs through `RuntimeCore::frame_split` and `RuntimeCore::frame_step` (`crates/rune/src/runtime/frame.rs`):
+In a native app, `crates/rune-host/src/window/event_loop.rs` owns the `winit` event loop and routes OS events, timer wakes, and `Waker` notifications into each host. Each drawn frame runs through `RuntimeCore::frame_split` and `RuntimeCore::frame_step` (`crates/rune-runtime/src/runtime/frame.rs`):
 
 1. **Clock and catch-up**: `frame_step` updates the logical/wall clock and steps any already-running motion forward by `catch_up` (`catch_up_motion`) so handlers and commits retarget from the pose at the frame's timestamp rather than dumping idle time onto new animations.
 2. **Wakes, timers, `poll`, and queued input**: due wake deadlines, hover delays, press repeat, edge scroll, autoscroll, touch holds, and spellcheck ticks fire; then the app's `poll` callback runs, followed by queued input and pointer/keyboard/IME/drop actions (`run_action`). If a routed key, IME, or file-drop event arrives after state changed, an intermediate commit runs first so focus and hit targets reflect the new tree.
-3. **Commit (`Measurement` boundary into `apply`)**: if app state, layout reads, viewport size, or virtual-list windows changed, `RuntimeCore::measure` (`crates/rune/src/runtime/commit/measure.rs`) constructs a `Measurement` capability struct that runs the view, flattens `El` nodes into the retained node array (`commit/flatten.rs`), shapes and measures text (`commit/text_layout.rs`), runs `rune-layout` at the target state, and finishes into a `Measured` value. `RuntimeCore::apply` (`crates/rune/src/runtime/commit/apply.rs`) accepts only `Measured` (never raw `El` trees) and reconciles `rune_motion::Scene`, growth stacks, streaming reveals, scroll viewports, live bindings, and exiting nodes.
-4. **Motion and paint (`step_motion` → `build`)**: `RuntimeCore::step_motion` (`crates/rune/src/runtime/frame/motion.rs`) advances `rune_motion::Scene`, growth stacks (`step_growth`), scroll momentum (`step_scroll`), reveals, and text flights, then runs `self.build()` (`crates/rune/src/runtime/paint/build/`) to emit the flat `Vec<Instance>` stream and hit-test lists. Every `Instance` is a 128-byte `#[repr(C)]` `Pod` record in device pixels (`crates/rune-paint`, re-exported by `crates/rune/src/render/instance.rs`).
+3. **Commit (`Measurement` boundary into `apply`)**: if app state, layout reads, viewport size, or virtual-list windows changed, `RuntimeCore::measure` (`crates/rune-runtime/src/runtime/commit/measure.rs`) constructs a `Measurement` capability struct that runs the view, flattens `El` nodes into the retained node array (`commit/flatten.rs`), shapes and measures text (`commit/text_layout.rs`), runs `rune-layout` at the target state, and finishes into a `Measured` value. `RuntimeCore::apply` (`crates/rune-runtime/src/runtime/commit/apply.rs`) accepts only `Measured` (never raw `El` trees) and reconciles `rune_motion::Scene`, growth stacks, streaming reveals, scroll viewports, live bindings, and exiting nodes.
+4. **Motion and paint (`step_motion` → `build`)**: `RuntimeCore::step_motion` (`crates/rune-runtime/src/runtime/frame/motion.rs`) advances `rune_motion::Scene`, growth stacks (`step_growth`), scroll momentum (`step_scroll`), reveals, and text flights, then runs `self.build()` (`crates/rune-runtime-paint/src/runtime/paint/build/`) to emit the flat `Vec<Instance>` stream and hit-test lists. Every `Instance` is a 128-byte `#[repr(C)]` `Pod` record in device pixels (`crates/rune-paint`, re-exported by `crates/rune-render-core/src/instance.rs`).
 5. **GPU render and present**: `crates/rune/src/render/` uploads dirty glyph-atlas pages, image-atlas regions, and instance/uniform buffers via `rune-staging`, encodes any isolated layers, backdrop blurs, native video surfaces, or custom `Compositor` passes, submits the command buffer, and presents to the swap chain (or reads back pixels in headless mode).
 
 ## State ownership
@@ -119,7 +119,7 @@ Alongside these subsystems, `RuntimeCore` directly holds `scene` (`rune_motion::
 
 ### Explicit state machines
 
-Modal and timed behaviours use `rune::machine` (`crates/rune-core/src/machine.rs`): one `enum State` carrying only the data valid in each phase, and one pure `step(state, event) -> Effects<Effect>` function whose caller executes the returned effects. Timed states and async replies carry an `Attempt` fencing token issued by `Seq` so stale timers or out-of-order responses are ignored. Examples across `crates/rune/src/` include focus (`runtime/input/focus_machine.rs`), hover delays (`runtime/input/hover_delay.rs`), press repeat (`runtime/input/press_repeat.rs`), scroll modes (`runtime/scroll/mode.rs`), selection phases (`runtime/selection/phase.rs`), overlay presence (`overlay/presence.rs`), shader variant selection (`render/variant.rs`), and surface recovery (`window/surface/backoff.rs`, `platform/web_math.rs`).
+Modal and timed behaviours use `rune::machine` (`crates/rune-core/src/machine.rs`): one `enum State` carrying only the data valid in each phase, and one pure `step(state, event) -> Effects<Effect>` function whose caller executes the returned effects. Timed states and async replies carry an `Attempt` fencing token issued by `Seq` so stale timers or out-of-order responses are ignored. Examples across the workspace include focus (`crates/rune-runtime/src/runtime/input/focus_machine.rs`), hover delays (`crates/rune-runtime/src/runtime/input/hover_delay.rs`), press repeat (`crates/rune-runtime/src/runtime/input/press_repeat.rs`), scroll modes (`crates/rune-runtime/src/runtime/scroll/mode.rs`), selection phases (`crates/rune-runtime/src/runtime/selection/phase.rs`), overlay presence (`crates/rune-host/src/overlay/presence.rs`), shader variant selection (`crates/rune-render-core/src/variant.rs`), and surface recovery (`crates/rune-host/src/window/surface/backoff.rs`, `crates/rune/src/platform/web_math.rs`).
 
 ## Hosts
 
@@ -145,15 +145,15 @@ Every host drives a `Runtime<S>` (or multiple runtimes) through the same commit/
 
 ### Shaders and uber-quad variants
 
-Most UI elements draw through one instanced uber-quad pipeline consuming 128-byte `Instance` records (`crates/rune-paint`, re-exported by `crates/rune/src/render/instance.rs`): rounded rects, borders, analytic Gaussian outer/inset shadows, vertical/angled/radial gradients, dashed borders, vector segments and triangles, RGBA images, glyph-atlas or outline text, and layer composites.
+Most UI elements draw through one instanced uber-quad pipeline consuming 128-byte `Instance` records (`crates/rune-paint`, re-exported by `crates/rune-render-core/src/instance.rs`): rounded rects, borders, analytic Gaussian outer/inset shadows, vertical/angled/radial gradients, dashed borders, vector segments and triangles, RGBA images, glyph-atlas or outline text, and layer composites.
 
-`crates/rune/src/render/variant.rs` manages uber-shader selection as an explicit state machine (`Uber`, plus `Lcd`):
+`crates/rune-render-core/src/variant.rs` manages uber-shader selection as an explicit state machine (`Uber`, plus `Lcd`):
 
-- **`Classic`**: `crates/rune/src/shaders/shader.wgsl` alone (glyphs sampled from the R8 glyph atlas). Ships precompiled bytecode on macOS (`uber_native.metallib`); Windows compiles `Classic` from WGSL.
-- **`Windfoil`**: `shader.wgsl` joined with `crates/rune/src/shaders/outline.wgsl` (plus binding 4 outline texture), evaluating glyph coverage directly from banded quadratic outlines. Ships precompiled bytecode on macOS (`uber_windfoil_native.metallib`) and Windows DXBC (`uber.vs.dxbc`, `uber.fs.dxbc`, plus kind-pinned `uber.fs-k0/k1/k2.dxbc` and built-in pass shaders).
+- **`Classic`**: `crates/rune-render-core/src/shaders/shader.wgsl` alone (glyphs sampled from the R8 glyph atlas). Ships precompiled bytecode on macOS (`uber_native.metallib`); Windows compiles `Classic` from WGSL.
+- **`Windfoil`**: `shader.wgsl` joined with `crates/rune-render-core/src/shaders/outline.wgsl` (plus binding 4 outline texture), evaluating glyph coverage directly from banded quadratic outlines. Ships precompiled bytecode on macOS (`uber_windfoil_native.metallib`) and Windows DXBC (`uber.vs.dxbc`, `uber.fs.dxbc`, plus kind-pinned `uber.fs-k0/k1/k2.dxbc` and built-in pass shaders).
 - **`Lcd`**: a dual-source-blending subpixel variant of `Windfoil` (`dual_wgsl()`), created on demand when subpixel text (`FontSmoothing::WindfoilRgb` or `ClearType`) is drawn on a supporting device; Windows ships precompiled DXBC (`uber.vs-dual.dxbc`, `uber.fs-dual.dxbc`).
 
-Companion shaders in `crates/rune/src/shaders/`:
+Companion shaders in `crates/rune-render-core/src/shaders/` and `crates/rune-render-fx/src/shaders/`:
 
 - `clip.wgsl`: shared rectangular, rounded, Apple continuous-corner, and soft-edge clip math prepended into the uber shader and compositor shaders.
 - `backdrop_blur.wgsl` and `backdrop_composite.wgsl`: dual-filter downsample/upsample pyramid and rounded/clipped composite for `El::backdrop_blur`.
