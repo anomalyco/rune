@@ -179,6 +179,14 @@ impl<S: 'static> NodeGraph<S> {
         self
     }
 
+    /// Controls whether connection port handles are displayed (default `true`). When `false`,
+    /// port elements are omitted and edge marker endpoints trim with radius `0.0` so edges meet
+    /// node borders flush.
+    pub fn show_ports(mut self, show: bool) -> Self {
+        self.inner = self.inner.show_ports(show);
+        self
+    }
+
     /// Controls whether midpoint edge label pills are displayed (default `true`).
     pub fn show_edge_labels(mut self, show: bool) -> Self {
         self.inner = self.inner.show_edge_labels(show);

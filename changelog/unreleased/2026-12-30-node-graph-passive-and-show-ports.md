@@ -1,0 +1,1 @@
+- Make `NodeGraph` ports passive (`.inert().a11y_hidden()`, with no `button` role or focus stop) when `read_only(true)` is set, and add `.show_ports(bool)` (default `true`) on `NodeGraph`, `HeadlessNodeGraph`, and `ErasedNodeGraph` to hide port handles and trim edge marker endpoints with radius `0.0` so edges meet node borders flush (#13588).

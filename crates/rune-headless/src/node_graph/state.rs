@@ -62,6 +62,7 @@ pub struct NodeGraphState {
     pub(super) cached_look: Cell<NodeGraphLook>,
     pub(super) cached_grid: Cell<GridStyle>,
     pub(super) cached_overscan: Cell<f32>,
+    pub(super) cached_show_ports: Cell<bool>,
     pub(super) cached_port_style_for: RefCell<Option<PortStyleFn>>,
 }
 
@@ -132,6 +133,7 @@ impl NodeGraphState {
             cached_look: Cell::new(NodeGraphLook::default()),
             cached_grid: Cell::new(GridStyle::default()),
             cached_overscan: Cell::new(120.0),
+            cached_show_ports: Cell::new(true),
             cached_port_style_for: RefCell::new(None),
         }
     }
