@@ -647,3 +647,192 @@ fn empty_field_second_tap_offers_paste_through_runtime() {
     let effs = tap(&mut rt, &mut ft, 5, 200.0, 250.0, 5.0, false);
     assert!(!effs.contains(&FieldTouchEffect::RequestEditMenu));
 }
+
+#[test]
+fn range_to_range_touch_update_reopens_edit_menu_except_while_dragging_or_cancelled() {
+    let mut state = FieldTouchState::default();
+    let _ = step_field_touch(&mut state, sync(Some(range_snapshot(100.0, 220.0, 1)), 1));
+
+    // Triple-tap expanding word -> paragraph (range -> range, revision bumped after lift) reopens
+    // the edit menu that touch-down dismissed.
+    let _ = step_field_touch(&mut state, began(1, 160.0, 50.0, 1.0));
+    let _ = step_field_touch(&mut state, sync(Some(range_snapshot(100.0, 220.0, 1)), 1));
+    let _ = step_field_touch(&mut state, ended(1, 160.0, 50.0, 1.05));
+    let effs: Vec<_> = step_field_touch(&mut state, sync(Some(range_snapshot(12.0, 300.0, 2)), 1))
+        .into_iter()
+        .collect();
+    assert!(effs.contains(&FieldTouchEffect::RequestEditMenu));
+
+    // Single-word paragraph (same bounds, revision still bumped after lift) also reopens the menu.
+    let _ = step_field_touch(&mut state, began(2, 160.0, 50.0, 1.2));
+    let _ = step_field_touch(&mut state, ended(2, 160.0, 50.0, 1.25));
+    let effs: Vec<_> = step_field_touch(&mut state, sync(Some(range_snapshot(12.0, 300.0, 3)), 1))
+        .into_iter()
+        .collect();
+    assert!(effs.contains(&FieldTouchEffect::RequestEditMenu));
+
+    // Unchanged revision (e.g. tapping a non-field control) does not reopen the menu.
+    let _ = step_field_touch(&mut state, began(3, 160.0, 50.0, 2.0));
+    let _ = step_field_touch(&mut state, ended(3, 160.0, 50.0, 2.05));
+    let effs: Vec<_> = step_field_touch(&mut state, sync(Some(range_snapshot(12.0, 300.0, 3)), 1))
+        .into_iter()
+        .collect();
+    assert!(!effs.contains(&FieldTouchEffect::RequestEditMenu));
+
+    // Mid-touch revision bump (e.g. hold-then-drag selection extension) does not reopen the menu
+    // while the finger is still down, and a cancelled touch does not reopen it on release.
+    let _ = step_field_touch(&mut state, began(4, 160.0, 50.0, 3.0));
+    let effs: Vec<_> = step_field_touch(&mut state, sync(Some(range_snapshot(12.0, 320.0, 4)), 1))
+        .into_iter()
+        .collect();
+    assert!(!effs.contains(&FieldTouchEffect::RequestEditMenu));
+    let _ = step_field_touch(&mut state, FieldTouchEvent::TouchCancelled { id: 4 });
+    let effs: Vec<_> = step_field_touch(&mut state, sync(Some(range_snapshot(12.0, 320.0, 5)), 1))
+        .into_iter()
+        .collect();
+    assert!(!effs.contains(&FieldTouchEffect::RequestEditMenu));
+
+    // When the frame already queued a native text menu, skip emitting a duplicate request.
+    let _ = step_field_touch(&mut state, began(5, 160.0, 50.0, 4.0));
+    let _ = step_field_touch(&mut state, ended(5, 160.0, 50.0, 4.05));
+    let effs: Vec<_> = step_field_touch(
+        &mut state,
+        FieldTouchEvent::Sync {
+            snapshot: Some(range_snapshot(12.0, 340.0, 6)),
+            focus_gen: 1,
+            menu_opened: true,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert!(!effs.contains(&FieldTouchEffect::RequestEditMenu));
+}
+
+#[test]
+fn triple_tap_long_word_selects_paragraph_and_reopens_edit_menu() {
+    #[derive(Default)]
+    struct S {
+        draft: TextEdit,
+    }
+
+    fn view(s: &S, _cx: &mut Cx<S>) -> El {
+        let st = TextStyle::new(16.0, 400.0).lh(22.0);
+        col().size(400.0, 240.0).child(
+            text_input(&s.draft, st)
+                .key("draft")
+                .label("Draft")
+                .w(360.0)
+                .h(120.0)
+                .on_edit(|s: &mut S| &mut s.draft),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            draft: TextEdit::new("alpha bravo extraordinarily\ndelta echo"),
+        },
+        view,
+        (400.0, 240.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.set_touch_controls(true);
+    rt.core_mut().host.text_menus = true;
+    rt.frame(0.0);
+
+    let rect = rt.presented("draft").expect("draft box").0;
+    let wr = rt.core().text_range_rects("draft", 12..27)[0];
+    assert!(wr[2] > HANDLE_HIT_RADIUS_PT * 2.0, "word must be wider than two handle radii: {wr:?}");
+    let word_x = wr[0] + wr[2] * 0.5;
+    let word_y = wr[1] + wr[3] * 0.5;
+    let mut ft = FieldTouchState::default();
+
+    let tap = |rt: &mut Runtime<S>,
+               ft: &mut FieldTouchState,
+               id: u64,
+               x: f32,
+               y: f32,
+               t0: f64,
+               menu_visible: bool|
+     -> Vec<FieldTouchEffect> {
+        let _ = step_field_touch(
+            ft,
+            FieldTouchEvent::TouchBegan {
+                id,
+                x,
+                y,
+                time_secs: t0,
+                menu_visible,
+                allow_caret_tap: true,
+            },
+        );
+        assert!(!ft.claims_touch(id), "tap {id} must not be claimed by a handle");
+        rt.frame.test_clock_mut().unwrap().seek(t0);
+        rt.touch(id, TouchPhase::Started, x, y, t0);
+        rt.frame.test_clock_mut().unwrap().seek(t0 + 0.02);
+        rt.frame(0.02);
+        let mid_menu = rt.core_mut().take_text_menu();
+        let _ = step_field_touch(
+            ft,
+            FieldTouchEvent::Sync {
+                snapshot: rt.core().touch_selection_snapshot(),
+                focus_gen: rt.core().focus_gen(),
+                menu_opened: mid_menu.is_some(),
+            },
+        );
+        let t1 = t0 + 0.04;
+        let _ = step_field_touch(
+            ft,
+            FieldTouchEvent::TouchEnded {
+                id,
+                x,
+                y,
+                time_secs: t1,
+                max_tap_secs: rt.core().touch_long_press(),
+            },
+        );
+        rt.frame.test_clock_mut().unwrap().seek(t1);
+        rt.touch(id, TouchPhase::Ended, x, y, t1);
+        rt.frame(0.02);
+        let end_menu = rt.core_mut().take_text_menu();
+        step_field_touch(
+            ft,
+            FieldTouchEvent::Sync {
+                snapshot: rt.core().touch_selection_snapshot(),
+                focus_gen: rt.core().focus_gen(),
+                menu_opened: end_menu.is_some(),
+            },
+        )
+        .into_iter()
+        .collect()
+    };
+
+    // Focus the field first, then wait past the multi-tap interval.
+    let _ = tap(&mut rt, &mut ft, 1, rect[0] + 300.0, rect[1] + 80.0, 0.1, false);
+    assert!(rt.state.draft.focused);
+
+    // Tap 1: place caret inside "extraordinarily".
+    let _ = tap(&mut rt, &mut ft, 2, word_x, word_y, 2.0, false);
+    // Tap 2: select "extraordinarily" and request the edit menu.
+    let effs2 = tap(&mut rt, &mut ft, 3, word_x, word_y, 2.2, false);
+    assert_eq!(rt.state.draft.selected(), "extraordinarily");
+    assert!(effs2.contains(&FieldTouchEffect::RequestEditMenu));
+    let opened = {
+        let (core, mut app) = rt.split_mut();
+        core.open_selection_text_menu(&mut app)
+    };
+    assert!(opened);
+    assert!(rt.core_mut().take_text_menu().is_some());
+
+    // Tap 3: expand word -> paragraph; touch-down dismisses the old menu and post-frame sync must
+    // request the edit menu again for the paragraph selection.
+    let effs3 = tap(&mut rt, &mut ft, 4, word_x, word_y, 2.4, true);
+    assert_eq!(
+        rt.state.draft.selected().trim_end_matches('\n'),
+        "alpha bravo extraordinarily"
+    );
+    assert!(
+        effs3.contains(&FieldTouchEffect::RequestEditMenu),
+        "triple-tap paragraph selection must reopen the edit menu: {effs3:?}"
+    );
+}

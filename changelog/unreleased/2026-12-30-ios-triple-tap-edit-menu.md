@@ -1,0 +1,1 @@
+- iOS (`rune`): reopen the native edit menu when a touch tap updates an existing range selection, such as triple-tapping to expand a word selection to the paragraph (#13618).
