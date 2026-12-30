@@ -713,7 +713,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
 
             let layers::LayerScope {
                 o, skip_paint, in_cache, blur_hole, effect_emitted, glyphs_clear, hit_clip,
-                mut hit_fade, mut hit_origin, primitive_start, surface_start, own_round, layer_round, ..
+                mut hit_fade, mut hit_origin, primitive_start, surface_start, own_round, layer_round, ring_clip, ..
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold_buf: Some(&pcold), r, r_exact, radii, w, h, sc,
                 scale_target: None, m, base_own: 1.0, base_opacity: effective_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark: 0, visible,
@@ -732,7 +732,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
                     shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc, scale_ratio: 1.0,
                     baked_stroke_scale: baked_stroke_scales.get(i).copied().unwrap_or(1.0),
                     o: o * hairline_alpha, base_own: 1.0, hairline_alpha, effective_opacity, base_opacity: effective_opacity,
-                    draw: p.draw, m, clip, hit_clip, fade, fade_origin, rounded, vp, pressed: 0.0, press_to: None,
+                    draw: p.draw, m, clip, ring_clip, hit_clip, fade, fade_origin, rounded, vp, pressed: 0.0, press_to: None,
                     loop_value: None, blur_hole, effect_emitted, cover: None,
                     scale_motion: ScaleMotion::Still, scale_lands_at_one: false, snap_rest: None, next, default_ring: None,
                     primitive_start, mark: 0, isolate, in_cache, skip_paint, in_open_layer: true, loop_vis: false,

@@ -29,6 +29,9 @@ pub(super) use presence_blur::record_presence_blur_cohort_tree;
     #[doc(hidden)] pub surface_start: usize,
     #[doc(hidden)] pub own_round: Option<([f32; 4], [f32; 4])>,
     #[doc(hidden)] pub layer_round: Option<([f32; 4], [f32; 4])>,
+    /// Clip for this node's own focus ring/outline: ancestor rounded clips apply, but the
+    /// element's own `clip_rounded` does not clip its own outline.
+    #[doc(hidden)] pub ring_clip: [f32; 4],
 }
 
 /// What closing a paint layer writes: the frame's instance, surface and mark streams, the text
@@ -312,6 +315,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                 };
                 inherit_fade(&mut hit_fade, &mut hit_origin, hit_clip, *fade_origin, *fade);
                 *isolate = false;
+                let ring_clip = if let Some((mask, _)) = *rounded { intersect(*clip, mask) } else { *clip };
                 return LayerScope {
                     o,
                     skip_paint,
@@ -327,6 +331,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                     surface_start: self.surfaces.len(),
                     own_round: None,
                     layer_round: None,
+                    ring_clip,
                 };
             }
         }
@@ -452,6 +457,8 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         let drop_shadow_layer_idx = self.maybe_open_drop_shadow_layer(i, pinh, pcold_buf, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
         let n = self.tree.node(i);
         let had_outer_round = rounded.is_some();
+        let mut ring_clip = *clip;
+        if let Some((mask, _)) = *rounded { ring_clip = intersect(ring_clip, mask); }
         if let Some(mask) = own_round { *rounded = Some(mask); }
         if let Some((mask, _)) = *rounded { *clip = intersect(*clip, mask); }
         let clip_non_empty = clip[2] > clip[0] && clip[3] > clip[1];
@@ -606,6 +613,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             surface_start,
             own_round: own_round.or_else(|| own_round_raw.map(|(mr, _)| (mr, [0.0; 4]))),
             layer_round,
+            ring_clip,
         }
     }
 

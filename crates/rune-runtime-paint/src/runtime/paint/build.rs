@@ -622,7 +622,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             };
             let layers::LayerScope {
                 o, skip_paint, in_cache, open_cache, blur_hole, effect_emitted, glyphs_clear,
-                mut hit_clip, hit_fade, hit_origin, primitive_start, surface_start, own_round, layer_round,
+                mut hit_clip, hit_fade, hit_origin, primitive_start, surface_start, own_round, layer_round, ring_clip,
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold_buf: pcold_buf.as_ref(), r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
@@ -676,7 +676,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                     o: o * hairline_alpha,
                     base_own, hairline_alpha, effective_opacity, base_opacity,
                     draw: p.draw,
-                    m, clip, hit_clip, fade, fade_origin, rounded, vp: leaf_vp, pressed, press_to, loop_value, blur_hole,
+                    m, clip, ring_clip, hit_clip, fade, fade_origin, rounded, vp: leaf_vp, pressed, press_to, loop_value, blur_hole,
                     effect_emitted, cover, scale_motion, scale_lands_at_one,
                     snap_rest: snap_rest.as_ref(),
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer: !layers.is_empty(),

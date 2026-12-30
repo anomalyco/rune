@@ -1,0 +1,1 @@
+- Keep a focused element's own focus ring/outline outside its `clip_rounded`/`clip_corners` mask instead of clipping it to the element bounds.

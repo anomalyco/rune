@@ -349,6 +349,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
             }
         }
 
+        let ring_clip = *clip;
         if let Some(mask) = own_round {
             *rounded = Some(mask);
             *clip = intersect(*clip, mask.0);
@@ -387,6 +388,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
             surface_start: 0,
             own_round,
             layer_round: None,
+            ring_clip,
         }
     }
 

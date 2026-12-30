@@ -240,6 +240,28 @@ fn focus_ring_radius_overrides_explicit_default_and_within_rings_without_touchin
 }
 
 #[test]
+fn focus_ring_is_not_clipped_by_own_rounded_clip() {
+    use crate::render::KIND_RECT;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let blue = hex("#009FFF").unwrap();
+        col().padding(20.0).items_start().child(
+            el().key("t").size(80.0, 28.0).radius(4.0).clip_rounded(4.0).fill(crate::Color::WHITE)
+                .focusable(true).focus_ring(2.0, 2.0, blue),
+        )
+    }
+    let mut rt = Runtime::new((), view, (160.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("t", true));
+    rt.frame(0.0);
+    let ring = rt.instances.iter()
+        .find(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.params[1] == KIND_RECT)
+        .expect("focused element draws its focus ring");
+    assert!(ring.clip[0] <= 16.0 && ring.clip[1] <= 16.0 && ring.clip[2] >= 104.0 && ring.clip[3] >= 52.0,
+        "own clip_rounded must not clip the focus ring: clip {:?}", ring.clip);
+}
+
+#[test]
 fn focus_border_replaces_border_colour_only_while_focus_visible() {
 
     let rest = hex("#666666").unwrap();
