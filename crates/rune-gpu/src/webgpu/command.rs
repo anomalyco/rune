@@ -615,6 +615,19 @@ impl WebGpuRenderPass<'_> {
         self.raw().draw_indexed_indirect(indirect_buffer.raw(), indirect_offset as f64);
     }
 
+    pub fn multi_draw_indirect(&mut self, indirect_buffer: &WebGpuBuffer, indirect_offset: BufferAddress, count: u32) {
+        if !self.check_draw("RenderPass::multi_draw_indirect", false) || count == 0 { return; }
+        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, indirect_buffer); }
+        for i in 0..u64::from(count) { self.raw().draw_indirect(indirect_buffer.raw(), (indirect_offset + i * 16) as f64); }
+    }
+    pub fn multi_draw_indexed_indirect(&mut self, indirect_buffer: &WebGpuBuffer, indirect_offset: BufferAddress, count: u32) {
+        if !self.check_draw("RenderPass::multi_draw_indexed_indirect", true) || count == 0 { return; }
+        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, indirect_buffer); }
+        for i in 0..u64::from(count) { self.raw().draw_indexed_indirect(indirect_buffer.raw(), (indirect_offset + i * 20) as f64); }
+    }
+    pub fn multi_draw_indirect_count(&mut self, _b: &WebGpuBuffer, _o: BufferAddress, _cb: &WebGpuBuffer, _co: BufferAddress, _n: u32) { self.report_bundle_error("RenderPass::multi_draw_indirect_count requires Features::MULTI_DRAW_INDIRECT_COUNT".to_owned()); }
+    pub fn multi_draw_indexed_indirect_count(&mut self, _b: &WebGpuBuffer, _o: BufferAddress, _cb: &WebGpuBuffer, _co: BufferAddress, _n: u32) { self.report_bundle_error("RenderPass::multi_draw_indexed_indirect_count requires Features::MULTI_DRAW_INDIRECT_COUNT".to_owned()); }
+
     /// Browser WebGPU does not support `Features::IMMEDIATES` (push constants); rejected silently
     /// when called so callers can share pass code across native and browser targets.
     pub fn set_immediates(&mut self, _offset: u32, _data: &[u8]) {}

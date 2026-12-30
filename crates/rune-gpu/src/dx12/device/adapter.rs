@@ -442,7 +442,10 @@ impl Dx12Adapter {
 
     #[must_use]
     pub fn features(&self) -> types::Features {
-        let mut features = BASE_DX12_FEATURES;
+        let mut features = BASE_DX12_FEATURES
+            | types::Features::TEXTURE_BINDING_ARRAY
+            | types::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+            | types::Features::MULTI_DRAW_INDIRECT_COUNT;
         if !self.is_software
             && supports_d3d12_pipeline_library_driver(
                 self.desc.VendorId,

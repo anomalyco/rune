@@ -175,7 +175,7 @@ pub(super) fn msl_type_from_resolved_with(
         Type::Atomic(s) => msl_scalar(*s).to_owned(),
         Type::Vec(n, s) => format!("{}{n}", msl_scalar(*s)),
         Type::Mat(c, r, s) => format!("{}{c}x{r}", msl_scalar(*s)),
-        Type::Array { elem, len: Some(n), .. } => {
+        Type::Array { elem, len: Some(n), .. } | Type::BindingArray { elem, len: n } => {
             format!("metal::array<{}, {n}>", msl_type_from_resolved_with(elem, idents))
         }
         Type::Array { elem, len: None, .. } => msl_type_from_resolved_with(elem, idents),
@@ -214,6 +214,10 @@ pub(super) fn msl_scalar(s: Scalar) -> &'static str {
     }
 }
 
+/// Tier 2 argument-buffer wrapper for fixed-size `binding_array<T, N>` (MSL forbids bare
+/// `metal::array<texture*, N>` as a `[[buffer(k)]]` pointee type).
+pub(super) const MSL_BINDING_ARRAY_HELPER: &str = "template <typename T, size_t N> struct _rune_binding_array { metal::array<T, N> inner; T operator[](uint i) const constant { return inner[i]; } T operator[](int i) const constant { return inner[i]; } };\n\n";
+
 pub(super) fn msl_global_param(
     g: &GlobalSlot,
     emitted_name: &str,
@@ -249,6 +253,14 @@ pub(super) fn msl_global_param(
                 .and_then(|te| msl_texture_type_from_ast(module, te))
                 .unwrap_or_else(|| msl_type_from_resolved_with(&g.ty, Some(idents)));
             format!("{ty} {emitted_name}{attr}")
+        }
+        Type::BindingArray { elem, len } => {
+            let elem_ty = msl_type_from_resolved_with(elem, Some(idents));
+            if g.slot.texture.is_some() {
+                format!("metal::array<{elem_ty}, {len}> {emitted_name}{attr}")
+            } else {
+                format!("constant _rune_binding_array<{elem_ty}, {len}>& {emitted_name}{attr}")
+            }
         }
         Type::Sampler | Type::SamplerComparison => {
             format!("{} {emitted_name}{attr}", msl_type_from_resolved_with(&g.ty, Some(idents)))

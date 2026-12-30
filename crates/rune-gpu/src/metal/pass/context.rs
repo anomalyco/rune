@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rune_objc::Retained;
 use rune_objc::metal::{
     MTLBuffer, MTLComputeCommandEncoder, MTLCullMode, MTLDepthClipMode, MTLRenderCommandEncoder,
-    MTLTriangleFillMode, MTLWinding,
+    MTLRenderStages, MTLResourceUsage, MTLTriangleFillMode, MTLWinding,
 };
 use rune_core::sync::Mutex;
 
@@ -421,6 +421,12 @@ pub(super) fn apply_bind_group(
                     }
                     #[cfg(test)]
                     super::note_slot_bind();
+                }
+            }
+            if !binds.used_textures.is_empty() {
+                let stages = if s == 0 { MTLRenderStages::Vertex } else { MTLRenderStages::Fragment };
+                for texture in &binds.used_textures {
+                    raw.use_texture_resource(texture, MTLResourceUsage::Read, stages);
                 }
             }
             for (slot, sampler) in &binds.samplers {

@@ -208,6 +208,15 @@ pub(crate) fn validate_bind_group_layout_entries(
     let mut storage = [false; 3];
     for entry in sorted_entries {
         crate::external_texture::validate_bind_group_layout_entry(device_features, entry, label)?;
+        if entry.count.is_some()
+            && matches!(entry.ty, BindingType::Texture { .. })
+            && !device_features.contains(Features::TEXTURE_BINDING_ARRAY)
+        {
+            return Err(invalid(format_args!(
+                "{label}: binding {} texture binding array requires Features::TEXTURE_BINDING_ARRAY",
+                entry.binding,
+            )));
+        }
         let is_storage = matches!(
             entry.ty,
             BindingType::Buffer { ty: BufferBindingType::Storage { .. }, .. }

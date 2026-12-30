@@ -639,11 +639,23 @@ impl RenderPass<'_> {
     }
     pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
         let Some(buf) = indirect_buffer.raw_dx12() else { return };
-        self.with_raw_pass(|p, hub| {
-            if let Err(err) = p.draw_indexed_indirect(buf, indirect_offset) {
-                report_dx12_error(hub, &err);
-            }
-        });
+        self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indexed_indirect(buf, indirect_offset) { report_dx12_error(hub, &err); } });
+    }
+    pub fn multi_draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count: u32) {
+        let Some(buf) = indirect_buffer.raw_dx12() else { return };
+        self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indirect(buf, indirect_offset, count) { report_dx12_error(hub, &err); } });
+    }
+    pub fn multi_draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count: u32) {
+        let Some(buf) = indirect_buffer.raw_dx12() else { return };
+        self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indexed_indirect(buf, indirect_offset, count) { report_dx12_error(hub, &err); } });
+    }
+    pub fn multi_draw_indirect_count(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count_buffer: &Buffer, count_buffer_offset: BufferAddress, max_count: u32) {
+        let (Some(buf), Some(cb)) = (indirect_buffer.raw_dx12(), count_buffer.raw_dx12()) else { return };
+        self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indirect_count(buf, indirect_offset, cb, count_buffer_offset, max_count) { report_dx12_error(hub, &err); } });
+    }
+    pub fn multi_draw_indexed_indirect_count(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count_buffer: &Buffer, count_buffer_offset: BufferAddress, max_count: u32) {
+        let (Some(buf), Some(cb)) = (indirect_buffer.raw_dx12(), count_buffer.raw_dx12()) else { return };
+        self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indexed_indirect_count(buf, indirect_offset, cb, count_buffer_offset, max_count) { report_dx12_error(hub, &err); } });
     }
     pub fn push_debug_group(&mut self, _label: &str) {}
     pub fn pop_debug_group(&mut self) {}

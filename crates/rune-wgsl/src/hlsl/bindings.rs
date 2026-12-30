@@ -690,6 +690,16 @@ impl<'a> HlslWriter<'a> {
                     .ok();
                     emitted_any = true;
                 }
+                Type::BindingArray { elem, len } => {
+                    let Some(ty) = super::texture::hlsl_binding_array_elem_type(elem) else {
+                        return Err(WgslError::msg(format!("HLSL emitter: unsupported binding_array element {elem:?}")));
+                    };
+                    let (sp, reg) = super::texture::claim_binding_array_srv(
+                        explicit, *len, &mut emitted_srv, &mut srv, &mut occupied.srv,
+                    )?;
+                    writeln!(self.out, "{ty} {}[{len}] : register(t{reg}, space{sp});", hlsl_ident(&g.name)).ok();
+                    emitted_any = true;
+                }
                 Type::TextureDepth2d => {
                     let (sp, reg) =
                         claim_reg(explicit, &mut emitted_srv, &mut srv, &mut occupied.srv, 't')?;

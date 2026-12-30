@@ -109,6 +109,7 @@ pub struct VulkanDeviceShared {
     pub has_storage_push_constant_16: bool,
     pub(crate) externally_created: bool,
     pub(crate) fdm_support: super::exports::density_map::VulkanFragmentDensityMapSupport,
+    pub(crate) indirect_caps: super::indirect::VulkanIndirectCaps,
     pub(crate) pipeline_limits: super::pipeline_check::VulkanPipelineLimits,
 
     hardware_lost: AtomicBool,
@@ -222,6 +223,7 @@ impl VulkanDevice {
         }
         let fdm_support = if desc.required_features.contains(Features::VULKAN_FRAGMENT_DENSITY_MAP) { adapter.fdm_support } else { Default::default() };
         super::exports::density_map::push_device_extensions(&mut enabled_extensions, fdm_support);
+        if desc.required_features.contains(Features::MULTI_DRAW_INDIRECT_COUNT) && !enabled_extensions.contains(&vk::KHR_DRAW_INDIRECT_COUNT_NAME) { enabled_extensions.push(vk::KHR_DRAW_INDIRECT_COUNT_NAME); }
         let dev_ver = adapter.device_api_version;
         let inst_ver = adapter.instance.api_version;
 
@@ -237,7 +239,7 @@ impl VulkanDevice {
             fill_mode_non_solid: sup_v10.fill_mode_non_solid,
             fragment_stores_and_atomics: sup_v10.fragment_stores_and_atomics,
             vertex_pipeline_stores_and_atomics: sup_v10.vertex_pipeline_stores_and_atomics,
-            shader_clip_distance: sup_v10.shader_clip_distance,
+            multi_draw_indirect: sup_v10.multi_draw_indirect, shader_sampled_image_array_dynamic_indexing: sup_v10.shader_sampled_image_array_dynamic_indexing, shader_clip_distance: sup_v10.shader_clip_distance,
             ..Default::default()
         };
 
@@ -264,8 +266,7 @@ impl VulkanDevice {
         let has_ycbcr = can_ycbcr && q_ycbcr.sampler_ycbcr_conversion == vk::TRUE;
         let has_timeline = can_timeline && q_timeline.timeline_semaphore == vk::TRUE;
         let has_partially_bound = can_indexing && q_indexing.descriptor_binding_partially_bound == vk::TRUE;
-        let has_indexing = can_indexing
-            && (has_partially_bound || q_indexing.runtime_descriptor_array == vk::TRUE);
+        let has_indexing = can_indexing && (has_partially_bound || q_indexing.runtime_descriptor_array == vk::TRUE || q_indexing.shader_sampled_image_array_non_uniform_indexing == vk::TRUE);
 
         let mut en_ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures {
             sampler_ycbcr_conversion: vk::Bool32::from(has_ycbcr),
@@ -278,7 +279,7 @@ impl VulkanDevice {
         let mut en_indexing = vk::PhysicalDeviceDescriptorIndexingFeatures {
             descriptor_binding_partially_bound: vk::Bool32::from(has_partially_bound),
             runtime_descriptor_array: q_indexing.runtime_descriptor_array,
-            shader_sampled_image_array_non_uniform_indexing: q_indexing.shader_sampled_image_array_non_uniform_indexing,
+            shader_sampled_image_array_non_uniform_indexing: q_indexing.shader_sampled_image_array_non_uniform_indexing, shader_storage_buffer_array_non_uniform_indexing: q_indexing.shader_storage_buffer_array_non_uniform_indexing,
             ..Default::default()
         };
 
@@ -376,7 +377,7 @@ impl VulkanDevice {
             has_image_format_list: dev_ver >= vk::API_VERSION_1_2 || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
             has_storage_push_constant_16: shader_f16_mode.allows_storage() && adapter.shader_f16_support.storage_push_constant_16,
             externally_created,
-            fdm_support,
+            fdm_support, indirect_caps: adapter.indirect_caps,
             pipeline_limits: adapter.pipeline_limits,
             features,
             enabled_extensions,

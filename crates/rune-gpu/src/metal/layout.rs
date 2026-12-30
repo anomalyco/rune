@@ -163,6 +163,8 @@ pub(super) struct StageBinds {
     pub(super) buffers: SmallBuf<BufferBind, 4>,
     pub(super) textures: SmallBuf<(u8, Obj<MTLTexture>), 4>,
     pub(super) samplers: SmallBuf<(u8, Obj<MTLSamplerState>), 2>,
+    /// Textures referenced via `gpuResourceID` inside Tier 2 argument buffers for this stage.
+    pub(super) used_textures: Vec<Obj<MTLTexture>>,
 }
 
 #[derive(Debug)]

@@ -53,7 +53,8 @@ pub(super) fn global_register_class(g: &GlobalBindingInfo) -> Option<RegisterCla
         | Type::Texture3d(_)
         | Type::Texture2dArray(_)
         | Type::TextureCube(_)
-        | Type::TextureDepth2d => Some(RegisterClass::Srv),
+        | Type::TextureDepth2d
+        | Type::BindingArray { .. } => Some(RegisterClass::Srv),
         Type::TextureStorage2d { .. } => Some(RegisterClass::Uav),
         _ if g.space == AddressSpace::Uniform => Some(RegisterClass::Cbv),
         _ if g.space == AddressSpace::Storage => Some(if g.access != Some(AccessMode::ReadWrite) {

@@ -233,7 +233,7 @@ pub(super) fn index_result_ty(bt: Type) -> Type {
         other => other,
     };
     match inner {
-        Type::Array { elem, .. } => *elem,
+        Type::Array { elem, .. } | Type::BindingArray { elem, .. } => *elem,
         Type::Vec(_, s) => Type::Scalar(s),
         Type::Mat(_, r, s) => Type::Vec(r, s),
         _ => Type::Scalar(Scalar::F32),

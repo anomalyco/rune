@@ -392,6 +392,22 @@ define_enum! {
 }
 
 define_bitflags! {
+    /// Resource access flags for argument-buffer residency (`MTLResourceUsage`).
+    pub struct MTLResourceUsage(NSUInteger) {
+        const Read = 1 << 0;
+        const Write = 1 << 1;
+    }
+}
+
+define_bitflags! {
+    /// Render pipeline stages for `useResource:usage:stages:` (`MTLRenderStages`).
+    pub struct MTLRenderStages(NSUInteger) {
+        const Vertex = 1 << 0;
+        const Fragment = 1 << 1;
+    }
+}
+
+define_bitflags! {
     /// Texture usage flags (`MTLTextureUsage`).
     pub struct MTLTextureUsage(NSUInteger) {
         const Unknown = 0;

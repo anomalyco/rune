@@ -34,6 +34,14 @@ pub type MTLCommandBufferHandler = *mut Block<dyn Fn(NonNull<MTLCommandBuffer>)>
 /// Drawable presented handler block pointer (`MTLDrawablePresentedHandler`).
 pub type MTLDrawablePresentedHandler = *mut Block<dyn Fn(NonNull<MTLDrawable>)>;
 
+/// Opaque GPU-visible handle to a Metal resource for Tier 2 argument buffers (`MTLResourceID`,
+/// macOS 13+ / iOS 16+).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MTLResourceID {
+    pub _impl: u64,
+}
+
 /// Three-dimensional pixel/texel origin (`MTLOrigin`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]

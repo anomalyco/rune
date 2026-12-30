@@ -10,7 +10,7 @@ use rune_objc::metal::{
     MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLCompareFunction,
     MTLComputePipelineDescriptor, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor,
     MTLPipelineOption, MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRenderPipelineDescriptor,
-    MTLSize, MTLStencilDescriptor, MTLStencilOperation, MTLTriangleFillMode, MTLVertexDescriptor,
+    MTLSize, MTLStencilDescriptor, MTLStencilOperation, MTLTexture, MTLTriangleFillMode, MTLVertexDescriptor,
     MTLVertexStepFunction, MTLWinding,
 };
 
@@ -25,7 +25,10 @@ use super::super::layout::{
 };
 use super::super::pipeline::{PipelineRaw, RenderPipeline as RawRenderPipeline};
 use super::super::pipeline_check::{MAX_COLOR_ATTACHMENTS, validate_render_pipeline_bounds};
-use super::super::resource::Live;
+use super::super::Obj;
+use super::super::external_texture::view_matches_device;
+use super::super::resource::{BufferRaw, Live};
+use super::super::store::Store;
 use super::super::shader::{BindSamplerTarget, Point, ShaderStage, compile_direct};
 use super::command::{
     BindGroupDescriptor, BindingResource, ComputePipelineDescriptor, RenderPipelineDescriptor,
@@ -146,9 +149,47 @@ pub(super) fn create_bind_group_direct(
                 .sizes
                 .push((entry.binding, 0, u32::try_from(validated_bound_size).unwrap_or(u32::MAX)));
         }
+        let mut tex_array_arg: Option<(Arc<Store>, u64, Vec<Obj<MTLTexture>>)> = None;
         match &given.resource {
             BindingResource::TextureView(v) if v.raw.raw.raw.is_some() => {
                 track_view(&mut group, &v.raw.raw);
+            }
+            BindingResource::TextureViewArray(views) => {
+                let Some(expected) = entry.count else {
+                    shared.report(crate::types::ErrorFilter::Validation, format!("{label}: binding {} TextureViewArray supplied for non-array binding", entry.binding));
+                    return invalid_bind_group(group);
+                };
+                if !matches!(entry.ty, crate::types::BindingType::Texture { .. }) {
+                    shared.report(crate::types::ErrorFilter::Validation, format!("{label}: binding {} TextureViewArray requires a sampled texture layout entry", entry.binding));
+                    return invalid_bind_group(group);
+                }
+                if views.len() != expected.get() as usize {
+                    shared.report(crate::types::ErrorFilter::Validation, format!("{label}: binding {} expects {} texture views, got {}", entry.binding, expected.get(), views.len()));
+                    return invalid_bind_group(group);
+                }
+                let mut bytes = Vec::with_capacity(views.len() * 8);
+                let mut raw_textures = Vec::with_capacity(views.len());
+                for (i, v) in views.iter().enumerate() {
+                    if !view_matches_device(shared, &v.raw.raw) {
+                        shared.report(crate::types::ErrorFilter::Validation, format!("{label}: binding {} texture view [{i}] belongs to a different device", entry.binding));
+                        return invalid_bind_group(group);
+                    }
+                    if !v.raw.raw.usage.contains(crate::types::TextureUsages::TEXTURE_BINDING) {
+                        shared.report(crate::types::ErrorFilter::Validation, format!("{label}: binding {} texture view [{i}] is missing TextureUsages::TEXTURE_BINDING", entry.binding));
+                        return invalid_bind_group(group);
+                    }
+                    let Some(raw_tex) = v.raw.raw.raw.clone() else {
+                        return invalid_bind_group(group);
+                    };
+                    track_view(&mut group, &v.raw.raw);
+                    bytes.extend_from_slice(&raw_tex.gpu_resource_id()._impl.to_ne_bytes());
+                    raw_textures.push(raw_tex);
+                }
+                let Some(buf) = BufferRaw::with_bytes(shared, &bytes, Some("rune metal texture binding array")) else {
+                    shared.report(crate::types::ErrorFilter::OutOfMemory, format!("{label}: failed to allocate argument buffer for binding {}", entry.binding));
+                    return invalid_bind_group(group);
+                };
+                tex_array_arg = Some((Arc::new(Store::new(buf)), bytes.len() as u64, raw_textures));
             }
             BindingResource::ExternalTexture(ext) => {
                 // P1-4: retain foreign owners (e.g. IOSurface / CVPixelBuffer), shared-texture
@@ -215,6 +256,19 @@ pub(super) fn create_bind_group_direct(
                         };
                         binds.textures.push((at, raw_tex));
                     }
+                }
+                BindingResource::TextureViewArray(_) => {
+                    let (Some(at), Some((store, len, raw_textures))) = (slot.buffer, tex_array_arg.as_ref()) else {
+                        return invalid_bind_group(group);
+                    };
+                    binds.buffers.push(BufferBind {
+                        slot: at,
+                        store: Arc::clone(store),
+                        offset: 0,
+                        bound_size: *len,
+                        dynamic: None,
+                    });
+                    binds.used_textures.extend(raw_textures.iter().cloned());
                 }
                 BindingResource::Sampler(smp) => {
                     let Some(BindSamplerTarget::Resource(at)) = slot.sampler else {

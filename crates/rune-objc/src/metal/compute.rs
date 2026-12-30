@@ -10,6 +10,7 @@ use super::objects::{
     MTLBuffer, MTLComputeCommandEncoder, MTLComputePipelineState, MTLCounterSampleBuffer,
     MTLSamplerState, MTLTexture,
 };
+use super::enums::MTLResourceUsage;
 use super::types::MTLSize;
 
 impl MTLComputeCommandEncoder {
@@ -70,6 +71,24 @@ impl MTLComputeCommandEncoder {
         unsafe {
             let (): () =
                 msg_send![self.as_objc_ptr(), setTexture: opt_ptr(texture), atIndex: index];
+        }
+    }
+
+    /// Declares that `texture` is accessed through an argument buffer during compute dispatches.
+    ///
+    /// # Safety
+    ///
+    /// `texture` must belong to the same `MTLDevice` and remain alive until the command buffer
+    /// completes.
+    #[inline]
+    pub unsafe fn use_texture_resource(&self, texture: &MTLTexture, usage: MTLResourceUsage) {
+        // SAFETY: `self` and `texture` are valid; caller keeps `texture` alive through completion.
+        unsafe {
+            let (): () = msg_send![
+                self.as_objc_ptr(),
+                useResource: texture.as_objc_ptr(),
+                usage: usage,
+            ];
         }
     }
 

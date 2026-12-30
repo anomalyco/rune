@@ -624,15 +624,12 @@ impl RenderPass<'_> {
         });
     }
 
-    pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
-        let Some(buf) = indirect_buffer.raw_vulkan() else { return };
-        self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } });
-    }
-
-    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
-        let Some(buf) = indirect_buffer.raw_vulkan() else { return };
-        self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indexed_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } });
-    }
+    pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } }); } }
+    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indexed_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count: u32) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indirect(buf, indirect_offset, count) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count: u32) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indexed_indirect(buf, indirect_offset, count) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indirect_count(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count_buffer: &Buffer, count_buffer_offset: BufferAddress, max_count: u32) { if let (Some(buf), Some(cb)) = (indirect_buffer.raw_vulkan(), count_buffer.raw_vulkan()) { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indirect_count(buf, indirect_offset, cb, count_buffer_offset, max_count) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indexed_indirect_count(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count_buffer: &Buffer, count_buffer_offset: BufferAddress, max_count: u32) { if let (Some(buf), Some(cb)) = (indirect_buffer.raw_vulkan(), count_buffer.raw_vulkan()) { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indexed_indirect_count(buf, indirect_offset, cb, count_buffer_offset, max_count) { report_vk_error(hub, &err); } }); } }
 
     pub fn begin_occlusion_query(&mut self, query_index: u32) {
         self.with_raw_pass(|p, hub| { if let Err(err) = p.begin_occlusion_query(query_index) { report_vk_error(hub, &err); } });
