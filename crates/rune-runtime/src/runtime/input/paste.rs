@@ -451,7 +451,9 @@ impl RuntimeCore {
     /// Cancels all pending/outbound paste reads and discards stale buffered keystrokes waiting
     /// behind them (called on focus change, window blur/hide, and close).
     #[doc(hidden)] pub fn cancel_pending_pastes(&mut self) {
-        let dropped_physical = if self.kbd.modifier_keys.pending_seeds.is_empty() {
+        let dropped_physical = if self.kbd.modifier_keys.pending_seeds.is_empty()
+            && self.kbd.modifier_keys.pending_disarms.is_empty()
+        {
             0
         } else {
             self.edit.paste_queue.buffered_physical_count()
@@ -459,6 +461,7 @@ impl RuntimeCore {
         let _ = self.edit.paste_queue.cancel_all();
         for _ in 0..dropped_physical {
             self.kbd.modifier_keys.tick_pending_seeds();
+            self.kbd.tick_pending_disarms();
         }
     }
 

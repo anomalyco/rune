@@ -52,6 +52,10 @@ const ALL: [Modifier; 14] = [
     /// `(after_physical, add, mask)`: applied in insertion order once `after_physical` queued
     /// physical events finish dispatching (`add == true` sets `mask`, `false` clears `mask`).
     #[doc(hidden)] pub pending_seeds: Vec<(usize, bool, u16)>,
+    /// Pending modifier-chord disarms (from unmapped/unidentified key presses such as Windows'
+    /// unassigned `0xE8` menu-mask key) waiting behind queued `Action::Physical` events so they
+    /// apply in strict FIFO order without adding a new `Action` variant.
+    #[doc(hidden)] pub pending_disarms: Vec<usize>,
 }
 
 /// Modifier keys that have an upcoming physical release in `rest` (the remainder of the current
@@ -259,6 +263,13 @@ impl ModifierKeys {
     fn pending(&self, event: &PhysicalInput, logical_modifier: Option<Modifier>) -> bool {
         self.changes(event, logical_modifier, ALTGR_CLEARS_FLAGS, 0) != (0, 0)
             || (self.enabled && !self.pending_seeds.is_empty())
+            || !self.pending_disarms.is_empty()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn clear_pending(&mut self) {
+        self.pending_seeds.clear();
+        self.pending_disarms.clear();
     }
 
     /// Takes `event` in, with the `Key::Modifier` events it makes. None when a physical handler
@@ -375,6 +386,28 @@ impl focus_machine::KeyboardState {
         self.access_keys.disarm_alt_tap();
     }
 
+    /// Advances every pending unidentified-key disarm by one completed `Action::Physical` and
+    /// disarms the direction chord and lone-Alt tap once a counter reaches zero.
+    #[inline]
+    #[doc(hidden)] pub fn tick_pending_disarms(&mut self) {
+        if self.modifier_keys.pending_disarms.is_empty() {
+            return;
+        }
+        let mut disarm = false;
+        self.modifier_keys.pending_disarms.retain_mut(|remaining| {
+            *remaining = remaining.saturating_sub(1);
+            if *remaining == 0 {
+                disarm = true;
+                false
+            } else {
+                true
+            }
+        });
+        if disarm {
+            self.disarm_direction_chord();
+        }
+    }
+
     fn has_rtl_layout(&self) -> bool {
         #[cfg(any(test, feature = "test-helpers"))]
         if let Some(has) = self.modifier_keys.rtl_layout_override {
@@ -483,6 +516,25 @@ impl RuntimeCore {
     /// behind all queued `Action::Physical` events using the same FIFO counter as seeding.
     #[doc(hidden)] pub fn unseed_held_modifiers(&mut self, keys: &[(Code, Option<Modifier>)]) {
         self.queue_modifier_seed(keys, false);
+    }
+
+    /// Disarms an armed lone-Alt menu tap and `Ctrl+Shift` direction chord after an unmapped or
+    /// unidentified key press (such as Windows' unassigned `0xE8` menu-mask key injected before a
+    /// replayed `Alt` release). Ordered behind all queued `Action::Physical` events (including
+    /// paste-buffered ones).
+    #[doc(hidden)] pub fn disarm_modifier_chords_in_order(&mut self) {
+        let after_physical = self
+            .frame
+            .queue
+            .iter()
+            .filter(|a| matches!(a, Action::Physical(..)))
+            .count()
+            + self.edit.paste_queue.buffered_physical_count();
+        if after_physical == 0 {
+            self.kbd.disarm_direction_chord();
+        } else if self.kbd.modifier_keys.pending_disarms.last() != Some(&after_physical) {
+            self.kbd.modifier_keys.pending_disarms.push(after_physical);
+        }
     }
 
     fn queue_modifier_seed(&mut self, keys: &[(Code, Option<Modifier>)], add: bool) {

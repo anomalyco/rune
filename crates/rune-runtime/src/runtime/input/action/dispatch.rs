@@ -67,7 +67,9 @@ impl RuntimeCore {
                     self.kbd.clear_held();
                     self.cancel_pending_pastes();
                 }
-                self.dispatch_physical(app, event, fallback, logical_modifier, one)
+                let ran = self.dispatch_physical(app, event, fallback, logical_modifier, one);
+                self.kbd.tick_pending_disarms();
+                ran
             }
             Action::FocusControl(path) => {
                 let changed = self.set_focus(app, Some(path), false);
