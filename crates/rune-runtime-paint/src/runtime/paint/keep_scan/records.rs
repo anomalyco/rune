@@ -418,9 +418,11 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
                 if let Some((prev_ox, cur_ox, d_int)) = outline_x_rebase {
                     super::layout_shift::rebase_outline_glyph_x(&mut exp, q, prev_ox, cur_ox, d_int);
                 }
-                if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, sp.shift_y); }
-                else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, sp.shift_y); }
-                else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, sp.shift_y); }
+                if !shift::layers::is_hidden_shape_slot(&exp, kind) {
+                    if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, sp.shift_y); }
+                    else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, sp.shift_y); }
+                    else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, sp.shift_y); }
+                }
                 if kind == Some(Kind::Layer) { depth += 1; }
             }
             bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&exp))

@@ -13,8 +13,8 @@ use super::*;
 use crate::render::{KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_TRIANGLE};
 use crate::shape::Gradient;
 use crate::{
-    Color, Cx, El, Env, FontSmoothing, GrowthSpec, LineCap, Runtime, ScrollSpec, Shape, TextStyle,
-    WheelEvent, canvas_with, col, el, row, text,
+    Color, Cx, El, Env, FontSmoothing, GrowthSpec, LineCap, LiveRev, Runtime, ScrollSpec, Shape,
+    TextStyle, WheelEvent, canvas_with, col, el, row, text,
 };
 
 fn rgb(r: f32, g: f32, b: f32) -> Color { Color { r, g, b, a: 1.0 } }
@@ -635,4 +635,116 @@ fn cold_generation_rebuild_introducing_unboxed_shape_blocks_auto_pose_immediatel
         "first paint after rebuild must record HAS_UNBOXED_SHAPE for the new nodes_gen"
     );
     assert_eq!(rt.paint_keep_mismatches(), 0);
+}
+
+#[test]
+fn hidden_shape_slots_under_rounded_clip_scroll_without_paint_keep_mismatch() {
+    struct State {
+        rev: LiveRev,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rev = s.rev.clone();
+        col()
+            .size(240.0, 260.0)
+            .child(el().key("header").size(240.0, 24.0).fill(rgb(0.12, 0.14, 0.18)))
+            .child(
+                col()
+                    .key("vp")
+                    .size(240.0, 236.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..20).map(move |i| {
+                        let rev = rev.clone();
+                        row()
+                            .key(format!("card-{i}"))
+                            .size(220.0, 36.0)
+                            .radius(8.0)
+                            .clip_rounded(8.0)
+                            .fill(rgb(0.18, 0.22, 0.28))
+                            .child(
+                                el().key(format!("shape-{i}"))
+                                    .size(160.0, 20.0)
+                                    .shape_with_live(&rev, |[w, h], _, sh| {
+                                        sh.with_fixed_arity()
+                                            .line(
+                                                [2.0, h * 0.5],
+                                                [w - 2.0, h * 0.5],
+                                                2.0,
+                                                LineCap::Round,
+                                                rgb(0.3, 0.7, 0.9),
+                                            )
+                                            .hidden()
+                                            .hidden()
+                                            .rect([0.0, 0.0, 8.0, 8.0], Color::TRANSPARENT)
+                                    }),
+                            )
+                    })),
+            )
+    }
+
+    let is_hidden = |q: &Instance| {
+        q.kind() == Some(crate::render::Kind::Rect)
+            && q.rect[2] == 0.0
+            && q.rect[3] == 0.0
+            && q.fill[3] == 0.0
+    };
+
+    for spatial in [false, true] {
+        let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(spatial);
+        for scale in [1.0f32, 2.0] {
+            let mut strict = Runtime::new(State { rev: LiveRev::new() }, view, (240.0, 260.0), Env::new(true, scale));
+            strict.set_paint_keep_strict(true);
+            let mut copy = Runtime::new(State { rev: LiveRev::new() }, view, (240.0, 260.0), Env::new(true, scale));
+            let mut fresh = Runtime::new(State { rev: LiveRev::new() }, view, (240.0, 260.0), Env::new(true, scale));
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.set_system_reduced_motion(false);
+                r.set_wheel_glide(false);
+                settle(r);
+            }
+            copy.set_paint_keep_copies(true);
+
+            let initial_hidden = copy.instances.iter().filter(|q| is_hidden(q)).count();
+            assert!(initial_hidden >= 3, "spatial={spatial} scale={scale}: expected hidden shape slots");
+
+            let card_idx = node_idx_by_key(&copy, "card-2");
+            assert_ne!(
+                copy.paint.keep.or_init().shift[card_idx].flags & INNER_CLIP,
+                0,
+                "spatial={spatial} scale={scale}: clip_rounded card must carry INNER_CLIP"
+            );
+
+            let mut saw_inner_clip_shift = false;
+            let mut saw_copy = false;
+            let deltas = [-8.0f32, -8.0, -8.0, -12.0, -16.0, -8.0, 8.0, 8.0, 12.0, -8.0];
+            for (step, &dy) in deltas.iter().enumerate() {
+                step_trio(&mut strict, &mut copy, &mut fresh, 120.0, 140.0, dy);
+                assert_eq!(
+                    strict.paint_keep_mismatches(),
+                    0,
+                    "spatial={spatial} scale={scale} step={step}: strict PaintKeep mismatch"
+                );
+                assert_matches_fresh(
+                    &mut copy,
+                    &mut fresh,
+                    &format!("hidden shape clip_rounded spatial={spatial} scale={scale} step={step}"),
+                );
+                for q in copy.instances.iter().filter(|q| is_hidden(q)) {
+                    assert_eq!(q.clip, [0.0; 4], "spatial={spatial} scale={scale} step={step}: hidden clip shifted");
+                    assert_eq!(q.pixel_bounds(1024, 1024), [0; 4]);
+                }
+                if strict.paint.keep.or_init().verify_shift.iter().any(|p| {
+                    p.is_some_and(|pl| (pl.flags & INNER_CLIP) != 0 && pl.shift_y != 0.0)
+                }) {
+                    saw_inner_clip_shift = true;
+                }
+                if copy.paint.keep.or_init().last_kept > 0 {
+                    saw_copy = true;
+                }
+            }
+            if !spatial {
+                assert!(saw_inner_clip_shift, "scale={scale}: test must exercise INNER_CLIP scroll shift");
+                assert!(saw_copy, "scale={scale}: test must exercise PaintKeep shift copy");
+            }
+        }
+    }
 }
