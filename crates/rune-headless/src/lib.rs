@@ -268,7 +268,7 @@ pub use node_graph::{
     GraphNodeId, GraphPortId, GridStyle, GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace,
     MarqueeAction, NodeGraph, NodeGraphChange, NodeGraphChangeHandler, NodeGraphConnectionValidator,
     NodeGraphEdgeLabelPressHandler, NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction,
-    NodeGraphLook, NodeGraphNodeActivateHandler, NodeGraphPhase, NodeGraphReparentValidator,
+    NodeGraphLabel, NodeGraphLabelsFn, NodeGraphLook, NodeGraphNodeActivateHandler, NodeGraphPhase, NodeGraphReparentValidator,
     NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,
     PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot, connection_count,
     cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with, distance_to_edge,
