@@ -5,10 +5,13 @@ use std::sync::mpsc::{self, TryRecvError};
 use rune_core::FxHashMap;
 
 use super::super::ImeEvent;
-use super::super::ffi::{XIMPreeditDrawCallbackStruct, XIMText, XPointer};
+use super::super::ffi::{
+    XIMPreeditCallbacks, XIMPreeditDrawCallbackStruct, XIMPreeditNone, XIMPreeditNothing,
+    XIMStatusNone, XIMStatusNothing, XIMText, XPointer,
+};
 use super::{
-    ImeContext, OwnedClientData, PreeditClientData, decode_xim_multibyte, preedit_done_cb,
-    preedit_draw_cb, preedit_start_cb,
+    AllowTransition, ImeContext, OwnedClientData, PreeditClientData, decode_xim_multibyte,
+    preedit_done_cb, preedit_draw_cb, preedit_start_cb,
 };
 
 /// Two-page anonymous mapping whose second page is `PROT_NONE`, so placing bytes flush against
@@ -245,10 +248,13 @@ fn preedit_client_data_survives_moves_rehash_borrows_and_destroy_callback() {
     let (tx, rx) = mpsc::channel();
     let mut registered_ptr: XPointer = ptr::null_mut();
 
+    let callbacks_style = XIMPreeditCallbacks | XIMStatusNothing;
+    let nothing_style = XIMPreeditNothing | XIMStatusNothing;
     let ctx = ImeContext::new_with(
         42,
         true,
-        true,
+        callbacks_style,
+        nothing_style,
         tx,
         |client_ptr| {
             registered_ptr = client_ptr;
@@ -270,7 +276,8 @@ fn preedit_client_data_survives_moves_rehash_borrows_and_destroy_callback() {
         let dummy = ImeContext::new_with(
             win,
             false,
-            false,
+            callbacks_style,
+            nothing_style,
             dummy_tx,
             |_| unreachable!("non-preedit"),
             |is_fallback| {
@@ -339,12 +346,16 @@ fn preedit_client_data_survives_moves_rehash_borrows_and_destroy_callback() {
 
 #[test]
 fn non_preedit_and_fallback_contexts_do_not_retain_client_data() {
+    let callbacks_style = XIMPreeditCallbacks | XIMStatusNothing;
+    let nothing_style = XIMPreeditNothing | XIMStatusNothing;
+
     // 1. Non-preedit context: never allocates/retains `PreeditClientData`.
     let (tx, rx) = mpsc::channel();
     let ctx = ImeContext::new_with(
         7,
         false,
-        false,
+        callbacks_style,
+        nothing_style,
         tx,
         |_| unreachable!("preedit path should not run"),
         |is_fallback| {
@@ -364,7 +375,8 @@ fn non_preedit_and_fallback_contexts_do_not_retain_client_data() {
     let ctx = ImeContext::new_with(
         8,
         true,
-        true,
+        callbacks_style,
+        nothing_style,
         tx,
         |client_ptr| {
             saw_non_null_client_ptr = !client_ptr.is_null();
@@ -387,7 +399,8 @@ fn non_preedit_and_fallback_contexts_do_not_retain_client_data() {
     let ctx = ImeContext::new_with(
         9,
         true,
-        true,
+        callbacks_style,
+        nothing_style,
         tx,
         |_| ptr::null_mut(),
         |is_fallback| {
@@ -397,4 +410,101 @@ fn non_preedit_and_fallback_contexts_do_not_retain_client_data() {
     );
     assert!(ctx.is_none());
     assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+#[test]
+fn allow_transition_preserves_ime_capable_xic_and_upgrades_disabled_only() {
+    let callbacks_style = XIMPreeditCallbacks | XIMStatusNothing;
+    let nothing_style = XIMPreeditNothing | XIMStatusNothing;
+    let none_style = XIMPreeditNone | XIMStatusNone;
+
+    let make_simple = |win, allowed, preedit, none| {
+        let (tx, _rx) = mpsc::channel();
+        ImeContext::new_with(
+            win,
+            allowed,
+            preedit,
+            none,
+            tx,
+            |_| unreachable!("preedit path should not run"),
+            |is_fallback| {
+                assert!(!is_fallback);
+                fake_ic(0x4000 + win as usize)
+            },
+        )
+        .expect("simple context")
+    };
+
+    // 1. Default fcitx5 (UseOnTheSpot=False): neither XIMPreeditCallbacks nor XIMPreeditNone is
+    //    advertised, so both styles resolve to XIMPreeditNothing | XIMStatusNothing. Keep the
+    //    same XIC across initial enable, focus-out disable, and focus-in re-enable.
+    let mut root_initial = make_simple(1, false, nothing_style, nothing_style);
+    assert!(!root_initial.has_preedit_style());
+    assert_eq!(root_initial.allow_transition(false), AllowTransition::Unchanged);
+    assert_eq!(root_initial.allow_transition(true), AllowTransition::Reuse);
+    root_initial.set_allowed(true);
+    assert_eq!(root_initial.allow_transition(true), AllowTransition::Unchanged);
+    assert_eq!(root_initial.allow_transition(false), AllowTransition::Reuse);
+    root_initial.set_allowed(false);
+    assert_eq!(root_initial.allow_transition(true), AllowTransition::Reuse);
+
+    let mut root_enabled = make_simple(2, true, nothing_style, nothing_style);
+    assert!(!root_enabled.has_preedit_style());
+    assert_eq!(root_enabled.allow_transition(false), AllowTransition::Reuse);
+    root_enabled.set_allowed(false);
+    assert_eq!(root_enabled.allow_transition(true), AllowTransition::Reuse);
+
+    // 2. Server with distinct XIMPreeditNone | XIMStatusNone and no callbacks: upgrade once on
+    //    enable, then keep the enabled XIC across subsequent disable/enable toggles.
+    let none_initial = make_simple(3, false, nothing_style, none_style);
+    assert_eq!(none_initial.allow_transition(false), AllowTransition::Unchanged);
+    assert_eq!(none_initial.allow_transition(true), AllowTransition::Recreate);
+
+    let mut none_upgraded = make_simple(4, true, nothing_style, none_style);
+    assert_eq!(none_upgraded.allow_transition(false), AllowTransition::Reuse);
+    none_upgraded.set_allowed(false);
+    assert_eq!(none_upgraded.allow_transition(true), AllowTransition::Reuse);
+
+    // 3. On-the-spot server (XIMPreeditCallbacks): upgrade a disabled context on enable, then
+    //    reuse both callback-backed and fallback-created XICs across disable/enable toggles.
+    let cb_initial = make_simple(5, false, callbacks_style, nothing_style);
+    assert_eq!(cb_initial.allow_transition(true), AllowTransition::Recreate);
+
+    let cb_same_none = make_simple(6, false, callbacks_style, callbacks_style);
+    assert_eq!(cb_same_none.allow_transition(true), AllowTransition::Recreate);
+
+    let (tx, _rx) = mpsc::channel();
+    let mut cb_enabled = ImeContext::new_with(
+        7,
+        true,
+        callbacks_style,
+        nothing_style,
+        tx,
+        |_| fake_ic(0x4007),
+        |_| unreachable!("preedit creation succeeded"),
+    )
+    .expect("callback context");
+    assert!(cb_enabled.has_preedit_style());
+    assert_eq!(cb_enabled.allow_transition(false), AllowTransition::Reuse);
+    cb_enabled.set_allowed(false);
+    assert_eq!(cb_enabled.allow_transition(true), AllowTransition::Reuse);
+
+    let (tx, _rx) = mpsc::channel();
+    let mut cb_fallback = ImeContext::new_with(
+        8,
+        true,
+        callbacks_style,
+        nothing_style,
+        tx,
+        |_| ptr::null_mut(),
+        |is_fallback| {
+            assert!(is_fallback);
+            fake_ic(0x4008)
+        },
+    )
+    .expect("fallback context");
+    assert!(!cb_fallback.has_preedit_style());
+    assert_eq!(cb_fallback.allow_transition(false), AllowTransition::Reuse);
+    cb_fallback.set_allowed(false);
+    assert_eq!(cb_fallback.allow_transition(true), AllowTransition::Reuse);
 }
