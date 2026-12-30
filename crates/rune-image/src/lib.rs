@@ -335,7 +335,7 @@ mod webp {
     }
 }
 
-pub use animated::AnimationControl;
+pub use animated::{AnimatedRgba, AnimationControl};
 pub use app_icon::app_icon_rgba;
 #[cfg(feature = "runtime")]
 pub use avif::avif_sequences_available;
@@ -414,7 +414,7 @@ pub use png_encode::encode_png_rgba8;
 pub use probe::{RasterFormat, RasterInfo, probe_raster, probe_raster_with_format};
 #[doc(hidden)]
 pub use readback::CopyPixels;
-pub use readback::FrameRgba;
+pub use readback::{FrameRgba, FrameRgbaIter};
 pub use residency::{BUDGET_HEAD_THRESHOLD, GpuBudget, GpuStats};
 #[doc(hidden)]
 pub use residency::{

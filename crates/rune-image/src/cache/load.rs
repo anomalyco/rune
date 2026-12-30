@@ -279,6 +279,29 @@ impl ImageCache {
         *hash.finalize().as_bytes()
     }
 
+    /// Uploads a pre-decoded straight-alpha RGBA8 animation keyed by `(key, limits)` without
+    /// re-encoding to APNG or GIF, returning an existing live entry in O(1) on a cache hit.
+    ///
+    /// Validates dimensions, frame and delay lengths, and `limits` (`max_side`, `max_pixels`,
+    /// `max_alloc`, `first_frame_only`, `mips`). Single-frame inputs (or `first_frame_only`)
+    /// become stills; multi-frame inputs fail with [`ImageError`] when total eager frame bytes
+    /// exceed `min(256 MiB, limits.max_alloc())` or when `animated` playback is disabled.
+    pub fn rgba_animated_keyed(
+        &self,
+        key: ImageId,
+        animation: crate::AnimatedRgba,
+        limits: ImageLimits,
+    ) -> Image {
+        let id = crate::animated::animated_rgba_keyed_id(key, limits);
+        self.request_lazy(id, SvgFontSnapshot::empty(), || {
+            Input::AnimatedRgba(Box::new((
+                animation,
+                limits,
+                crate::animated::decode_animated_rgba_alive,
+            )))
+        })
+    }
+
     /// Like [`ImageCache::load`], but downsamples raster images to fit `size_pt` points square at
     /// `scale` device pixels per point (pass the window's `Env::scale`), keeping the aspect ratio
     /// and decoding only the first frame of animations, before building mipmaps.

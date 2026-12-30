@@ -144,6 +144,16 @@ impl ImageCache {
     }
 
     #[inline]
+    pub fn rgba_animated_keyed(
+        &self,
+        _key: ImageId,
+        _animation: crate::AnimatedRgba,
+        _limits: ImageLimits,
+    ) -> Image {
+        Image::disabled()
+    }
+
+    #[inline]
     pub fn rgba_into(
         &self,
         _target: &Pixels,
@@ -649,6 +659,11 @@ pub(crate) mod image {
 
         #[inline]
         pub fn frame_rgba(&self, _index: usize) -> Option<FrameRgba> {
+            None
+        }
+
+        #[inline]
+        pub fn frames_rgba(&self) -> Option<crate::FrameRgbaIter> {
             None
         }
 

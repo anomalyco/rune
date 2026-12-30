@@ -55,6 +55,9 @@ mod frames;
 mod frames_tests;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 mod pause_tests;
+mod rgba;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod rgba_tests;
 #[cfg(any(
     feature = "png",
     all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
@@ -113,6 +116,8 @@ pub(crate) use stub::web;
 pub(crate) use stub::StreamMotion;
 
 pub use control::AnimationControl;
+pub use rgba::AnimatedRgba;
+pub(crate) use rgba::{decode_animated_rgba_alive, keyed_id as animated_rgba_keyed_id};
 #[cfg(any(
     feature = "png",
     all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))
@@ -132,7 +137,12 @@ pub(super) use frames::{CodecFrames, RawAnimFrame};
     not(all(target_arch = "wasm32", target_os = "unknown")),
     any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)), test)
 ))]
-pub(crate) use stream::StreamMotion;
+pub(crate) use stream::{StreamMotion, StreamRgbaCursor};
+#[cfg(not(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)), test)
+)))]
+pub(crate) enum StreamRgbaCursor {}
 
 /// Which animated format `bytes` sniff as for Rust decoding. A web build hands GIF and WebP to
 /// the browser (WebCodecs `ImageDecoder` when available, falling back to `createImageBitmap`).
@@ -431,6 +441,29 @@ impl Motion {
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Motion::Stream(s) => s.decode_frame_rgba(index),
+        }
+    }
+
+    /// Advances a sequential [`crate::FrameRgbaIter`] to frame `index >= 1`, lazily opening a
+    /// local [`StreamRgbaCursor`] for streamed animations without touching `SlotState`.
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_variables))]
+    pub(crate) fn next_frame_rgba(
+        &self,
+        index: usize,
+        cursor: &mut Option<StreamRgbaCursor>,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        match self {
+            Motion::Eager(m) => {
+                let mip = m.frames.get(index.checked_sub(1)?)?.first()?;
+                Some((mip.width, mip.height, crate::mips::straight_rgba_native(&mip.pixels)))
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Motion::Stream(s) => {
+                if cursor.is_none() {
+                    *cursor = Some(s.open_rgba_cursor()?);
+                }
+                cursor.as_mut()?.next_frame()
+            }
         }
     }
 
