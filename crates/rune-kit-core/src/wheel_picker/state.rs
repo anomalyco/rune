@@ -74,6 +74,7 @@ pub struct WheelPickerState {
     last_tick_index: Option<usize>,
     drag_start_offset: f64,
     drag_start_selected: Option<usize>,
+    drag_was_settling: bool,
     wheel_active: bool,
     wheel_start_selected: Option<usize>,
     typeahead: String,
@@ -104,6 +105,7 @@ impl WheelPickerState {
             last_tick_index: None,
             drag_start_offset: 0.0,
             drag_start_selected: None,
+            drag_was_settling: false,
             wheel_active: false,
             wheel_start_selected: None,
             typeahead: String::new(),
@@ -271,6 +273,7 @@ impl WheelPickerState {
         self.velocity = 0.0;
         self.drag_start_offset = safe;
         self.drag_start_selected = current_selected;
+        self.drag_was_settling = self.phase == WheelPhase::Settling;
         self.last_tick_index = current_selected;
         self.pending_settle = None;
         self.last_poll_at = None;
@@ -322,8 +325,13 @@ impl WheelPickerState {
         (nearest, crossed)
     }
 
-    /// Cancels an active drag gesture, restoring the offset and selection captured at press time.
+    /// Cancels an active drag gesture, restoring the selection captured at press time and
+    /// centering on a row (settling when the drag caught a glide, otherwise snapping).
     pub fn cancel_drag(&mut self) {
+        self.cancel_drag_inner(self.drag_was_settling, f64::NAN, &|_| false);
+    }
+
+    pub(crate) fn cancel_drag_inner(&mut self, animate_poll: bool, now: f64, is_disabled: &dyn Fn(usize) -> bool) {
         self.offset = self.drag_start_offset;
         self.target_offset = self.drag_start_offset;
         self.selected = self.drag_start_selected;
@@ -332,6 +340,21 @@ impl WheelPickerState {
         self.pending_settle = None;
         self.last_poll_at = None;
         self.phase = WheelPhase::Idle;
+        self.drag_was_settling = false;
+        let target = if self.len == 0 {
+            self.drag_start_selected
+        } else {
+            self.drag_start_selected
+                .filter(|&i| i < self.len && !is_disabled(i))
+                .or_else(|| snap_nearest_index_inner(self.drag_start_offset, self.len, self.looping, is_disabled))
+        };
+        if let Some(idx) = target {
+            if animate_poll && self.len > 0 {
+                self.start_glide(idx, self.len, self.looping, now);
+            } else {
+                self.snap_to_index(idx);
+            }
+        }
     }
 
     /// Ends an active drag with pointer velocity `velocity_y_px` (points/s, `+y` down).
@@ -390,7 +413,7 @@ impl WheelPickerState {
         let projected = project_landing_offset(self.offset, vel_rows);
         let landing = super::math::snap_nearest_index_inner(projected, len, looping, is_disabled);
         let Some(target) = landing else {
-            self.cancel_drag();
+            self.cancel_drag_inner(animate_poll, now, is_disabled);
             return (None, false);
         };
 

@@ -258,7 +258,11 @@ pub(crate) fn attach_handlers(mut root: El, spec: HandlerSpec) -> El {
                         if let Some(l) = &ln
                             && let Some(st) = l(s.reborrow())
                         {
-                            st.cancel_drag();
+                            st.sync_context(len, looping, haptics);
+                            st.cancel_drag_inner(animate_poll, d.time(), &|i| sh.is_disabled(i));
+                            if st.is_settling() {
+                                WheelPickerState::schedule_wake(d.time(), tx);
+                            }
                         }
                         return;
                     }
