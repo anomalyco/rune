@@ -250,6 +250,8 @@ impl ShapeCtx {
     ShapeEmitFlags { unquantized_tri: unquantized, unshiftable, clip_culled }
 }
 
+/// Emits a zero-extent placeholder slot keeping `clip: [0.0; 4]` so `Instance::pixel_bounds` stays
+/// `[0; 4]`; `shift::layers::is_hidden_shape_slot` keeps that sentinel clip zeroed across shifts.
 #[cold]
 #[inline(never)]
 fn push_hidden_instance(out: &mut Vec<Instance>, origin: [f32; 2]) {

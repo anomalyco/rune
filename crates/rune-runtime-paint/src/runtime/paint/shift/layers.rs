@@ -22,9 +22,22 @@ use super::{INNER_HOVER, SELF_LAYER, ShiftMode, ShiftRec, shift_hit};
     q.params[2] == 0.0 && q.params[3] == 0.0 && q.border[1] == 0.0 && q.radii == [0.0; 4]
 }
 
+/// True for a zero-extent, empty-clip `Kind::Rect` placeholder emitted by
+/// `shape::push_hidden_instance` (`Shape::hidden` / `fixed_arity`). Its `rect[0..2]` tracks the
+/// shape origin and still translates, while its sentinel `clip: [0.0; 4]` stays zeroed on every
+/// fresh paint so `pixel_bounds` remains `[0; 4]` and must never be shifted or reclipped.
+#[inline(always)]
+#[doc(hidden)] pub fn is_hidden_shape_slot(q: &Instance, kind: Option<Kind>) -> bool {
+    q.rect[2] == 0.0
+        && q.rect[3] == 0.0
+        && kind == Some(Kind::Rect)
+        && q.clip.map(f32::to_bits) == [0; 4]
+}
+
 /// Shifts a single instance while tracking nested isolated `KIND_LAYER` / `KIND_LAYER_END` scope
 /// depth so sentinel `KIND_LAYER_END` records stay zeroed, `NO_CLIP` edges inside inner layers
-/// remain open, and finite inner clips shift alongside geometry.
+/// remain open, hidden shape placeholders keep their zero clip, and finite inner clips shift
+/// alongside geometry.
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn shift_instance_at_depth(q: &mut Instance, plan: &ShiftPlan, layer_depth: &mut u32) {
     let kind = q.kind();
@@ -36,17 +49,21 @@ use super::{INNER_HOVER, SELF_LAYER, ShiftMode, ShiftRec, shift_hit};
         q.translate_geometry(plan.shift_x, plan.shift_y);
     }
     if *layer_depth > 0 {
-        shift_open_clip(&mut q.clip, plan.shift_x, plan.shift_y);
+        if !is_hidden_shape_slot(q, kind) {
+            shift_open_clip(&mut q.clip, plan.shift_x, plan.shift_y);
+        }
     } else if plan.clip_changed {
-        patch_instance_clip(
-            q,
-            plan.old_outer_paint_clip,
-            plan.outer_paint_clip,
-            (plan.flags & INNER_CLIP) != 0,
-            plan.shift_x,
-            plan.shift_y,
-        );
-    } else if (plan.flags & INNER_CLIP) != 0 {
+        if !is_hidden_shape_slot(q, kind) {
+            patch_instance_clip(
+                q,
+                plan.old_outer_paint_clip,
+                plan.outer_paint_clip,
+                (plan.flags & INNER_CLIP) != 0,
+                plan.shift_x,
+                plan.shift_y,
+            );
+        }
+    } else if (plan.flags & INNER_CLIP) != 0 && !is_hidden_shape_slot(q, kind) {
         shift_outer_or_inner_clip(&mut q.clip, plan.outer_paint_clip, plan.shift_x, plan.shift_y);
     }
     if kind == Some(Kind::Layer) {
@@ -129,8 +146,10 @@ rune_core::tls::thread_local! {
         }
         q.translate_geometry(shift_x, shift_y);
         if layer_depth > 0 {
-            shift_open_clip(&mut q.clip, shift_x, shift_y);
-        } else if has_inner_clip {
+            if !is_hidden_shape_slot(q, kind) {
+                shift_open_clip(&mut q.clip, shift_x, shift_y);
+            }
+        } else if has_inner_clip && !is_hidden_shape_slot(q, kind) {
             shift_outer_or_inner_clip(&mut q.clip, outer_paint_clip, shift_x, shift_y);
         }
         if kind == Some(Kind::Layer) {
