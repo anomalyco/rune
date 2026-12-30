@@ -104,6 +104,7 @@ pub struct FileBundleConfig {
     pub entitlements: Option<PathBuf>,
     pub signing: crate::bundle::nested_sign::FileNestedSignConfig,
     pub dmg: crate::bundle::dmg::FileDmgConfig,
+    pub linux: crate::bundle::linux::FileLinuxConfig,
     pub privileged_updater: crate::bundle::privileged_updater::FilePrivilegedUpdaterConfig,
     pub usage_descriptions: BTreeMap<String, String>,
     pub mic: Option<bool>,
@@ -147,6 +148,7 @@ pub struct ResolvedBundleConfig {
     pub entitlements: Option<PathBuf>,
     pub signing: crate::bundle::nested_sign::NestedSignConfig,
     pub dmg: crate::bundle::dmg::DmgConfig,
+    pub linux: crate::bundle::linux::LinuxBundleConfig,
     pub privileged_updater: Option<crate::bundle::privileged_updater::PrivilegedUpdaterConfig>,
     pub allow_unsigned_privileged_updater: bool,
     pub usage_descriptions: BTreeMap<String, String>,
@@ -252,17 +254,8 @@ fn resolve_bundle_config_inner(
 
     let name = args.name.clone().or(merged.name).unwrap_or_else(|| package.clone());
     let app_id = args.id.clone().or(merged.id).unwrap_or_else(|| default_bundle_id(&package));
-    let version = args
-        .version
-        .clone()
-        .or(merged.version)
-        .or(meta_ver)
-        .unwrap_or_else(|| "0.1.0".to_string());
-    let build_version = args
-        .build_version
-        .clone()
-        .or(merged.build_version)
-        .unwrap_or_else(|| version.clone());
+    let version = args.version.clone().or(merged.version).or(meta_ver).unwrap_or_else(|| "0.1.0".to_string());
+    let build_version = args.build_version.clone().or(merged.build_version).unwrap_or_else(|| version.clone());
 
     let mut resources = merged.resources.unwrap_or_default();
     for raw in &args.resources {
@@ -338,6 +331,7 @@ fn resolve_bundle_config_inner(
         entitlements: args.entitlements.as_deref().map(|p| resolve_relative(cwd, p)).or(merged.entitlements),
         signing: merged.signing.resolve(),
         dmg: merged.dmg.resolve(),
+        linux: merged.linux.resolve()?,
         privileged_updater,
         allow_unsigned_privileged_updater: args.allow_unsigned_privileged_updater,
         usage_descriptions,
@@ -697,6 +691,7 @@ fn parse_bundle_table(table: &Value, path: &Path, base_dir: &Path) -> Result<Fil
     cfg.entitlements = get_str("entitlements")?.map(|s| resolve_relative(base_dir, Path::new(&s)));
     cfg.signing = crate::bundle::nested_sign::FileNestedSignConfig::parse(table, path, base_dir)?;
     cfg.dmg = crate::bundle::dmg::FileDmgConfig::parse(table, path, base_dir)?;
+    cfg.linux = crate::bundle::linux::FileLinuxConfig::parse(table, path, base_dir)?;
     cfg.privileged_updater = crate::bundle::privileged_updater::FilePrivilegedUpdaterConfig::parse(table, path, base_dir)?;
     if let Some(item) = table.get("usage") {
         let sub = item.as_table().ok_or_else(|| invalid_field(path, "usage", "must be a table of KEY = \"DESC\""))?;
@@ -732,6 +727,7 @@ fn apply_overlay(base: &mut FileBundleConfig, o: FileBundleConfig) {
     for (k, v) in o.usage_descriptions { base.usage_descriptions.insert(k, v); }
     base.signing.apply_overlay(o.signing);
     base.dmg.apply_overlay(o.dmg);
+    base.linux.apply_overlay(o.linux);
     base.privileged_updater.apply_overlay(o.privileged_updater);
 }
 

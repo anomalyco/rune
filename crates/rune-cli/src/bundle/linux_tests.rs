@@ -529,3 +529,362 @@ fn appimage_mock_tool_records_runtime_hashes_and_ingests_in_rune_update() {
         })
     );
 }
+
+fn make_png_header_bytes(width: u32, height: u32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(33);
+    buf.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    buf.extend_from_slice(&13u32.to_be_bytes());
+    buf.extend_from_slice(b"IHDR");
+    buf.extend_from_slice(&width.to_be_bytes());
+    buf.extend_from_slice(&height.to_be_bytes());
+    // bit depth 8, RGBA (6), compression 0, filter 0, interlace 0 + placeholder CRC
+    buf.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    buf
+}
+
+#[test]
+fn deb_depends_and_recommends_config_precedence_and_archive_output() {
+    use crate::bundle::archive::gunzip_bytes;
+    use crate::bundle::archive_tests::{parse_ar_members, parse_tar_entries};
+    use crate::bundle::linux::render_deb_control;
+
+    let td = TempDir::new("deb-deps");
+    write_minimal_crate(td.path());
+    let fake_bin = td.path().join("demo-bin");
+    fs::write(&fake_bin, b"\x7fELF-fake").expect("write fake bin");
+
+    // Default (no [bundle.deb]) omits Depends and Recommends completely.
+    let args = BundleArgs {
+        target: Some("x86_64-unknown-linux-gnu".to_string()),
+        bin_path: Some(fake_bin.clone()),
+        out_dir: Some(td.path().join("out-default")),
+        formats: vec![BundleFormat::Deb],
+        ..BundleArgs::default()
+    };
+    let default_cfg =
+        resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).expect("default");
+    let default_ctrl = render_deb_control(&default_cfg, 64).expect("default control");
+    assert!(!default_ctrl.contains("Depends:"));
+    assert!(!default_ctrl.contains("Recommends:"));
+
+    // Cargo.toml sets both depends and recommends.
+    fs::write(
+        td.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nedition = \"2024\"\n\
+         [package.metadata.rune.bundle.deb]\n\
+         depends = [\"libxkbcommon0\", \"libwayland-client0 (>= 1.20)\", \"libvulkan1 | libgl1\"]\n\
+         recommends = [\"xdg-utils\", \"fonts-noto-color-emoji\"]\n",
+    )
+    .expect("write Cargo.toml");
+    let cfg =
+        resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).expect("cargo cfg");
+    let ctrl = render_deb_control(&cfg, 64).expect("cargo control");
+    assert!(
+        ctrl.contains(
+            "Depends: libxkbcommon0, libwayland-client0 (>= 1.20), libvulkan1 | libgl1\n"
+        ),
+        "got:\n{ctrl}"
+    );
+    assert!(
+        ctrl.contains("Recommends: xdg-utils, fonts-noto-color-emoji\n"),
+        "got:\n{ctrl}"
+    );
+
+    // rune.toml overrides recommends only (preserving Cargo.toml depends), and [] clears it.
+    fs::write(
+        td.path().join("rune.toml"),
+        "[bundle.deb]\nrecommends = []\n",
+    )
+    .expect("write rune.toml");
+    let overlay_cfg = resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default())
+        .expect("overlay cfg");
+    let overlay_ctrl = render_deb_control(&overlay_cfg, 64).expect("overlay control");
+    assert!(overlay_ctrl.contains("Depends: libxkbcommon0, "));
+    assert!(!overlay_ctrl.contains("Recommends:"));
+
+    // Build actual .deb and inspect control.tar.gz -> control.
+    fs::write(
+        td.path().join("rune.toml"),
+        "[bundle.deb]\nrecommends = [\"xdg-utils (>= 1:1.1.3-4)\", \"python3:any\"]\n",
+    )
+    .expect("write rune.toml 2");
+    let build_args = BundleArgs {
+        out_dir: Some(td.path().join("out-deb")),
+        ..args
+    };
+    let build_cfg = resolve_bundle_config_with_env(&build_args, td.path(), &BundleEnv::default())
+        .expect("build cfg");
+    let outcome = execute_bundle_for_host_with_options(
+        &build_cfg,
+        BundleTargetOs::Linux,
+        &AppImageOptions::default(),
+    )
+    .expect("build deb");
+    let deb_bytes = fs::read(&outcome.receipt.artifacts[0].path).expect("read deb");
+    let members = parse_ar_members(&deb_bytes);
+    let ctrl_member = members
+        .iter()
+        .find(|(name, _, _)| name == "control.tar.gz")
+        .expect("control.tar.gz");
+    let ctrl_tar = parse_tar_entries(&gunzip_bytes(&ctrl_member.2).expect("gunzip control"));
+    let ctrl_entry = ctrl_tar
+        .iter()
+        .find(|e| e.0.trim_start_matches("./") == "control")
+        .expect("control entry");
+    let ctrl_text = String::from_utf8(ctrl_entry.7.clone()).expect("utf8 control");
+    assert!(ctrl_text.contains(
+        "Depends: libxkbcommon0, libwayland-client0 (>= 1.20), libvulkan1 | libgl1\n"
+    ));
+    assert!(ctrl_text.contains("Recommends: xdg-utils (>= 1:1.1.3-4), python3:any\n"));
+}
+
+#[test]
+fn deb_relations_reject_injection_and_malformed_entries() {
+    use crate::bundle::linux::{render_deb_control, validate_deb_relation};
+
+    for bad in [
+        "",
+        "   ",
+        "libfoo\nConflicts: bash",
+        "libfoo\r\nProvides: bash",
+        "libfoo\0bar",
+        "libfoo\t",
+        "libfoo\u{0085}Provides: bash",
+        "libfoo\u{2028}Provides: bash",
+        "libfoo, libbar",
+        "libfoo | ",
+        " | libfoo",
+        "a",
+        "LibFoo",
+        "libfoo:",
+        "libfoo:AMD64",
+        "libfoo (> 1.0)",
+        "libfoo (>= )",
+        "libfoo (>= 1.0",
+        "libfoo (>= 1.0) extra",
+        "libfoo (>= abc)",
+    ] {
+        assert!(
+            validate_deb_relation("deb.depends", bad).is_err(),
+            "expected rejection for {bad:?}"
+        );
+    }
+
+    // Direct mutation of ResolvedBundleConfig is still rejected by render_deb_control.
+    let td = TempDir::new("deb-inject");
+    write_minimal_crate(td.path());
+    let args = BundleArgs {
+        target: Some("x86_64-unknown-linux-gnu".to_string()),
+        formats: vec![BundleFormat::Deb],
+        ..BundleArgs::default()
+    };
+    let mut cfg =
+        resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).expect("cfg");
+    cfg.linux.deb_depends.push("libfoo\nEssential: yes".to_string());
+    assert!(render_deb_control(&cfg, 16).is_err());
+
+    // Unknown keys in [bundle.deb] and [bundle.linux] are rejected.
+    fs::write(td.path().join("rune.toml"), "[bundle.deb]\nsuggests = []\n").expect("write");
+    assert!(resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).is_err());
+    fs::write(td.path().join("rune.toml"), "[bundle.linux]\nbogus = true\n").expect("write");
+    assert!(resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).is_err());
+}
+
+#[test]
+fn linux_multiple_icons_stage_in_deb_tar_gz_and_appdir() {
+    use crate::bundle::archive::gunzip_bytes;
+    use crate::bundle::archive_tests::{parse_ar_members, parse_tar_entries};
+    use crate::bundle::linux::stage_appdir;
+
+    let td = TempDir::new("multi-icons");
+    write_minimal_crate(td.path());
+    let assets = td.path().join("assets");
+    fs::create_dir_all(&assets).expect("mkdir assets");
+    let png32 = make_png_header_bytes(32, 32);
+    let png128 = make_png_header_bytes(128, 128);
+    let png512 = make_png_header_bytes(512, 512);
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec();
+    fs::write(assets.join("icon-32.png"), &png32).expect("write 32");
+    fs::write(assets.join("icon-128.png"), &png128).expect("write 128");
+    fs::write(assets.join("icon-512.png"), &png512).expect("write 512");
+    fs::write(assets.join("icon.svg"), &svg).expect("write svg");
+    fs::write(assets.join("mac.icns"), b"icns").expect("write icns");
+    let fake_bin = td.path().join("demo-bin");
+    fs::write(&fake_bin, b"\x7fELF-fake").expect("write fake bin");
+
+    // Top-level macOS .icns is replaced on Linux when [bundle.linux].icons is configured.
+    fs::write(
+        td.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nedition = \"2024\"\n\
+         [package.metadata.rune.bundle]\n\
+         id = \"com.example.demo\"\n\
+         icon = \"assets/mac.icns\"\n\
+         [package.metadata.rune.bundle.linux]\n\
+         icons = [\"assets/icon-32.png\", \"assets/icon-128.png\", \"assets/icon-512.png\", \"assets/icon.svg\"]\n",
+    )
+    .expect("write Cargo.toml");
+
+    let out_dir = td.path().join("out");
+    let args = BundleArgs {
+        target: Some("x86_64-unknown-linux-gnu".to_string()),
+        bin_path: Some(fake_bin.clone()),
+        out_dir: Some(out_dir.clone()),
+        formats: vec![BundleFormat::LinuxDir, BundleFormat::TarGz, BundleFormat::Deb],
+        ..BundleArgs::default()
+    };
+    let cfg = resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).expect("cfg");
+    let outcome = execute_bundle_for_host_with_options(
+        &cfg,
+        BundleTargetOs::Linux,
+        &AppImageOptions::default(),
+    )
+    .expect("bundle");
+
+    let linux_dir = out_dir.join("demo-bin-linux-x86_64");
+    let desktop = fs::read_to_string(
+        linux_dir.join("usr/share/applications/com.example.demo.desktop"),
+    )
+    .expect("read desktop");
+    assert!(desktop.contains("Icon=com.example.demo\n"));
+    assert!(!linux_dir
+        .join("usr/share/icons/hicolor/256x256/apps/com.example.demo.icns")
+        .exists());
+
+    let expected = [
+        ("usr/share/icons/hicolor/32x32/apps/com.example.demo.png", png32.as_slice()),
+        ("usr/share/icons/hicolor/128x128/apps/com.example.demo.png", png128.as_slice()),
+        ("usr/share/icons/hicolor/512x512/apps/com.example.demo.png", png512.as_slice()),
+        ("usr/share/icons/hicolor/scalable/apps/com.example.demo.svg", svg.as_slice()),
+    ];
+
+    // Check .tar.gz contains every icon at its real hicolor path.
+    let tgz_art = outcome
+        .receipt
+        .artifacts
+        .iter()
+        .find(|a| a.format == BundleFormat::TarGz)
+        .expect("tgz");
+    let tgz_entries =
+        parse_tar_entries(&gunzip_bytes(&fs::read(&tgz_art.path).unwrap()).unwrap());
+    for (rel, bytes) in expected {
+        let want = format!("demo-bin-linux-x86_64/{rel}");
+        let found = tgz_entries.iter().find(|e| e.0 == want);
+        assert_eq!(found.map(|e| e.7.as_slice()), Some(bytes), "tar.gz missing {want}");
+    }
+
+    // Check .deb data.tar.gz contains every icon at its real hicolor path.
+    let deb_art = outcome
+        .receipt
+        .artifacts
+        .iter()
+        .find(|a| a.format == BundleFormat::Deb)
+        .expect("deb");
+    let members = parse_ar_members(&fs::read(&deb_art.path).unwrap());
+    let data_member = members
+        .iter()
+        .find(|(name, _, _)| name == "data.tar.gz")
+        .expect("data.tar.gz");
+    let deb_entries = parse_tar_entries(&gunzip_bytes(&data_member.2).unwrap());
+    for (rel, bytes) in expected {
+        let found = deb_entries
+            .iter()
+            .find(|e| e.0.trim_start_matches("./") == rel);
+        assert_eq!(found.map(|e| e.7.as_slice()), Some(bytes), "deb missing {rel}");
+    }
+
+    // AppDir picks the largest PNG (512x512) as its top-level icon.
+    let appdir = td.path().join("demo.AppDir");
+    stage_appdir(&cfg, &linux_dir, &appdir).expect("stage appdir");
+    assert_eq!(
+        fs::read(appdir.join("com.example.demo.png")).expect("appdir icon"),
+        png512
+    );
+
+    // Existing single-icon bundle (no [bundle.linux].icons) stays at hicolor/256x256/apps/.
+    fs::write(
+        td.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"1.2.3\"\nedition = \"2024\"\n\
+         [package.metadata.rune.bundle]\n\
+         id = \"com.example.demo\"\n\
+         icon = \"assets/icon-32.png\"\n",
+    )
+    .expect("write single-icon Cargo.toml");
+    let single_out = td.path().join("out-single");
+    let single_args = BundleArgs {
+        out_dir: Some(single_out.clone()),
+        formats: vec![BundleFormat::LinuxDir],
+        ..args
+    };
+    let single_cfg =
+        resolve_bundle_config_with_env(&single_args, td.path(), &BundleEnv::default())
+            .expect("single cfg");
+    execute_bundle_for_host_with_options(
+        &single_cfg,
+        BundleTargetOs::Linux,
+        &AppImageOptions::default(),
+    )
+    .expect("single bundle");
+    assert_eq!(
+        fs::read(
+            single_out.join(
+                "demo-bin-linux-x86_64/usr/share/icons/hicolor/256x256/apps/com.example.demo.png"
+            )
+        )
+        .expect("legacy 256x256 icon"),
+        png32
+    );
+}
+
+#[test]
+fn linux_icons_reject_traversal_invalid_png_duplicates_and_symlinks() {
+    use crate::bundle::linux::resolve_linux_icons;
+
+    let td = TempDir::new("bad-icons");
+    write_minimal_crate(td.path());
+    let args = BundleArgs {
+        target: Some("x86_64-unknown-linux-gnu".to_string()),
+        formats: vec![BundleFormat::LinuxDir],
+        ..BundleArgs::default()
+    };
+
+    for bad in [
+        "../escape.png",
+        "assets/../../escape.png",
+        "/etc/icon.png",
+        "C:\\\\icon.png",
+        "\\\\\\\\server\\\\share\\\\icon.png",
+        "assets/icon.icns",
+        "",
+    ] {
+        fs::write(
+            td.path().join("rune.toml"),
+            format!("[bundle.linux]\nicons = [\"{bad}\"]\n"),
+        )
+        .expect("write rune.toml");
+        assert!(
+            resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).is_err(),
+            "expected rejection for icon path {bad:?}"
+        );
+    }
+
+    let bad_png = td.path().join("bad.png");
+    fs::write(&bad_png, b"not a png at all, just text bytes").expect("write bad png");
+    assert!(resolve_linux_icons(&[bad_png], "com.example.demo").is_err());
+
+    let zero_png = td.path().join("zero.png");
+    fs::write(&zero_png, make_png_header_bytes(0, 64)).expect("write zero png");
+    assert!(resolve_linux_icons(&[zero_png], "com.example.demo").is_err());
+
+    let a = td.path().join("a.png");
+    let b = td.path().join("b.png");
+    fs::write(&a, make_png_header_bytes(64, 64)).expect("write a");
+    fs::write(&b, make_png_header_bytes(64, 64)).expect("write b");
+    assert!(resolve_linux_icons(&[a.clone(), b], "com.example.demo").is_err());
+
+    #[cfg(unix)]
+    {
+        let link = td.path().join("link.png");
+        std::os::unix::fs::symlink(&a, &link).expect("symlink");
+        assert!(resolve_linux_icons(&[link], "com.example.demo").is_err());
+    }
+}
