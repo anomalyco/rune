@@ -11,7 +11,7 @@ use super::super::phases::Item;
 use super::super::{Kind, MediaSource, Meta, Shared};
 use super::abi::{GstApi, GstState, GstStateChange};
 use super::audio_sink::{normalize_gst_audio_device, select_gst_audio_sink_with};
-use super::caps::build_appsink_caps;
+use super::caps::{VIDEO_APPSINK_CAPS, build_appsink_caps};
 use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
 use super::lifecycle::{
     BufferingInput, DmabufLifecycle, MediaStreamSlot, PlaybinChoice, PullWake, classify_buffering,
@@ -309,15 +309,16 @@ impl GstPipeline {
                 if allow_dmabuf {
                     import_formats = ns_linux::import_formats();
                 }
-                if import_formats.is_empty() {
-                    dmabuf_disabled = true;
-                }
                 let caps_str = build_appsink_caps(&import_formats, allow_dmabuf);
+                dmabuf_disabled |= caps_str == VIDEO_APPSINK_CAPS;
                 let c_caps = CString::new(caps_str)
                     .map_err(|_| "invalid appsink caps literal".to_owned())?;
                 let caps = GstCapsRef::from_str(api, &c_caps)?;
                 let max_buffers = if headless { 1 } else { 2 };
                 sink.appsink_configure(&caps, !headless, !headless, max_buffers);
+                if !dmabuf_disabled {
+                    let _proposed = sink.appsink_propose_dmabuf_video_meta();
+                }
                 if headless && sink.has_property(c"wait-on-eos") {
                     sink.set_bool_prop(c"wait-on-eos", false);
                 }
