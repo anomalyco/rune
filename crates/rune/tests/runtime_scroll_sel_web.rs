@@ -62,6 +62,8 @@ pub mod runtime {
             mod tail_gap_tests;
             #[path = "scroll/bottom_tests.rs"]
             mod tests;
+            #[path = "scroll/ime_follow_tests.rs"]
+            mod ime_follow_tests;
         }
         #[doc(hidden)]
         #[path = "."]

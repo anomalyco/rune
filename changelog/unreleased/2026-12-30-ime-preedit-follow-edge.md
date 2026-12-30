@@ -1,0 +1,1 @@
+- Call `Tx::follow_edge` automatically when an IME preedit opens, updates, or clears inside a multi-line `El::animate_edit_layout` text field without firing `El::on_input_change` (and without submitting), so pinned `stick_bottom` viewports ride the field's wrapping or unwrapping edge instead of borrowing negative slack or holding stale positive slack.
