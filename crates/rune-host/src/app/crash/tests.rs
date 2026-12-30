@@ -387,7 +387,7 @@ fn crash_subprocess_entry() {
                     let mut info: libc::Dl_info = core::mem::zeroed();
                     if libc::dladdr(sym, &mut info) != 0 && !info.dli_fbase.is_null() {
                         let expected_off = (sym as usize).saturating_sub(info.dli_fbase as usize);
-                        let _ = std::fs::write(dir.join("expected.off"), expected_off.to_string());
+                        drop(std::fs::write(dir.join("expected.off"), expected_off.to_string()));
                     }
                     let fault: extern "C" fn() = core::mem::transmute(sym);
                     fault();
@@ -529,7 +529,7 @@ fn crash_subprocess_entry() {
                     let sym = GetProcAddress(handle, b"rune_test_late_fault\0".as_ptr());
                     assert!(!sym.is_null(), "GetProcAddress failed for rune_test_late_fault");
                     let expected_off = (sym as usize).saturating_sub(handle as usize);
-                    let _ = std::fs::write(dir.join("expected.off"), expected_off.to_string());
+                    drop(std::fs::write(dir.join("expected.off"), expected_off.to_string()));
                     let fault: extern "C" fn() = core::mem::transmute(sym);
                     fault();
                 }

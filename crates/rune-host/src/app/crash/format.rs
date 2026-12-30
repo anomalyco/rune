@@ -89,7 +89,7 @@ impl ModuleSnapshot {
     }
 
     /// Returns whether any entry in this snapshot has load base `base`.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     pub(super) fn contains_base(&self, base: usize) -> bool {
         self.entries.iter().any(|e| e.base == base)
     }
