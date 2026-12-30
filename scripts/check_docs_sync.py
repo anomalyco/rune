@@ -7,11 +7,14 @@ Checks:
 2. Example package directories under `examples/` against `examples/README.md`.
 3. Built-in CLI commands in `crates/rune-cli/src/args/help.rs` (`BUILTIN_SUMMARIES`)
    against the `## Commands` list in `crates/rune-cli/README.md`.
+4. Workspace `crates/...` file, directory, glob, and link references in hand-written
+   Markdown docs against the repository tree.
 """
 
 from __future__ import annotations
 
 import argparse
+import glob
 import re
 import sys
 from pathlib import Path
@@ -25,6 +28,9 @@ API_FIELD_RE = re.compile(r"^- `(El|Cx|Tx|App|AppSpec)\.([A-Za-z_][A-Za-z0-9_]*)
 CODE_SPAN_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1")
 REF_RE = re.compile(r"\b(El|Cx|Tx|App|AppSpec)(::|\.)([A-Za-z_][A-Za-z0-9_]*)\b")
 BRACE_REF_RE = re.compile(r"\b(El|Cx|Tx|App|AppSpec)::\{([^}]+)\}")
+CRATE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./-])crates/[A-Za-z0-9_./*{},-]+")
+BRACE_PATH_RE = re.compile(r"^(.*)\{([^}]+)\}(.*)$")
+CRATE_LINK_RE = re.compile(r"\]\((crates/[^)#\s]+)(?:#[^)]+)?\)")
 
 EXAMPLE_ROW_RE = re.compile(r"^\|\s*\[`([^`]+)`\]\(([^)]+)\)\s*\|")
 CLI_BUILTIN_ENTRY_RE = re.compile(r'\(\s*"([a-z][a-z0-9-]*)"\s*,', re.MULTILINE)
@@ -66,8 +72,19 @@ def collect_handwritten_docs(root: Path) -> list[Path]:
     return sorted(paths)
 
 
-def iter_inline_code_spans(text: str):
-    """Yield `(line_number, span_content)` for inline code spans outside fenced blocks."""
+def collect_source_path_docs(root: Path) -> list[Path]:
+    """Return hand-written Markdown docs checked for stale `crates/...` paths."""
+    paths = set(collect_handwritten_docs(root))
+    notices = root / "THIRD_PARTY_NOTICES.md"
+    if notices.is_file():
+        paths.add(notices)
+    for p in root.glob("scripts/*/README.md"):
+        paths.add(p)
+    return sorted(paths)
+
+
+def iter_non_fenced_lines(text: str):
+    """Yield `(line_number, line)` for Markdown lines outside fenced code blocks."""
     in_fence = False
     fence_char = ""
     fence_len = 0
@@ -85,6 +102,12 @@ def iter_inline_code_spans(text: str):
                 in_fence = False
                 continue
             continue
+        yield lineno, line
+
+
+def iter_inline_code_spans(text: str):
+    """Yield `(line_number, span_content)` for inline code spans outside fenced blocks."""
+    for lineno, line in iter_non_fenced_lines(text):
         for m in CODE_SPAN_RE.finditer(line):
             yield lineno, m.group(2)
 
@@ -239,12 +262,50 @@ def check_cli_commands(root: Path) -> list[str]:
     return errors
 
 
+def _expand_crate_path(raw: str) -> list[str]:
+    bm = BRACE_PATH_RE.match(raw)
+    if not bm:
+        return [raw]
+    prefix, body, suffix = bm.groups()
+    return [f"{prefix}{part.strip()}{suffix}" for part in body.split(",") if part.strip()]
+
+
+def _crate_path_exists(root: Path, candidate: str) -> bool:
+    if "*" in candidate:
+        return bool(glob.glob(str(root / candidate)))
+    return (root / candidate).exists()
+
+
+def check_source_paths(root: Path) -> list[str]:
+    """Check `crates/...` file, directory, glob, and link references in docs."""
+    errors: list[str] = []
+    for doc in collect_source_path_docs(root):
+        rel = doc.relative_to(root).as_posix()
+        text = doc.read_text(encoding="utf-8")
+        for lineno, line in iter_non_fenced_lines(text):
+            for span_match in CODE_SPAN_RE.finditer(line):
+                span = span_match.group(2)
+                for m in CRATE_PATH_RE.finditer(span):
+                    raw = m.group(0).rstrip(".,;:)")
+                    if "..." in raw:
+                        continue
+                    for cand in _expand_crate_path(raw):
+                        if not _crate_path_exists(root, cand):
+                            errors.append(f"{rel}:{lineno}: `{cand}` does not exist")
+            for m in CRATE_LINK_RE.finditer(line):
+                target = m.group(1)
+                if not (root / target).exists():
+                    errors.append(f"{rel}:{lineno}: link target `{target}` does not exist")
+    return errors
+
+
 def check_all(root: Path) -> list[str]:
     """Run all hand-written documentation sync checks against `root`."""
     return [
         *check_api_refs(root),
         *check_examples_index(root),
         *check_cli_commands(root),
+        *check_source_paths(root),
     ]
 
 

@@ -118,6 +118,50 @@ class CheckDocsSyncTests(unittest.TestCase):
             self.assertIn("missing built-in command `rune help`", joined)
             self.assertIn("documented command `rune bogus` is not in BUILTIN_SUMMARIES", joined)
 
+    def test_catches_stale_source_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            write_file(root / "crates" / "rune" / "src" / "ok.rs", "")
+            write_file(root / "crates" / "rune" / "assets" / "icon.png", "")
+            write_file(
+                root / "ARCHITECTURE.md",
+                "\n".join(
+                    [
+                        "Valid: `crates/rune/src/ok.rs`, `crates/rune/assets/*.png`, [ok](crates/rune/src/ok.rs).",
+                        "Missing file: `crates/rune/src/moved.rs`.",
+                        "Missing dir: `crates/rune-text/assets/`.",
+                        "Missing glob: `crates/rune/src/cursor/*.png`.",
+                        "Missing brace: `crates/rune/src/{ok.rs,gone.rs}`.",
+                        "Missing link: [gone](crates/rune/src/gone.rs#L1).",
+                        "```text",
+                        "`crates/rune/src/ignored_in_fence.rs`",
+                        "```",
+                    ]
+                )
+                + "\n",
+            )
+            write_file(
+                root / "THIRD_PARTY_NOTICES.md",
+                "Assets under `crates/rune-text/assets/` and `crates/rune/src/cursor/*.png`.\n",
+            )
+            write_file(
+                root / "scripts" / "demo" / "README.md",
+                "See `crates/rune/src/old.rs`.\n",
+            )
+            errors = check_docs_sync.check_source_paths(root)
+            joined = "\n".join(errors)
+            self.assertIn("ARCHITECTURE.md:2: `crates/rune/src/moved.rs` does not exist", joined)
+            self.assertIn("ARCHITECTURE.md:3: `crates/rune-text/assets/` does not exist", joined)
+            self.assertIn("ARCHITECTURE.md:4: `crates/rune/src/cursor/*.png` does not exist", joined)
+            self.assertIn("ARCHITECTURE.md:5: `crates/rune/src/gone.rs` does not exist", joined)
+            self.assertIn("ARCHITECTURE.md:6: link target `crates/rune/src/gone.rs` does not exist", joined)
+            self.assertIn("THIRD_PARTY_NOTICES.md:1: `crates/rune-text/assets/` does not exist", joined)
+            self.assertIn("THIRD_PARTY_NOTICES.md:1: `crates/rune/src/cursor/*.png` does not exist", joined)
+            self.assertIn("scripts/demo/README.md:1: `crates/rune/src/old.rs` does not exist", joined)
+            self.assertNotIn("ok.rs", joined)
+            self.assertNotIn("ignored_in_fence.rs", joined)
+
     def test_repo_passes(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         self.assertEqual(check_docs_sync.check_all(repo_root), [])
