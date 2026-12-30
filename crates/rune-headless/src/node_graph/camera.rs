@@ -340,6 +340,36 @@ impl NodeGraphState {
         }
     }
 
+    /// Zooms and centres the camera on the world-space rectangle `rect` (`[x, y, width, height]`),
+    /// allowing the scale to grow above `1.0` within the configured `min_scale..=max_scale`
+    /// bounds.
+    ///
+    /// Non-finite or non-positive-area rectangles are ignored.
+    pub fn zoom_to_rect(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        if !rect.iter().all(|v| v.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 {
+            return;
+        }
+        let mut geom = self.camera.geom();
+        geom.grows = true;
+        let (scale, pan) = geom.fit_rect_rotated(rect, self.camera.rotation());
+        self.camera.set_view(ZoomPanView::Held { scale, pan }, tx);
+        self.sync_live_shapes();
+    }
+
+    /// Returns whether the one-shot box-zoom tool is currently armed.
+    pub fn box_zoom_mode(&self) -> bool {
+        self.box_zoom_mode
+    }
+
+    /// Arms or disarms the one-shot box-zoom tool.
+    ///
+    /// While armed, the next primary pointer drag on the background or a node draws a zoom marquee
+    /// and automatically exits box-zoom mode on commit, a tiny (`< 8` pt) drag, cancellation, or
+    /// `Escape`.
+    pub fn set_box_zoom_mode(&mut self, enabled: bool) {
+        self.box_zoom_mode = enabled;
+    }
+
     /// Measures and records an unbounded camera geometry for `viewport`.
     pub fn measure_viewport(
         &self,

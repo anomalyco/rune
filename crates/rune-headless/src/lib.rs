@@ -266,7 +266,7 @@ pub use node_graph::{
     DEFAULT_SELF_LOOP_RADIUS, EdgeLabelCtx, EdgeMarker, EdgeMarkerKind, EdgeMarkers, EdgeRouter,
     EdgeRouting, EdgeStroke, EdgeStyle, ErasedNodeGraph, GraphEdge, GraphEdgeId, GraphNode,
     GraphNodeId, GraphPortId, GridStyle, GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace,
-    NodeGraph, NodeGraphChange, NodeGraphChangeHandler, NodeGraphConnectionValidator,
+    MarqueeAction, NodeGraph, NodeGraphChange, NodeGraphChangeHandler, NodeGraphConnectionValidator,
     NodeGraphEdgeLabelPressHandler, NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction,
     NodeGraphLook, NodeGraphNodeActivateHandler, NodeGraphPhase, NodeGraphReparentValidator,
     NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,

@@ -29,6 +29,7 @@ fn canonical_type_ids_match_rune_headless() {
     assert_eq!(TypeId::of::<crate::NodeRenderCtx>(), TypeId::of::<rune_headless::NodeRenderCtx>());
     assert_eq!(TypeId::of::<crate::NodeGraphLook>(), TypeId::of::<rune_headless::NodeGraphLook>());
     assert_eq!(TypeId::of::<crate::ArrowKeys>(), TypeId::of::<rune_headless::ArrowKeys>());
+    assert_eq!(TypeId::of::<crate::MarqueeAction>(), TypeId::of::<rune_headless::MarqueeAction>());
     assert_eq!(TypeId::of::<crate::NodeGraphChange>(), TypeId::of::<rune_headless::NodeGraphChange>());
     assert_eq!(TypeId::of::<crate::NodeGraphPhase>(), TypeId::of::<rune_headless::NodeGraphPhase>());
     assert_eq!(TypeId::of::<crate::HitSpace>(), TypeId::of::<rune_headless::HitSpace>());
@@ -550,4 +551,31 @@ fn kit_reexports_and_struct_literal_locks() {
     assert!(graph.connect(edge.from, edge.to).is_ok());
     assert!(graph.edge_routing().is_multigraph());
     assert!(!graph.default_edge_markers().is_empty());
+}
+
+#[test]
+fn kit_node_graph_forwards_marquee_action_zoom() {
+    struct App {
+        graph: NodeGraphState,
+        kit: Kit,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().size(800.0, 600.0).child(
+            NodeGraph::new(|a: &mut App| &mut a.graph)
+                .key("kg")
+                .marquee_action(MarqueeAction::Zoom)
+                .build(&s.graph, [800.0, 600.0], &s.kit),
+        )
+    }
+    let mut rt = Runtime::new(
+        App { graph: NodeGraphState::new(), kit: Kit::neutral(true) },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let root = find_a11y(&tree, "kg").expect("graph a11y node");
+    let desc = root["description"].as_str().unwrap_or_default();
+    assert!(desc.contains("Shift+drag to box zoom"), "unexpected description: {desc}");
 }
