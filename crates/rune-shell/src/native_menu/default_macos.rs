@@ -528,6 +528,7 @@ fn sync_about(app: &NSApplication) {
 /// equivalent unless another item in the menu bar claims it, so an app's own item (Close Tab
 /// ⌘W, custom ⌘Q) wins whichever was added first.
 #[doc(hidden)] pub fn sync_standard_objc(app: &NSApplication) {
+    super::standard_macos::disarm_repeat();
     sync_about(app);
     if let Some(edit) = app
         .main_menu()

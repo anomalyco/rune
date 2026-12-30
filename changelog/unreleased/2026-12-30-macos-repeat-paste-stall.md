@@ -1,0 +1,1 @@
+- Keep repeated pastes advancing smoothly while holding ⌘V on macOS by forwarding matching key-repeat events of an already-dispatched standard Paste shortcut directly to the focused `RuneView` before `NSMenu` flashes the menu-bar title, while keeping the initial press, layout translation, System Settings overrides, and paste-before-key FIFO ordering intact.

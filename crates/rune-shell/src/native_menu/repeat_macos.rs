@@ -97,13 +97,13 @@ impl Drop for Monitor {
     }
 }
 
-fn item_is_enabled(item: &NSMenuItem) -> bool {
+pub(super) fn item_is_enabled(item: &NSMenuItem) -> bool {
     // SAFETY: `item` is a live `NSMenuItem`; `-isEnabled` returns `BOOL`.
     let ok: BOOL = unsafe { msg_send![item, isEnabled] };
     from_objc_bool(ok)
 }
 
-fn item_is_hidden(item: &NSMenuItem) -> bool {
+pub(super) fn item_is_hidden(item: &NSMenuItem) -> bool {
     // SAFETY: `item` is a live `NSMenuItem`; `-isHidden` returns `BOOL`.
     let ok: BOOL = unsafe { msg_send![item, isHidden] };
     from_objc_bool(ok)
@@ -122,7 +122,7 @@ fn item_modifier_mask(item: &NSMenuItem) -> NSEventModifierFlags {
     unsafe { msg_send![item, keyEquivalentModifierMask] }
 }
 
-fn has_user_key_equivalent(item: &NSMenuItem) -> bool {
+pub(super) fn has_user_key_equivalent(item: &NSMenuItem) -> bool {
     // System Settings can replace an item's shortcut; AppKit owns those overrides.
     // SAFETY: `item` is a live `NSMenuItem`; `-userKeyEquivalent` returns `+0` `NSString *`.
     let raw_user_key: *const AnyObject = unsafe { msg_send![item, userKeyEquivalent] };

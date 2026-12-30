@@ -43,6 +43,107 @@ const fn item(role: Role, menu: &'static str, title: &'static str, action: &'sta
     ITEMS.iter().find(|i| i.action == action)
 }
 
+#[doc(hidden)] pub fn by_role(role: Role) -> Option<&'static Standard> {
+    ITEMS.iter().find(|i| i.role == role)
+}
+
+impl Role {
+    /// Whether repeated `KeyDown` events of an already-dispatched standard menu shortcut may
+    /// bypass `NSMenu::performKeyEquivalent:` on macOS to avoid AppKit's blocking menu-bar flash.
+    #[inline]
+    #[doc(hidden)] pub const fn bypasses_menu_flash_on_repeat(self) -> bool {
+        matches!(self, Self::Paste)
+    }
+}
+
+/// The standard menu action last dispatched by AppKit for a `KeyDown` event, used on macOS to
+/// route subsequent `isARepeat` events of the same held chord straight to the same `RuneView`
+/// before `NSMenu::performKeyEquivalent:` flashes the menu-bar title and stalls the main thread.
+///
+/// Arming only after AppKit itself delivers the initial press preserves keyboard-layout
+/// translation (including Dvorak–QWERTY ⌘ and non-Latin layouts), System Settings user key
+/// equivalents, menu-item precedence, and hosted native-view `performKeyEquivalent:` handling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct ArmedRepeat {
+    pub role: Role,
+    pub window_number: isize,
+    pub view_addr: usize,
+    pub key_code: u16,
+    /// `NSEvent.modifierFlags` masked to [`super::key_equivalent::MODIFIER_MASK`].
+    pub flags: usize,
+    /// `NSEvent.charactersIgnoringModifiers`, so switching input source mid-hold re-arms via AppKit.
+    pub chars: String,
+}
+
+/// A macOS `KeyDown` reduced to the fields [`RepeatBypass::match_or_disarm`] checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct RepeatKeyDown<'a> {
+    pub repeat: bool,
+    pub key_code: Option<u16>,
+    pub flags: usize,
+    pub chars: &'a str,
+    /// `NSEvent.windowNumber` (`0` when AppKit omits a window number on the event).
+    pub event_window_number: isize,
+    /// `NSApp.keyWindow.windowNumber`.
+    pub key_window_number: isize,
+    /// Address of `NSApp.keyWindow.firstResponder` when it is a `RuneView`.
+    pub responder_addr: usize,
+}
+
+/// State machine tracking whether a held standard menu shortcut may bypass `NSMenu`'s repeat flash.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub enum RepeatBypass {
+    #[default]
+    Idle,
+    Armed(ArmedRepeat),
+}
+
+impl RepeatBypass {
+    #[inline]
+    #[doc(hidden)] pub const fn is_armed(&self) -> bool {
+        matches!(self, Self::Armed(_))
+    }
+
+    /// Arms bypass for `armed` when its [`Role`] opts in; otherwise resets to [`Self::Idle`].
+    #[doc(hidden)] pub fn arm(&mut self, mut armed: ArmedRepeat) -> bool {
+        if !armed.role.bypasses_menu_flash_on_repeat() {
+            *self = Self::Idle;
+            return false;
+        }
+        armed.flags &= super::key_equivalent::MODIFIER_MASK;
+        *self = Self::Armed(armed);
+        true
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn disarm(&mut self) {
+        *self = Self::Idle;
+    }
+
+    /// Returns the armed [`Role`] if `press` is a matching repeat of the held chord in the same
+    /// window and `RuneView`; otherwise disarms and returns `None` so AppKit handles the event.
+    #[doc(hidden)] pub fn match_or_disarm(&mut self, press: RepeatKeyDown<'_>) -> Option<Role> {
+        let Self::Armed(armed) = self else {
+            return None;
+        };
+        let flags = press.flags & super::key_equivalent::MODIFIER_MASK;
+        let same_window = press.key_window_number == armed.window_number
+            && (press.event_window_number == 0 || press.event_window_number == armed.window_number);
+        if press.repeat
+            && press.key_code == Some(armed.key_code)
+            && flags == armed.flags
+            && press.chars == armed.chars
+            && same_window
+            && press.responder_addr == armed.view_addr
+        {
+            Some(armed.role)
+        } else {
+            *self = Self::Idle;
+            None
+        }
+    }
+}
+
 impl Standard {
     /// What the app calls it (`rune::set_labels`); `title` is its English.
     #[doc(hidden)] pub fn label(&self) -> crate::Label<'static> {
@@ -371,5 +472,101 @@ mod tests {
         assert_eq!(trailing_anchor_index(&[Foreign, Anchored, Foreign, Foreign]), None);
         // Interleaved foreign items pick the first foreign item after the last appended app item.
         assert_eq!(trailing_anchor_index(&[Foreign, Appended, Foreign, Appended, Foreign]), Some(4));
+    }
+
+    #[test]
+    fn repeat_bypass_arms_only_for_paste_and_matches_same_held_chord() {
+        use super::super::key_equivalent::{COMMAND, OPTION};
+        const CAPS_LOCK: usize = 1 << 16;
+        const FUNCTION: usize = 1 << 23;
+
+        let mut bypass = RepeatBypass::default();
+        assert!(!bypass.is_armed());
+        assert_eq!(by_role(Role::Paste).map(|i| i.action), Some("paste:"));
+
+        let armed = |role, flags, chars: &str| ArmedRepeat {
+            role,
+            window_number: 42,
+            view_addr: 0x1000,
+            key_code: 0x09,
+            flags,
+            chars: chars.to_owned(),
+        };
+        let press = |flags, chars| RepeatKeyDown {
+            repeat: true,
+            key_code: Some(0x09),
+            flags,
+            chars,
+            event_window_number: 42,
+            key_window_number: 42,
+            responder_addr: 0x1000,
+        };
+
+        // Other standard roles never arm and clear any previously armed Paste.
+        for role in [Role::Undo, Role::Redo, Role::Cut, Role::Copy, Role::SelectAll, Role::Minimize, Role::Close] {
+            assert!(bypass.arm(armed(Role::Paste, COMMAND, "v")));
+            assert!(!bypass.arm(armed(role, COMMAND, "v")), "{role:?}");
+            assert!(!bypass.is_armed(), "{role:?}");
+        }
+
+        // Paste arms, ignores non-menu modifier bits, and stays armed across consecutive repeats.
+        assert!(bypass.arm(armed(Role::Paste, COMMAND | CAPS_LOCK, "v")));
+        assert_eq!(bypass.match_or_disarm(press(COMMAND, "v")), Some(Role::Paste));
+        assert_eq!(bypass.match_or_disarm(press(COMMAND | FUNCTION, "v")), Some(Role::Paste));
+        assert_eq!(
+            bypass.match_or_disarm(RepeatKeyDown { event_window_number: 0, ..press(COMMAND, "v") }),
+            Some(Role::Paste),
+        );
+        assert!(bypass.is_armed());
+
+        // Remapped shortcuts (e.g. ⌥⌘V in System Settings) stay armed on the exact chord AppKit matched.
+        assert!(bypass.arm(armed(Role::Paste, COMMAND | OPTION, "v")));
+        assert_eq!(bypass.match_or_disarm(press(COMMAND | OPTION, "v")), Some(Role::Paste));
+    }
+
+    #[test]
+    fn repeat_bypass_disarms_on_fresh_press_or_any_context_change() {
+        use super::super::key_equivalent::{COMMAND, SHIFT};
+
+        let base_armed = || ArmedRepeat {
+            role: Role::Paste,
+            window_number: 42,
+            view_addr: 0x1000,
+            key_code: 0x09,
+            flags: COMMAND,
+            chars: "v".to_owned(),
+        };
+        let base_press = || RepeatKeyDown {
+            repeat: true,
+            key_code: Some(0x09),
+            flags: COMMAND,
+            chars: "v",
+            event_window_number: 42,
+            key_window_number: 42,
+            responder_addr: 0x1000,
+        };
+        let mismatches = [
+            ("fresh press", RepeatKeyDown { repeat: false, ..base_press() }),
+            ("different key code", RepeatKeyDown { key_code: Some(0x08), ..base_press() }),
+            ("missing key code", RepeatKeyDown { key_code: None, ..base_press() }),
+            ("changed modifiers", RepeatKeyDown { flags: COMMAND | SHIFT, ..base_press() }),
+            ("changed chars", RepeatKeyDown { chars: "м", ..base_press() }),
+            ("different event window", RepeatKeyDown { event_window_number: 99, ..base_press() }),
+            ("different key window", RepeatKeyDown { key_window_number: 99, ..base_press() }),
+            ("different responder", RepeatKeyDown { responder_addr: 0x2000, ..base_press() }),
+        ];
+        for (label, ev) in mismatches {
+            let mut bypass = RepeatBypass::default();
+            assert!(bypass.arm(base_armed()));
+            assert_eq!(bypass.match_or_disarm(ev), None, "{label}");
+            assert!(!bypass.is_armed(), "{label} must disarm");
+            assert_eq!(bypass.match_or_disarm(base_press()), None, "{label} stays disarmed");
+        }
+
+        let mut bypass = RepeatBypass::default();
+        assert!(bypass.arm(base_armed()));
+        bypass.disarm();
+        assert!(!bypass.is_armed());
+        assert_eq!(bypass.match_or_disarm(base_press()), None);
     }
 }

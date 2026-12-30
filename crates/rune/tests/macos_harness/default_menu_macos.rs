@@ -513,6 +513,43 @@ pub fn main() {
         assert_eq!(menu_titles(&app_menu), german_titles);
         rune::set_labels(|_| None);
         app.set_main_menu(None);
+
+        // Repeat-bypass availability check for standard `paste:` tracks visibility, enabled state
+        // (including enclosing Edit menu), nil target, and yielding when a custom item claims ⌘V.
+        use rune_shell::native_menu::standard_macos;
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let root = default_macos::ensure_objc(&app);
+        default_macos::add_standard_objc(&app);
+        assert!(standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let edit_top = root.item_at_index(1).unwrap();
+        let edit_menu = edit_top.submenu().unwrap();
+        let paste_item = (0..edit_menu.number_of_items())
+            .filter_map(|i| edit_menu.item_at_index(i))
+            .find(|i| item_action(i) == Some(sel!(paste:)))
+            .expect("standard Paste item");
+        let _: () = msg_send![&edit_menu, setAutoenablesItems: rune_objc::NO];
+        let _: () = msg_send![&paste_item, setEnabled: rune_objc::NO];
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let _: () = msg_send![&paste_item, setEnabled: rune_objc::YES];
+        paste_item.set_hidden(true);
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        paste_item.set_hidden(false);
+        let _: () = msg_send![&root, setAutoenablesItems: rune_objc::NO];
+        let _: () = msg_send![&edit_top, setEnabled: rune_objc::NO];
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let _: () = msg_send![&edit_top, setEnabled: rune_objc::YES];
+        let _: () = msg_send![&paste_item, setTarget: app.as_ptr().cast::<AnyObject>()];
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let _: () = msg_send![&paste_item, setTarget: std::ptr::null::<AnyObject>()];
+        assert!(standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let custom_paste = make_item("Custom Paste", Some(sel!(runeMenuAction:)), "v");
+        default_macos::adding_objc(&app, || edit_menu.add_item(&custom_paste));
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        edit_menu.remove_item(&custom_paste);
+        default_macos::sync_standard_objc(&app);
+        assert!(standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        standard_macos::shutdown();
+        app.set_main_menu(None);
     }
     println!("PASS: default titles/selectors/keys, Services, idempotence, custom and empty menus preserved; standard Edit/Window items, nil targets, Mac menu order, custom equivalents win (including ⌘Q across promote), custom About hides/restores standard About, shared menus kept, no Quit until promoted, trailing AppKit items stay after app items on set_menu, untagged default app menu follows set_labels");
 }
