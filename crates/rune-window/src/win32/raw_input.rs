@@ -1,5 +1,6 @@
 //! Win32 Raw Input registration and hardware mouse/keyboard event decoding (`WM_INPUT`).
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{self, size_of};
 use std::ptr;
@@ -12,15 +13,17 @@ use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_NUMLOCK, VK_SHIFT,
 };
 use rune_win32::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-    RAWKEYBOARD, RID_INPUT, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD,
-    RIM_TYPEMOUSE, RegisterRawInputDevices,
+    GetRawInputData, HRAWINPUT, MOUSE_ATTRIBUTES_CHANGED, MOUSE_MOVE_ABSOLUTE,
+    MOUSE_VIRTUAL_DESKTOP, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT,
+    RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+    RegisterRawInputDevices,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    RI_KEY_E0, RI_KEY_E1, RI_MOUSE_BUTTON_1_DOWN, RI_MOUSE_BUTTON_1_UP, RI_MOUSE_BUTTON_2_DOWN,
-    RI_MOUSE_BUTTON_2_UP, RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_3_UP, RI_MOUSE_BUTTON_4_DOWN,
-    RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL,
-    RI_MOUSE_WHEEL, WHEEL_DELTA, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetSystemMetrics, RI_KEY_E0, RI_KEY_E1, RI_MOUSE_BUTTON_1_DOWN, RI_MOUSE_BUTTON_1_UP,
+    RI_MOUSE_BUTTON_2_DOWN, RI_MOUSE_BUTTON_2_UP, RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_3_UP,
+    RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP,
+    RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, WHEEL_DELTA, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, RawKeyEvent};
@@ -28,8 +31,127 @@ use crate::event_loop::DeviceEvents;
 use crate::keyboard::scancode::from_win32_scancode;
 use crate::keyboard::{KeyCode, PhysicalKey};
 
+/// Maximum normalized coordinate reported by `RAWMOUSE` when `MOUSE_MOVE_ABSOLUTE` is set.
+const RAW_MOUSE_ABSOLUTE_MAX: f64 = 65535.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AbsMouseSample {
+    device_id: DeviceId,
+    virtual_desktop: bool,
+    width: i32,
+    height: i32,
+    x: f64,
+    y: f64,
+}
+
+/// Converts normalized `MOUSE_MOVE_ABSOLUTE` `RAWMOUSE` samples (such as Remote Desktop and
+/// Hyper-V virtual mice) into relative pixel deltas without jumping on the first sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct AbsoluteMouseTracker {
+    last: Option<AbsMouseSample>,
+}
+
+impl AbsoluteMouseTracker {
+    pub(super) const fn new() -> Self {
+        Self { last: None }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.last = None;
+    }
+
+    pub(super) fn reset_device(&mut self, device_id: DeviceId) {
+        if self.last.is_some_and(|s| s.device_id == device_id) {
+            self.last = None;
+        }
+    }
+
+    fn sample(
+        &mut self,
+        device_id: DeviceId,
+        last_x: i32,
+        last_y: i32,
+        virtual_desktop: bool,
+        screen_size: (i32, i32),
+        button_flags: u32,
+    ) -> Option<(f64, f64)> {
+        // Button-only and wheel-only packets on some RDP/VM drivers carry `MOUSE_MOVE_ABSOLUTE`
+        // with `(0, 0)` instead of the current pointer position; do not jump or overwrite `last`.
+        if button_flags != 0 && last_x == 0 && last_y == 0 {
+            return None;
+        }
+        let (width, height) = screen_size;
+        if width <= 0 || height <= 0 {
+            self.last = None;
+            return None;
+        }
+        let x = (f64::from(last_x) / RAW_MOUSE_ABSOLUTE_MAX) * f64::from(width);
+        let y = (f64::from(last_y) / RAW_MOUSE_ABSOLUTE_MAX) * f64::from(height);
+        let prev = self.last.replace(AbsMouseSample { device_id, virtual_desktop, width, height, x, y })?;
+        if prev.device_id != device_id
+            || prev.virtual_desktop != virtual_desktop
+            || prev.width != width
+            || prev.height != height
+        {
+            return None;
+        }
+        let (dx, dy) = (x - prev.x, y - prev.y);
+        (dx != 0.0 || dy != 0.0).then_some((dx, dy))
+    }
+}
+
+thread_local! {
+    static ABS_MOUSE: Cell<AbsoluteMouseTracker> = const { Cell::new(AbsoluteMouseTracker::new()) };
+}
+
+/// Clears the thread's cached `MOUSE_MOVE_ABSOLUTE` baseline so the next sample re-seeds cleanly.
+pub(crate) fn reset_absolute_mouse() {
+    ABS_MOUSE.with(|c| c.set(AbsoluteMouseTracker::new()));
+}
+
+/// Clears the cached `MOUSE_MOVE_ABSOLUTE` baseline when `device_id` is removed.
+pub(crate) fn reset_absolute_mouse_device(device_id: DeviceId) {
+    ABS_MOUSE.with(|c| {
+        let mut tracker = c.get();
+        tracker.reset_device(device_id);
+        c.set(tracker);
+    });
+}
+
+fn absolute_mouse_screen_size(virtual_desktop: bool) -> (i32, i32) {
+    let (cx, cy) = if virtual_desktop {
+        (SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN)
+    } else {
+        (SM_CXSCREEN, SM_CYSCREEN)
+    };
+    // SAFETY: `GetSystemMetrics` is a pure query for documented screen-dimension indices.
+    unsafe { (GetSystemMetrics(cx), GetSystemMetrics(cy)) }
+}
+
+/// Decodes a `RAWMOUSE` motion sample into a non-zero `(dx, dy)` delta in device counts/pixels.
+pub(super) fn decode_raw_mouse_motion(
+    tracker: &mut AbsoluteMouseTracker,
+    device_id: DeviceId,
+    flags: u16,
+    last_x: i32,
+    last_y: i32,
+    button_flags: u32,
+    screen_size: impl FnOnce(bool) -> (i32, i32),
+) -> Option<(f64, f64)> {
+    if (flags & MOUSE_ATTRIBUTES_CHANGED) != 0 {
+        tracker.reset();
+    }
+    if (flags & MOUSE_MOVE_ABSOLUTE) == 0 {
+        let (x, y) = (f64::from(last_x), f64::from(last_y));
+        return (x != 0.0 || y != 0.0).then_some((x, y));
+    }
+    let virtual_desktop = (flags & MOUSE_VIRTUAL_DESKTOP) != 0;
+    tracker.sample(device_id, last_x, last_y, virtual_desktop, screen_size(virtual_desktop), button_flags)
+}
+
 /// Registers or unregisters raw mouse and keyboard hardware events for `target`.
 pub(crate) fn register_all_mice_and_keyboards(target: HWND, filter: DeviceEvents) -> bool {
+    reset_absolute_mouse();
     let (hwnd_target, flags) = match filter {
         DeviceEvents::Never => (ptr::null_mut(), RIDEV_REMOVE),
         DeviceEvents::WhenFocused => (target, RIDEV_DEVNOTIFY),
@@ -78,23 +200,33 @@ pub(crate) fn dispatch_raw_input(data: RAWINPUT, mut emit: impl FnMut(DeviceId, 
     if data.header.dwType == RIM_TYPEMOUSE {
         // SAFETY: `dwType == RIM_TYPEMOUSE` guarantees the `mouse` union field is active.
         let mouse = unsafe { data.data.mouse };
-        if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
-            let x = f64::from(mouse.lLastX);
-            let y = f64::from(mouse.lLastY);
+        // SAFETY: `Anonymous.Anonymous` holds `usButtonFlags` and `usButtonData`.
+        let (button_flags, button_data) = unsafe {
+            (u32::from(mouse.Anonymous.Anonymous.usButtonFlags), mouse.Anonymous.Anonymous.usButtonData)
+        };
+        let motion = ABS_MOUSE.with(|c| {
+            let mut tracker = c.get();
+            let delta = decode_raw_mouse_motion(
+                &mut tracker,
+                device_id,
+                mouse.usFlags,
+                mouse.lLastX,
+                mouse.lLastY,
+                button_flags,
+                absolute_mouse_screen_size,
+            );
+            c.set(tracker);
+            delta
+        });
+        if let Some((x, y)) = motion {
             if x != 0.0 {
                 emit(device_id, DeviceEvent::Motion { axis: 0, value: x });
             }
             if y != 0.0 {
                 emit(device_id, DeviceEvent::Motion { axis: 1, value: y });
             }
-            if x != 0.0 || y != 0.0 {
-                emit(device_id, DeviceEvent::MouseMotion { delta: (x, y) });
-            }
+            emit(device_id, DeviceEvent::MouseMotion { delta: (x, y) });
         }
-        // SAFETY: `Anonymous.Anonymous` holds `usButtonFlags` and `usButtonData`.
-        let (button_flags, button_data) = unsafe {
-            (u32::from(mouse.Anonymous.Anonymous.usButtonFlags), mouse.Anonymous.Anonymous.usButtonData)
-        };
         if (button_flags & RI_MOUSE_WHEEL) != 0 {
             let delta = f32::from(button_data as i16) / (WHEEL_DELTA as f32);
             emit(device_id, DeviceEvent::MouseWheel { delta: MouseScrollDelta::LineDelta(0.0, delta) });

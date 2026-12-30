@@ -34,6 +34,8 @@ mod fullscreen_tests;
 #[cfg(test)]
 mod hooks_tests;
 #[cfg(test)]
+mod raw_input_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod wndproc_tests;

@@ -37,6 +37,7 @@ use super::X11OwnedDisplay;
 use super::connection::XConnection;
 use super::cursor::X11CursorCache;
 use super::events::{X11EventProcessor, is_keymap_reload_event};
+use super::input::{RawEventSync, root_xinput_event_mask, sync_root_raw_events};
 use super::make_window_id;
 use super::window::{X11Window, X11WindowInner};
 use super::xim::{ImeRequest, XimManager};
@@ -147,33 +148,11 @@ pub(crate) struct X11ActiveLoop {
     wake_pipe: Arc<WakePipe>,
     control_flow: Rc<Cell<ControlFlow>>,
     device_events: Rc<Cell<DeviceEvents>>,
+    raw_sync: Rc<Cell<RawEventSync>>,
     exiting: Rc<Cell<bool>>,
 }
 
-/// Returns the XInput2 event mask selected on the root window for `XIAllDevices`.
-///
-/// `HIERARCHY` and `DEVICE_CHANGED` are always included so scroll valuators stay current across
-/// device hotplug and reconnects; raw input events are added only when `raw` is enabled.
-#[inline]
-pub(super) fn root_xinput_event_mask(raw: bool) -> xinput::XIEventMask {
-    let base = xinput::XIEventMask::HIERARCHY | xinput::XIEventMask::DEVICE_CHANGED;
-    if raw {
-        base | xinput::XIEventMask::RAW_MOTION
-            | xinput::XIEventMask::RAW_BUTTON_PRESS
-            | xinput::XIEventMask::RAW_BUTTON_RELEASE
-            | xinput::XIEventMask::RAW_KEY_PRESS
-            | xinput::XIEventMask::RAW_KEY_RELEASE
-    } else {
-        base
-    }
-}
-
 impl X11ActiveLoop {
-    fn update_raw_device_events(&self) {
-        let allow = matches!(self.device_events.get(), DeviceEvents::Always | DeviceEvents::WhenFocused);
-        let root = self.xconn.default_root().root;
-        self.xconn.select_xinput_events(root, 0 /* XIAllDevices */, root_xinput_event_mask(allow));
-    }
 
     pub(crate) fn read_activation_token_from_env(&self) -> Option<ActivationToken> {
         startup_notify::read_activation_token_env(false)
@@ -206,7 +185,7 @@ impl ActiveLoopBackend for X11ActiveLoop {
 
     fn listen_device_events(&self, allowed: DeviceEvents) {
         self.device_events.set(allowed);
-        self.update_raw_device_events();
+        sync_root_raw_events(&self.xconn, &self.raw_sync, allowed, None);
     }
 
     fn system_theme(&self) -> Option<Theme> {
@@ -299,6 +278,7 @@ struct X11EventLoopCore {
     wake_pipe: Arc<WakePipe>,
     control_flow: Rc<Cell<ControlFlow>>,
     device_events: Rc<Cell<DeviceEvents>>,
+    raw_sync: Rc<Cell<RawEventSync>>,
     exiting: Rc<Cell<bool>>,
     owned_display: X11OwnedDisplay,
     redraws_scratch: Vec<u32>,
@@ -332,7 +312,7 @@ impl X11EventLoopCore {
         // Subscribe to XInput2 hierarchy and device-change notifications before reading initial
         // valuators so hotplugged or reconnected pointers with new device IDs refresh even when
         // the host never calls `listen_device_events`, without enabling global raw input events.
-        xconn.select_xinput_events(root, 0 /* XIAllDevices */, root_xinput_event_mask(false));
+        xconn.select_xinput_events(root, xinput::Device::ALL.into(), root_xinput_event_mask());
 
         let cursor_cache = Arc::new(X11CursorCache::new(&xconn));
         let xim = XimManager::new();
@@ -361,6 +341,7 @@ impl X11EventLoopCore {
             wake_pipe,
             control_flow: Rc::new(Cell::new(ControlFlow::Wait)),
             device_events: Rc::new(Cell::new(DeviceEvents::default())),
+            raw_sync: Rc::new(Cell::new(RawEventSync::default())),
             exiting: Rc::new(Cell::new(false)),
             owned_display,
             redraws_scratch: Vec::new(),
@@ -382,6 +363,7 @@ impl X11EventLoopCore {
             wake_pipe: Arc::clone(&self.wake_pipe),
             control_flow: Rc::clone(&self.control_flow),
             device_events: Rc::clone(&self.device_events),
+            raw_sync: Rc::clone(&self.raw_sync),
             exiting: Rc::clone(&self.exiting),
         }))
     }
@@ -401,6 +383,7 @@ impl X11EventLoopCore {
             }
             self.processor.on_window_destroyed(xwin);
             self.processor.ime_generations.remove(&xwin);
+            sync_root_raw_events(&self.xconn, &self.raw_sync, self.device_events.get(), Some(self.processor.active_window.is_some()));
         }
     }
 
@@ -489,7 +472,9 @@ impl X11EventLoopCore {
                 fill_windows_snapshot(&self.windows, &mut snap);
                 snap_ready = true;
             }
+            self.processor.device_events = self.device_events.get();
             self.processor.process_event(ev, &snap);
+            sync_root_raw_events(&self.xconn, &self.raw_sync, self.device_events.get(), Some(self.processor.active_window.is_some()));
             self.flush_event_sink(active, app);
             self.processor.process_ime_requests();
             if self.needs_ime_drain() {
@@ -750,6 +735,7 @@ impl<T: Send + 'static> EventLoopBackend<T> for X11EventLoop<T> {
 
     fn listen_device_events(&self, allowed: DeviceEvents) {
         self.core.device_events.set(allowed);
+        sync_root_raw_events(&self.core.xconn, &self.core.raw_sync, allowed, Some(self.core.processor.active_window.is_some()));
     }
 
     fn set_control_flow(&self, control_flow: ControlFlow) {

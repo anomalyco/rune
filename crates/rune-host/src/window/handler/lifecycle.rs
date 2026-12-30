@@ -6,7 +6,7 @@ impl Windows {
             let _handling = crate::quit::handling();
             let Some(factory) = this.factory.take() else { return };
             clear_pending_hover();
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             reset_device_events();
             crate::marks::mark("loop.resumed");
             #[cfg(target_os = "macos")]
@@ -108,7 +108,7 @@ impl Windows {
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
             this.cleanup(event_loop);
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             if !event_loop.exiting() { sync_device_events(&this.hosts, event_loop); }
         });
     }
@@ -306,7 +306,7 @@ impl Windows {
                     crate::platform::ready_signal::ReadySource::WindowlessTurn,
                 );
             }
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             if !event_loop.exiting() { sync_device_events(&this.hosts, event_loop); }
             event_loop.set_control_flow(if animating { ControlFlow::Poll }
                 else { deadline.map_or(ControlFlow::Wait, |at| ControlFlow::WaitUntil(crate::time::for_winit(at))) });
@@ -318,7 +318,7 @@ impl Windows {
         crate::frame::work_interval::finish_turn();
         clear_pending_display_ticks();
         clear_pending_hover();
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
         reset_device_events();
         // A panic caught at the macOS callback boundary skips quit hooks, close hooks and fast exit
         // (matching Windows and Linux where `exiting` does not run on panic), then unwinds from

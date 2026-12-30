@@ -269,6 +269,73 @@ impl DeviceValuators {
     }
 }
 
+/// Tracks root-window XInput2 raw-event subscription state alongside window focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RawEventSync {
+    focused: bool,
+    selected: bool,
+}
+
+/// XInput2 mask always selected on the root window for `XIAllDevices` so scroll valuators stay
+/// current across device hotplug and reconnects.
+#[inline]
+pub(super) fn root_xinput_event_mask() -> xinput::XIEventMask {
+    xinput::XIEventMask::HIERARCHY | xinput::XIEventMask::DEVICE_CHANGED
+}
+
+/// XInput2 raw-input mask selected on the root window for `XIAllMasterDevices` so each physical
+/// movement is delivered once instead of duplicating slave and master events.
+#[inline]
+pub(super) fn root_xinput_raw_event_mask(raw: bool) -> xinput::XIEventMask {
+    if raw {
+        xinput::XIEventMask::RAW_MOTION
+            | xinput::XIEventMask::RAW_BUTTON_PRESS
+            | xinput::XIEventMask::RAW_BUTTON_RELEASE
+            | xinput::XIEventMask::RAW_KEY_PRESS
+            | xinput::XIEventMask::RAW_KEY_RELEASE
+    } else {
+        xinput::XIEventMask::default()
+    }
+}
+
+/// Returns whether the X11 root window should subscribe to raw XInput2 events for `policy`.
+#[inline]
+pub(super) const fn should_select_raw_device_events(
+    policy: crate::event::DeviceEvents,
+    focused: bool,
+) -> bool {
+    match policy {
+        crate::event::DeviceEvents::Always => true,
+        crate::event::DeviceEvents::WhenFocused => focused,
+        crate::event::DeviceEvents::Never => false,
+    }
+}
+
+/// Applies root-window `XIAllMasterDevices` raw-event selection only when the desired state flips.
+pub(super) fn sync_root_raw_events(
+    xconn: &XConnection,
+    sync: &std::cell::Cell<RawEventSync>,
+    policy: crate::event::DeviceEvents,
+    focused: Option<bool>,
+) {
+    let mut st = sync.get();
+    if let Some(f) = focused {
+        st.focused = f;
+    }
+    let want = should_select_raw_device_events(policy, st.focused);
+    if st.selected != want {
+        st.selected = want;
+        let root = xconn.default_root().root;
+        xconn.select_xinput_events(
+            root,
+            xinput::Device::ALL_MASTER.into(),
+            root_xinput_raw_event_mask(want),
+        );
+        xconn.xcb().flush().ok();
+    }
+    sync.set(st);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

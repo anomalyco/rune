@@ -756,6 +756,7 @@ fn client_inner_size(hwnd: HWND) -> PhysicalSize<u32> {
     } else { PhysicalSize::new(0, 0) }
 }
 fn apply_cursor_grab(state: &Mutex<WindowState>, hwnd: HWND, mode: CursorGrabMode) -> Result<(), ExternalError> {
+    super::raw_input::reset_absolute_mouse();
     MouseProperties::set_cursor_flags_unlocked(state, hwnd, |f| {
         f.set(CursorFlags::GRABBED, mode != CursorGrabMode::None);
         f.set(CursorFlags::LOCKED, mode == CursorGrabMode::Locked);
