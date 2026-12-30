@@ -422,6 +422,14 @@ impl WebGpuDevice {
         }
     }
 
+    /// Creates a no-op empty pipeline cache matching the native signature.
+    ///
+    /// Browser WebGPU manages pipeline caching internally.
+    #[must_use]
+    pub fn create_empty_pipeline_cache(&self, _label: Label<'_>) -> PipelineCache {
+        PipelineCache
+    }
+
     /// No-op pipeline cache creation matching the native signature.
     ///
     /// # Safety

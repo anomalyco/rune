@@ -634,6 +634,17 @@ impl Device {
         pipeline_direct::create_compute_pipeline_direct(&self.0.shared, desc, layouts)
     }
 
+    /// Creates an empty pipeline cache with no initial serialized bytes.
+    ///
+    /// Safe for `#![forbid(unsafe_code)]` callers because no caller-supplied bytes reach Metal's
+    /// binary archive parser. Reloading persisted bytes remains on [`Self::create_pipeline_cache`].
+    #[must_use]
+    pub fn create_empty_pipeline_cache(&self, label: Label<'_>) -> PipelineCache {
+        let desc = PipelineCacheDescriptor { label, data: None, fallback: true };
+        let (cache, _refused) = RawPipelineCache::new(&self.0.shared.device, &desc);
+        PipelineCache { raw: Arc::new(cache) }
+    }
+
     /// # Safety
     /// Caller guarantees serialized binary archive bytes come from a trusted source.
     #[must_use]

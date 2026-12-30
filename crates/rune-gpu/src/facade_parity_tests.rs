@@ -198,6 +198,35 @@ macro_rules! facade_parity_suite {
                     "copy-only texture views must not emit a validation error"
                 );
             }
+
+            #[test]
+            #[forbid(unsafe_code)]
+            fn facade_contract_create_empty_pipeline_cache_is_safe() {
+                let _ctor: fn(&api::Device, crate::types::Label<'_>) -> api::PipelineCache =
+                    api::Device::create_empty_pipeline_cache;
+
+                let instance: api::Instance = $make_instance;
+                let Ok(adapter) = rune_core::task::block_on(
+                    instance.request_adapter(&RequestAdapterOptions::default()),
+                ) else {
+                    return;
+                };
+                let Ok((device, _queue)) =
+                    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+                else {
+                    return;
+                };
+
+                let scope = device.push_error_scope(ErrorFilter::Validation);
+                let named = device.create_empty_pipeline_cache(Some("parity_empty_cache"));
+                let unnamed = device.create_empty_pipeline_cache(None);
+                let _named_data: Option<Vec<u8>> = named.get_data();
+                let _unnamed_data: Option<Vec<u8>> = unnamed.get_data();
+                assert!(
+                    rune_core::task::block_on(scope.pop()).is_none(),
+                    "create_empty_pipeline_cache must not emit a validation error"
+                );
+            }
         }
     };
 }

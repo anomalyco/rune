@@ -5,6 +5,7 @@ pub mod command;
 pub(crate) mod density_map;
 pub mod descriptors;
 mod external_sync;
+mod pipeline_cache;
 mod raw_create;
 pub mod resources;
 pub(crate) mod scratch;
@@ -36,7 +37,7 @@ use crate::types::{
     AdapterInfo, AllocatorReport, Backend, Backends, BufferDescriptor, BufferSize,
     CreateSurfaceError, DeviceDescriptor, DeviceKey,
     ErrorFilter, Features, InstanceDescriptor,
-    InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError, PollStatus, PollType,
+    InternalCounters, Label, Limits, PollError, PollStatus, PollType,
     PresentationTimestamp, QuerySetDescriptor, RequestAdapterError, RequestAdapterOptions,
     RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor, SurfaceTarget,
     SurfaceTargetUnsafe, TextureFormat, TextureFormatFeatures, WgslLanguageFeatures,
@@ -724,19 +725,6 @@ impl Device {
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
                 ComputePipeline { raw: None, layouts: saved_layouts }
-            }
-        }
-    }
-
-    /// # Safety
-    /// Caller guarantees serialized cache bytes came from a trusted source (header is validated).
-    #[must_use]
-    pub unsafe fn create_pipeline_cache(&self, desc: &PipelineCacheDescriptor<'_>) -> PipelineCache {
-        match self.0.create_pipeline_cache(desc.data) {
-            Ok(c) => PipelineCache { raw: Some(Arc::new(c)) },
-            Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &err);
-                PipelineCache { raw: None }
             }
         }
     }
