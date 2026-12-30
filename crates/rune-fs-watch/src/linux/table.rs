@@ -2,9 +2,10 @@
 //! `inotify` watch descriptor (for same-inode symlinks/hardlinks), recursive root repair,
 //! intra-tree subtree renames, and moved-out subtree retirement.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::io;
+use std::ops::Bound;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -44,7 +45,7 @@ struct WatchInfo {
 pub(super) struct WatchTable {
     roots: HashMap<PathBuf, RecursiveMode>,
     wds: HashMap<libc::c_int, WatchInfo>,
-    path_to_wd: HashMap<PathBuf, libc::c_int>,
+    path_to_wd: BTreeMap<PathBuf, libc::c_int>,
     next_generation: u64,
     follow_symlinks: bool,
 }
@@ -54,7 +55,7 @@ impl WatchTable {
         Self {
             roots: HashMap::new(),
             wds: HashMap::new(),
-            path_to_wd: HashMap::new(),
+            path_to_wd: BTreeMap::new(),
             next_generation: 0,
             follow_symlinks,
         }
@@ -106,22 +107,22 @@ impl WatchTable {
             if let Some(prev) = prev_mode {
                 self.roots.insert(path, prev);
             }
-            self.prune_uncovered(inotify_fd);
             return Err(err);
         }
 
         if is_recursive {
             if let Err(err) = self.add_recursive_children(inotify_fd, &path) {
                 if let Some(prev) = prev_mode {
-                    self.roots.insert(path, prev);
+                    self.roots.insert(path.clone(), prev);
                 }
-                self.prune_uncovered(inotify_fd);
+                self.reconcile_coverage(inotify_fd, &path, true);
                 return Err(err);
             }
         }
 
-        self.roots.insert(path, mode);
-        self.prune_uncovered(inotify_fd);
+        let include_descendants = is_recursive || prev_mode == Some(RecursiveMode::Recursive);
+        self.roots.insert(path.clone(), mode);
+        self.reconcile_coverage(inotify_fd, &path, include_descendants);
         Ok(())
     }
 
@@ -223,10 +224,10 @@ impl WatchTable {
     }
 
     pub(super) fn remove_root(&mut self, inotify_fd: RawFd, path: &Path) -> Result<()> {
-        if self.roots.remove(path).is_none() {
+        let Some(prev_mode) = self.roots.remove(path) else {
             return Err(Error::watch_not_found(path));
-        }
-        self.prune_uncovered(inotify_fd);
+        };
+        self.reconcile_coverage(inotify_fd, path, prev_mode == RecursiveMode::Recursive);
         Ok(())
     }
 
@@ -664,15 +665,19 @@ impl WatchTable {
         }
     }
 
-    fn prune_uncovered(&mut self, inotify_fd: RawFd) {
+    fn reconcile_coverage(&mut self, inotify_fd: RawFd, root: &Path, include_descendants: bool) {
         let mut to_detach = Vec::new();
-        for (&wd, info) in &mut self.wds {
-            for alias in &mut info.aliases {
-                match coverage(&alias.path, &self.roots) {
-                    Some(recursive) => alias.recursive = recursive,
-                    None => to_detach.push((wd, alias.path.clone())),
-                }
+        if include_descendants {
+            // `Path::cmp` orders by `components()`, so `root`'s subtree is one contiguous range.
+            for (path, &wd) in self
+                .path_to_wd
+                .range::<Path, _>((Bound::Included(root), Bound::Unbounded))
+                .take_while(|(path, _)| path.starts_with(root))
+            {
+                apply_coverage(path, wd, &self.roots, &mut self.wds, &mut to_detach);
             }
+        } else if let Some(&wd) = self.path_to_wd.get(root) {
+            apply_coverage(root, wd, &self.roots, &mut self.wds, &mut to_detach);
         }
         self.detach_alias_batch(inotify_fd, to_detach);
     }
@@ -739,21 +744,44 @@ fn rm_watch(inotify_fd: RawFd, wd: libc::c_int) {
     _ = rc;
 }
 
+fn apply_coverage(
+    path: &Path,
+    wd: libc::c_int,
+    roots: &HashMap<PathBuf, RecursiveMode>,
+    wds: &mut HashMap<libc::c_int, WatchInfo>,
+    to_detach: &mut Vec<(libc::c_int, PathBuf)>,
+) {
+    let Some(info) = wds.get_mut(&wd) else { return };
+    match coverage(path, roots) {
+        Some(recursive) => {
+            if let Some(alias) = info.aliases.iter_mut().find(|a| a.path == path) {
+                alias.recursive = recursive;
+            }
+        }
+        None if info.aliases.iter().any(|a| a.path == path) => {
+            to_detach.push((wd, path.to_path_buf()));
+        }
+        None => {}
+    }
+}
+
 fn coverage(path: &Path, roots: &HashMap<PathBuf, RecursiveMode>) -> Option<bool> {
     let mut covered = false;
-    let mut recursive = false;
-    for (root, &mode) in roots {
-        if path == root {
-            covered = true;
-            if mode == RecursiveMode::Recursive {
-                recursive = true;
-            }
-        } else if mode == RecursiveMode::Recursive && path.starts_with(root) {
-            covered = true;
-            recursive = true;
+    let mut ancestors = path.ancestors();
+    if let Some(exact) = ancestors.next()
+        && let Some(&mode) = roots.get(exact)
+    {
+        if mode == RecursiveMode::Recursive {
+            return Some(true);
         }
+        covered = true;
     }
-    covered.then_some(recursive)
+    if ancestors.any(|ancestor| roots.get(ancestor) == Some(&RecursiveMode::Recursive))
+        || (path.has_root() && roots.get(Path::new("")) == Some(&RecursiveMode::Recursive))
+    {
+        return Some(true);
+    }
+    covered.then_some(false)
 }
 
 fn is_ignorable_watch_error(err: &Error, follow_symlinks: bool) -> bool {
@@ -1106,5 +1134,283 @@ mod tests {
         let (action, canon) = classify_follow_dir(Some(&visited), &link_a.join("nested"));
         assert!(matches!(action, VisitAction::Descend));
         assert!(canon.is_some());
+    }
+
+    fn alias_recursive(table: &WatchTable, path: &str) -> Option<bool> {
+        let p = Path::new(path);
+        let &wd = table.path_to_wd.get(p)?;
+        table
+            .wds
+            .get(&wd)?
+            .aliases
+            .iter()
+            .find(|a| a.path == p)
+            .map(|a| a.recursive)
+    }
+
+    fn reference_coverage(path: &Path, roots: &HashMap<PathBuf, RecursiveMode>) -> Option<bool> {
+        let mut covered = false;
+        let mut recursive = false;
+        for (root, &mode) in roots {
+            if path == root {
+                covered = true;
+                if mode == RecursiveMode::Recursive {
+                    recursive = true;
+                }
+            } else if mode == RecursiveMode::Recursive && path.starts_with(root) {
+                covered = true;
+                recursive = true;
+            }
+        }
+        covered.then_some(recursive)
+    }
+
+    #[test]
+    fn coverage_matches_reference_for_nested_and_edge_paths() {
+        let queries = [
+            "",
+            "/",
+            "/a",
+            "/a/",
+            "/a/b",
+            "/a/b/",
+            "/a//b",
+            "/a/./b",
+            "/a/b/c",
+            "/a/b-2",
+            "/a/b.2",
+            "/a/b0",
+            "/a/../b",
+            "/a/../b/c",
+            "/flat",
+            "/flat/sub",
+            "/flat/sub/deep",
+            ".",
+            "./a",
+            "./a/b",
+            "a",
+            "a/b",
+            "..",
+            "../a",
+        ];
+
+        let mut cases: Vec<HashMap<PathBuf, RecursiveMode>> = vec![HashMap::new()];
+
+        let mut mixed = HashMap::new();
+        mixed.insert(PathBuf::from("/a"), RecursiveMode::Recursive);
+        mixed.insert(PathBuf::from("/a/b"), RecursiveMode::NonRecursive);
+        mixed.insert(PathBuf::from("/flat"), RecursiveMode::NonRecursive);
+        mixed.insert(PathBuf::from("/flat/sub"), RecursiveMode::Recursive);
+        mixed.insert(PathBuf::from("."), RecursiveMode::Recursive);
+        mixed.insert(PathBuf::from("a"), RecursiveMode::NonRecursive);
+        mixed.insert(PathBuf::from("/a/.."), RecursiveMode::NonRecursive);
+        cases.push(mixed);
+
+        let mut root_rec = HashMap::new();
+        root_rec.insert(PathBuf::from("/"), RecursiveMode::Recursive);
+        root_rec.insert(PathBuf::from("/a"), RecursiveMode::NonRecursive);
+        cases.push(root_rec);
+
+        let mut empty_rec = HashMap::new();
+        empty_rec.insert(PathBuf::from(""), RecursiveMode::Recursive);
+        cases.push(empty_rec);
+
+        let mut empty_flat = HashMap::new();
+        empty_flat.insert(PathBuf::from(""), RecursiveMode::NonRecursive);
+        cases.push(empty_flat);
+
+        for (idx, roots) in cases.iter().enumerate() {
+            for query in queries {
+                let p = Path::new(query);
+                assert_eq!(
+                    coverage(p, roots),
+                    reference_coverage(p, roots),
+                    "case {idx}, query {query:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reconcile_coverage_handles_overlapping_nested_and_prefix_siblings() {
+        let mut table = WatchTable::new(false);
+        table.roots.insert(PathBuf::from("/r"), RecursiveMode::Recursive);
+        table.roots.insert(PathBuf::from("/r/keep_rec"), RecursiveMode::Recursive);
+        table.roots.insert(PathBuf::from("/r/keep_flat"), RecursiveMode::NonRecursive);
+        // Siblings whose raw bytes sort before or after "/r/" must not be swept into "/r"'s range.
+        table.roots.insert(PathBuf::from("/r-sib"), RecursiveMode::Recursive);
+        table.roots.insert(PathBuf::from("/r.sib"), RecursiveMode::NonRecursive);
+        table.roots.insert(PathBuf::from("/r0"), RecursiveMode::NonRecursive);
+
+        insert_alias(&mut table, 1, "/r", true, 1);
+        insert_alias(&mut table, 2, "/r/drop", true, 2);
+        insert_alias(&mut table, 3, "/r/keep_rec", true, 3);
+        insert_alias(&mut table, 4, "/r/keep_rec/deep", true, 4);
+        insert_alias(&mut table, 5, "/r/keep_flat", false, 5);
+        insert_alias(&mut table, 6, "/r/keep_flat/drop", true, 6);
+        insert_alias(&mut table, 7, "/r-sib", true, 7);
+        insert_alias(&mut table, 8, "/r-sib/child", true, 8);
+        insert_alias(&mut table, 9, "/r.sib", false, 9);
+        insert_alias(&mut table, 10, "/r0", false, 10);
+
+        // A non-recursive root registered under a recursive ancestor stays recursive.
+        table.reconcile_coverage(-1, Path::new("/r/keep_flat"), false);
+        assert_eq!(alias_recursive(&table, "/r/keep_flat"), Some(true));
+
+        // Downgrading /r to non-recursive prunes uncovered descendants and demotes /r and
+        // /r/keep_flat while keeping /r/keep_rec's subtree and all prefix siblings intact.
+        table.roots.insert(PathBuf::from("/r"), RecursiveMode::NonRecursive);
+        table.reconcile_coverage(-1, Path::new("/r"), true);
+        assert_eq!(alias_recursive(&table, "/r"), Some(false));
+        assert_eq!(alias_recursive(&table, "/r/drop"), None);
+        assert_eq!(alias_recursive(&table, "/r/keep_flat"), Some(false));
+        assert_eq!(alias_recursive(&table, "/r/keep_flat/drop"), None);
+        assert_eq!(alias_recursive(&table, "/r/keep_rec"), Some(true));
+        assert_eq!(alias_recursive(&table, "/r/keep_rec/deep"), Some(true));
+        assert_eq!(alias_recursive(&table, "/r-sib"), Some(true));
+        assert_eq!(alias_recursive(&table, "/r-sib/child"), Some(true));
+        assert_eq!(alias_recursive(&table, "/r.sib"), Some(false));
+        assert_eq!(alias_recursive(&table, "/r0"), Some(false));
+
+        // Upgrading /r back to recursive promotes existing nested non-recursive aliases.
+        table.roots.insert(PathBuf::from("/r"), RecursiveMode::Recursive);
+        table.reconcile_coverage(-1, Path::new("/r"), true);
+        assert_eq!(alias_recursive(&table, "/r"), Some(true));
+        assert_eq!(alias_recursive(&table, "/r/keep_flat"), Some(true));
+
+        // Removing a non-recursive child root under a recursive ancestor keeps its alias active.
+        table.remove_root(-1, Path::new("/r/keep_flat")).expect("remove /r/keep_flat");
+        assert_eq!(alias_recursive(&table, "/r/keep_flat"), Some(true));
+
+        // Removing recursive /r drops /r and /r/keep_flat while preserving /r/keep_rec and siblings.
+        table.remove_root(-1, Path::new("/r")).expect("remove /r");
+        assert_eq!(alias_recursive(&table, "/r"), None);
+        assert_eq!(alias_recursive(&table, "/r/keep_flat"), None);
+        assert_eq!(alias_recursive(&table, "/r/keep_rec"), Some(true));
+        assert_eq!(alias_recursive(&table, "/r/keep_rec/deep"), Some(true));
+        assert_eq!(alias_recursive(&table, "/r-sib"), Some(true));
+        assert_eq!(alias_recursive(&table, "/r-sib/child"), Some(true));
+        assert_eq!(alias_recursive(&table, "/r.sib"), Some(false));
+        assert_eq!(alias_recursive(&table, "/r0"), Some(false));
+
+        // Removing a non-recursive parent leaves a nested recursive root untouched.
+        table.roots.insert(PathBuf::from("/flat"), RecursiveMode::NonRecursive);
+        table.roots.insert(PathBuf::from("/flat/sub"), RecursiveMode::Recursive);
+        insert_alias(&mut table, 11, "/flat", false, 11);
+        insert_alias(&mut table, 12, "/flat/sub", true, 12);
+        insert_alias(&mut table, 13, "/flat/sub/deep", true, 13);
+        table.remove_root(-1, Path::new("/flat")).expect("remove /flat");
+        assert_eq!(alias_recursive(&table, "/flat"), None);
+        assert_eq!(alias_recursive(&table, "/flat/sub"), Some(true));
+        assert_eq!(alias_recursive(&table, "/flat/sub/deep"), Some(true));
+
+        assert!(matches!(
+            table.remove_root(-1, Path::new("/missing")),
+            Err(Error::WatchNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn reconcile_coverage_handles_many_separate_roots() {
+        const COUNT: usize = 2_000;
+        let mut table = WatchTable::new(false);
+        let paths: Vec<PathBuf> = (0..COUNT)
+            .map(|i| PathBuf::from(format!("/roots/dir_{i:04}")))
+            .collect();
+
+        for (i, path) in paths.iter().enumerate() {
+            let is_rec = i % 2 == 0;
+            let mode = if is_rec {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
+            table.roots.insert(path.clone(), mode);
+            insert_alias(&mut table, (i + 1) as libc::c_int, path.to_str().unwrap(), is_rec, i as u64);
+            table.reconcile_coverage(-1, path, is_rec);
+        }
+        assert_eq!(table.path_to_wd.len(), COUNT);
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(alias_recursive(&table, path.to_str().unwrap()), Some(i % 2 == 0));
+        }
+
+        for path in &paths {
+            table.remove_root(-1, path).expect("remove root");
+        }
+        assert!(table.roots.is_empty());
+        assert!(table.wds.is_empty());
+        assert!(table.path_to_wd.is_empty());
+    }
+
+    #[test]
+    fn add_root_and_remove_root_mode_transitions_and_error_rollback() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+
+        // SAFETY: `inotify_init1` takes only flags and returns a new descriptor or `-1`.
+        let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(raw_fd >= 0, "inotify_init1 failed: {}", io::Error::last_os_error());
+        // SAFETY: `raw_fd` is a newly created, exclusively owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        let base = std::env::temp_dir().join(format!(
+            "rune-fs-watch-table-roots-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&base).ok();
+        let _cleanup = Cleanup(base.clone());
+
+        let r = base.join("r");
+        let child = r.join("child");
+        let sib = base.join("r-2");
+        let gone = base.join("gone");
+        std::fs::create_dir_all(&child).expect("mkdir r/child");
+        std::fs::create_dir_all(&sib).expect("mkdir r-2");
+        std::fs::create_dir_all(&gone).expect("mkdir gone");
+
+        let mut table = WatchTable::new(false);
+        table.add_root(fd.as_raw_fd(), r.clone(), RecursiveMode::Recursive).expect("add r rec");
+        table.add_root(fd.as_raw_fd(), sib.clone(), RecursiveMode::NonRecursive).expect("add r-2");
+        assert!(table.has_watch_path(&r));
+        assert!(table.has_watch_path(&child));
+        assert!(table.has_watch_path(&sib));
+
+        // Downgrade r -> NonRecursive drops child while keeping r and r-2.
+        table
+            .add_root(fd.as_raw_fd(), r.clone(), RecursiveMode::NonRecursive)
+            .expect("downgrade r");
+        assert_eq!(alias_recursive(&table, r.to_str().unwrap()), Some(false));
+        assert!(!table.has_watch_path(&child));
+        assert_eq!(alias_recursive(&table, sib.to_str().unwrap()), Some(false));
+
+        // Upgrade r -> Recursive re-attaches child.
+        table
+            .add_root(fd.as_raw_fd(), r.clone(), RecursiveMode::Recursive)
+            .expect("upgrade r");
+        assert_eq!(alias_recursive(&table, r.to_str().unwrap()), Some(true));
+        assert_eq!(alias_recursive(&table, child.to_str().unwrap()), Some(true));
+
+        // Failed add_root on a deleted existing root restores its previous mode.
+        table
+            .add_root(fd.as_raw_fd(), gone.clone(), RecursiveMode::Recursive)
+            .expect("add gone");
+        std::fs::remove_dir(&gone).expect("rmdir gone");
+        assert!(
+            table
+                .add_root(fd.as_raw_fd(), gone.clone(), RecursiveMode::NonRecursive)
+                .is_err()
+        );
+        assert_eq!(table.roots.get(&gone), Some(&RecursiveMode::Recursive));
+
+        table.remove_root(fd.as_raw_fd(), &r).expect("remove r");
+        assert!(!table.has_watch_path(&r));
+        assert!(!table.has_watch_path(&child));
+        assert!(table.has_watch_path(&sib));
     }
 }
