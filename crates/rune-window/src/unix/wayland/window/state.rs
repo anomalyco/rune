@@ -194,6 +194,8 @@ pub(crate) struct WaylandWindowState {
     pub(crate) focused_seats: Vec<ObjectId>,
     pub(crate) entered_pointers: Vec<WindowPointerRef>,
     pub(crate) active_touches: ActiveTouches<WlSeat>,
+    #[cfg(feature = "wayland-full")]
+    pub(crate) active_tablet_press: Option<(ObjectId, WlSeat, u32)>,
 
     pub(crate) cursor: Cursor,
     pub(crate) cursor_visible: bool,
@@ -293,6 +295,25 @@ impl WaylandWindowState {
         self.active_touches.clear_seat(seat);
     }
 
+    #[cfg(feature = "wayland-full")]
+    pub(crate) fn set_tablet_press(&mut self, tool_id: ObjectId, seat: WlSeat, serial: u32) {
+        self.active_tablet_press = Some((tool_id, seat, serial));
+    }
+
+    #[cfg(feature = "wayland-full")]
+    pub(crate) fn clear_tablet_press_for_tool(&mut self, tool_id: &ObjectId) {
+        if self.active_tablet_press.as_ref().is_some_and(|(id, _, _)| id == tool_id) {
+            self.active_tablet_press = None;
+        }
+    }
+
+    #[cfg(feature = "wayland-full")]
+    pub(crate) fn clear_tablet_press_for_seat(&mut self, seat: &WlSeat) {
+        if self.active_tablet_press.as_ref().is_some_and(|(_, s, _)| s == seat) {
+            self.active_tablet_press = None;
+        }
+    }
+
     pub(crate) fn pointer_entered(&mut self, pref: WindowPointerRef) {
         self.entered_pointers.retain(|p| p.pointer != pref.pointer);
         self.entered_pointers.push(pref);
@@ -321,6 +342,10 @@ impl WaylandWindowState {
         serial: u32,
         pressed: bool,
     ) -> Option<(LogicalPosition<f64>, f64)> {
+        #[cfg(feature = "wayland-full")]
+        if pressed {
+            self.active_tablet_press = None;
+        }
         let idx = self.entered_pointers.iter().position(|p| p.pointer == *pointer)?;
         let mut pref = self.entered_pointers.remove(idx);
         pref.latest_button_serial = serial;
@@ -338,6 +363,11 @@ impl WaylandWindowState {
     pub(super) fn with_interactive_serial(&self, mut f: impl FnMut(&WlSeat, u32)) {
         if let Some((seat, serial)) = self.active_touches.latest() {
             f(seat, serial);
+            return;
+        }
+        #[cfg(feature = "wayland-full")]
+        if let Some((_, seat, serial)) = &self.active_tablet_press {
+            f(seat, *serial);
             return;
         }
         if let Some(p) = self.entered_pointers.last() {

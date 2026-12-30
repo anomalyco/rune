@@ -104,8 +104,8 @@ unsafe impl<T> Sync for SyncSlice<T> {}
 /// Sized to 16 entries so expanded untyped `new_id` signatures (`usun`) stay strictly in bounds.
 pub static TYPES_NULL: SyncSlice<[*const WlInterface; 16]> = SyncSlice([ptr::null(); 16]);
 
-/// Stub C interface descriptor for `zwp_tablet_tool_v2`, referenced by unused opcode 2 of
-/// `wp_cursor_shape_manager_v1` so we avoid bundling `tablet-v2.xml`.
+/// Stub C interface descriptor for `zwp_tablet_tool_v2`, referenced by opcode 2 of
+/// `wp_cursor_shape_manager_v1` when `wayland-core` is built without `wayland`.
 pub static DUMMY_ZWP_TABLET_TOOL_V2_INTERFACE: WlInterface = WlInterface {
     name: c"zwp_tablet_tool_v2".as_ptr(),
     version: 1,

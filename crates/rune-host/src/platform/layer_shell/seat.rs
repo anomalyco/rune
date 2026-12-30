@@ -10,6 +10,7 @@
 
 mod dispatch;
 mod reconcile;
+mod tablet;
 mod types;
 
 use std::collections::VecDeque;
@@ -21,6 +22,7 @@ use rune_wayland::protocol::wl_seat::WlSeat;
 use rune_wayland::protocol::wl_surface::WlSurface;
 use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use rune_wayland::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
 use rune_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use rune_wayland::{Connection, DispatchError, EventQueue, Proxy};
 use winit::platform::wayland::WaylandSerialEvent;
@@ -45,6 +47,7 @@ use types::{SeatDemand, SeatSlot, SurfaceOwner, SurfaceSlot, SurfaceTarget, Surf
     pub(super) surface_owners: FxHashMap<u32, SurfaceOwner>,
     pub(super) cursor_shapes: Option<WpCursorShapeManagerV1>,
     pub(super) pointer_gestures: Option<ZwpPointerGesturesV1>,
+    pub(super) tablet_manager: Option<ZwpTabletManagerV2>,
     pub(super) text_input_manager: Option<ZwpTextInputManagerV3>,
     pub(super) serial_events: Vec<WaylandSerialEvent>,
     pub(super) needs_flush: bool,
@@ -87,7 +90,9 @@ impl SeatRouterState {
     }
 
     pub(super) fn has_any_pointer_or_touch(&self) -> bool {
-        self.seats.values().any(|s| s.pointer.is_some() || s.touch.is_some())
+        self.seats
+            .values()
+            .any(|s| s.pointer.is_some() || s.touch.is_some() || s.tablet_seat.is_some())
     }
 
     pub(super) fn has_any_keyboard(&self) -> bool {
@@ -151,6 +156,7 @@ impl SeatRouter {
     fn merge_managers(&mut self, managers: SeatManagers) {
         if let Some(m) = managers.cursor_shapes { self.state.cursor_shapes = Some(m); }
         if let Some(m) = managers.pointer_gestures { self.state.pointer_gestures = Some(m); }
+        if let Some(m) = managers.tablet_manager { self.state.tablet_manager = Some(m); }
         if let Some(m) = managers.text_input { self.state.text_input_manager = Some(m); }
     }
 
@@ -244,12 +250,23 @@ impl SeatRouter {
                 seat.touch_owners.retain(|_, tgt| {
                     !(tgt.token == token && matches!(tgt.kind, SurfaceTargetKind::Catcher(o) if !live_outputs.contains(&o)))
                 });
+                if let Some(ts) = seat.tablet_seat.as_mut() {
+                    ts.clear_focus_where(|tgt| {
+                        tgt.token == token
+                            && matches!(tgt.kind, SurfaceTargetKind::Catcher(o) if !live_outputs.contains(&o))
+                    });
+                }
             }
         }
         if lost_overlay {
             for seat in self.state.seats.values_mut() {
                 if matches!(seat.pointer_focus, Some((SurfaceTarget { token: t, kind: SurfaceTargetKind::Overlay }, _)) if t == token) {
                     seat.pointer_focus = None;
+                }
+                if let Some(ts) = seat.tablet_seat.as_mut() {
+                    ts.clear_focus_where(|tgt| {
+                        tgt.token == token && tgt.kind == SurfaceTargetKind::Overlay
+                    });
                 }
                 if seat.pinch_focus == Some(token) {
                     seat.pinch_focus = None;
@@ -265,6 +282,9 @@ impl SeatRouter {
             if seat.pointer_focus.is_some_and(|(t, _)| t.token == token) { seat.pointer_focus = None; }
             if seat.pinch_focus == Some(token) { seat.pinch_focus = None; }
             seat.touch_owners.retain(|_, t| t.token != token);
+            if let Some(ts) = seat.tablet_seat.as_mut() {
+                ts.clear_focus_where(|t| t.token == token);
+            }
             if seat.keyboard_focus == Some(token) { seat.keyboard_focus = None; }
             seat.keyboard_notified.remove(&token);
             if seat.text_input_surface == Some(token) {
@@ -362,14 +382,16 @@ impl SeatRouter {
     ) -> bool {
         let Some(seat) = self.state.seats.get(&seat_name) else { return false };
         let expected = SurfaceTarget { token, kind: SurfaceTargetKind::Overlay };
-        if seat.pointer_focus != Some((expected, serial)) { return false; }
-        let Some(pointer) = &seat.pointer else { return false };
-        match (want, &seat.shape) {
-            (crate::el::Cursor::Hidden, _) => pointer.set_cursor(serial, None, 0, 0),
-            (want, Some(device)) => device.set_shape(serial, shape(want)),
-            (_, None) => return false,
+        if seat.pointer_focus == Some((expected, serial)) {
+            let Some(pointer) = &seat.pointer else { return false };
+            match (want, &seat.shape) {
+                (crate::el::Cursor::Hidden, _) => pointer.set_cursor(serial, None, 0, 0),
+                (want, Some(device)) => device.set_shape(serial, shape(want)),
+                (_, None) => return false,
+            }
+            return true;
         }
-        true
+        seat.tablet_seat.as_ref().is_some_and(|ts| ts.set_cursor(expected, serial, want))
     }
 
     #[doc(hidden)] pub fn apply_text_input_effects(

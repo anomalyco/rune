@@ -7,6 +7,7 @@ use rune_wayland::protocol::wl_touch::WlTouch;
 use rune_wayland::{Connection, Proxy, QueueHandle};
 use winit::platform::wayland::{self as rw_wayland, WaylandSerialEvent};
 
+use super::tablet::TabletSeatSlot;
 use super::types::{RoutedSeatEvent, SeatDemand, SeatGlobal, SeatRegistryEvent, SeatSlot};
 use super::{SeatRouter, SeatRouterState};
 
@@ -68,6 +69,26 @@ impl SeatRouterState {
 
             if want_touch && seat.touch.is_none() {
                 seat.touch = Some(seat.seat.get_touch(qh, tag));
+                changed = true;
+            }
+            if demand.pointer && seat.tablet_seat.is_none() {
+                if let Some(mgr) = &self.tablet_manager {
+                    seat.tablet_seat = Some(TabletSeatSlot::new(mgr.get_tablet_seat(&seat.seat, qh, tag)));
+                    changed = true;
+                }
+            } else if demand.pointer
+                && let Some(ts) = seat.tablet_seat.as_mut()
+            {
+                changed |= ts.sync_cursor_shapes(
+                    demand.overlay_pointer,
+                    self.cursor_shapes.as_ref(),
+                    qh,
+                    tag,
+                );
+            } else if !demand.pointer
+                && let Some(ts) = seat.tablet_seat.take()
+            {
+                ts.destroy();
                 changed = true;
             }
             if want_kbd && seat.keyboard.is_none() {
@@ -167,6 +188,7 @@ impl SeatRouter {
                 SeatRegistryEvent::Removed { name } => self.remove_seat(conn, name),
                 SeatRegistryEvent::ClearCursorShapes => self.state.cursor_shapes = None,
                 SeatRegistryEvent::ClearPointerGestures => self.state.pointer_gestures = None,
+                SeatRegistryEvent::ClearTabletManager => self.state.tablet_manager = None,
                 SeatRegistryEvent::ClearTextInputManager => self.state.text_input_manager = None,
             }
         }
@@ -178,8 +200,12 @@ impl SeatRouter {
         let Some(old) = self.state.seats.remove(&name) else {
             return;
         };
-        let (had_ptr, had_touch, had_kbd) =
-            (old.pointer.is_some(), old.touch.is_some(), old.keyboard.is_some());
+        let had_tablet_focus = old.tablet_seat.as_ref().is_some_and(TabletSeatSlot::has_any_focus);
+        let (had_ptr, had_touch, had_kbd) = (
+            old.pointer.is_some() || had_tablet_focus,
+            old.touch.is_some(),
+            old.keyboard.is_some(),
+        );
         let ti_owner = old.text_input_surface;
         release_seat_slot(conn, old);
         self.state.needs_flush = true;
@@ -214,6 +240,7 @@ impl SeatRouter {
         self.state.surface_owners.clear();
         self.state.cursor_shapes = None;
         self.state.pointer_gestures = None;
+        self.state.tablet_manager = None;
         self.state.text_input_manager = None;
         self.state.serial_events.clear();
         self.state.needs_flush = false;
@@ -228,6 +255,9 @@ impl SeatRouter {
             std::mem::forget(seat.shape);
             std::mem::forget(seat.pointer);
             std::mem::forget(seat.touch);
+            if let Some(ts) = seat.tablet_seat {
+                ts.forget_dead();
+            }
             std::mem::forget(seat.keyboard);
             std::mem::forget(seat.seat);
         }
@@ -242,6 +272,7 @@ impl SeatRouter {
         }
         std::mem::forget(self.state.cursor_shapes.take());
         std::mem::forget(self.state.pointer_gestures.take());
+        std::mem::forget(self.state.tablet_manager.take());
         std::mem::forget(self.state.text_input_manager.take());
         self.state.serial_events.clear();
     }
@@ -260,6 +291,7 @@ fn release_seat_slot(conn: &Connection, mut seat: SeatSlot) {
     if let Some(pg) = seat.pinch_gesture.take() { pg.destroy(); }
     if let Some(s) = seat.shape.take() { s.destroy(); }
     if let Some(p) = seat.pointer.take() { release_or_destroy(conn, p, 3, WlPointer::release); }
+    if let Some(ts) = seat.tablet_seat.take() { ts.destroy(); }
     if let Some(t) = seat.touch.take() { release_or_destroy(conn, t, 3, WlTouch::release); }
     if let Some(k) = seat.keyboard.take() { release_or_destroy(conn, k, 3, WlKeyboard::release); }
     release_or_destroy(conn, seat.seat, 5, WlSeat::release);

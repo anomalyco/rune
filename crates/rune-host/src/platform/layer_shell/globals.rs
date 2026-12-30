@@ -645,6 +645,7 @@ fn forget_dead_proxies(conn: &Connection, inner: &mut GlobalsInner) {
     std::mem::forget(inner.state.text_input_manager.take());
     std::mem::forget(inner.state.cursor_shapes.take());
     std::mem::forget(inner.state.pointer_gestures.take());
+    std::mem::forget(inner.state.tablet_manager.take());
     std::mem::forget(inner.state.fractional_scale_manager.take());
     std::mem::forget(inner.state.viewporter.take());
     std::mem::forget(inner.state.single_pixel_buffer_manager.take());
@@ -709,6 +710,9 @@ impl Drop for SharedGlobals {
         }
         if let Some((_, pg)) = inner.state.pointer_gestures.take() {
             release_pointer_gestures(&self.conn, pg);
+        }
+        if let Some((_, tm)) = inner.state.tablet_manager.take() {
+            tm.destroy();
         }
         if let Some((_, mgr)) = inner.state.fractional_scale_manager.take() {
             mgr.destroy();

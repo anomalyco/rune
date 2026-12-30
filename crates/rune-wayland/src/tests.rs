@@ -74,9 +74,9 @@ fn wl_argument_and_array_abi_layout() {
 #[test]
 fn all_static_wl_interface_tables_are_consistent() {
     #[cfg(all(feature = "wayland", feature = "kde-blur"))]
-    assert_eq!(ALL_INTERFACES.len(), 101);
+    assert_eq!(ALL_INTERFACES.len(), 110);
     #[cfg(all(feature = "wayland", not(feature = "kde-blur")))]
-    assert_eq!(ALL_INTERFACES.len(), 99);
+    assert_eq!(ALL_INTERFACES.len(), 108);
     #[cfg(not(feature = "wayland"))]
     assert_eq!(ALL_INTERFACES.len(), 38);
     for iface in ALL_INTERFACES {
@@ -225,12 +225,42 @@ fn opcodes_signatures_and_destructors_match_spec() {
         Some("wl_data_offer")
     );
 
-    // Unused `wp_cursor_shape_manager_v1.get_tablet_tool_v2` binds the dummy stub interface.
+    // `wp_cursor_shape_manager_v1.get_tablet_tool_v2` uses the real `zwp_tablet_tool_v2`
+    // descriptor under `wayland` and the dummy stub under `wayland-core` alone.
     let csm = WpCursorShapeManagerV1::interface();
     assert_eq!(csm.requests[2].name, "get_tablet_tool_v2");
     // SAFETY: Opcode 2 has signature `no`, slot 1 is `zwp_tablet_tool_v2`.
-    let stub_ptr = unsafe { *(*csm.c_ptr.methods.add(2)).types.add(1) };
-    assert!(ptr::eq(stub_ptr, &DUMMY_ZWP_TABLET_TOOL_V2_INTERFACE));
+    let tool_ptr = unsafe { *(*csm.c_ptr.methods.add(2)).types.add(1) };
+    #[cfg(not(feature = "wayland"))]
+    assert!(ptr::eq(tool_ptr, &DUMMY_ZWP_TABLET_TOOL_V2_INTERFACE));
+    #[cfg(feature = "wayland")]
+    {
+        use super::wp::tablet::zv2::client::{
+            zwp_tablet_manager_v2::{self, ZwpTabletManagerV2},
+            zwp_tablet_pad_group_v2::{self, ZwpTabletPadGroupV2},
+            zwp_tablet_pad_v2::{self, ZwpTabletPadV2},
+            zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
+            zwp_tablet_tool_v2::{self, ZwpTabletToolV2},
+        };
+        assert!(ptr::eq(tool_ptr, ZwpTabletToolV2::interface().c_ptr));
+        assert_eq!(csm.requests[2].arg_interfaces.len(), 1);
+        let tm = ZwpTabletManagerV2::interface();
+        assert!(tm.requests[zwp_tablet_manager_v2::REQ_DESTROY_OPCODE as usize].is_destructor);
+        let ts = ZwpTabletSeatV2::interface();
+        assert_eq!(ts.events[zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_v2"));
+        assert_eq!(ts.events[zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_tool_v2"));
+        assert_eq!(ts.events[zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_pad_v2"));
+        let tt = ZwpTabletToolV2::interface();
+        assert_eq!(tt.events[zwp_tablet_tool_v2::EVT_PROXIMITY_IN_OPCODE as usize].name, "proximity_in");
+        assert_eq!(tt.events[zwp_tablet_tool_v2::EVT_FRAME_OPCODE as usize].name, "frame");
+        assert!(tt.requests[zwp_tablet_tool_v2::REQ_DESTROY_OPCODE as usize].is_destructor);
+        let pad = ZwpTabletPadV2::interface();
+        assert_eq!(pad.events[zwp_tablet_pad_v2::EVT_GROUP_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_pad_group_v2"));
+        let grp = ZwpTabletPadGroupV2::interface();
+        assert_eq!(grp.events[zwp_tablet_pad_group_v2::EVT_RING_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_pad_ring_v2"));
+        assert_eq!(grp.events[zwp_tablet_pad_group_v2::EVT_STRIP_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_pad_strip_v2"));
+        assert_eq!(grp.events[zwp_tablet_pad_group_v2::EVT_DIAL_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_pad_dial_v2"));
+    }
 
     #[cfg(feature = "wayland")]
     assert_eq!(ZwlrLayerShellV1::interface().name, "zwlr_layer_shell_v1");

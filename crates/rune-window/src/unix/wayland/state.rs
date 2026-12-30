@@ -23,6 +23,8 @@ use rune_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWar
 #[cfg(feature = "wayland-full")]
 use rune_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 #[cfg(feature = "wayland-full")]
+use rune_wayland::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
+#[cfg(feature = "wayland-full")]
 use rune_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 use rune_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
@@ -43,6 +45,8 @@ use super::output::{OutputData, OutputInfo, remove_monitor, same_output, upsert_
 #[cfg(feature = "wayland-full")]
 use super::seat::gestures::{PinchGestureData, PinchState};
 use super::seat::serial::WaylandSerialTracker;
+#[cfg(feature = "wayland-full")]
+use super::seat::teardown_seat_tablet;
 use super::seat::{
     SeatData, SeatState, teardown_seat_keyboard, teardown_seat_pointer, teardown_seat_touch,
 };
@@ -107,6 +111,8 @@ pub(crate) struct WaylandState {
     #[cfg(feature = "wayland-full")]
     pub(crate) pointer_gestures: Option<ZwpPointerGesturesV1>,
     #[cfg(feature = "wayland-full")]
+    pub(crate) tablet_manager: Option<(u32, ZwpTabletManagerV2)>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) text_input_manager: Option<ZwpTextInputManagerV3>,
     pub(crate) xdg_activation: Option<XdgActivationV1>,
     #[cfg(feature = "wayland-full")]
@@ -153,6 +159,8 @@ impl WaylandState {
             relative_pointer_manager: None,
             #[cfg(feature = "wayland-full")]
             pointer_gestures: None,
+            #[cfg(feature = "wayland-full")]
+            tablet_manager: None,
             #[cfg(feature = "wayland-full")]
             text_input_manager: None,
             xdg_activation: None,
@@ -250,6 +258,10 @@ impl WaylandState {
                     if let Some(pdata) = pinch.data::<PinchGestureData>() {
                         reset_pinch_for_window(pdata, id);
                     }
+                }
+                #[cfg(feature = "wayland-full")]
+                if let Some(ts) = seat.tablet_seat.as_mut() {
+                    ts.on_window_closed(id);
                 }
                 #[cfg(feature = "wayland-full")]
                 if let Some(ti) = seat.text_input.as_mut() {
@@ -353,6 +365,16 @@ impl WaylandState {
                                 );
                             }
                         }
+                    }
+                    #[cfg(feature = "wayland-full")]
+                    if let Some(ts) = seat.tablet_seat.as_mut() {
+                        ts.sync_cursor_for_window(
+                            wid,
+                            &cursor,
+                            visible,
+                            self.cursor_shape_manager.as_ref(),
+                            qh,
+                        );
                     }
                 }
             }
@@ -520,6 +542,18 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     state.pointer_gestures = Some(registry.bind(name, version.min(3), qh, ()));
                 }
                 #[cfg(feature = "wayland-full")]
+                "zwp_tablet_manager_v2" => {
+                    let mgr: ZwpTabletManagerV2 = registry.bind(name, version.min(1), qh, ());
+                    if state.seats_activated {
+                        for seat in state.seats.values_mut() {
+                            seat.ensure_tablet_seat(Some(&mgr), qh);
+                        }
+                    }
+                    if let Some((_, old)) = state.tablet_manager.replace((name, mgr)) {
+                        old.destroy();
+                    }
+                }
+                #[cfg(feature = "wayland-full")]
                 "zwp_text_input_manager_v3" => {
                     let mgr: ZwpTextInputManagerV3 = registry.bind(name, version.min(1), qh, ());
                     if state.seats_activated {
@@ -577,6 +611,10 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     let seat_state = SeatState::new(name, seat);
                     #[cfg(feature = "wayland-full")]
                     if state.seats_activated {
+                        seat_state.ensure_tablet_seat(
+                            state.tablet_manager.as_ref().map(|(_, m)| m),
+                            qh,
+                        );
                         seat_state.ensure_text_input(state.text_input_manager.as_ref(), qh);
                     }
                     state.serial_tracker.lock().unwrap().on_seat_added(name);
@@ -588,6 +626,12 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 if state.subcompositor_name == Some(name) {
                     state.subcompositor_name = None;
                     state.has_subcompositor.store(false, Ordering::Release);
+                }
+                #[cfg(feature = "wayland-full")]
+                if state.tablet_manager.as_ref().is_some_and(|(mname, _)| *mname == name)
+                    && let Some((_, mgr)) = state.tablet_manager.take()
+                {
+                    mgr.destroy();
                 }
                 #[cfg(feature = "wayland-full")]
                 state.color.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_if_matching(name);
@@ -650,6 +694,8 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                             }
                             ti.proxy.destroy();
                         }
+                        #[cfg(feature = "wayland-full")]
+                        teardown_seat_tablet(&mut seat, &state.windows, &mut state.events_sink);
                         teardown_seat_pointer(&mut seat, &state.windows, &mut state.events_sink);
                         teardown_seat_touch(&mut seat, &state.windows, &mut state.events_sink);
                         teardown_seat_keyboard(

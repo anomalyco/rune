@@ -8,6 +8,8 @@ pub(crate) mod keyboard;
 pub(crate) mod pointer;
 pub(crate) mod serial;
 #[cfg(feature = "wayland-full")]
+pub(crate) mod tablet;
+#[cfg(feature = "wayland-full")]
 pub(crate) mod text_input;
 pub(crate) mod touch;
 
@@ -34,6 +36,10 @@ use self::gestures::{PinchGestureData, cancel_pinch_gesture};
 use self::keyboard::{KeyboardData, KeyboardState};
 use self::pointer::{PointerData, PointerState};
 #[cfg(feature = "wayland-full")]
+pub(crate) use self::tablet::teardown_seat_tablet;
+#[cfg(feature = "wayland-full")]
+use self::tablet::{TabletSeatData, TabletSeatState};
+#[cfg(feature = "wayland-full")]
 use self::text_input::{TextInputData, TextInputState};
 use self::touch::{TouchData, TouchPoint};
 
@@ -53,6 +59,8 @@ pub(crate) struct SeatState {
     pub(crate) touch: Option<rune_wayland::protocol::wl_touch::WlTouch>,
     pub(crate) touch_points: FxHashMap<i32, TouchPoint>,
     #[cfg(feature = "wayland-full")]
+    pub(crate) tablet_seat: Option<TabletSeatState>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) text_input: Option<TextInputState>,
     pub(crate) modifiers: ModifiersState,
     pub(crate) modifiers_pending: bool,
@@ -71,9 +79,28 @@ impl SeatState {
             touch: None,
             touch_points: FxHashMap::default(),
             #[cfg(feature = "wayland-full")]
+            tablet_seat: None,
+            #[cfg(feature = "wayland-full")]
             text_input: None,
             modifiers: ModifiersState::empty(),
             modifiers_pending: false,
+        }
+    }
+
+    /// Ensures `zwp_tablet_seat_v2` is bound for this seat when the manager is present.
+    #[cfg(feature = "wayland-full")]
+    pub(crate) fn ensure_tablet_seat(
+        &mut self,
+        manager: Option<
+            &rune_wayland::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2,
+        >,
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        if self.tablet_seat.is_none()
+            && let Some(mgr) = manager
+        {
+            let ts = mgr.get_tablet_seat(&self.seat, qh, TabletSeatData { seat: self.seat.clone() });
+            self.tablet_seat = Some(TabletSeatState::new(ts));
         }
     }
 
@@ -203,6 +230,8 @@ impl WaylandState {
         let has_touch = caps.contains(Capability::Touch);
 
         #[cfg(feature = "wayland-full")]
+        let tablet_mgr = self.tablet_manager.as_ref().map(|(_, m)| m.clone());
+        #[cfg(feature = "wayland-full")]
         let ti_mgr = self.text_input_manager.clone();
         let cursor_shape_mgr = self.cursor_shape_manager.clone();
         let compositor = self.compositor.clone();
@@ -217,6 +246,8 @@ impl WaylandState {
         };
         // `zwp_text_input_v3` belongs to the `wl_seat`, not to any individual capability: bind it
         // once and keep it alive across capability changes (destroy only on seat removal).
+        #[cfg(feature = "wayland-full")]
+        seat.ensure_tablet_seat(tablet_mgr.as_ref(), qh);
         #[cfg(feature = "wayland-full")]
         seat.ensure_text_input(ti_mgr.as_ref(), qh);
 

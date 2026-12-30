@@ -2,8 +2,8 @@
 //! directly by `dlopen("libwayland-client.so.0")`.
 //!
 //! Enabling `wayland-core` compiles the client runtime and the 8 core desktop protocols (38
-//! interfaces); enabling `wayland` (which implies `wayland-core`) adds the remaining 23 extended
-//! protocols (63 interfaces, for 31 protocols / 101 interfaces total).
+//! interfaces); enabling `wayland` (which implies `wayland-core`) adds the remaining 24 extended
+//! protocols (72 interfaces, for 32 protocols / 110 interfaces total).
 //!
 //! Replaces `wayland-client`, `wayland-backend`, `wayland-scanner`, `wayland-protocols*`,
 //! `wayland-sys`, `quick-xml`, `scoped-tls`, and `downcast-rs` while preserving genuine
@@ -208,7 +208,7 @@ pub mod xdg {
 }
 
 /// `wp` / `zwp` protocol family (3 protocols in `wayland-core`: `viewporter`, `cursor-shape`,
-/// `fractional-scale`; 12 extended protocols behind `wayland`).
+/// `fractional-scale`; 13 extended protocols behind `wayland`).
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm")), any(feature = "wayland", feature = "wayland-core")))]
 pub mod wp {
     #[cfg(feature = "wayland")]
@@ -337,6 +337,18 @@ pub mod wp {
             pub mod client {
                 pub use crate::proto::all::{
                     zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+                };
+            }
+        }
+    }
+    #[cfg(feature = "wayland")]
+    pub mod tablet {
+        pub mod zv2 {
+            pub mod client {
+                pub use crate::proto::all::{
+                    zwp_tablet_manager_v2, zwp_tablet_pad_dial_v2, zwp_tablet_pad_group_v2,
+                    zwp_tablet_pad_ring_v2, zwp_tablet_pad_strip_v2, zwp_tablet_pad_v2,
+                    zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2,
                 };
             }
         }

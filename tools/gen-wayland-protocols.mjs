@@ -26,7 +26,9 @@ const KEYWORDS = new Set([
 ]);
 
 const SKIP_CORE = new Set(["wl_shell", "wl_shell_surface"]);
-const EXTERNAL_STUBS = new Map([["zwp_tablet_tool_v2", "DUMMY_ZWP_TABLET_TOOL_V2_INTERFACE"]]);
+// Extended interfaces referenced by a `wayland-core` interface: under `wayland-core` alone they
+// fall back to a dummy C `wl_interface` stub and gate the referencing request behind `wayland`.
+const EXTENDED_STUBS = new Map([["zwp_tablet_tool_v2", "DUMMY_ZWP_TABLET_TOOL_V2_INTERFACE"]]);
 
 // Grouped so every file stays well below 800 LOC and has no underscore prefix family.
 const BUCKETS = {
@@ -65,6 +67,11 @@ const BUCKETS = {
     "zwp_pointer_gestures_v1", "zwp_pointer_gesture_swipe_v1", "zwp_pointer_gesture_pinch_v1", "zwp_pointer_gesture_hold_v1",
     "zwp_relative_pointer_manager_v1", "zwp_relative_pointer_v1",
   ],
+  tablet: [
+    "zwp_tablet_manager_v2", "zwp_tablet_seat_v2", "zwp_tablet_tool_v2", "zwp_tablet_v2",
+    "zwp_tablet_pad_ring_v2", "zwp_tablet_pad_strip_v2", "zwp_tablet_pad_group_v2",
+    "zwp_tablet_pad_v2", "zwp_tablet_pad_dial_v2",
+  ],
   text: [
     "zwp_text_input_v3", "zwp_text_input_manager_v3",
     "zwp_primary_selection_device_manager_v1", "zwp_primary_selection_device_v1",
@@ -89,7 +96,7 @@ const BUCKETS = {
 };
 
 // 8 core desktop protocols (38 interfaces) enabled by `rune-wayland`'s `wayland-core` feature.
-// The remaining 23 protocols (63 interfaces) in `TARGET_XMLS` are gated behind `wayland`.
+// The remaining 24 protocols (72 interfaces) in `TARGET_XMLS` are gated behind `wayland`.
 const CORE_PROTOCOLS = new Set([
   "wayland.xml",
   "xdg-shell.xml",
@@ -130,6 +137,7 @@ const TARGET_XMLS = [
   "pointer-gestures-unstable-v1.xml",
   "primary-selection-unstable-v1.xml",
   "relative-pointer-unstable-v1.xml",
+  "tablet-v2.xml",
   "text-input-unstable-v3.xml",
   "wlr-layer-shell-unstable-v1.xml",
   "wlr-data-control-unstable-v1.xml",
@@ -210,7 +218,9 @@ function cSig(msg) {
   return s;
 }
 
-function cIfacePtr(name, stubs = EXTERNAL_STUBS) {
+const EMPTY_STUBS = new Map();
+
+function cIfacePtr(name, stubs = EMPTY_STUBS) {
   if (!name) return "ptr::null()";
   if (stubs.has(name)) return `&ffi::${stubs.get(name)}`;
   return `&all::${name}::${upper(name)}_C_INTERFACE`;
@@ -224,7 +234,7 @@ function enumRustType(en) {
   return camel(en);
 }
 
-function emitInterface(iface, { external = false, stubs = EXTERNAL_STUBS } = {}) {
+function emitInterface(iface, { external = false, stubs = EMPTY_STUBS } = {}) {
   const U = upper(iface.name);
   const T = camel(iface.name);
   const lines = [];
@@ -265,18 +275,45 @@ function emitInterface(iface, { external = false, stubs = EXTERNAL_STUBS } = {})
     if (msgs.length === 0) return { cPtr: "ptr::null()", descSlice: "&[]" };
     const cRows = [];
     const dRows = [];
+    const dRowsFull = [];
+    let anyStubbed = false;
+    const makeSlots = (m, activeStubs) => {
+      const slots = [];
+      for (const a of m.args) {
+        if (a.type === "new_id" && !a.interface) slots.push("ptr::null()", "ptr::null()", "ptr::null()");
+        else if ((a.type === "object" || a.type === "new_id") && a.interface) slots.push(cIfacePtr(a.interface, activeStubs));
+        else slots.push("ptr::null()");
+      }
+      return slots;
+    };
+    const makeDesc = (m, sigTokens, activeStubs) => {
+      const newIdArg = m.args.find((a) => a.type === "new_id");
+      const childExpr = newIdArg && newIdArg.interface && !activeStubs.has(newIdArg.interface)
+        ? `Some(&all::${newIdArg.interface}::${upper(newIdArg.interface)}_DESC)`
+        : "None";
+      const objIfaces = m.args
+        .filter((a) => a.type === "object" && a.interface && !activeStubs.has(a.interface))
+        .map((a) => `&all::${a.interface}::${upper(a.interface)}_DESC`);
+      return `MessageDesc { name: "${m.name}", signature: &[${sigTokens.join(", ")}], is_destructor: ${m.isDestructor}, child_interface: ${childExpr}, arg_interfaces: &[${objIfaces.join(", ")}] }`;
+    };
     for (const m of msgs) {
       const hasTyped = m.args.some((a) => (a.type === "object" || a.type === "new_id") && a.interface);
+      const usesStub = m.args.some((a) => a.interface && stubs.has(a.interface));
+      if (usesStub) anyStubbed = true;
       let typesExpr = "ffi::TYPES_NULL.0.as_ptr()";
       if (hasTyped) {
         const tn = `${U}_${upper(kind)}_${upper(m.name)}_TYPES`;
-        const slots = [];
-        for (const a of m.args) {
-          if (a.type === "new_id" && !a.interface) slots.push("ptr::null()", "ptr::null()", "ptr::null()");
-          else if ((a.type === "object" || a.type === "new_id") && a.interface) slots.push(cIfacePtr(a.interface, stubs));
-          else slots.push("ptr::null()");
+        if (usesStub) {
+          const fullSlots = makeSlots(m, EMPTY_STUBS);
+          const stubSlots = makeSlots(m, stubs);
+          lines.push(`    ${EXTENDED_CFG}`);
+          lines.push(`    static ${tn}: SyncSlice<[*const WlInterface; ${fullSlots.length}]> = SyncSlice([${fullSlots.join(", ")}]);`);
+          lines.push(`    #[cfg(not(feature = "wayland"))]`);
+          lines.push(`    static ${tn}: SyncSlice<[*const WlInterface; ${stubSlots.length}]> = SyncSlice([${stubSlots.join(", ")}]);`);
+        } else {
+          const slots = makeSlots(m, stubs);
+          lines.push(`    static ${tn}: SyncSlice<[*const WlInterface; ${slots.length}]> = SyncSlice([${slots.join(", ")}]);`);
         }
-        lines.push(`    static ${tn}: SyncSlice<[*const WlInterface; ${slots.length}]> = SyncSlice([${slots.join(", ")}]);`);
         typesExpr = `${tn}.0.as_ptr()`;
       }
       cRows.push(`WlMessage { name: c"${m.name}".as_ptr(), signature: c"${cSig(m)}".as_ptr(), types: ${typesExpr} }`);
@@ -293,19 +330,20 @@ function emitInterface(iface, { external = false, stubs = EXTERNAL_STUBS } = {})
           case "new_id": return "ArgType::NewId";
         }
       });
-      const newIdArg = m.args.find((a) => a.type === "new_id");
-      const childExpr = newIdArg && newIdArg.interface && !stubs.has(newIdArg.interface)
-        ? `Some(&all::${newIdArg.interface}::${upper(newIdArg.interface)}_DESC)`
-        : "None";
-      const objIfaces = m.args
-        .filter((a) => a.type === "object" && a.interface && !stubs.has(a.interface))
-        .map((a) => `&all::${a.interface}::${upper(a.interface)}_DESC`);
-      dRows.push(`MessageDesc { name: "${m.name}", signature: &[${sigTokens.join(", ")}], is_destructor: ${m.isDestructor}, child_interface: ${childExpr}, arg_interfaces: &[${objIfaces.join(", ")}] }`);
+      dRows.push(makeDesc(m, sigTokens, stubs));
+      dRowsFull.push(makeDesc(m, sigTokens, EMPTY_STUBS));
     }
     const cArr = `${U}_${upper(kind)}S`;
     const dArr = `${U}_${upper(kind)}_DESCS`;
     lines.push(`    static ${cArr}: SyncSlice<[WlMessage; ${msgs.length}]> = SyncSlice([${cRows.join(", ")}]);`);
-    lines.push(`    static ${dArr}: [MessageDesc; ${msgs.length}] = [${dRows.join(", ")}];`);
+    if (anyStubbed) {
+      lines.push(`    ${EXTENDED_CFG}`);
+      lines.push(`    static ${dArr}: [MessageDesc; ${msgs.length}] = [${dRowsFull.join(", ")}];`);
+      lines.push(`    #[cfg(not(feature = "wayland"))]`);
+      lines.push(`    static ${dArr}: [MessageDesc; ${msgs.length}] = [${dRows.join(", ")}];`);
+    } else {
+      lines.push(`    static ${dArr}: [MessageDesc; ${msgs.length}] = [${dRows.join(", ")}];`);
+    }
     return { cPtr: `${cArr}.0.as_ptr()`, descSlice: `&${dArr}` };
   }
 
@@ -394,7 +432,7 @@ function emitInterface(iface, { external = false, stubs = EXTERNAL_STUBS } = {})
   // Request helper methods.
   const methods = [];
   iface.requests.forEach((r, idx) => {
-    if (r.args.some((a) => a.interface && stubs.has(a.interface))) return;
+    const usesStub = r.args.some((a) => a.interface && stubs.has(a.interface));
     const mname = ident(r.name);
     const newIdArg = r.args.find((a) => a.type === "new_id");
     const params = [];
@@ -470,6 +508,7 @@ function emitInterface(iface, { external = false, stubs = EXTERNAL_STUBS } = {})
     }
     const pStr = params.length ? `, ${params.join(", ")}` : "";
     const lStr = locals.length ? `${locals.join(" ")} ` : "";
+    if (usesStub) methods.push(`        ${EXTENDED_CFG}`);
     if (!newIdArg) {
       methods.push(`        pub fn ${mname}(&self${pStr}) { ${lStr}self.inner.send(${idx}, &[${sendArgs.join(", ")}]); }`);
     } else if (newIdArg.interface) {
@@ -719,7 +758,7 @@ function main() {
       const iface = ifaceMap.get(n);
       if (!iface) throw new Error(`missing interface ${n} for bucket ${bucket}`);
       assigned.add(n);
-      const code = emitInterface(iface);
+      const code = emitInterface(iface, { stubs: coreInterfaces.has(n) ? EXTENDED_STUBS : EMPTY_STUBS });
       if (KDE_BLUR_INTERFACES.has(n)) return `${KDE_BLUR_CFG}\n${code}`;
       return isMixed && !coreInterfaces.has(n) ? `${EXTENDED_CFG}\n${code}` : code;
     }).join("\n\n");
