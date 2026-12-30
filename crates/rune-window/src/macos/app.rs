@@ -658,6 +658,14 @@ impl RuneApplicationDelegate {
         if !self.ivars().event_handler.ready() || !self.is_running() {
             return;
         }
+        if !self.exiting() {
+            let now = time::now();
+            if let Some(hold_until) = super::drag::manual_drag_hold_until(now) {
+                self.ivars().start_time.set(Some(now));
+                self.ivars().waker.borrow_mut().start_at(Some(hold_until));
+                return;
+            }
+        }
 
         self.handle_event(Event::UserEvent(()));
 

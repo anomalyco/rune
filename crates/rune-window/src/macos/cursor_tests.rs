@@ -6,7 +6,10 @@ use rune_objc::app_kit::NSWindowStyleMask;
 use rune_objc::{NSPoint, NSRect, NSSize};
 
 use super::cursor::{set_pending_view_in, should_set_cursor_immediately};
-use super::drag::{FallbackDrag, FallbackDragAction, step_fallback_drag};
+use super::drag::{
+    FallbackDrag, FallbackDragAction, MANUAL_DRAG_HOLD, manual_drag_hold_deadline,
+    should_apply_origin, should_coalesce_queued_drag, step_fallback_drag, step_window_will_move,
+};
 use super::gestures::{
     CursorRectKind, MACOS_RESIZE_EDGE_INSET, cursor_rect_action, cursor_rect_inset_flags,
 };
@@ -211,4 +214,89 @@ fn fallback_window_drag_takes_over_only_when_native_drag_stays_stationary() {
         jitter = next;
     }
     assert!(matches!(jitter, FallbackDrag::AwaitingNative { .. }));
+}
+
+#[test]
+fn fallback_window_drag_yields_on_external_will_move_only() {
+    let awaiting = FallbackDrag::AwaitingNative {
+        view_addr: 1,
+        start_mouse: (100.0, 100.0),
+        start_origin: (10.0, 20.0),
+        drags: 1,
+    };
+    let manual = FallbackDrag::Manual {
+        view_addr: 1,
+        start_mouse: (100.0, 100.0),
+        start_origin: (10.0, 20.0),
+        last_set_origin: (30.0, 40.0),
+    };
+    let owned = FallbackDrag::NativeOwned { view_addr: 1 };
+
+    assert_eq!(step_window_will_move(FallbackDrag::Idle, 1, false), FallbackDrag::Idle);
+    assert_eq!(step_window_will_move(awaiting, 2, false), awaiting);
+    assert_eq!(step_window_will_move(manual, 2, false), manual);
+    assert_eq!(step_window_will_move(awaiting, 1, true), awaiting);
+    assert_eq!(step_window_will_move(manual, 1, true), manual);
+    assert_eq!(step_window_will_move(awaiting, 1, false), owned);
+    assert_eq!(step_window_will_move(manual, 1, false), owned);
+    assert_eq!(step_window_will_move(owned, 1, false), owned);
+}
+
+#[test]
+fn manual_drag_hold_deadline_bounds_active_manual_motion_only() {
+    use std::time::Duration;
+
+    use rune_core::time;
+
+    let t0 = time::now();
+    let expected = t0 + MANUAL_DRAG_HOLD;
+    let awaiting = FallbackDrag::AwaitingNative {
+        view_addr: 1,
+        start_mouse: (0.0, 0.0),
+        start_origin: (0.0, 0.0),
+        drags: 2,
+    };
+    let manual = FallbackDrag::Manual {
+        view_addr: 1,
+        start_mouse: (0.0, 0.0),
+        start_origin: (0.0, 0.0),
+        last_set_origin: (5.0, 5.0),
+    };
+
+    assert_eq!(manual_drag_hold_deadline(FallbackDrag::Idle, Some(t0), t0, true), None);
+    assert_eq!(manual_drag_hold_deadline(awaiting, Some(t0), t0, true), None);
+    assert_eq!(
+        manual_drag_hold_deadline(FallbackDrag::NativeOwned { view_addr: 1 }, Some(t0), t0, true),
+        None,
+    );
+    assert_eq!(manual_drag_hold_deadline(manual, None, t0, true), None);
+    assert_eq!(manual_drag_hold_deadline(manual, Some(t0), t0, false), None);
+    assert_eq!(manual_drag_hold_deadline(manual, Some(t0), t0, true), Some(expected));
+    assert_eq!(
+        manual_drag_hold_deadline(manual, Some(t0), t0 + Duration::from_millis(50), true),
+        Some(expected),
+    );
+    assert_eq!(manual_drag_hold_deadline(manual, Some(t0), expected, true), None);
+    assert_eq!(
+        manual_drag_hold_deadline(manual, Some(t0), expected + Duration::from_millis(1), true),
+        None,
+    );
+}
+
+#[test]
+fn fallback_window_drag_skips_noop_origins_and_coalesces_same_window_drags() {
+    use rune_objc::app_kit::NSEventType;
+
+    assert!(!should_apply_origin((100.0, 200.0), (100.0, 200.0)));
+    assert!(!should_apply_origin((100.0, 200.0), (100.000_05, 199.999_95)));
+    assert!(!should_apply_origin((100.0, 200.0), (f64::NAN, 200.0)));
+    assert!(!should_apply_origin((100.0, 200.0), (100.0, f64::INFINITY)));
+    assert!(should_apply_origin((100.0, 200.0), (100.5, 200.0)));
+    assert!(should_apply_origin((100.0, 200.0), (100.0, 199.5)));
+
+    assert!(should_coalesce_queued_drag(42, NSEventType::LeftMouseDragged, 42));
+    assert!(!should_coalesce_queued_drag(42, NSEventType::LeftMouseUp, 42));
+    assert!(!should_coalesce_queued_drag(42, NSEventType::LeftMouseDragged, 43));
+    assert!(!should_coalesce_queued_drag(0, NSEventType::LeftMouseDragged, 0));
+    assert!(!should_coalesce_queued_drag(-1, NSEventType::LeftMouseDragged, -1));
 }
