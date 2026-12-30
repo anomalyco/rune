@@ -405,6 +405,7 @@ impl InCanvasManager {
 
     /// Routes a mouse wheel event with optional OS direction-inversion metadata to the topmost
     /// visible window under `self.last_pointer`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn mouse_wheel_with_inverted(
         &mut self,
         input: WheelInput,
@@ -412,7 +413,21 @@ impl InCanvasManager {
         fit_height: bool,
         inverted: Option<bool>,
     ) -> Option<(bool, Option<bool>)> {
-        let pos = self.last_pointer?;
+        self.mouse_wheel_at(input, document, fit_height, inverted, None)
+    }
+
+    /// Routes a mouse wheel event at an explicit canvas-space `point` (falling back to
+    /// `self.last_pointer` when absent) to the topmost visible window under it, without
+    /// fabricating persistent hover state when no pointer is currently tracked.
+    pub(crate) fn mouse_wheel_at(
+        &mut self,
+        input: WheelInput,
+        document: bool,
+        fit_height: bool,
+        inverted: Option<bool>,
+        point: Option<(f32, f32)>,
+    ) -> Option<(bool, Option<bool>)> {
+        let pos = point.filter(|(x, y)| x.is_finite() && y.is_finite()).or(self.last_pointer)?;
         let (idx, region) = self.hit_test_top(pos)?;
         if !matches!(region, HitRegion::Content) {
             return Some((false, Some(true)));
@@ -421,10 +436,13 @@ impl InCanvasManager {
         let content = slot.content();
         let lx = pos.0 - content[0];
         let ly = pos.1 - content[1];
+        let has_tracked = self.last_pointer.is_some();
         let mut res = (false, None);
         slot.with_driver(&mut |rt, app| {
-            let _ = rt.observe_pointer(app, lx, ly);
-            res = host_events::web_wheel_with_inverted(rt, input, document, fit_height, inverted);
+            if has_tracked {
+                let _ = rt.observe_pointer(app, lx, ly);
+            }
+            res = host_events::web_wheel_at(rt, input, document, fit_height, inverted, Some((lx, ly)));
         });
         Some(res)
     }

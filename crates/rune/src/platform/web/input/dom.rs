@@ -749,8 +749,13 @@ impl Running {
                 let dx_pages = event["dx"].as_f64().unwrap_or(0.0) as f32;
                 let dy_pages = event["dy"].as_f64().unwrap_or(0.0) as f32;
                 let shift = !self.input.is_mac && mods.shift && !mods.ctrl;
+                let raw_pt = event["x"].as_f64().zip(event["y"].as_f64()).map(|(x, y)| (x as f32, y as f32));
+                let Ok(point) = self.resolve_wheel_point(raw_pt) else {
+                    if !self.input.fit_height { sync_wheel(&self.input.handle, false); }
+                    return false;
+                };
                 let input = crate::input::host_events::wheel_page_input(self.app.rt(), dx_pages, dy_pages, mods, shift);
-                let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
+                let (redraw, wheel_used) = crate::input::host_events::web_wheel_at(self.app.rt_mut(), input, self.input.document, self.input.fit_height, None, point);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
                 if redraw { self.frame_touch.mark_wheel(); }
                 return redraw;

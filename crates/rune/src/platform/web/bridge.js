@@ -2660,7 +2660,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const forwardPageWheel = event => {
         if (event.deltaMode !== 2) return;
         h.wheelUsed = null;
-        send({
+        const payload = {
             kind: 'wheel_page',
             dx: -event.deltaX,
             dy: -event.deltaY,
@@ -2668,10 +2668,17 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             ctrl: event.ctrlKey,
             alt: event.altKey,
             meta: event.metaKey,
-        });
+        };
+        const [x, y] = wheelCanvasPoint(canvas, event);
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+            payload.x = x;
+            payload.y = y;
+        }
+        send(payload);
     };
-    // Capture raw `DOM_DELTA_PIXEL` `WheelEvent` metadata (`deltaMode`, `deltaX`, `deltaY`,
-    // `wheelDeltaX`, `wheelDeltaY`) synchronously in a bounded FIFO queue before winit's
+    // Capture raw `DOM_DELTA_PIXEL` / `DOM_DELTA_LINE` `WheelEvent` metadata (`deltaMode`,
+    // `deltaX`, `deltaY`, `wheelDeltaX`, `wheelDeltaY`, and canvas-relative `x`, `y`)
+    // synchronously in a bounded FIFO queue before winit's
     // bubble-phase canvas listener runs or queues the wheel while its runner is busy.
     // Entries start unreached and are evicted if bubble never runs (e.g. capture-phase
     // `stopImmediatePropagation()` before winit saw the event).
@@ -4606,12 +4613,13 @@ export function syncWheel(h, used) {
     h.wheelUsed = Boolean(used);
 }
 
-// Consumes the oldest queued `DOM_DELTA_PIXEL` `WheelEvent` metadata whose logical pixel delta
-// `(-deltaX, -deltaY)` matches `(expectedDeltaX, expectedDeltaY)` within `0.05` px, discarding
-// any older unmatched/stale entries ahead of the match. Writes
-// `[deltaMode, deltaX, deltaY, wheelDeltaX, wheelDeltaY]` into `out` (`NaN` for absent legacy
-// `wheelDelta*` fields) and returns `true` on match, or writes `NaN`s and returns `false`.
-export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
+// Consumes the oldest queued `WheelEvent` metadata whose `deltaMode` equals `expectedMode`
+// (`0` = `DOM_DELTA_PIXEL`, `1` = `DOM_DELTA_LINE`) and logical delta `(-deltaX, -deltaY)`
+// matches `(expectedDeltaX, expectedDeltaY)` within `0.05`, discarding any older unmatched/stale
+// entries ahead of the match. Writes `[deltaMode, deltaX, deltaY, wheelDeltaX, wheelDeltaY]`
+// into `out` (plus canvas-relative CSS-pixel `[x, y]` into `out[5..7]` when `out.length >= 7`,
+// `NaN` for absent fields) and returns `true` on match, or writes `NaN`s and returns `false`.
+export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out, expectedMode = 0) {
     const clearOut = () => {
         if (out && out.length >= 5) {
             out[0] = Number.NaN;
@@ -4619,6 +4627,10 @@ export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
             out[2] = Number.NaN;
             out[3] = Number.NaN;
             out[4] = Number.NaN;
+            if (out.length >= 7) {
+                out[5] = Number.NaN;
+                out[6] = Number.NaN;
+            }
         }
     };
     const queue = h?.wheelMetaQueue;
@@ -4636,7 +4648,7 @@ export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
             i--;
             continue;
         }
-        if (entry.mode === 0
+        if (entry.mode === expectedMode
             && Math.abs(-entry.dx - expectedDeltaX) <= WHEEL_META_DELTA_EPS
             && Math.abs(-entry.dy - expectedDeltaY) <= WHEEL_META_DELTA_EPS) {
             matchIdx = i;
@@ -4659,6 +4671,10 @@ export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
         out[2] = meta.dy;
         out[3] = meta.wdx;
         out[4] = meta.wdy;
+        if (out.length >= 7) {
+            out[5] = meta.x;
+            out[6] = meta.y;
+        }
     }
     return true;
 }
@@ -4980,16 +4996,31 @@ function markWheelMetaReached(h, event) {
     }
 }
 
+function wheelCanvasPoint(canvas, event) {
+    if (!canvas || !event || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) {
+        return [Number.NaN, Number.NaN];
+    }
+    const r = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
+    if (!r || !Number.isFinite(r.left) || !Number.isFinite(r.top)) {
+        return [Number.NaN, Number.NaN];
+    }
+    return [
+        event.clientX - r.left - (canvas.clientLeft || 0),
+        event.clientY - r.top - (canvas.clientTop || 0),
+    ];
+}
+
 function recordWheelMeta(h, sourceEvent, dispatchEvent = sourceEvent) {
     if (!sourceEvent) return null;
     const mode = typeof sourceEvent.deltaMode === 'number' && Number.isFinite(sourceEvent.deltaMode) && sourceEvent.deltaMode >= 0
         ? Math.trunc(sourceEvent.deltaMode)
         : 0;
-    if (mode !== 0) return null;
+    if (mode !== 0 && mode !== 1) return null;
     const dx = typeof sourceEvent.deltaX === 'number' && Number.isFinite(sourceEvent.deltaX) ? sourceEvent.deltaX : 0;
     const dy = typeof sourceEvent.deltaY === 'number' && Number.isFinite(sourceEvent.deltaY) ? sourceEvent.deltaY : 0;
     const wdx = typeof sourceEvent.wheelDeltaX === 'number' && Number.isFinite(sourceEvent.wheelDeltaX) ? sourceEvent.wheelDeltaX : Number.NaN;
     const wdy = typeof sourceEvent.wheelDeltaY === 'number' && Number.isFinite(sourceEvent.wheelDeltaY) ? sourceEvent.wheelDeltaY : Number.NaN;
+    const [x, y] = wheelCanvasPoint(h.canvas, sourceEvent);
     const queue = h.wheelMetaQueue;
     // Evict any earlier entries from finished wheel dispatches that never reached bubble phase
     // (e.g. stopped via `stopImmediatePropagation()` before winit's bubble listener).
@@ -5008,7 +5039,7 @@ function recordWheelMeta(h, sourceEvent, dispatchEvent = sourceEvent) {
             clearWheelMetaEntry(dropped);
         }
     }
-    const entry = { mode, dx, dy, wdx, wdy, reached: false, event: dispatchEvent, timer: 0 };
+    const entry = { mode, dx, dy, wdx, wdy, x, y, reached: false, event: dispatchEvent, timer: 0 };
     queue.push(entry);
     queueMicrotask(() => {
         if (entry.reached) {

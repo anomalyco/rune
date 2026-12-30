@@ -12,6 +12,18 @@ use crate::platform::web::{Running, pointer_telemetry};
 use crate::platform::web_math;
 
 impl Running {
+    /// Resolves a canvas-relative CSS-pixel `WheelEvent` coordinate into a view-space point.
+    /// Returns `Ok(None)` when no coordinate was captured (or pointer lock pins the target), and
+    /// `Err(())` when a captured coordinate fell off the installed pointer map.
+    pub(super) fn resolve_wheel_point(&mut self, raw: Option<(f32, f32)>) -> Result<Option<(f32, f32)>, ()> {
+        let Some((wx, wy)) = raw else { return Ok(None) };
+        match self.app.map_window_point(wx, wy) {
+            Some(pt) => Ok(Some(pt)),
+            None if self.app.rt().pointer_locked() => Ok(None),
+            None => Err(()),
+        }
+    }
+
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
         // Safari/WebKit trackpad GestureEvent forwarding wakes `window_input` via a zero-delta
         // synthetic `wheel` event without polluting `wheelMetaQueue`.
@@ -42,16 +54,21 @@ impl Running {
             sync_wheel(&self.input.handle, true);
             return false;
         }
-        let wheel_meta = match event {
+        let (wheel_meta, wheel_point) = match event {
             WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(pos), .. } => {
                 let scale = window.scale_factor();
-                (scale.is_finite() && scale > 0.0)
-                    .then(|| super::take_web_wheel_meta(&self.input.handle, pos.x / scale, pos.y / scale))
-                    .flatten()
+                if scale.is_finite() && scale > 0.0 {
+                    super::take_web_wheel_meta(&self.input.handle, 0, pos.x / scale, pos.y / scale)
+                } else {
+                    (None, None)
+                }
             }
-            _ => None,
+            WindowEvent::MouseWheel { delta: MouseScrollDelta::LineDelta(dx, dy), .. } => {
+                super::take_web_wheel_meta(&self.input.handle, 1, f64::from(*dx), f64::from(*dy))
+            }
+            _ => (None, None),
         };
-        if let Some(redraw) = self.in_canvas_window_input(event, window, wheel_meta) { return self.frame_touch.mark_full_if(redraw); }
+        if let Some(redraw) = self.in_canvas_window_input(event, window, wheel_meta, wheel_point) { return self.frame_touch.mark_full_if(redraw); }
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;
         let (mut immediate, mut is_key_down, mut touch_scroll_only) = (false, false, false);
@@ -154,7 +171,11 @@ impl Running {
                     points,
                     wheel_meta,
                 );
-                let (redraw, wheel_used) = crate::input::host_events::web_wheel_with_inverted(self.app.rt_mut(), input, self.input.document, self.input.fit_height, *inverted);
+                let Ok(point) = self.resolve_wheel_point(wheel_point) else {
+                    if !self.input.fit_height { sync_wheel(&self.input.handle, false); }
+                    return false;
+                };
+                let (redraw, wheel_used) = crate::input::host_events::web_wheel_at(self.app.rt_mut(), input, self.input.document, self.input.fit_height, *inverted, point);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
                 if !redraw { return false; }
             }
