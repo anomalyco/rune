@@ -1,0 +1,1 @@
+- Pan the `NodeGraph` canvas when dragging a read-only or non-draggable (`draggable == false`) node instead of swallowing the drag, while preserving tap-to-select/focus, double-click `on_node_activate`, `Escape` pan cancellation without selecting, and inner `.on_press` child clicks (#13587).
