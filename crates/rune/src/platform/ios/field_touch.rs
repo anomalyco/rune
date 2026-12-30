@@ -99,13 +99,22 @@ pub(crate) struct PendingCaretTap {
     pub(crate) menu_was_visible: bool,
 }
 
+/// Whether an unclaimed touch is currently down, or was just cancelled before the next `Sync`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TouchStatus {
+    #[default]
+    Idle,
+    Active,
+    Cancelled,
+}
+
 /// Complete host-side selection-touch state for one `RuneView`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FieldTouchState {
     pub(crate) phase: FieldTouchPhase,
     pub(crate) snapshot: Option<TouchSelectionSnapshot>,
     focus_gen: u64,
-    touch_active: bool,
+    touch: TouchStatus,
     had_range: bool,
     last_revision: u64,
 }
@@ -403,7 +412,7 @@ pub(crate) fn step_field_touch(
                             };
                         }
                     }
-                    state.touch_active = true;
+                    state.touch = TouchStatus::Active;
                 }
                 // A second finger cancels a pending single-finger caret tap.
                 FieldTouchPhase::PendingCaret { touch_id, .. }
@@ -435,7 +444,7 @@ pub(crate) fn step_field_touch(
                             touch_id,
                             loupe: (x, y),
                         };
-                        state.touch_active = false;
+                        state.touch = TouchStatus::Idle;
                         effects.push(FieldTouchEffect::HideEditMenu);
                         effects.push(FieldTouchEffect::MoveFloatingCursor { target: (x, y) });
                         effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
@@ -504,7 +513,7 @@ pub(crate) fn step_field_touch(
                 }
                 _ => {}
             }
-            state.touch_active = false;
+            state.touch = TouchStatus::Idle;
         }
         FieldTouchEvent::TouchCancelled { id } => {
             match state.phase {
@@ -527,7 +536,7 @@ pub(crate) fn step_field_touch(
                 }
                 _ => {}
             }
-            state.touch_active = false;
+            state.touch = TouchStatus::Cancelled;
         }
         FieldTouchEvent::BeginFloatingCursor { point, caret_rect } => {
             if !point.0.is_finite() || !point.1.is_finite() {
@@ -622,14 +631,21 @@ pub(crate) fn step_field_touch(
                 _ => None,
             };
 
+            let touch_status = state.touch;
+            if state.touch == TouchStatus::Cancelled {
+                state.touch = TouchStatus::Idle;
+            }
             let lost_range = state.had_range && !now_has_range;
-            // If a touch interaction (e.g. double-tap word selection) just created a new range
-            // selection while idle, ask for the edit menu.
-            let newly_selected_by_touch =
-                matches!(state.phase, FieldTouchPhase::Idle)
-                    && now_has_range
-                    && !state.had_range
-                    && (state.touch_active || rev_bumped);
+            // Ask for the edit menu when a touch creates a new range (e.g. double-tap word
+            // selection) or finishes updating an existing range (e.g. triple-tap paragraph
+            // selection, whose touch-down dismissed the previous menu). Ignore mid-touch
+            // revision bumps (such as hold-then-drag selection extension) and cancelled touches,
+            // and skip when this frame already queued a native text menu.
+            let newly_selected_by_touch = matches!(state.phase, FieldTouchPhase::Idle)
+                && now_has_range
+                && !menu_opened
+                && ((!state.had_range && (touch_status == TouchStatus::Active || rev_bumped))
+                    || (state.had_range && touch_status == TouchStatus::Idle && rev_bumped));
             state.had_range = now_has_range;
 
             if lost_range {
@@ -652,7 +668,7 @@ pub(crate) fn step_field_touch(
             }
         }
         FieldTouchEvent::CancelAll => {
-            state.touch_active = false;
+            state.touch = TouchStatus::Idle;
             match state.phase {
                 FieldTouchPhase::DraggingHandle { .. } => {
                     state.phase = FieldTouchPhase::Idle;
