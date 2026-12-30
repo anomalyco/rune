@@ -1,0 +1,1 @@
+- **Sheet (`rune-headless`, `rune-kit`):** Catching a bottom sheet while it settles now freezes it at its presented position and scrim opacity and continues the drag (including release detent/dismiss resolution, cancel settle, and rubber-band overshoot) from that offset instead of jumping back to rest, backed by the new `SheetState::seed_drag_offset` helper (#13660).

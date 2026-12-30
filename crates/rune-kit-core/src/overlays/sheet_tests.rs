@@ -13,21 +13,21 @@ use super::{
 use crate::{Button, Kit, root};
 
 thread_local! {
-    static VIEW_BUILDS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static VIEW_BUILDS: Cell<usize> = const { Cell::new(0) };
 }
 
-struct App {
-    sheet: SheetState,
+pub(super) struct App {
+    pub(super) sheet: SheetState,
     desktop: SheetDesktopPresentation,
     with_trigger: bool,
     show_close_btn: Option<bool>,
     reduced: bool,
-    closes: usize,
+    pub(super) closes: usize,
     detents: Vec<SheetDetent>,
 }
 
 impl App {
-    fn new(detent: SheetDetent) -> Self {
+    pub(super) fn new(detent: SheetDetent) -> Self {
         let mut sheet = SheetState::new();
         drop(sheet.open_at(detent));
         Self {
@@ -42,7 +42,7 @@ impl App {
     }
 }
 
-fn view(s: &App, cx: &mut Cx<App>) -> El {
+pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
     VIEW_BUILDS.with(|c| c.set(c.get() + 1));
     if s.reduced {
         cx.reduced_motion(true);
@@ -82,7 +82,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     root(base, layer)
 }
 
-fn settle(rt: &mut Runtime<App>) {
+pub(super) fn settle(rt: &mut Runtime<App>) {
     rt.frame(0.0);
     rt.settle_all();
     rt.frame(1.0 / 60.0);
@@ -309,7 +309,7 @@ fn elem<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
         .unwrap_or_else(|| panic!("missing element key {key:?}"))
 }
 
-fn assert_near(actual: f32, expected: f32, msg: &str) {
+pub(super) fn assert_near(actual: f32, expected: f32, msg: &str) {
     assert!((actual - expected).abs() < 0.5, "{msg}: expected {expected}, got {actual}");
 }
 

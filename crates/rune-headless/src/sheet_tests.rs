@@ -364,3 +364,90 @@ fn sheet_records_last_release_velocity_and_clears_on_cancel_or_open() {
     drop(s.step(SheetEvent::DragCancel));
     assert_eq!(s.last_release_velocity(), 0.0);
 }
+
+#[test]
+fn seed_drag_offset_preserves_position_velocity_and_release_outcome() {
+    let m = SheetMetrics::new((400.0, 800.0), [0.0; 4], 0.0);
+    let mut s = SheetState::new();
+    drop(s.open());
+
+    // No-op when not dragging.
+    s.seed_drag_offset(80.0);
+    assert_eq!(s.visual_drag_dy(m), 0.0);
+
+    // Seed mid-settle below Medium (400 pt; dismiss cutoff is 35% = 140 pt).
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 1.0 }));
+    s.seed_drag_offset(120.0);
+    s.seed_drag_offset(f32::NAN);
+    s.seed_drag_offset(f32::INFINITY);
+    assert!((s.visual_drag_dy(m) - 120.0).abs() < 1e-4);
+    assert!((s.scrim_opacity(m) - 0.7).abs() < 1e-4);
+
+    // First move computes velocity from the gesture delta (10 pt), not from 130 pt.
+    drop(s.step(SheetEvent::DragMove { dy: 10.0, metrics: m, now: 1.02 }));
+    assert!((s.visual_drag_dy(m) - 130.0).abs() < 1e-4);
+    let v = match s.phase() {
+        SheetPhase::Dragging { velocity_y, .. } => velocity_y,
+        other => panic!("expected dragging, got {other:?}"),
+    };
+    assert!((v - 500.0).abs() < 1e-2, "got velocity {v}");
+
+    // Dragging 30 pt past the 120 pt catch point crosses the 140 pt dismiss cutoff.
+    drop(s.step(SheetEvent::DragMove { dy: 30.0, metrics: m, now: 1.04 }));
+    let fx = collect(s.step(SheetEvent::DragEnd { dy: 30.0, metrics: m, now: 1.5 }));
+    assert_eq!(fx, vec![SheetEffect::Dismissed]);
+
+    // Upward catch + drag crosses the Medium (400) / Large (736) midpoint (568).
+    drop(s.open_at(SheetDetent::Medium));
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 2.0 }));
+    s.seed_drag_offset(-100.0);
+    drop(s.step(SheetEvent::DragMove { dy: -90.0, metrics: m, now: 2.05 }));
+    let fx = collect(s.step(SheetEvent::DragEnd { dy: -90.0, metrics: m, now: 2.5 }));
+    assert_eq!(fx, vec![SheetEffect::DetentChanged(SheetDetent::Large), SheetEffect::Snapped(SheetDetent::Large)]);
+
+    // Cancel clears the seeded base offset for subsequent drags.
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 3.0 }));
+    s.seed_drag_offset(75.0);
+    drop(s.step(SheetEvent::DragCancel));
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 4.0 }));
+    assert_eq!(s.visual_drag_dy(m), 0.0);
+    drop(s.step(SheetEvent::DragMove { dy: 12.0, metrics: m, now: 4.02 }));
+    assert!((s.visual_drag_dy(m) - 12.0).abs() < 1e-4);
+}
+
+#[test]
+fn seed_drag_offset_handles_rubber_band_and_spring_overshoot_without_jump() {
+    let m = SheetMetrics::new((390.0, 844.0), [0.0; 4], 0.0);
+    let mut s = SheetState::with_config(SheetConfig::default().dismissible(false));
+    drop(s.open_at(SheetDetent::Medium));
+
+    // Caught past MAX_RUBBER_BAND (56 pt) after a fast downward release overshoot.
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 0.0 }));
+    s.seed_drag_offset(58.5);
+    assert!((s.visual_drag_dy(m) - 58.5).abs() < 1e-4);
+    drop(s.step(SheetEvent::DragMove { dy: 20.0, metrics: m, now: 0.02 }));
+    assert!((s.visual_drag_dy(m) - 58.5).abs() < 1e-4);
+    drop(s.step(SheetEvent::DragMove { dy: -15.0, metrics: m, now: 0.04 }));
+    assert!((s.visual_drag_dy(m) - 43.5).abs() < 1e-4);
+    drop(s.step(SheetEvent::DragCancel));
+
+    // Caught inside the rubber-band zone stays continuous and bounded below MAX_RUBBER_BAND.
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 1.0 }));
+    s.seed_drag_offset(28.0);
+    assert!((s.visual_drag_dy(m) - 28.0).abs() < 1e-4);
+    drop(s.step(SheetEvent::DragMove { dy: 28.0, metrics: m, now: 1.02 }));
+    assert!((s.visual_drag_dy(m) - 42.0).abs() < 1e-4);
+    drop(s.step(SheetEvent::DragMove { dy: -10.0, metrics: m, now: 1.04 }));
+    assert!((s.visual_drag_dy(m) - 18.0).abs() < 1e-4);
+    drop(s.step(SheetEvent::DragCancel));
+
+    // Caught above the Large ceiling overshoot is symmetric.
+    drop(s.set_detent(SheetDetent::Large));
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 2.0 }));
+    s.seed_drag_offset(-64.0);
+    assert!((s.visual_drag_dy(m) + 64.0).abs() < 1e-4);
+    drop(s.step(SheetEvent::DragMove { dy: -10.0, metrics: m, now: 2.02 }));
+    assert!((s.visual_drag_dy(m) + 64.0).abs() < 1e-4);
+    drop(s.step(SheetEvent::DragMove { dy: 20.0, metrics: m, now: 2.04 }));
+    assert!((s.visual_drag_dy(m) + 44.0).abs() < 1e-4);
+}
