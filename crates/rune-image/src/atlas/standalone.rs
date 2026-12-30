@@ -471,7 +471,7 @@ impl ImageAtlas {
             .then(|| Arc::downgrade(slot))
     }
 
-    fn find_standalone_decoded(&self, index: usize) -> Option<(Arc<Decoded>, Option<Arc<GpuOnlyImage>>)> {
+    pub(super) fn find_standalone_decoded(&self, index: usize) -> Option<(Arc<Decoded>, Option<Arc<GpuOnlyImage>>)> {
         let page = self.pages.get(index)?;
         for p in page.pending.iter().rev() {
             if let PendingData::Frame(data) = &p.data {

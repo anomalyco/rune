@@ -614,6 +614,16 @@ impl ImageAtlas {
         Vec::new()
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn read_pages_rgba_for_capture(
+        &self,
+        _requests: &[(usize, Vec<[u32; 4]>)],
+        _timeout: std::time::Duration,
+    ) -> Result<Vec<(usize, Vec<u8>)>, String> {
+        Ok(Vec::new())
+    }
+
     #[inline]
     pub fn invalidate(&mut self) {
         self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);

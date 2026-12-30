@@ -62,6 +62,27 @@ impl ImageAtlas {
         self.read_page_rgba_impl(index)
     }
 
+    /// Materializes tightly packed RGBA8 buffers for the active GPU-backed pages in `requests`
+    /// (each `(page_index, half_open_texel_rects)`), for synchronous one-shot CPU subtree capture.
+    ///
+    /// Only released `gpu_only` entries overlapping the requested rects are reloaded; unrelated
+    /// pages and shelf slots stay untouched. On native targets, reloads run in parallel on the
+    /// decode worker pool up to `timeout` and capture-only copies are released afterward when
+    /// already GPU-resident and not requested elsewhere. Returns `Err` when a referenced
+    /// `gpu_only` image is still pending or unavailable instead of returning zeroed pixels.
+    #[doc(hidden)]
+    #[inline]
+    pub fn read_pages_rgba_for_capture(
+        &self,
+        requests: &[(usize, Vec<[u32; 4]>)],
+        timeout: std::time::Duration,
+    ) -> Result<Vec<(usize, Vec<u8>)>, String> {
+        if !rune_core::render_used::image_used() || requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.read_pages_rgba_for_capture_impl(requests, timeout)
+    }
+
     /// Marks every row for upload (a new texture or lost device).
     #[inline]
     pub fn invalidate(&mut self) {
