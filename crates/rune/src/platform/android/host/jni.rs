@@ -22,7 +22,7 @@ use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::{
-    a11y, auth, document, incoming_share, links, logcat, notify, presence_jni, selection_jni, share,
+    a11y, auth, document, incoming_share, links, logcat, notify, pay_jni, presence_jni, selection_jni, share,
     spell_jni,
 };
 use crate::Key;
@@ -114,6 +114,7 @@ pub unsafe fn jni_on_load_with_options(
         methods.extend(notify::native_methods());
         methods.extend(share::jni::native_methods());
         methods.extend(auth::jni::native_methods());
+        methods.extend(pay_jni::native_methods());
 
         // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
         if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {
@@ -121,6 +122,8 @@ pub unsafe fn jni_on_load_with_options(
         }
         // SAFETY: `env` is a valid JNIEnv; missing `RuneClipboard` class is handled non-fatally.
         unsafe { bridge::register_clipboard_natives(env) };
+        // SAFETY: `env` is a valid JNIEnv on the app classloader thread; missing SDK is cleared.
+        unsafe { pay_jni::probe_available(env) };
         #[cfg(feature = "media")]
         // SAFETY: `env` is a valid JNIEnv; missing `RuneMediaPlayer` class is handled non-fatally.
         unsafe { crate::platform::android::media_jni::register_media_natives(env) };
@@ -157,6 +160,13 @@ pub(crate) fn deliver_user_presence_from_jni(
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return };
         host.stack.deliver_user_presence(id, result);
+    });
+    dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+}
+
+pub(crate) fn deliver_payment_from_jni(env: *mut JNIEnv, id: u64, result: crate::PaymentResult) {
+    HOST.with(|slot| {
+        if let Some(host) = slot.borrow_mut().as_mut() { host.stack.deliver_payment(id, result); }
     });
     dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
 }

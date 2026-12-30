@@ -146,6 +146,11 @@ pub(super) trait AndroidPage {
     #[cfg(target_os = "android")]
     fn deliver_user_presence(&mut self, id: u64, result: crate::UserPresenceResult);
     fn cancel_user_presence(&mut self);
+    #[cfg(target_os = "android")]
+    fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)>;
+    #[cfg(target_os = "android")]
+    fn deliver_payment(&mut self, id: u64, result: crate::PaymentResult);
+    fn cancel_payments(&mut self);
     fn take_share(&mut self, wake: &Waker) -> ShareStep;
     fn cancel_shares(&mut self);
     #[cfg(target_os = "android")]
@@ -533,6 +538,24 @@ impl AndroidPage for TypedPage {
     fn cancel_user_presence(&mut self) {
         self.state.with_driver(&mut |core, app| {
             core.cancel_user_presence(app);
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)> {
+        self.state.core_mut()?.take_payment()
+    }
+
+    #[cfg(target_os = "android")]
+    fn deliver_payment(&mut self, id: u64, result: crate::PaymentResult) {
+        if let Some(core) = self.state.core_mut() {
+            core.answer_payment(id, result);
+        }
+    }
+
+    fn cancel_payments(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            core.cancel_payments(app);
         });
     }
 

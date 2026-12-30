@@ -177,3 +177,10 @@ fn auth_session_hooks() -> Option<&'static AuthSessionHooks> {
 #[doc(hidden)] pub fn user_presence_registered() -> bool {
     crate::el::used::user_presence_used()
 }
+
+/// Returns whether any payment-sheet API has latched `USED_PAYMENT`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline(always)]
+#[doc(hidden)] pub fn payment_registered() -> bool {
+    crate::el::used::payment_used()
+}

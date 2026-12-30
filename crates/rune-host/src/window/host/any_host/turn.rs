@@ -219,6 +219,7 @@ impl Host {
         self.app.share_cancel();
         self.app.auth_session_cancel();
         self.app.user_presence_cancel();
+        self.app.payment_cancel();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.cancel_wayland_activation();
@@ -242,6 +243,7 @@ impl Host {
         self.app.share_cancel();
         self.app.auth_session_cancel();
         self.app.user_presence_cancel();
+        self.app.payment_cancel();
     }
 
     #[doc(hidden)] pub fn reopen_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, has_visible_windows: bool) -> bool {
@@ -535,6 +537,7 @@ impl Host {
             self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
             self.app.rt_mut().refuse_auth_session("cannot open an authentication session while the window is hidden");
             self.app.rt_mut().refuse_user_presence();
+            self.app.rt_mut().refuse_payment("cannot open a payment sheet while the window is hidden");
         }
         self.hidden_input(event_loop);
         #[cfg(target_os = "macos")]

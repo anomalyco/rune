@@ -460,6 +460,7 @@ impl HostedWindow {
                     self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
                     self.app.rt_mut().refuse_auth_session("cannot open an authentication session while the window is hidden");
                     self.app.rt_mut().refuse_user_presence();
+                    self.app.rt_mut().refuse_payment("cannot open a payment sheet while the window is hidden");
                 }
                 if self.app.rt().shell_request.is_none()
                     && !self.app.rt().has_quit_consent()

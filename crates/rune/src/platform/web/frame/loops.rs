@@ -747,6 +747,7 @@ impl Running {
         super::super::file_dialog::flush(rt, &self.input.handle);
         rt.refuse_user_presence();
         rt.refuse_auth_session("in-app authentication sessions are not supported on web");
+        rt.refuse_payment("payment sheets are unavailable on web");
         if rt.share_requested() {
             let shared = self.shared.clone();
             if let Some(shown) = rt.take_share(std::sync::Arc::new(move || shared.wake_app())) {

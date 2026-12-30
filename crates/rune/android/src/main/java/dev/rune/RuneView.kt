@@ -331,6 +331,19 @@ open class RuneView @JvmOverloads constructor(
     ) -> Unit)? = null
 
     /**
+     * Optional host hook invoked on the UI thread when Rust calls `Tx::pay` (with the `pay`
+     * feature enabled). [RuneActivity] wires this automatically via [RunePayment] (reflectively
+     * calling `play-services-wallet` when bundled). Embedding hosts may override it and reply via
+     * [deliverPaymentPaid], [deliverPaymentCancelled], or [deliverPaymentFailed].
+     */
+    var onPayment: ((
+        requestId: Long,
+        environment: Int,
+        isReadyJson: String,
+        paymentDataJson: String,
+    ) -> Unit)? = null
+
+    /**
      * Optional observer invoked on the UI thread whenever Rune's back-gesture interception state
      * changes (`true` when an `on_back_gesture` handler, poppable overlay/modal, focused text
      * input, or stacked page is active; `false` when Android should run its native predictive
@@ -3022,6 +3035,33 @@ open class RuneView @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Called from Rust (via JNI on the UI thread) to present a Google Pay sheet for `Tx::pay`.
+     *
+     * Delegates to [onPayment] (wired automatically by [RuneActivity] via [RunePayment]).
+     */
+    fun startPayment(
+        requestId: Long,
+        environment: Int,
+        isReadyJson: String,
+        paymentDataJson: String,
+    ) {
+        val launcher = onPayment
+        if (launcher == null) {
+            nativePaymentResult(requestId, PAYMENT_FAILED, "no Android payment host is attached")
+            return
+        }
+        try {
+            launcher(requestId, environment, isReadyJson, paymentDataJson)
+        } catch (t: Throwable) {
+            nativePaymentResult(
+                requestId,
+                PAYMENT_FAILED,
+                t.message ?: t.javaClass.simpleName,
+            )
+        }
+    }
+
     /** Delivers `AuthResult::Done(callbackUrl)` for [requestId] back to Rust. */
     fun deliverAuthSessionDone(requestId: Long, callbackUrl: String) {
         if (detached) return
@@ -3038,6 +3078,21 @@ open class RuneView @JvmOverloads constructor(
     fun deliverAuthSessionFailed(requestId: Long, message: String) {
         if (detached) return
         nativeAuthSessionResult(requestId, AUTH_SESSION_FAILED, message)
+    }
+
+    /** Delivers `PaymentResult::Paid { token }` for [requestId] back to Rust. */
+    fun deliverPaymentPaid(requestId: Long, token: String) {
+        nativePaymentResult(requestId, PAYMENT_PAID, token)
+    }
+
+    /** Delivers `PaymentResult::Cancelled` for [requestId] back to Rust. */
+    fun deliverPaymentCancelled(requestId: Long) {
+        nativePaymentResult(requestId, PAYMENT_CANCELLED, null)
+    }
+
+    /** Delivers `PaymentResult::Failed` with [message] for [requestId] back to Rust. */
+    fun deliverPaymentFailed(requestId: Long, message: String) {
+        nativePaymentResult(requestId, PAYMENT_FAILED, message)
     }
 
     fun onStart() {
@@ -3369,6 +3424,7 @@ open class RuneView @JvmOverloads constructor(
         onShareFinished = null
         onUserPresence = null
         onAuthSession = null
+        onPayment = null
         onBackGestureInterceptChanged = null
         onRenderError = null
         onRenderErrorInternal = null
@@ -3557,6 +3613,7 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeShareResult(requestId: Long, status: Int, value: String?)
     private external fun nativeUserPresenceResult(requestId: Long, status: Int, message: String?)
     private external fun nativeAuthSessionResult(requestId: Long, status: Int, value: String?)
+    private external fun nativePaymentResult(requestId: Long, status: Int, value: String?)
     private external fun nativeOpenUrl(url: String): Boolean
     private external fun nativeReceiveShare(
         text: String?,
@@ -3936,6 +3993,9 @@ open class RuneView @JvmOverloads constructor(
         private const val AUTH_SESSION_DONE = 0
         private const val AUTH_SESSION_CANCELLED = 1
         private const val AUTH_SESSION_FAILED = 2
+        private const val PAYMENT_PAID = 0
+        private const val PAYMENT_CANCELLED = 1
+        private const val PAYMENT_FAILED = 2
         /** Upper bound on stream URIs accepted from a single share intent (matches Rust `MAX_SHARED_FILES`). */
         private const val MAX_SHARED_FILES: Int = 256
         private const val NETWORK_KIND_OFFLINE = 1

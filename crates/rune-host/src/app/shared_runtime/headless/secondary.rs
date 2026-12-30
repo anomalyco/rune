@@ -228,6 +228,7 @@ impl<S: 'static> SecondaryHostOps for Runtime<S> {
             w.cancel_shares();
             w.cancel_auth_sessions();
             w.cancel_user_presence();
+            w.cancel_payments();
             w.cancel_pointer();
             w.set_live_visible(false);
         });

@@ -323,6 +323,10 @@ use presentation::FitHold;
     #[doc(hidden)] pub window_motion_moving: bool,
     /// The user-presence request (`Tx::request_user_presence`) and id-fenced callbacks.
     #[doc(hidden)] pub user_presence: crate::user_presence::Presence,
+    /// True when the embedding host presents payment sheets (`Tx::pay`) itself.
+    #[doc(hidden)] pub payment_host: bool,
+    /// The payment sheet request (`Tx::pay`) and id-fenced callbacks.
+    #[doc(hidden)] pub payments: crate::pay::Payments,
     /// Pending frame capture requests and callbacks (`Tx::capture_frame`).
     #[doc(hidden)] pub frame_captures: crate::frame::capture::CaptureQueue,
     #[doc(hidden)] pub after_presented: crate::frame::after_presented::AfterPresentedQueue,
@@ -547,6 +551,8 @@ impl HostState {
             user_presence_host: false,
             window_motion_moving: false,
             user_presence: Default::default(),
+            payment_host: false,
+            payments: Default::default(),
             frame_captures: Default::default(),
             after_presented: Default::default(),
             subtree_captures: Default::default(),

@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use rune_objc::{AnyObject, Retained, msg_send};
 
-use crate::file_dialog::DialogOutcome;
 use crate::machine::Attempt;
 use crate::platform::idle_inhibit::ios::LifecycleSignal;
 use crate::platform::main_queue;
@@ -18,57 +17,19 @@ use crate::platform::main_queue;
 #[cfg(feature = "accessibility")]
 use crate::platform::ios::accessibility::{self, PendingNotification};
 use crate::platform::ios::display_link::WakeSlot;
-use crate::platform::ios::files::{self, ActivePicker, SecurityScopedGuard};
 use crate::platform::ios::machine::{self, Effect, Event};
 use crate::platform::ios::pacing;
-use crate::platform::ios::photos::{self, ActivePhotoPicker};
-use crate::platform::ios::picker::IosModalPick;
 use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
 use crate::platform::ios::wake_timer::{
     DispatchWakeTimer, remaining_wake_secs, wake_deadline_from,
 };
 
+use super::modals::{self, PendingModal};
 use super::{
     ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, inspect, large_content, lifecycle,
-    lookup, pointer, retain_live_view, selection, share, trackpad, uiview,
+    pointer, retain_live_view, selection, trackpad, uiview,
 };
-
-pub(super) enum ActiveModalPicker {
-    Document(ActivePicker),
-    Photos(ActivePhotoPicker),
-}
-
-impl ActiveModalPicker {
-    fn id(&self) -> u64 {
-        match self {
-            Self::Document(p) => p.id,
-            Self::Photos(p) => p.id,
-        }
-    }
-
-    fn is_pending(&self) -> bool {
-        match self {
-            Self::Document(p) => p.is_pending(),
-            Self::Photos(p) => p.is_pending(),
-        }
-    }
-
-    fn dismiss_and_cleanup(self) {
-        match self {
-            Self::Document(p) => p.dismiss_and_cleanup(),
-            Self::Photos(p) => p.dismiss_and_cleanup(),
-        }
-    }
-}
-
-#[derive(Default)]
-struct PendingModal {
-    pick: Option<(Arc<WakeSlot>, IosModalPick)>,
-    share: Option<crate::share::Shown>,
-    auth: Option<crate::auth_session::Shown>,
-    look_up: Option<crate::LookUpRequest>,
-}
 
 fn schedule_wake_after(
     slot: Arc<WakeSlot>,
@@ -123,90 +84,8 @@ pub(in crate::platform::ios) unsafe fn step_view_retained(
     // SAFETY: `cell` stays alive for at least as long as `view` is retained, and `view`
     // outlives this entire call so `dealloc_view` cannot free `cell` while borrowed.
     let pending = unsafe { step_view_inner(&**view, &*cell, event) };
-    // Present any pending document picker or share sheet after releasing both `cell.pump` and
-    // `cell.inner` so UIKit re-entrancy during modal presentation can never double-borrow or block.
-    if let Some((slot, req)) = pending.pick {
-        let id = req.id();
-        let presented = match req {
-            IosModalPick::Document(doc) => {
-                // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
-                unsafe { files::present_picker(&**view, slot, doc) }.map(ActiveModalPicker::Document)
-            }
-            IosModalPick::Photos(photo) => {
-                // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
-                unsafe { photos::present_photo_picker(&**view, slot, photo) }.map(ActiveModalPicker::Photos)
-            }
-        };
-        match presented {
-            Ok(active) => {
-                if active.is_pending() {
-                    // SAFETY: `cell` remains owned by `view` on the main thread.
-                    if let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() })
-                        && let Some(inner) = guard.as_mut()
-                    {
-                        if inner.state.destroyed {
-                            drop(guard);
-                            active.dismiss_and_cleanup();
-                        } else {
-                            inner.active_picker = Some(active);
-                        }
-                    } else {
-                        active.dismiss_and_cleanup();
-                    }
-                }
-            }
-            Err(outcome) => {
-                // SAFETY: `view` is strongly retained on the main thread and unborrowed.
-                unsafe { deliver_file_dialog_answer(view, id, outcome, Vec::new()) };
-            }
-        }
-    }
-    if let Some(shown) = pending.share {
-        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
-        unsafe { share::present(&**view, shown) };
-    }
-    if let Some(shown) = pending.auth {
-        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
-        unsafe { crate::platform::ios::browser::present_auth_session(&**view, shown) };
-    }
-    if let Some(req) = pending.look_up {
-        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
-        unsafe { lookup::present(&**view, req) };
-    }
-}
-
-/// Delivers a completed or cancelled iOS document picker outcome back to `RuneView`, storing
-/// path-based security-scoped URL guards and waking the runtime so the callback runs next frame.
-pub(in crate::platform::ios) unsafe fn deliver_file_dialog_answer(
-    view: &Retained<AnyObject>,
-    id: u64,
-    outcome: DialogOutcome,
-    path_guards: Vec<SecurityScopedGuard>,
-) {
-    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-    let cell = unsafe { cell_ptr(&**view) };
-    if cell.is_null() {
-        return;
-    }
-    {
-        // SAFETY: `cell` stays alive while `view` is retained on the main thread.
-        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-            return;
-        };
-        let Some(inner) = guard.as_mut() else {
-            return;
-        };
-        if inner.active_picker.as_ref().is_some_and(|p| p.id() == id) {
-            inner.active_picker = None;
-        }
-        for scope in path_guards {
-            let path = scope.path().clone();
-            inner.security_scopes.track(path, scope);
-        }
-        inner.app.answer_file_dialog(id, outcome);
-    }
-    // SAFETY: `view` is strongly retained on the main thread; wake so the callback runs next frame.
-    unsafe { step_view_retained(view, Event::Wake) };
+    // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+    unsafe { modals::present_pending(view, cell, pending) };
 }
 
 /// Runs final teardown from `dealloc_view` without calling `Retained::retain` on the
@@ -275,10 +154,7 @@ unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) -> Pe
                 &mut pending_large_content_teardown,
             )
         };
-        pending.pick = pending.pick.take().or(pick.pick);
-        pending.share = pending.share.take().or(pick.share);
-        pending.auth = pending.auth.take().or(pick.auth);
-        pending.look_up = pending.look_up.take().or(pick.look_up);
+        pending.merge(pick);
         suppress_option_ime = Some(inner.state.is_option_as_alt_held());
         true
     });
@@ -717,6 +593,13 @@ unsafe fn run_event(
                         {
                             pending.look_up = Some(req);
                         }
+                        #[cfg(feature = "pay")]
+                        if inner.active_payment.is_none()
+                            && pending.payment.is_none()
+                            && let Some((id, req)) = inner.app.take_payment()
+                        {
+                            pending.payment = Some((Arc::clone(slot), id, req));
+                        }
                         inspect::pump(inner, slot, &mut queue, true);
                         queue.push_back(Event::FrameDone {
                             animating: frame.animating,
@@ -762,11 +645,12 @@ unsafe fn run_event(
                     inner.haptics.clear();
                     #[cfg(feature = "accessibility")]
                     inner.a11y.deactivate();
-                    pending.pick = None;
-                    pending.share = None;
-                    pending.auth = None;
-                    pending.look_up = None;
+                    pending.clear();
                     if let Some(active) = inner.active_picker.take() {
+                        active.dismiss_and_cleanup();
+                    }
+                    #[cfg(feature = "pay")]
+                    if let Some(active) = inner.active_payment.take() {
                         active.dismiss_and_cleanup();
                     }
                     inner.bg_task.end();

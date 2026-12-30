@@ -50,6 +50,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[doc(hidden)] pub static USED_AUTH_SESSION: AtomicBool = AtomicBool::new(false);
 /// Set by `UserPresenceOptions` and `Tx::request_user_presence` builders.
 #[doc(hidden)] pub static USED_USER_PRESENCE: AtomicBool = AtomicBool::new(false);
+/// Set by `PaymentRequest` and `Tx::pay` builders.
+#[doc(hidden)] pub static USED_PAYMENT: AtomicBool = AtomicBool::new(false);
 /// Set by `El::native_view`, `El::native_view_under`, and `NativeView` hosting builders.
 #[doc(hidden)] pub static USED_NATIVE_VIEW: AtomicBool = AtomicBool::new(false);
 /// Set by `DragPayload::new` (and `DragPayload::tagged`).
@@ -193,6 +195,12 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
     USED_USER_PRESENCE.store(true, Ordering::Relaxed);
 }
 
+/// Marks the payment-sheet subsystem used.
+#[inline(always)]
+#[doc(hidden)] pub fn mark_payment() {
+    USED_PAYMENT.store(true, Ordering::Relaxed);
+}
+
 /// Marks the native-view hosting subsystem used.
 #[inline(always)]
 #[doc(hidden)] pub fn mark_native_view() {
@@ -300,6 +308,13 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
 #[inline(always)]
 #[doc(hidden)] pub fn user_presence_used() -> bool {
     USED_USER_PRESENCE.load(Ordering::Relaxed)
+}
+
+/// Whether platform payment sheets have been used.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline(always)]
+#[doc(hidden)] pub fn payment_used() -> bool {
+    USED_PAYMENT.load(Ordering::Relaxed)
 }
 
 /// Whether cross-window in-app drag host hooks are needed.

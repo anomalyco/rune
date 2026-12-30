@@ -338,10 +338,15 @@ impl dyn WindowApp + '_ {
         self.driver(|rt, app| rt.cancel_user_presence(app));
     }
 
+    #[doc(hidden)] pub fn payment_cancel(&mut self) {
+        self.driver(|rt, app| rt.cancel_payments(app));
+    }
+
     #[doc(hidden)] pub fn cancel_registered_sheets(&mut self) {
         if crate::runtime::hooks::share_registered() { self.share_cancel(); }
         if crate::runtime::hooks::auth_session_registered() { self.auth_session_cancel(); }
         if crate::runtime::hooks::user_presence_registered() { self.user_presence_cancel(); }
+        if crate::runtime::hooks::payment_registered() { self.payment_cancel(); }
     }
 
     #[doc(hidden)] pub fn frame_capture_cancel(&mut self, error: crate::CaptureError) {

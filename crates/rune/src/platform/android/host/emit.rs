@@ -17,7 +17,7 @@ use crate::platform::android::haptics;
 use crate::platform::android::machine::{self, Effect, Event, Surface};
 use crate::platform::android::picker::{PickAnswer, PickRequest, PickStep};
 use crate::platform::android::presence::{PresenceRequest, PresenceStep};
-use crate::platform::android::presence_jni;
+use crate::platform::android::{pay_jni, presence_jni};
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::selection_jni;
 use crate::platform::android::share::{self, ShareRequest};
@@ -200,6 +200,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
     let mut pending_shares: Vec<(Arc<Mutex<Option<ViewBridge>>>, ShareRequest)> = Vec::new();
     let mut pending_auth = None;
+    let mut pending_payments = Vec::new();
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
     #[cfg(feature = "accessibility")]
@@ -538,12 +539,11 @@ pub(super) fn dispatch_with_target(
                         if let PresenceStep::Start(req) = presence_step {
                             pending_presences.push((Arc::clone(&host.bridge), req));
                         }
-                        if let Some(req) = share_req {
-                            pending_shares.push((Arc::clone(&host.bridge), req));
-                        }
+                        if let Some(req) = share_req { pending_shares.push((Arc::clone(&host.bridge), req)); }
                         if pending_auth.is_none() {
                             pending_auth = host.stack.take_auth_session().map(|s| (Arc::clone(&host.bridge), s));
                         }
+                        if let Some(plan) = host.stack.take_pending_payment(&mut needs_redraw) { pending_payments.push((Arc::clone(&host.bridge), plan)); }
                         let now = host.now_secs();
                         let snap = host.stack.selection_snapshot();
                         let menu = host.stack.take_text_menu(snap.is_some_and(|s| s.can_select_all));
@@ -765,6 +765,7 @@ pub(super) fn dispatch_with_target(
     if let Some((bridge, shown)) = pending_auth {
         crate::platform::android::auth::jni::start_auth_session(env, &bridge, shown);
     }
+    pay_jni::flush_pending(env, pending_payments);
     consumed_back
 }
 

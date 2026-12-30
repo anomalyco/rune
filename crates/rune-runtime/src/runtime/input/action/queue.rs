@@ -279,6 +279,7 @@ impl Action {
             | Action::Paste(..)
             | Action::FileDialog(..)
             | Action::UserPresence(..)
+            | Action::Payment(..)
             | Action::Focus(..)
             | Action::FieldMenu(..)
             | Action::HandleDrag(..)

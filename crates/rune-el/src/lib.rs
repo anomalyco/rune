@@ -28,6 +28,7 @@ macro_rules! eprintln {
 #[doc(hidden)] pub mod memo;
 #[doc(hidden)] pub mod open_path;
 #[doc(hidden)] pub mod open_url;
+#[doc(hidden)] pub mod pay;
 #[doc(hidden)] pub mod playground;
 #[doc(hidden)] pub mod popup_menu;
 #[doc(hidden)] pub mod present;
@@ -301,6 +302,9 @@ pub use open_url::scheme::{
     UrlSchemeError, UrlSchemeHandler, UrlSchemeRestore, UrlSchemeRestoreToken, UrlSchemeStatus,
 };
 pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
+pub use pay::{
+    PaymentEnvironment, PaymentItem, PaymentNetwork, PaymentRequest, PaymentResult,
+};
 pub use popup_menu::{
     FieldMenuContext, FieldMenuRequest, PopupAnchor, PopupEntry, PopupItem, PopupMenu,
     PopupMenuError, PopupMenuRequest, PopupMenuStyle, SelectionMenuContext,

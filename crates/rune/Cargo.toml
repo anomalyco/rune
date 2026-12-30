@@ -406,6 +406,11 @@ webm = ["rune-image?/webm"]
 # browser `wasm32`, and deterministic `FakeSpeech` everywhere. Off by default so apps
 # that do not synthesize speech pay zero compile and link overhead.
 speech = ["dep:rune-speech"]
+# Opt-in, token-only mobile payment sheets (`Tx::pay`, `rune::pay`): links `PassKit.framework`
+# (`PKPaymentAuthorizationController`) on iOS and activates the reflective Google Pay
+# (`com.google.android.gms:play-services-wallet`) bridge on Android when bundled by the host app.
+# Off by default so default builds never link PassKit or bundle Google Play Services AARs.
+pay = ["full-runtime"]
 # Opt-in `#[rune::split]` attribute proc-macro (`rune-split-macro`) for lazy WebAssembly
 # code-splitting boundaries. Off by default so default builds compile zero proc-macros;
 # `rune::split::{SplitError, SplitLoader, hook, loader}` stays available without this feature.

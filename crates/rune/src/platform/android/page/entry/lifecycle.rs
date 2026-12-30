@@ -128,6 +128,7 @@ impl TypedPage {
             core.host.open_urls_natively = true;
             core.host.file_dialogs = true;
             core.host.user_presence_host = true;
+            core.host.payment_host = cfg!(feature = "pay");
             core.host.text_menus = true;
         }
         #[cfg(any(target_os = "android", test))]

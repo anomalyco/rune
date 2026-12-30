@@ -579,6 +579,7 @@ impl RuntimeCore {
             }
             Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
             Action::UserPresence(id, result) => self.run_user_presence(app, id, result, one),
+            Action::Payment(id, result) => self.run_payment(app, id, result, one),
             Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),
             Action::CopyImageDone(f, result) => {
                 f(app.states(), result, one);

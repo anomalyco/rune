@@ -76,7 +76,7 @@ use super::*;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[doc(hidden)] pub use shell::{auth_session_show_in_window, share_show_in_window};
 #[cfg(any(not(target_arch = "wasm32"), any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub use shell::user_presence_registered;
+#[doc(hidden)] pub use shell::{payment_registered, user_presence_registered};
 #[doc(hidden)] pub use shell::{auth_session_registered, share_registered};
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use virtuals::virtuals;
