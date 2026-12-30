@@ -62,12 +62,25 @@ fn shadow_x(x: f32, y: f32, sigma: f32, radii: [f32; 4], half: [f32; 2]) -> f32 
     (0.5 + 0.5 * erf((x + left) * k)) - (0.5 + 0.5 * erf((x - right) * k))
 }
 
+/// Whether `p` lies at least `SHADOW_INSIDE_SIGMA * sigma` inside the rounded box of half-size
+/// `half` and uniform corner radius `corner`, matching `shader.wgsl`'s `shadow` early return.
+#[inline]
+fn shadow_inside(p: [f32; 2], half: [f32; 2], corner: f32, sigma: f32) -> bool {
+    let qx = p[0].abs() - half[0] + corner;
+    let qy = p[1].abs() - half[1] + corner;
+    if !(qx.is_finite() && qy.is_finite()) {
+        return false;
+    }
+    let mx = qx.max(0.0);
+    let my = qy.max(0.0);
+    let d = (mx * mx + my * my).sqrt() + qx.max(qy).min(0.0) - corner;
+    d <= -shader_consts::SHADOW_INSIDE_SIGMA * sigma
+}
+
 /// `shadow`.
 pub(super) fn shadow(p: [f32; 2], half: [f32; 2], sigma: f32, radii: [f32; 4]) -> f32 {
     let corner = radii[0].max(radii[1]).max(radii[2]).max(radii[3]);
-    if p[0].abs() <= half[0] - shader_consts::SHADOW_INSIDE_SIGMA * sigma
-        && p[1].abs() <= half[1] - corner - shader_consts::SHADOW_INSIDE_SIGMA * sigma
-    {
+    if shadow_inside(p, half, corner, sigma) {
         return SHADOW_INSIDE;
     }
     let (lo, hi) = (p[1] - half[1], p[1] + half[1]);
@@ -122,21 +135,26 @@ impl ShadowRow {
     /// Whether `x` (from the shadow's centre) is in the interior `shadow` returns
     /// `SHADOW_INSIDE` for.
     pub(crate) fn inside(&self, x: f32) -> bool {
-        x.abs() <= self.half[0] - shader_consts::SHADOW_INSIDE_SIGMA * self.sigma
-            && self.y.abs()
-                <= self.half[1] - self.corner - shader_consts::SHADOW_INSIDE_SIGMA * self.sigma
+        shadow_inside([x, self.y], self.half, self.corner, self.sigma)
     }
 
     /// The run of `x` (from the shadow's centre, `|x| <= reach`) where this row's colour doesn't
     /// change, and its blur there: the interior, on a row that crosses it, else the middle.
     pub(crate) fn flat(&self) -> Option<(f32, f32)> {
-        if self.y.abs()
-            <= self.half[1] - self.corner - shader_consts::SHADOW_INSIDE_SIGMA * self.sigma
-        {
-            return Some((
-                self.half[0] - shader_consts::SHADOW_INSIDE_SIGMA * self.sigma,
-                SHADOW_INSIDE,
-            ));
+        // Signed distance is monotonically non-decreasing in `|x|`, so this row crosses the
+        // interior iff `inside(0.0)` holds; when it does, never fall back to `self.mid` because
+        // `self.mid.1` can differ from `SHADOW_INSIDE` by a ULP.
+        if self.inside(0.0) {
+            let m = shader_consts::SHADOW_INSIDE_SIGMA * self.sigma;
+            let qy = self.y.abs() - self.half[1] + self.corner;
+            let raw = if qy <= 0.0 {
+                self.half[0] - m
+            } else {
+                let r_in = self.corner - m;
+                self.half[0] - self.corner + (r_in * r_in - qy * qy).max(0.0).sqrt()
+            };
+            let reach = if self.inside(raw) { raw } else { raw - raw.abs() * 1e-6 - 1e-3 };
+            return (reach > 0.0 && self.inside(reach)).then_some((reach, SHADOW_INSIDE));
         }
         (self.mid.0 > 0.0).then_some(self.mid)
     }

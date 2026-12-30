@@ -132,6 +132,7 @@ fn shadow_row_matches_per_pixel_shadow_for_mixed_and_equal_corners() {
         outer_shadow(rect, [12.0; 4], 3.0),
         outer_shadow(rect, [4.0, 12.0, 12.0, 12.0], 2.5),
         outer_shadow(rect, [0.0, 14.0, 6.0, 10.0], 1.5),
+        outer_shadow(rect, [24.0; 4], 2.0),
         Instance {
             radii: [10.0, 10.0, 10.0, 6.0],
             uv: [8.0, 8.0, 80.0, 32.0],
@@ -164,6 +165,50 @@ fn shadow_row_matches_per_pixel_shadow_for_mixed_and_equal_corners() {
             }
         }
     }
+}
+
+#[test]
+fn shadow_inside_early_return_covers_circle_interior_and_matches_row_sum() {
+    let rect = [20.0, 20.0, 80.0, 80.0];
+    let inst = outer_shadow(rect, [40.0; 4], 3.0);
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let mid_row = shadow_row(&inst, cy);
+    assert!(mid_row.inside(0.0), "circle center 40 px > 6*3 px inside must hit early return");
+    assert!(mid_row.flat().is_some_and(|(r, v)| r >= 21.0 && v == SHADOW_INSIDE));
+    assert!(!mid_row.inside(23.0), "point 17 px < 6*3 px from circle edge must stay on erf loop");
+    assert!(!mid_row.inside(f32::NAN), "NaN x must never take the interior early return");
+
+    let mut inside_count = 0usize;
+    for y in 16..104 {
+        let py = y as f32 + 0.5;
+        let row = shadow_row(&inst, py);
+        for x in 16..104 {
+            let px = x as f32 + 0.5;
+            let dx = px - cx;
+            let is_in = row.inside(dx);
+            if is_in {
+                inside_count += 1;
+                let full = row.sum(dx);
+                assert!(
+                    (full - SHADOW_INSIDE).abs() < 2e-6,
+                    "early return at ({px}, {py}) drifted from full sum: {full} vs {SHADOW_INSIDE}",
+                );
+            }
+            let cov = if is_in { SHADOW_INSIDE } else { row.sum(dx) };
+            assert_eq!(
+                shadow_cov(&inst, &row, px, cov).map(f32::to_bits),
+                boxes(&inst, Kind::Shadow, [px, py]).map(f32::to_bits),
+                "circle ShadowRow diverged from boxes at ({px}, {py})",
+            );
+            if let Some((reach, flat_cov)) = row.flat()
+                && dx.abs() <= reach
+            {
+                assert_eq!(cov.to_bits(), flat_cov.to_bits(), "circle flat span mismatch at ({px}, {py})");
+            }
+        }
+    }
+    assert!(inside_count > 1_400, "expected ~pi*22^2 interior pixels, got {inside_count}");
 }
 
 #[test]

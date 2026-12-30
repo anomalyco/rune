@@ -170,7 +170,7 @@ rune-dialog--fit|opencode|dark=false|els=20|chrome=21|layout=8720594532d543a6|pa
 rune-dialog--fit|opencode|dark=true|els=20|chrome=27|layout=07f5449178b7e0e4|paint=8368c2fb8eda0a0c
 rune-dialog--fit|neutral|dark=false|els=20|chrome=17|layout=fba68c7460cb3202|paint=51d24441e0b00343
 rune-dialog--fit|neutral|dark=true|els=20|chrome=17|layout=09ead695f168073a|paint=9cb942b7dacbafd3
-components-popover--basic|opencode|dark=false|els=16|chrome=5|layout=da6a5f5ac5634f6a|paint=3357daacee8961b1
-components-popover--basic|opencode|dark=true|els=16|chrome=5|layout=784af05c6f9d5666|paint=f6b8d084a2e29859
-components-popover--basic|neutral|dark=false|els=16|chrome=3|layout=395df04b056627e1|paint=8c1a9fbe40cd4dc4
-components-popover--basic|neutral|dark=true|els=16|chrome=3|layout=44dc31178f29a60e|paint=bdd0951e8dd18b88
+components-popover--basic|opencode|dark=false|els=16|chrome=14|layout=da6a5f5ac5634f6a|paint=da640f77db2f59c1
+components-popover--basic|opencode|dark=true|els=16|chrome=14|layout=784af05c6f9d5666|paint=b37ff7d5bdc6f561
+components-popover--basic|neutral|dark=false|els=16|chrome=6|layout=395df04b056627e1|paint=ee465f113e986c6b
+components-popover--basic|neutral|dark=true|els=16|chrome=6|layout=44dc31178f29a60e|paint=e8c8af9224ef94e5
