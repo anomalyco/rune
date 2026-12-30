@@ -2988,6 +2988,7 @@ edits and unrelated parallel PRs stay churn- and conflict-free.
 - `pub fn SheetState::phase(&self) -> SheetPhase` [crates/rune-headless/src/sheet.rs]
 - `pub fn SheetState::reduced_motion(&self) -> bool` [crates/rune-headless/src/sheet.rs]
 - `pub fn SheetState::scrim_opacity(&self, metrics: SheetMetrics) -> f32` [crates/rune-headless/src/sheet.rs]
+- `pub fn SheetState::seed_drag_offset(&mut self, visual_dy: f32)` [crates/rune-headless/src/sheet.rs]
 - `pub fn SheetState::set_config(&mut self, config: SheetConfig)` [crates/rune-headless/src/sheet.rs]
 - `pub fn SheetState::set_detent(&mut self, detent: SheetDetent) -> Effects<SheetEffect>` [crates/rune-headless/src/sheet.rs]
 - `pub fn SheetState::set_reduced_motion(&mut self, reduced: bool)` [crates/rune-headless/src/sheet.rs]

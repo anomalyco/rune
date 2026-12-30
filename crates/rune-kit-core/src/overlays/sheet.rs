@@ -7,14 +7,12 @@
 //! area, keyboard inset, and Reduce Motion from `&Cx<S>`.
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rune::{
-    Anim, Cursor, Cx, Drag, DragHandler, El, Haptic, ImpactStrength, Live, Phase, ScrollSpec,
-    Spring, StateAccess, TextStyle, Transition, Tx, TxHandler, col, el, row, text,
+    Anim, Cursor, Cx, El, Haptic, ScrollSpec, Spring, StateAccess, TextStyle, Transition, Tx,
+    TxHandler, col, el, row, text,
 };
-use rune_core::FxHashMap;
 
 pub use rune_headless::sheet::{
     SheetConfig, SheetDesktopPresentation, SheetDetent, SheetEffect, SheetEvent, SheetLayout,
@@ -25,9 +23,17 @@ pub use rune_headless::sheet::{
 use super::overlay::{Placement, anchor_trigger, trigger_key};
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit, Popover, nonblank};
 
+mod drag;
+use drag::{LiveSheet, live_slot};
+#[cfg(test)]
+use drag::{SheetMap, sheet_map};
+
 #[cfg(test)]
 #[path = "sheet_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "sheet_drag_tests.rs"]
+mod drag_tests;
 
 const DEFAULT_DIALOG_WIDTH: f32 = 480.0;
 const DEFAULT_PADDING: f32 = 16.0;
@@ -37,72 +43,12 @@ const GRABBER_PILL_H: f32 = 4.0;
 const GRABBER_HIT_H: f32 = 24.0;
 const MIN_SHEET_CORNER_RADIUS: f32 = 16.0;
 const APRON_EXTRA_H: f32 = 72.0;
-const KEPT_SHEETS: usize = 64;
 const DEFAULT_GRABBER_LABEL: &str = "Resize sheet";
 
 type SheetLens = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut SheetState>>;
 type AnySheetLens = Rc<dyn for<'a> Fn(&'a mut dyn Any) -> Option<&'a mut SheetState>>;
 type AnyTxFn = Rc<dyn Fn(&mut dyn Any, &mut Tx)>;
 type DetentCallback = Rc<dyn Fn(StateAccess<'_>, SheetDetent, &mut Tx)>;
-
-struct LiveSheet {
-    offset: Live<[f32; 2]>,
-    scrim_opacity: Live<f32>,
-    drag_active: Cell<bool>,
-    last_commit: Cell<u64>,
-}
-
-impl LiveSheet {
-    fn new(commit: u64) -> Self {
-        Self { offset: Live::new([0.0, 0.0]), scrim_opacity: Live::new(1.0), drag_active: Cell::new(false), last_commit: Cell::new(commit) }
-    }
-    fn snap_rest(&self) {
-        self.offset.snap([0.0, 0.0]);
-        self.scrim_opacity.snap(1.0);
-    }
-    fn set_rest_with_velocity(&self, reduced: bool, vy: f32) {
-        if reduced { self.snap_rest(); return; }
-        if vy.is_finite() && vy.abs() > 1e-2 { self.offset.set_with_velocity([0.0, 0.0], [0.0, vy]); } else { self.offset.set([0.0, 0.0]); }
-        self.scrim_opacity.set(1.0);
-    }
-    fn set_rest(&self, reduced: bool) { self.set_rest_with_velocity(reduced, 0.0); }
-}
-
-#[derive(Default)]
-struct SheetMap(FxHashMap<String, Rc<LiveSheet>>);
-
-fn rest_sheet_map(map: &mut SheetMap, commit_gen: u64) {
-    map.0.retain(|_, v| (commit_gen > 0 && v.last_commit.get() == commit_gen) || v.drag_active.get());
-    if map.0.is_empty() {
-        map.0.shrink_to_fit();
-    } else {
-        let cap = map.0.len().saturating_mul(2).max(8);
-        if map.0.capacity() > crate::budget::hash_usable_cap(cap) { map.0.shrink_to(cap); }
-    }
-}
-
-fn sheet_map() -> Rc<RefCell<SheetMap>> {
-    rune::runtime_slot(SheetMap::default, Some(rest_sheet_map))
-}
-
-fn live_slot(key: &str) -> Rc<LiveSheet> {
-    let commit = rune::runtime_commit_generation();
-    let slot = sheet_map();
-    let mut guard = slot.borrow_mut();
-    let map = &mut guard.0;
-    // Every build looks its sheet up: a hit borrows `key` and never allocates one.
-    if let Some(hit) = map.get(key) {
-        hit.last_commit.set(commit);
-        return Rc::clone(hit);
-    }
-    if map.len() >= KEPT_SHEETS {
-        map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
-        if map.len() >= KEPT_SHEETS { map.retain(|_, v| v.drag_active.get()); }
-    }
-    let created = Rc::new(LiveSheet::new(commit));
-    map.insert(key.to_owned(), Rc::clone(&created));
-    created
-}
 
 struct DirProbe {
     rtl: bool,
@@ -353,69 +299,6 @@ impl<'a> Sheet<'a> {
             if let Some(d) = changed {
                 tx.haptic(Haptic::Selection);
                 if let Some(cb) = &on_detent { cb(state, d, tx); }
-            }
-        }))
-    }
-
-    fn make_drag_handler(
-        &self,
-        metrics: SheetMetrics,
-        cfg: SheetConfig,
-        reduced: bool,
-        slot: &Rc<LiveSheet>,
-    ) -> Option<DragHandler> {
-        let (lens, on_close, on_detent, slot) =
-            (self.lens.clone()?, self.on_close.clone(), self.on_detent.clone(), Rc::clone(slot));
-        Some(DragHandler::from_erased(move |mut state: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
-            let now = tx.clock();
-            match d.phase {
-                Phase::Down => {
-                    let Some(sheet) = lens(state) else { return };
-                    sheet.set_config(cfg);
-                    drop(sheet.step(SheetEvent::DragStart { metrics, now }));
-                    slot.drag_active.set(true);
-                    slot.snap_rest();
-                    tx.live_only();
-                }
-                Phase::Move => {
-                    let Some(sheet) = lens(state) else { return };
-                    if !sheet.is_dragging() { tx.live_only(); return; }
-                    drop(sheet.step(SheetEvent::DragMove { dy: d.dy, metrics, now }));
-                    slot.offset.snap([0.0, sheet.visual_drag_dy(metrics)]);
-                    slot.scrim_opacity.snap(sheet.scrim_opacity(metrics));
-                    tx.live_only();
-                }
-                Phase::Up if d.cancelled() => {
-                    let Some(sheet) = lens(state) else { return };
-                    drop(sheet.step(SheetEvent::DragCancel));
-                    slot.drag_active.set(false);
-                    slot.set_rest(reduced);
-                }
-                Phase::Up => {
-                    let (mut dismissed, mut detent_changed) = (false, None);
-                    let release_vy = {
-                        let Some(sheet) = lens(state.reborrow()) else { return };
-                        for eff in sheet.step(SheetEvent::DragEnd { dy: d.dy, metrics, now }) {
-                            match eff {
-                                SheetEffect::Dismissed => dismissed = true,
-                                SheetEffect::DetentChanged(det) => detent_changed = Some(det),
-                                SheetEffect::Snapped(_) | SheetEffect::Opened(_) => {}
-                            }
-                        }
-                        sheet.last_release_velocity()
-                    };
-                    slot.drag_active.set(false);
-                    if dismissed {
-                        slot.snap_rest();
-                        if let Some(cb) = &on_close { cb.call(state, tx); }
-                    } else if let Some(det) = detent_changed {
-                        slot.snap_rest();
-                        tx.haptic(Haptic::Impact(ImpactStrength::Light));
-                        if let Some(cb) = &on_detent { cb(state, det, tx); }
-                    } else {
-                        slot.set_rest_with_velocity(reduced, release_vy);
-                    }
-                }
             }
         }))
     }
