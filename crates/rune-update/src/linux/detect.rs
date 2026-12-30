@@ -246,6 +246,7 @@ pub struct LinuxUpdateConfig {
     pub build_channel_name: Option<String>,
     pub legacy_channel_aliases: Vec<(String, String)>,
     pub legacy_xdg_data_app_dir: Option<String>,
+    pub deb_in_app: bool,
 }
 
 pub(super) fn derive_legacy_stage_warm_env(legacy_env_prefix: Option<&str>) -> Option<String> {
@@ -292,6 +293,7 @@ impl LinuxUpdateConfig {
             build_channel_name: None,
             legacy_channel_aliases: Vec::new(),
             legacy_xdg_data_app_dir: None,
+            deb_in_app: true,
         }
     }
 
@@ -732,7 +734,8 @@ pub(super) fn startup_housekeeping(
                 store,
             );
         }
-        InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => {}
+        InstallKind::Deb => super::deb::startup_housekeeping(updates, cfg, store),
+        InstallKind::AppImageExternal | InstallKind::Rpm => {}
     }
 }
 

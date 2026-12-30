@@ -724,6 +724,40 @@ fn wait_for_ctrl_reply(ctrl_r: OwnedFd, timeout: Duration) -> Result<(), String>
         }
     }
 }
+/// Spawns a detached `--rune-relaunch-after <wait_pid> <target_exe> [-- <args...>]` helper in its
+/// own session so `/usr/bin/<package>` is launched only after the old process exits.
+pub(super) fn spawn_relaunch_after(
+    helper_exe: &Path,
+    wait_pid: u32,
+    target_exe: &Path,
+    args: &[OsString],
+) -> Result<(), String> {
+    let safe_cwd = env::safe_cwd(None, None, target_exe.parent());
+    let mut cmd = Command::new(helper_exe);
+    cmd.arg(super::deb::RELAUNCH_AFTER_FLAG)
+        .arg(wait_pid.to_string())
+        .arg(target_exe);
+    if !args.is_empty() {
+        cmd.arg("--").args(args);
+    }
+    cmd.current_dir(&safe_cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: closure invokes only the async-signal-safe POSIX call `setsid`.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not start relaunch helper: {e}"))
+}
+
 pub use super::detect::sweep_stale_siblings;
 
 pub(super) use super::appimage::reap_or_kill_child;

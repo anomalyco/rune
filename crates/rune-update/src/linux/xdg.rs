@@ -699,6 +699,9 @@ pub fn run_if_asked_with_digest(
         Some("--apply-update") => {
             std::process::exit(super::supervisor::run_with_digest(data_dir(), cfg, digest))
         }
+        Some(super::deb::RELAUNCH_AFTER_FLAG) => {
+            std::process::exit(super::deb::run_relaunch_after_cli(cfg))
+        }
         Some("--install-linux") => match cfg {
             Some(c) => std::process::exit(run_install_cli(c)),
             None => {

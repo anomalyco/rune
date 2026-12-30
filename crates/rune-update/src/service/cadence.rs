@@ -81,6 +81,13 @@ impl UpdaterService {
     }
 
     pub(super) fn maybe_start_auto_install(&mut self) {
+        if self
+            .platform
+            .get()
+            .is_some_and(|p| !p.allows_auto_install())
+        {
+            return;
+        }
         if !(self.auto_install_on_ready || self.platform.get().is_some_and(|p| p.auto_install())) {
             return;
         }

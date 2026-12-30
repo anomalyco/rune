@@ -95,6 +95,12 @@ pub trait Platform: Send + Sync + 'static {
         false
     }
 
+    /// Returns `false` when installing requires an interactive OS privilege prompt (such as Linux
+    /// `.deb` updates via `pkexec`), preventing `auto_install_on_ready` from prompting unasked.
+    fn allows_auto_install(&self) -> bool {
+        true
+    }
+
     fn external(&self) -> bool {
         false
     }

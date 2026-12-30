@@ -498,6 +498,12 @@ impl Worker {
                     Ok(()) => Event::RestartSucceeded(a),
                     Err(e) => {
                         let classified = platform.peek_last_apply_failure();
+                        if e == crate::machine::QUIT_CANCELLED && classified.is_none() {
+                            if self.send(Message::Event(Event::RestartFailed(a, e))) {
+                                return ControlFlow::Continue(());
+                            }
+                            return ControlFlow::Break(());
+                        }
                         let kind = classified
                             .as_ref()
                             .map_or(ApplyFailureKind::MechanismBlocked, |f| f.kind);

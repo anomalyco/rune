@@ -22,6 +22,7 @@ use crate::transport::Transport;
 pub mod appimage;
 mod channel;
 pub mod clone;
+pub mod deb;
 pub mod delta;
 pub mod detect;
 pub mod dirfd;
@@ -172,7 +173,8 @@ impl Linux {
             InstallKind::UnpackedInPlace { root, .. } => {
                 Some(root.join("bin").join(&self.cfg.package_name))
             }
-            InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => None,
+            InstallKind::Deb => deb::packaged_exe_path(&self.cfg.package_name),
+            InstallKind::AppImageExternal | InstallKind::Rpm => None,
         }
     }
 
@@ -203,6 +205,7 @@ impl Linux {
                     uid,
                 )
                 .is_ok(),
+                StagedKind::Deb => deb::verify_staged_deb_quick(&st.dir, st.meta, uid).is_ok(),
             };
             if ok {
                 if st.version == want_version
@@ -565,6 +568,9 @@ impl Platform for Linux {
         if matches!(self.kind, InstallKind::UnpackedInPlace { .. }) && !is_zst_payload {
             return Ok(Some(external()));
         }
+        if matches!(self.kind, InstallKind::Deb) {
+            return Ok(Some(self.check_deb_target(&cand, external())));
+        }
         if !self.is_in_place() {
             return Ok(Some(external()));
         }
@@ -653,13 +659,17 @@ impl Platform for Linux {
                 payload,
                 report,
             ),
-            InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => {
+            InstallKind::Deb => self.stage_deb(&cand, payload, report),
+            InstallKind::AppImageExternal | InstallKind::Rpm => {
                 Err("Linux builds update from a download".to_owned())
             }
         }
     }
 
     fn install(&self) -> Result<(), String> {
+        if matches!(self.kind, InstallKind::Deb) {
+            return self.install_deb();
+        }
         self.hand_off(true)
     }
 
@@ -678,7 +688,10 @@ impl Platform for Linux {
         }
     }
     fn auto_install(&self) -> bool {
-        self.cfg.updater.auto_install_on_ready
+        self.is_in_place() && self.cfg.updater.auto_install_on_ready
+    }
+    fn allows_auto_install(&self) -> bool {
+        !matches!(self.kind, InstallKind::Deb)
     }
     fn external(&self) -> bool {
         true
@@ -690,9 +703,10 @@ impl Platform for Linux {
         detect::open_external_url_system(url)
     }
     fn fallback_download_url(&self) -> Option<String> {
-        self.is_in_place()
-            .then(|| self.canonical_installer_url())
-            .flatten()
+        if matches!(self.kind, InstallKind::Deb) {
+            return self.deb_fallback_url();
+        }
+        self.is_in_place().then(|| self.canonical_installer_url()).flatten()
     }
     fn has_staged(&self) -> bool {
         self.staged.lock().ok().is_some_and(|s| s.is_some())
