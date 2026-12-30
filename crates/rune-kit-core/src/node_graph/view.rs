@@ -5,8 +5,8 @@
 use rune::{El, Tx};
 use rune_headless::node_graph::{
     ArrowKeys, ConnectionRequest, GraphEdgeId, GraphNode, GraphNodeId, GridStyle,
-    HeadlessNodeGraph, MarqueeAction, NodeGraphChange, NodeGraphLook, NodeGraphState,
-    NodeRenderCtx,
+    HeadlessNodeGraph, MarqueeAction, NodeGraphChange, NodeGraphLabel, NodeGraphLabelsFn,
+    NodeGraphLook, NodeGraphState, NodeRenderCtx,
     PortRenderCtx, PortShape, PortSpec, PortStyle,
 };
 
@@ -73,6 +73,19 @@ impl<S: 'static> NodeGraph<S> {
     /// Accessible name for the node graph canvas region.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.inner = self.inner.label(label);
+        self
+    }
+
+    /// Overrides built-in accessible labels, descriptions, and live-region announcements
+    /// (`None` or blank falls back to English).
+    pub fn labels(mut self, f: impl Fn(NodeGraphLabel<'_>) -> Option<String> + 'static) -> Self {
+        self.inner = self.inner.labels(f);
+        self
+    }
+
+    /// Installs a pre-wrapped optional label-override closure.
+    pub fn labels_rc(mut self, labels: Option<NodeGraphLabelsFn>) -> Self {
+        self.inner = self.inner.labels_rc(labels);
         self
     }
 
