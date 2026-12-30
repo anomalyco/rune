@@ -375,6 +375,11 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             let group_rect = if hover_owner {
                 if !group_hidden { rect_pt } else { intersect(rect_pt, pc_group_rect) }
             } else { pc_group_rect };
+            let target_opacity_hidden = pcold.target_opacity_hidden
+                || ((effective_opacity > 0.001 || hit_opacity > 0.001)
+                    && (n.vis.opacity <= 0.001
+                        || n.vis.cold.get().is_some_and(|vc| vc.layer_opacity <= 0.001))
+                    && tree_has_any_child(&self.tree, &self.scene, i, None));
             let held_moving = pinh.held_moving() || own_scale_moving || cover.is_some();
             let next_screen_units = n.vis.resolve_screen_units(pcold.screen_units);
             let next_snap_parent = snap_rest.filter(|_| {
@@ -416,6 +421,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 && press_to.is_none()
                 && group_rect == inh::DEFAULT_GROUP_RECT
                 && !group_hidden
+                && !target_opacity_hidden
                 && scale == 1.0
                 && scale_target == 1.0
                 && scale_lands_at_one
@@ -451,6 +457,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 && press_to == pcold.press_to
                 && group_rect == pc_group_rect
                 && group_hidden == pcold.group_hidden
+                && target_opacity_hidden == pcold.target_opacity_hidden
                 && (scale_motion != ScaleMotion::Still || (scale, anchor, anchor_to) == pcold.still)
                 && (held_moving || (scale, anchor, anchor_to) == pcold.held)
                 && scale_target == pcold.scale_target
@@ -514,6 +521,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     press_to,
                     group_rect,
                     group_hidden,
+                    target_opacity_hidden,
                     scale,
                     scale_motion,
                     held_moving,

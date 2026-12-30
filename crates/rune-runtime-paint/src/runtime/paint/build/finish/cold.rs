@@ -37,6 +37,7 @@ use super::*;
     #[doc(hidden)] pub press_to: Option<Color>,
     #[doc(hidden)] pub group_rect: [f32; 4],
     #[doc(hidden)] pub group_hidden: bool,
+    #[doc(hidden)] pub target_opacity_hidden: bool,
     #[doc(hidden)] pub scale: f32,
     #[doc(hidden)] pub scale_motion: ScaleMotion,
     #[doc(hidden)] pub held_moving: bool,
@@ -650,6 +651,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
         next_cold.press_to = a.press_to;
         next_cold.group_rect = a.group_rect;
         next_cold.group_hidden = a.group_hidden;
+        next_cold.target_opacity_hidden = a.target_opacity_hidden;
         if a.scale_motion == ScaleMotion::Still {
             next_cold.still = (a.scale, a.anchor, a.anchor_to);
         }

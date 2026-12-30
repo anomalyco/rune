@@ -213,7 +213,8 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
                 | (u8::from(c.in_scroll) << 2)
                 | (u8::from(c.has_exact_anchor) << 3)
                 | (u8::from(c.screen_units.non_scaling_strokes) << 4)
-                | (u8::from(c.screen_units.screen_text) << 5),
+                | (u8::from(c.screen_units.screen_text) << 5)
+                | (u8::from(c.target_opacity_hidden) << 6),
         );
         hash_f32s(&mut h, &c.cover);
         hash_f32s(&mut h, &c.press_off_by);

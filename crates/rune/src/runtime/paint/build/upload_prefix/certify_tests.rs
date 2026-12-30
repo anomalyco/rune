@@ -235,6 +235,7 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
         press_to: Some(Color { r: 0.2, g: 0.4, b: 0.6, a: 0.8 }),
         group_rect: [0.0, 0.0, 120.0, 40.0],
         group_hidden: true,
+        target_opacity_hidden: true,
         still: (1.25, [4.0, 5.0], [6.0, 7.0]),
         held: (1.5, [8.0, 9.0], [10.0, 11.0]),
         scale_target: 1.25,
