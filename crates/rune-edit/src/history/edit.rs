@@ -102,10 +102,14 @@ impl TextEdit {
                 }
                 self.text.replace_range(at..at + len, with);
                 self.content_rev.bump_splice(prev_hash, new_hash, at, len, with.len(), self.text.len());
+                self.mark_edited();
             }
             self.shift_display_transforms_for_restore((at, len, with.len()), &change.shifts, reverse);
         } else {
             let new_text = change.apply_to(&self.text, reverse, !self.secure);
+            if !self.edited_tag.0 && new_text != self.text {
+                self.mark_edited();
+            }
             crate::wipe(&mut self.text);
             self.text = new_text;
             self.content_rev.bump();
