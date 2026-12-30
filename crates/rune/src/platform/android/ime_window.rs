@@ -495,29 +495,28 @@ impl ImeWindow {
         }
     }
 
+    /// Restores `visible` via `Ime::Select` when finishing a composition moved the caret to `after`.
+    fn restore_visible_cursor(origin: usize, visible: &Range<usize>, after: usize) -> Option<TextInputAction> {
+        (*visible != (after..after))
+            .then(|| TextInputAction::Ime(Ime::Select((origin + visible.start)..(origin + visible.end))))
+    }
+
     fn edit_finish_composing_text(&mut self) -> Vec<TextInputAction> {
-        match std::mem::take(&mut self.phase) {
-            WindowPhase::Composing { mut base, comp } => {
-                let a = clamp_char_boundary(&base.text, base.selection.start);
-                let b = clamp_char_boundary(&base.text, base.selection.end).max(a);
-                base.text.replace_range(a..b, &comp.text);
-                let end = a + comp.text.len();
-                base.selection = end..end;
-                self.phase = WindowPhase::Committed(base);
-            }
-            WindowPhase::Committed(base) => {
-                // Keep the committed window and its paragraph anchor intact so same-batch edits
-                // that follow (such as `replaceText`'s `finishComposingText -> setSelection ->
-                // commitText` sequence) can still resolve offsets against it.
-                self.phase = WindowPhase::Committed(base);
-            }
-            WindowPhase::Inactive => {}
+        // Folding preserves the committed window and its paragraph anchor so same-batch edits
+        // (`replaceText`: `finishComposingText -> setSelection -> commitText`) keep resolving
+        // offsets, while `finishComposingText` leaves the caret at its visible position.
+        let mut actions = vec![TextInputAction::FinishCompositionFromIme];
+        if let Some((true, visible, after)) = self.fold_composing_into_committed()
+            && let Some(origin) = self.origin()
+            && let Some(select) = Self::restore_visible_cursor(origin, &visible, after)
+        {
+            actions.push(select);
         }
-        vec![TextInputAction::FinishCompositionFromIme]
+        actions
     }
 
     fn edit_set_composing_region(&mut self, start_u16: i32, end_u16: i32) -> Vec<TextInputAction> {
-        let Some((was_composing, visible_sel, _)) = self.fold_composing_into_committed() else {
+        let Some((was_composing, visible_sel, after)) = self.fold_composing_into_committed() else {
             return Vec::new();
         };
         let mut actions = Vec::with_capacity(usize::from(was_composing) + 2);
@@ -530,16 +529,16 @@ impl ImeWindow {
         };
 
         let (lo, hi) = normalize_utf16_bounds(&base.text, start_u16, end_u16);
-        if lo == hi {
+        let bounds = (lo < hi).then(|| (utf16_to_byte_floor(&base.text, lo), utf16_to_byte_ceil(&base.text, hi)));
+        let Some((b_start, b_end)) = bounds.filter(|&(s, e)| s < e) else {
+            if was_composing
+                && let Some(select) = Self::restore_visible_cursor(base.start, &visible_sel, after)
+            {
+                actions.push(select);
+            }
             self.phase = WindowPhase::Committed(base);
             return actions;
-        }
-        let b_start = utf16_to_byte_floor(&base.text, lo);
-        let b_end = utf16_to_byte_ceil(&base.text, hi);
-        if b_start >= b_end {
-            self.phase = WindowPhase::Committed(base);
-            return actions;
-        }
+        };
 
         let caret_in_region = visible_sel.end.clamp(b_start, b_end) - b_start;
         let region_text = base.text[b_start..b_end].to_owned();
@@ -622,10 +621,8 @@ impl ImeWindow {
 
         if was_composing {
             actions.push(TextInputAction::FinishCompositionFromIme);
-            if visible_sel != (after_finish_caret..after_finish_caret) {
-                actions.push(TextInputAction::Ime(Ime::Select(
-                    (base.start + visible_sel.start)..(base.start + visible_sel.end),
-                )));
+            if let Some(select) = Self::restore_visible_cursor(base.start, &visible_sel, after_finish_caret) {
+                actions.push(select);
             }
         }
 
@@ -758,32 +755,46 @@ pub(crate) fn apply_ime_edit(
     accepted
 }
 
-/// Commits any open composition in `window` at its visible cursor before a caret-navigation key
-/// (`Left`, `Right`, `Up`, `Down`, `Home`, `End`) moves `TextEdit`'s caret out from under the
-/// composing span. Returns whether any queued action was accepted.
+/// Commits any open composition in `window` at its visible cursor before a key that edits,
+/// invokes an edit command, or moves the caret, or before an editor action. While composing,
+/// `TextEdit` selects the whole composed span, so those inputs would otherwise act on the whole
+/// word or at its end instead of at the visible caret. Returns whether any queued action was
+/// accepted.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(crate) fn finish_before_text_input(
     rt: &mut RuntimeCore,
     window: &mut ImeWindow,
     action: &TextInputAction,
 ) -> bool {
-    let TextInputAction::KeyDown { event, .. } = action else { return false };
-    if !matches!(event.key, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End) {
+    let restart_ime = match action {
+        TextInputAction::EditorAction(_) => true,
+        TextInputAction::KeyDown { event, .. }
+            if matches!(
+                event.key,
+                Key::Text(_) | Key::Command(_) | Key::Enter | Key::Backspace | Key::Delete
+                    | Key::Insert | Key::Tab | Key::Left | Key::Right | Key::Up | Key::Down
+                    | Key::Home | Key::End
+            ) => matches!(event.key, Key::Enter),
+        _ => return false,
+    };
+    if rt.has_secure_focus() || !matches!(window.phase, WindowPhase::Composing { .. }) {
         return false;
     }
-    if !matches!(window.phase, WindowPhase::Composing { .. }) {
-        return false;
-    }
-    let Some((true, visible_sel, after_finish_caret)) = window.fold_composing_into_committed()
-    else {
+    let Some((true, visible, after)) = window.fold_composing_into_committed() else {
         return false;
     };
-    let mut accepted = apply_text_input(rt, TextInputAction::FinishCompositionFromIme);
-    if visible_sel != (after_finish_caret..after_finish_caret)
-        && let WindowPhase::Committed(base) = &window.phase
+    let mut accepted = if restart_ime {
+        // Enter and editor actions often submit/clear the field or move focus, so keep restarting
+        // the IME just as `input.rs` does when no window composition is open.
+        rt.finish_composition();
+        true
+    } else {
+        apply_text_input(rt, TextInputAction::FinishCompositionFromIme)
+    };
+    if let Some(origin) = window.origin()
+        && let Some(select) = ImeWindow::restore_visible_cursor(origin, &visible, after)
     {
-        let range = (base.start + visible_sel.start)..(base.start + visible_sel.end);
-        accepted |= apply_text_input(rt, TextInputAction::Ime(Ime::Select(range)));
+        accepted |= apply_text_input(rt, select);
     }
     accepted
 }

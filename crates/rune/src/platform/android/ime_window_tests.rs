@@ -12,9 +12,10 @@ use super::ime_window::{
     finish_before_text_input, utf16_len, utf16_to_byte_ceil, utf16_to_byte_floor,
 };
 use super::input::{
-    KEYCODE_DPAD_DOWN, KEYCODE_DPAD_LEFT, KEYCODE_DPAD_RIGHT, KEYCODE_DPAD_UP, KEYCODE_ENTER,
-    KEYCODE_MOVE_END, KEYCODE_MOVE_HOME, TextInputAction, apply_text_input,
-    apply_text_input_with_driver, map_key, map_key_event,
+    IME_ACTION_UNSPECIFIED, KEYCODE_A, KEYCODE_DEL, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_LEFT,
+    KEYCODE_DPAD_RIGHT, KEYCODE_DPAD_UP, KEYCODE_ENTER, KEYCODE_FORWARD_DEL, KEYCODE_INSERT,
+    KEYCODE_MOVE_END, KEYCODE_MOVE_HOME, KEYCODE_TAB, META_CTRL_MASK, TextInputAction,
+    apply_text_input, apply_text_input_with_driver, map_editor_action, map_key, map_key_event,
 };
 use super::machine::{self, Effect, Event, State};
 
@@ -222,6 +223,12 @@ impl TestHost {
         }
     }
 
+    fn focused(initial: &str) -> Self {
+        let mut h = Self::new(initial);
+        let _ = h.focus_at(20.0);
+        h
+    }
+
     fn focus_at(&mut self, y: f32) -> (Vec<Effect>, WindowSync) {
         self.rt.pointer_down(260.0, y);
         self.rt.pointer_up(260.0, y);
@@ -264,6 +271,27 @@ impl TestHost {
         self.rt.state.edit.set_selection(a, b);
         self.rt.invalidate();
         let _ = self.step_frame();
+    }
+
+    fn compose_at(&mut self, caret: i32, start: i32, end: i32) {
+        assert!(self.ime_edit(ImeEdit::SetSelection { start: caret, end: caret }));
+        let _ = self.step_frame();
+        assert!(self.ime_edit(ImeEdit::SetComposingRegion { start, end }));
+        let _ = self.step_frame();
+        assert!(self.ime_window.is_composing());
+    }
+
+    fn edit_state(&self) -> (&str, (usize, usize), Option<(&str, Option<(usize, usize)>)>) {
+        (&self.rt.state.edit.text, self.rt.state.edit.range(), self.rt.state.edit.preedit())
+    }
+
+    fn send_text_input(&mut self, action: TextInputAction) -> bool {
+        let ime_window = &mut self.ime_window;
+        self.rt.with_scoped_driver(|core, app| {
+            let mut ok = finish_before_text_input(core, ime_window, &action);
+            ok |= apply_text_input_with_driver(core, app, action);
+            ok
+        })
     }
 }
 
@@ -819,87 +847,143 @@ fn huge_document_stays_bounded_and_oversized_selection_degrades_cleanly() {
 
 #[test]
 fn navigation_keys_finish_composing_region_at_visible_cursor() {
-    fn send_key(h: &mut TestHost, code: i32) {
+    let send_key = |h: &mut TestHost, code: i32| {
         let mapped = map_key(code, 0, 0, 0).expect("mapped key");
-        let action = TextInputAction::mapped_key_down(mapped, false);
-        let ime_window = &mut h.ime_window;
-        let accepted = h.rt.with_scoped_driver(|core, app| {
-            let mut ok = finish_before_text_input(core, ime_window, &action);
-            ok |= apply_text_input_with_driver(core, app, action);
-            ok
-        });
-        assert!(accepted);
-    }
-
-    fn compose_at(h: &mut TestHost, caret: i32, start: i32, end: i32) {
-        assert!(h.ime_edit(ImeEdit::SetSelection { start: caret, end: caret }));
-        let _ = h.step_frame();
-        assert!(h.ime_edit(ImeEdit::SetComposingRegion { start, end }));
-        let _ = h.step_frame();
-        assert!(h.ime_window.is_composing());
-    }
+        assert!(h.send_text_input(TextInputAction::mapped_key_down(mapped, false)));
+    };
 
     let text = "hello wonderful world of cursors";
-    let mut h = TestHost::new(text);
-    let _ = h.focus_at(20.0);
+    let mut h = TestHost::focused(text);
 
     // Three Left presses from "hello w|onderful" cross out of the composed word without
     // duplicating or misplacing "wonderful".
-    compose_at(&mut h, 7, 6, 15);
+    h.compose_at(7, 6, 15);
     assert_eq!(h.rt.state.edit.preedit(), Some(("wonderful", Some((1, 1)))));
-    let non_nav = TextInputAction::key_down(KeyEvent::from(Key::Text("x".into())), false);
-    assert!(!finish_before_text_input(h.rt.core_mut(), &mut h.ime_window, &non_nav));
+    let non_edit = TextInputAction::key_down(KeyEvent::from(Key::Function(5)), false);
+    assert!(!finish_before_text_input(h.rt.core_mut(), &mut h.ime_window, &non_edit));
     assert!(h.ime_window.is_composing());
 
-    for _ in 0..3 {
-        send_key(&mut h, KEYCODE_DPAD_LEFT);
-    }
+    for _ in 0..3 { send_key(&mut h, KEYCODE_DPAD_LEFT); }
     let (_, sync) = h.step_frame();
-    assert_eq!(h.rt.state.edit.text, text);
-    assert!(h.rt.state.edit.preedit().is_none());
-    assert_eq!(h.rt.state.edit.range(), (4, 4));
-    assert!(!h.ime_window.is_composing());
-    assert!(!sync.restart_input);
-    assert_eq!(
-        sync.update_selection,
-        Some(SelectionState { sel_start: 4, sel_end: 4, composing_start: -1, composing_end: -1 }),
-    );
+    assert_eq!(h.edit_state(), (text, (4, 4), None));
+    assert!(!h.ime_window.is_composing() && !sync.restart_input);
+    assert_eq!(sync.update_selection, Some(SelectionState { sel_start: 4, sel_end: 4, composing_start: -1, composing_end: -1 }));
 
     // Right, Home, and End commit at the visible cursor before moving (single line so Home/End
     // agree across host key platforms).
     let single = "hello wonderful";
-    let mut s = TestHost::new(single);
-    let _ = s.focus_at(20.0);
-    for (code, expected) in [
-        (KEYCODE_DPAD_RIGHT, 10),
-        (KEYCODE_MOVE_HOME, 0),
-        (KEYCODE_MOVE_END, 15),
-    ] {
-        compose_at(&mut s, 9, 6, 15);
+    let mut s = TestHost::focused(single);
+    for (code, expected) in [(KEYCODE_DPAD_RIGHT, 10), (KEYCODE_MOVE_HOME, 0), (KEYCODE_MOVE_END, 15)] {
+        s.compose_at(9, 6, 15);
         send_key(&mut s, code);
         let _ = s.step_frame();
-        assert_eq!(s.rt.state.edit.text, single);
-        assert!(s.rt.state.edit.preedit().is_none());
-        assert_eq!(s.rt.state.edit.range(), (expected, expected));
+        assert_eq!(s.edit_state(), (single, (expected, expected), None));
     }
 
     // Down and Up likewise commit at the visible cursor before moving between lines.
     let multi = "hello wonderful\nsecond line";
-    let mut m = TestHost::new(multi);
-    let _ = m.focus_at(20.0);
-
-    compose_at(&mut m, 9, 6, 15);
+    let mut m = TestHost::focused(multi);
+    m.compose_at(9, 6, 15);
     send_key(&mut m, KEYCODE_DPAD_DOWN);
     let _ = m.step_frame();
-    assert_eq!(m.rt.state.edit.text, multi);
-    assert!(m.rt.state.edit.preedit().is_none());
+    assert_eq!((m.rt.state.edit.text.as_str(), m.rt.state.edit.preedit()), (multi, None));
     assert!(m.rt.state.edit.range().0 >= 16);
 
-    compose_at(&mut m, 19, 16, 22);
+    m.compose_at(19, 16, 22);
     send_key(&mut m, KEYCODE_DPAD_UP);
     let _ = m.step_frame();
-    assert_eq!(m.rt.state.edit.text, multi);
-    assert!(m.rt.state.edit.preedit().is_none());
+    assert_eq!((m.rt.state.edit.text.as_str(), m.rt.state.edit.preedit()), (multi, None));
     assert!(m.rt.state.edit.range().0 <= 15);
+}
+
+#[test]
+fn finish_composing_and_empty_region_keep_interior_caret_for_onscreen_edits() {
+    let base = "hello wonderful day";
+
+    // On-screen letter: finishComposingText -> commitText("t") at interior, start, and end.
+    for (caret, expected, pos) in [(10, "hello wondterful day", 11), (6, "hello twonderful day", 7), (15, "hello wonderfult day", 16)] {
+        let mut h = TestHost::focused(base);
+        h.compose_at(caret, 6, 15);
+        assert!(h.ime_edit(ImeEdit::FinishComposingText) && h.ime_edit(ImeEdit::CommitText("t".into())));
+        let (_, sync) = h.step_frame();
+        assert_eq!(h.edit_state(), (expected, (pos, pos), None));
+        assert!(!sync.restart_input);
+    }
+
+    // On-screen Backspace (and repeat): finishComposingText -> deleteSurroundingText stays in sync.
+    let mut h = TestHost::focused(base);
+    h.compose_at(10, 6, 15);
+    assert!(h.ime_edit(ImeEdit::FinishComposingText));
+    for (expected, pos) in [("hello wonerful day", 9), ("hello woerful day", 8)] {
+        assert!(h.ime_edit(ImeEdit::DeleteSurrounding { before: 1, after: 0, in_code_points: false }));
+        let _ = h.step_frame();
+        assert_eq!(h.edit_state(), (expected, (pos, pos), None));
+    }
+
+    // Empty setComposingRegion removes the composing span without moving the interior caret.
+    let mut h = TestHost::focused(base);
+    h.compose_at(10, 6, 15);
+    assert!(h.ime_edit(ImeEdit::SetComposingRegion { start: 0, end: 0 }));
+    let _ = h.step_frame();
+    assert_eq!(h.edit_state(), (base, (10, 10), None));
+
+    // Suggestions, autocorrect, and replaceText still replace the whole tapped word.
+    h.compose_at(10, 6, 15);
+    assert!(h.ime_edit(ImeEdit::CommitText("great".into())));
+    let _ = h.step_frame();
+    assert_eq!(h.rt.state.edit.text, "hello great day");
+
+    h.compose_at(8, 6, 11);
+    assert!(h.ime_edit(ImeEdit::FinishComposingText)
+        && h.ime_edit(ImeEdit::SetSelection { start: 6, end: 11 })
+        && h.ime_edit(ImeEdit::CommitText("fine".into())));
+    let _ = h.step_frame();
+    assert_eq!(h.rt.state.edit.text, "hello fine day");
+
+    // Non-zero window origin translates restored caret offsets against the paragraph anchor.
+    let prefix = format!("{}\n", "a".repeat(IME_WINDOW_BYTES + 200));
+    let mut long = TestHost::focused(&format!("{prefix}{base}"));
+    long.set_selection(prefix.len() + 10, prefix.len() + 10);
+    let origin = long.ime_window.origin().expect("active window");
+    assert!(origin > 0);
+    assert!(long.ime_edit(ImeEdit::SetComposingRegion { start: (prefix.len() + 6 - origin) as i32, end: (prefix.len() + 15 - origin) as i32 }));
+    let _ = long.step_frame();
+    assert!(long.ime_edit(ImeEdit::FinishComposingText) && long.ime_edit(ImeEdit::CommitText("t".into())));
+    let _ = long.step_frame();
+    assert_eq!(long.rt.state.edit.text, format!("{prefix}hello wondterful day"));
+}
+
+#[test]
+fn hardware_keys_and_editor_actions_edit_at_visible_cursor_during_composition() {
+    let base = "hello wonderful day";
+
+    for (mapped, expected, range) in [
+        (map_key(KEYCODE_A + 23, 0, 'x' as i32, 'x' as i32).unwrap(), "hello wondxerful day", (11, 11)),
+        (map_key(KEYCODE_DEL, 0, 0, 0).unwrap(), "hello wonerful day", (9, 9)),
+        (map_key(KEYCODE_FORWARD_DEL, 0, 0, 0).unwrap(), "hello wondrful day", (10, 10)),
+        (map_key(KEYCODE_A + 2, META_CTRL_MASK, 0, 'c' as i32).unwrap(), base, (10, 10)),
+        (map_key(KEYCODE_TAB, 0, 0, 0).unwrap(), base, (10, 10)),
+        (map_key(KEYCODE_INSERT, 0, 0, 0).unwrap(), base, (10, 10)),
+    ] {
+        let mut h = TestHost::focused(base);
+        h.compose_at(10, 6, 15);
+        assert!(h.send_text_input(TextInputAction::mapped_key_down(mapped, false)));
+        let (_, sync) = h.step_frame();
+        assert_eq!(h.edit_state(), (expected, range, None));
+        assert!(!sync.restart_input && h.rt.core_mut().take_copy_request().is_none());
+    }
+
+    // On-screen Enter (EditorAction) and hardware Enter break at the visible cursor and restart IME.
+    for action in [
+        TextInputAction::EditorAction(map_editor_action(IME_ACTION_UNSPECIFIED).unwrap()),
+        TextInputAction::mapped_key_down(map_key(KEYCODE_ENTER, 0, 0, 0).unwrap(), false),
+    ] {
+        let mut h = TestHost::focused(base);
+        h.compose_at(10, 6, 15);
+        assert!(h.send_text_input(action));
+        let (effects, _) = h.step_frame();
+        assert_eq!(h.edit_state(), ("hello wond\nerful day", (11, 11), None));
+        assert!(effects.iter().any(|e| matches!(e, Effect::SetIme { restart: true, .. })));
+    }
 }
 
