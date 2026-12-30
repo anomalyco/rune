@@ -254,6 +254,7 @@ impl RuntimeCore {
         let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && self.tree.node(c).named(k));
         let mut order = std::mem::take(&mut scratch.order);
         let mut order_seen = std::mem::take(&mut scratch.order_seen);
+        let mut newly_closed: rune_core::SmallVec<(u64, bool), 4> = rune_core::SmallVec::new();
         merge_growth_order(&stack.order, new_ids, new_set, &mut order, &mut order_seen, |old, prev_surviving| {
             // A refresh may cut new removals, but an exit already owns its space through
             // the last closing sample, even when the remaining ink has faded out.
@@ -297,6 +298,7 @@ impl RuntimeCore {
                 if newly_closing {
                     let fields = cold::ClosingFields { nested_deficits: &mut stack.nested_deficits, layout_slots: &mut stack.layout_slots, margins: &mut stack.margins };
                     cold::begin_closing_row_cold(fields, &mut self.motion.grows, old, eff_h, track_pinned_causal.then_some(prev_gap), &mut live_slot_count, causal_deltas);
+                    newly_closed.push((old.0, hold > 0.0));
                 }
                 true
             } else {
@@ -306,6 +308,17 @@ impl RuntimeCore {
             }
         });
         scratch.order_seen = order_seen;
+        let mut closing_cut = 0.0_f32;
+        if !newly_closed.is_empty() {
+            let spec = self.tree.node(c).growth.as_deref().copied().unwrap_or_default();
+            for &(raw_old, held_fade) in newly_closed.as_slice() {
+                let old = NodeId(raw_old);
+                let above = self.closing_hidden_above_tree(old_scratch, undo, c, old, closing_cut);
+                closing_cut += cold::prepare_closing_row_cold(
+                    &mut self.motion.grows, &mut stack.margins, old, spec, held_fade, above,
+                );
+            }
+        }
         stack.viewport_height = list.map_or(0.0, |v| v.viewport);
         stack.width = width;
         stack.pending_heights.retain(|id, _| new_set.contains(id));
@@ -335,7 +348,7 @@ impl RuntimeCore {
             || first
             || concealing
             || c_instant;
-        let (mut hidden_cut, mut reopened, mut held_folds) = (0.0, apply_scratch::take_cleared(&mut scratch.reopened), apply_scratch::take_cleared(&mut scratch.held_folds));
+        let (mut hidden_cut, mut reopened, mut held_folds) = (closing_cut, apply_scratch::take_cleared(&mut scratch.reopened), apply_scratch::take_cleared(&mut scratch.held_folds));
         let reset_prefixes = !existed || first || tx.commit.lands() || concealing || resized
             || scale_changed || self.reduced_motion || reading || live_rows.is_some()
             || running_handoff.is_some() || stack.handoff.row().is_some();

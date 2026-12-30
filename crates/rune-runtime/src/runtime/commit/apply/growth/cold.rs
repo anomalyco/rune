@@ -177,6 +177,42 @@ pub(super) fn begin_closing_row_cold(
 }
 
 #[cold] #[inline(never)]
+pub(super) fn prepare_closing_row_cold(
+    grows: &mut HashMap<NodeId, GrowTrack>,
+    margins: &mut HashMap<NodeId, RowMargin>,
+    old: NodeId,
+    spec: crate::el::GrowthSpec,
+    hold: bool,
+    above: f32,
+) -> f32 {
+    let Some(gm) = grows.get_mut(&old) else { return 0.0 };
+    let close_spring = if spec.spring == rune_motion::Spring::NONE {
+        rune_motion::Spring::NONE
+    } else {
+        let base = if gm.duration.is_finite() {
+            spec.spring.duration.max(gm.duration)
+        } else {
+            spec.spring.duration
+        };
+        let mul = if spec.edge.duration.is_finite() {
+            spec.edge.duration.max(0.05)
+        } else {
+            1.0
+        };
+        rune_motion::Spring::try_new(base * mul, 0.0).unwrap_or(spec.spring)
+    };
+    let cut = gm.prepare_close(close_spring, hold, above);
+    if cut > 0.0 && !margins.is_empty() && let Some(prev) = margins.get(&old).copied() {
+        if gm.h > 1e-4 {
+            margins.insert(old, RowMargin::scaling(prev.top, prev.bottom, 0.0, 0.0, 0.0, gm.h));
+        } else {
+            margins.remove(&old);
+        }
+    }
+    cut
+}
+
+#[cold] #[inline(never)]
 pub(super) fn retire_growth_row_cold(
     fields: RetireFields<'_>, grows: &mut HashMap<NodeId, GrowTrack>, old: NodeId,
     prev_d: f64, prev_surviving: Option<NodeId>, live_slot_count: &mut usize,
@@ -343,6 +379,51 @@ fn give_way_tree(
 }
 
 impl RuntimeCore {
+    /// Off-screen points of a newly closing row `old_id` hidden above its pinned `stick_bottom`
+    /// viewport's top edge, so removing a multi-thousand-point row does not animate an empty void
+    /// before content above enters.
+    #[cold] #[inline(never)]
+    pub(super) fn closing_hidden_above_tree(
+        &self,
+        old_scratch: &types::OldTreeScratch,
+        undo: &types::CommitUndo,
+        c: usize,
+        old_id: NodeId,
+        already_cut: f32,
+    ) -> f32 {
+        if !self.tree.built { return 0.0; }
+        let mut s = None;
+        for p in std::iter::successors(self.tree.parent_of(c), |&p| self.tree.parent_of(p)) {
+            let pn = self.tree.node(p);
+            if pn.scroll.is_some() && pn.scroll_axes.y() {
+                s = Some(p);
+                break;
+            }
+            // Only a top-level stack under the viewport owns an atomic offset cut.
+            if pn.growth.is_some() { return 0.0; }
+        }
+        let Some(s) = s else { return 0.0 };
+        let sn = self.tree.node(s);
+        if !sn.scroll.is_some_and(|sp| sp.stick_bottom) { return 0.0; }
+        let s_id = sn.id;
+        let Some(st) = self.scroll.scrolls.get(&s_id) else { return 0.0 };
+        if !st.pinned() || st.slack.height() != 0.0 { return 0.0; }
+        if self.scroll.requests.keeps().any(|k| k.viewport == sn.path) { return 0.0; }
+        let old = self.tree.old_tree_view(old_scratch, undo);
+        if self.paint.drawn.len() != old.saved_slot_len() { return 0.0; }
+        let Some(row) = old.old_slot_by_id(old_id, self.tree.slot_of_id(old_id)) else { return 0.0 };
+        let Some(view) = old.old_slot_by_id(s_id, Some(s)) else { return 0.0 };
+        let scale = self.paint.drawn_scale_at(view);
+        if !scale.is_finite() || scale <= 1e-4 { return 0.0; }
+        let dr = self.spatial_offset_xywh_old(&old, row, self.paint.drawn[row]);
+        let dv = self.spatial_offset_xywh_old(&old, view, self.paint.drawn[view]);
+        if dr[3] <= 0.5 || dv[3] <= 0.5 { return 0.0; }
+        let above = (dv[1] - dr[1]) / scale;
+        if !above.is_finite() || above <= 0.5 { return 0.0; }
+        let avail = (st.offset - f64::from(already_cut)).max(0.0) as f32;
+        above.min(avail)
+    }
+
     #[cold] #[inline(never)]
     pub(super) fn fold_hidden_above_tree(
         &self,

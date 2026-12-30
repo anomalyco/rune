@@ -1,6 +1,6 @@
 //! Streaming C^2 jerk-limited climb parameters (`pace`), `Pace` state, and `GrowTrack::climb`.
 
-use super::{FoldGlide, GrowTrack, Lift, Motion, Spring, Stage, StreamEdge, cadence::Cadence, caps, pace};
+use super::{FoldGlide, GrowTrack, Lift, Motion, Spring, Stage, StreamEdge, cadence::Cadence, pace};
 
 /// 1st-pole arrival-rate time constant (s); unit DC gain into `raw_rate`.
 pub const TAU_RATE: f32 = 0.50;
@@ -326,17 +326,80 @@ impl GrowTrack {
         }
     }
 
+    /// Prepares a removed growth row (`stack.closing`) to collapse to zero on a bounded,
+    /// critically damped spring instead of streaming `brake_rewrap`, static `caps::*` speed
+    /// limits, or `WHOLE_REACH` `sqrt(span)` duration scaling.
+    ///
+    /// When `above > 0.0`, cuts the off-screen portion hidden above a pinned viewport's top
+    /// edge (returning the points cut so the caller can drop the scroll offset to match) and
+    /// lifts any fading exiting contents so their visible bottom stays fixed on screen.
+    #[doc(hidden)]
+    pub fn prepare_close(&mut self, fallback_spring: Spring, hold: bool, above: f32) -> f32 {
+        let (glide, limit) = match self.motion {
+            Motion::Fold { spring, feather, limit, .. } => (FoldGlide { spring, feather }, limit),
+            Motion::Spring => {
+                let spring = if fallback_spring == Spring::NONE {
+                    Spring::NONE
+                } else {
+                    Spring::try_new(fallback_spring.duration, 0.0).unwrap_or(fallback_spring)
+                };
+                (FoldGlide { spring, feather: Some(0.0) }, f32::INFINITY)
+            }
+        };
+        let was_riding = matches!(self.lift, Lift::Riding { .. });
+        self.streaming = false;
+        self.whole = false;
+        self.reset_pace();
+        self.stage = Stage::Free;
+        self.stage_lift_start = None;
+        self.give = None;
+        // Never carry upward streaming or opening momentum into a removed row's collapse.
+        self.v = if hold { 0.0 } else { self.v.min(0.0) };
+        let cut = if above.is_finite() && above > 0.0 && self.h > 0.0 {
+            let pinned = self.lift() + self.h;
+            let cut = above.min(self.h).max(0.0);
+            self.set_exact_h((self.exact_h() - f64::from(cut)).max(0.0));
+            self.lift = Lift::Riding { pinned };
+            self.lift_cap = None;
+            cut
+        } else {
+            0.0
+        };
+        self.motion = Motion::Fold {
+            spring: glide.spring,
+            feather: glide.feather,
+            limit,
+            shut: !hold || cut > 0.0 || was_riding,
+        };
+        self.target = self.h;
+        if hold {
+            self.span = 0.0;
+            self.age = 0.0;
+        } else {
+            self.retarget(0.0);
+            if cut > 0.0 || was_riding {
+                self.hide_above(0.0);
+            }
+        }
+        cut
+    }
+
     /// Window-wider rewrap shrank target below `h`: ramp streaming acceleration toward `0` with
-    /// `J_BRAKE` rather than snapping `a` in one substep, then ease toward the nearer target.
+    /// `J_BRAKE` rather than snapping `a` in one substep, then ease toward the nearer target on
+    /// the critically damped spring (uncapped, so large shrinks do not crawl at a fixed pt/s).
     pub(super) fn brake_rewrap(&mut self, dt: f32, spring: Spring, h64: f64, target64: f64) {
         self.rest_age = 0.0;
         let rem_t = target64 - h64;
-        let (o, _v) = spring.sample((-rem_t) as f32, self.v, 0.0, dt);
-        let lim = f64::from(caps::MAX * dt);
-        let d = (target64 + f64::from(o) - h64).clamp(-lim, lim);
-        let landed = d <= rem_t;
-        self.set_exact_h(if landed { target64 } else { h64 + d });
-        self.v = if landed { 0.0 } else { (d / f64::from(dt)) as f32 };
+        let spring = if spring == Spring::NONE || spring.bounce <= 0.0 {
+            spring
+        } else {
+            Spring::try_new(spring.duration, 0.0).unwrap_or(spring)
+        };
+        let (o, v) = spring.sample((-rem_t) as f32, self.v, 0.0, dt);
+        let next64 = target64 + f64::from(o);
+        let landed = next64 <= target64;
+        self.set_exact_h(if landed { target64 } else { next64 });
+        self.v = if landed { 0.0 } else { v };
         self.a = if landed {
             0.0
         } else {

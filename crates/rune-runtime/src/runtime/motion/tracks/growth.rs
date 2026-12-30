@@ -262,8 +262,12 @@ impl RuntimeCore {
                 {
                     if self.reduced_motion {
                         *g = GrowTrack::settled(0.0);
-                    } else {
+                    } else if g.target > 0.0 {
+                        let was_lifted = g.lift() > 0.0;
                         g.retarget(0.0);
+                        if was_lifted {
+                            g.hide_above(0.0);
+                        }
                     }
                 }
                 // A newly mounted row starting from zero height waits behind any superseded

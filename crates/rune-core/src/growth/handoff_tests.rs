@@ -435,3 +435,92 @@ fn spare_only_opening_growing_past_aim_releases_stage_without_lift_jump() {
     assert!(g.paced());
     assert_eq!(g.target, 2500.0);
 }
+
+#[test]
+fn prepare_close_and_brake_rewrap_collapse_tall_rows_on_bounded_spring() {
+    // Unmounted streaming, plain (carrying tail), and `whole` rows all collapse on a bounded,
+    // critically damped spring with zero reversals and zero overshoot, cutting off-screen height.
+    for dh in [100.0_f32, 600.0, 3_000.0, 15_000.0, 50_000.0] {
+        for kind in 0..4 {
+            let mut g = GrowTrack::settled(dh);
+            match kind {
+                0 => {
+                    g.set_kind(true, false, None);
+                    g.v = 240.0;
+                    g.rate = 240.0;
+                    g.a = 600.0;
+                }
+                1 => g.set_kind(false, false, None),
+                2 => g.set_kind(false, true, None),
+                _ => g.set_kind(false, false, Some(fold_kind(f32::INFINITY))),
+            }
+            let above = (dh - 760.0).max(0.0);
+            let cut = g.prepare_close(GROWTH, false, above);
+            assert!((cut - above).abs() <= 1e-3, "dh={dh} kind={kind}: cut={cut} vs {above}");
+            assert!(!g.streaming && !g.paced() && !g.whole);
+            assert!(g.h <= 760.0 + 1e-3, "dh={dh} kind={kind}: h={}", g.h);
+            if above > 0.0 {
+                assert!((g.lift() - above).abs() <= 1e-2, "dh={dh} kind={kind}: lift={}", g.lift());
+            }
+            let mut prev = g.h;
+            let mut frames = 0usize;
+            while g.moving() && frames < 180 {
+                for dt in substeps(1.0 / 120.0) {
+                    g.step_by(dt, GROWTH, &edge::FEATHER, true, false);
+                }
+                assert!(g.h <= prev + 1e-4 && g.h >= 0.0, "dh={dh} kind={kind}: {prev} -> {}", g.h);
+                prev = g.h;
+                frames += 1;
+            }
+            let secs = frames as f32 / 120.0;
+            let max_secs = if kind == 3 { 0.55 } else { 0.85 };
+            assert!(!g.moving() && secs < max_secs, "dh={dh} kind={kind}: took {secs:.3}s (h={})", g.h);
+            assert_eq!(g.h, 0.0);
+        }
+    }
+
+    // Held fade preserves `Lift::Riding` across resting substeps until `retarget(0.0)` fires.
+    let mut held = GrowTrack::settled(15_000.0);
+    held.set_kind(true, false, None);
+    let cut = held.prepare_close(GROWTH, true, 14_240.0);
+    assert!((cut - 14_240.0).abs() <= 1e-3);
+    for _ in 0..18 {
+        for dt in substeps(1.0 / 120.0) {
+            held.step_by(dt, GROWTH, &edge::FEATHER, true, false);
+        }
+    }
+    assert!((held.h - 760.0).abs() <= 1e-3);
+    assert!((held.lift() - 14_240.0).abs() <= 1e-2);
+
+    // Large in-place streaming shrink (`brake_rewrap`) uses the spring, not a 690 pt/s cap.
+    let mut rewrap = GrowTrack::settled(15_000.0);
+    rewrap.set_kind(true, false, None);
+    rewrap.retarget(5_000.0);
+    let mut prev = rewrap.h;
+    let mut frames = 0usize;
+    while rewrap.moving() && frames < 180 {
+        for dt in substeps(1.0 / 120.0) {
+            rewrap.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        }
+        assert!(rewrap.h <= prev + 1e-4 && rewrap.h >= 5_000.0 - 1e-4);
+        prev = rewrap.h;
+        frames += 1;
+    }
+    assert!(!rewrap.moving() && (frames as f32 / 120.0) < 1.0, "rewrap took {frames} frames");
+
+    // Small-step streaming growth stays smooth and monotonic (unchanged pacer).
+    let mut stream = GrowTrack::settled(0.0);
+    stream.set_kind(true, false, None);
+    let mut prev = 0.0_f32;
+    for f in 0..60 {
+        if f % 6 == 0 {
+            stream.retarget(stream.target + 20.0);
+        }
+        for dt in substeps(1.0 / 60.0) {
+            stream.step_by(dt, GROWTH, &edge::FEATHER, true, false);
+        }
+        assert!(stream.h >= prev - 1e-4 && stream.h <= stream.target + 1e-4);
+        prev = stream.h;
+    }
+    assert!(stream.h > 80.0);
+}

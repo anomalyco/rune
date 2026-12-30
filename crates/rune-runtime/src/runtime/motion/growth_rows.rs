@@ -502,7 +502,7 @@ impl RuntimeCore {
                     // and clipped, until that has left: let go as it lands, the contents would
                     // drop back to their layout for the frames their exit has left.
                     let landed = g.shut() && !g.moving();
-                    let folded = landed && self.holds_exiting(ri);
+                    let folded = landed && (self.tree.is_exiting(ri) || self.holds_exiting(ri));
                     if landed && !folded { emptied.push(*id); }
                     if spec.edge.clip && !overflows && (g.h < g.target - 0.01 || g.mask > 0.01 || withheld > 0.01 || rewrap || g.shutting_fold() || folded) {
                         cold::apply_row_clip_mask(
