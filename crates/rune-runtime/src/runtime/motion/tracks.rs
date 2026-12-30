@@ -107,6 +107,10 @@ mod cold;
     /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
     /// an exiting child removed mid-ride keeps its offset instead of snapping back to `0.0`.
     #[doc(hidden)] pub ride_dy: HashMap<NodeId, f32>,
+    /// Initial enclosing-row `pinned_after` phase `(scale, phase_pt)` recorded when a node is
+    /// newly mounted with `El::ride_bottom`, keeping its pixel-snap phase aligned with its final
+    /// resting phase once `ride_bottom` is removed at settle.
+    #[doc(hidden)] pub ride_phase_base: HashMap<NodeId, (f32, f64)>,
     /// Last wrapped width and live-layout flag of text following an active frame spring.
     #[doc(hidden)] pub reflow_widths: HashMap<NodeId, ReflowState>,
     #[doc(hidden)] pub wrap_glides: HashMap<NodeId, wrap_glide::WrapGlide>,
@@ -185,6 +189,7 @@ impl MotionState {
             order_scratch: Vec::new(),
             fold_headers: HashMap::default(),
             ride_dy: HashMap::default(),
+            ride_phase_base: HashMap::default(),
             reflow_widths: HashMap::default(),
             wrap_glides: HashMap::default(),
             landing_holds: Default::default(),

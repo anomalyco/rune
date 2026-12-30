@@ -68,6 +68,7 @@ mod minmax_flex_basis;
 mod motion_loops_brightness;
 mod multi_caret;
 mod multi_caret_click;
+mod nested_growth_slot_order;
 mod nested_virtual_fold;
 mod nested_virtual_growth;
 mod no_motion;

@@ -72,6 +72,8 @@ pub(super) fn rest(motion: &mut MotionState, node_index: &NodeIndex) {
     shrink_map(&mut motion.fold_headers, 16);
     motion.ride_dy.retain(|id, _| node_index.contains_key(id));
     shrink_map(&mut motion.ride_dy, 16);
+    motion.ride_phase_base.retain(|id, _| node_index.contains_key(id));
+    shrink_map(&mut motion.ride_phase_base, 16);
     shrink_map(&mut motion.reflow_widths, 16);
     shrink_map(&mut motion.wrap_glides, 16);
     motion.landing_holds.rest();
@@ -113,6 +115,7 @@ pub(super) fn retained_bytes(motion: &MotionState) -> usize {
         .saturating_add(mb(&motion.stacks))
         .saturating_add(mb(&motion.fold_headers))
         .saturating_add(mb(&motion.ride_dy))
+        .saturating_add(mb(&motion.ride_phase_base))
         .saturating_add(mb(&motion.reflow_widths))
         .saturating_add(mb(&motion.wrap_glides))
         .saturating_add(motion.wrap_glides.values().map(|g| g.retained_bytes()).sum::<usize>())
@@ -228,6 +231,7 @@ pub(super) fn prune_detached(
         }
     }
     if !motion.ride_dy.is_empty() { motion.ride_dy.retain(|id, _| node_index.contains_key(id)); }
+    if !motion.ride_phase_base.is_empty() { motion.ride_phase_base.retain(|id, _| node_index.contains_key(id)); }
     // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
     motion.flying.retain(|(id, _)| node_index.contains_key(id));
     motion.launches.keep(&motion.flying, tracing);
