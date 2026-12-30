@@ -54,6 +54,9 @@ impl ClipGuard {
     #[inline]
     pub(in super::super) fn new(clip: &Clip, plain: bool) -> Self {
         const EXACT_PLAIN_LIMIT: f32 = 4_194_304.0;
+        if clip.has_spatial() {
+            return Self::AlwaysFallback;
+        }
         let edges = clip.rect;
         if plain && edges.iter().all(|v| v.abs() < EXACT_PLAIN_LIMIT) {
             return Self::Exact;

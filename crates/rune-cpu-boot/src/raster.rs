@@ -35,6 +35,8 @@ pub(super) use glyph::lcd_mean_exact;
 pub(super) use scratch::ScratchPool;
 #[cfg(test)]
 pub(super) use scratch::ScratchPoolStats;
+#[cfg(test)]
+pub(crate) use segments::{segment_count_for_test, single_segment_summary_for_test};
 pub(super) use shadow_spans::{safe_solid_radii, ulp_pad};
 
 use super::backdrop;

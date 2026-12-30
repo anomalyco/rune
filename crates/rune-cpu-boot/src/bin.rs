@@ -560,10 +560,10 @@ fn local_clip_span(clip: &Clip, y: f32) -> (f32, f32) {
 /// chain and cumulative opacity.
 pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
     let mut span = local_clip_span(clip, y);
-    let Some((factors, len, opacity)) = clip.spatial_factors() else { return span; };
+    let Some((len, opacity)) = clip.spatial_len_opacity() else { return span; };
     if opacity != 1.0 { return EMPTY; }
     for k in 0..len {
-        span = intersect(span, local_clip_span(&factors[k], y));
+        span = intersect(span, local_clip_span(&clip.spatial_factor(k), y));
     }
     span
 }
@@ -594,7 +594,7 @@ fn local_clip_row_span(clip: &Clip, y: f32) -> (f32, f32) {
 #[inline]
 pub(super) fn clip_row_span(clip: &Clip, y: f32) -> ((f32, f32), f32) {
     let mut span = local_clip_row_span(clip, y);
-    let Some((factors, len, opacity)) = clip.spatial_factors() else {
+    let Some((len, opacity)) = clip.spatial_len_opacity() else {
         let c = clip.rect;
         if !(c[2] > c[0] && c[3] > c[1]) {
             return (EMPTY, 0.0);
@@ -607,11 +607,11 @@ pub(super) fn clip_row_span(clip: &Clip, y: f32) -> ((f32, f32), f32) {
         };
         return (span, row_alpha);
     };
-    if opacity <= 0.0 || opacity.is_nan() {
+    if !(opacity > 0.0 && opacity <= 1.0) {
         return (EMPTY, 0.0);
     }
     for k in 0..len {
-        span = intersect(span, local_clip_row_span(&factors[k], y));
+        span = intersect(span, local_clip_row_span(&clip.spatial_factor(k), y));
     }
     (span, clip.vertical_alpha(y))
 }

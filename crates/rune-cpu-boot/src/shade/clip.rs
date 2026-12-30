@@ -166,22 +166,35 @@ impl Clip {
         Self::of_spatial(nodes, sid, eff, stops)
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn has_spatial(&self) -> bool {
         self.spatial.is_some()
     }
 
-    /// The spatial mask chain decomposed into per-node local clips plus the cumulative node
-    /// opacity, or `None` when no spatial mask is attached.
-    pub(crate) fn spatial_factors(&self) -> Option<([Clip; 4], usize, f32)> {
-        let sp = self.spatial?;
-        let len = usize::from(sp.len);
-        let mut clips = [Clip::from_raw([0.0; 4], [0; 4], [0.0; 2]); 4];
-        for (slot, k) in clips.iter_mut().zip(0..len) {
-            *slot = Clip::from_raw(sp.clips[k], sp.fades[k], sp.stops);
-        }
-        Some((clips, len, sp.opacity))
+    /// Number of spatial mask factors and the cumulative node opacity, or `None` when no
+    /// spatial mask is attached.
+    #[inline]
+    pub(crate) fn spatial_len_opacity(&self) -> Option<(usize, f32)> {
+        let sp = self.spatial.as_ref()?;
+        Some((usize::from(sp.len), sp.opacity))
+    }
+
+    /// Spatial mask factor `k` decoded as a local clip; the caller checks `k < len` via
+    /// `spatial_len_opacity`.
+    #[inline]
+    pub(crate) fn spatial_factor(&self, k: usize) -> Clip {
+        let sp = self.spatial.as_ref().expect("spatial factor index checked by caller");
+        Self::from_raw(sp.clips[k], sp.fades[k], sp.stops)
+    }
+
+    /// Whether the local clip or any spatial mask factor has rounded clip radii.
+    #[inline]
+    pub(crate) fn has_any_radii(&self) -> bool {
+        self.radii.is_some()
+            || self
+                .spatial
+                .as_ref()
+                .is_some_and(|sp| (0..usize::from(sp.len)).any(|k| sp.fades[k][3] != 0))
     }
 
     #[inline]
