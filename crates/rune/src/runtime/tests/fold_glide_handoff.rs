@@ -426,3 +426,350 @@ fn sticky_fold_collapse_after_retained_splice_preserves_keep_on_screen() {
         turn.rect[3]
     );
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosingKind {
+    Streaming,
+    Plain,
+    Whole,
+    Fold,
+}
+
+#[derive(Clone, Copy)]
+struct ClosingThoughtState {
+    before_h: f32,
+    thought_h: f32,
+    show_thought: bool,
+    show_group: bool,
+    kind: ClosingKind,
+    streaming_active: bool,
+    virtualized: bool,
+}
+
+fn closing_thought_view(s: &ClosingThoughtState, _: &mut Cx<ClosingThoughtState>) -> El {
+    let mut stack = col().key("stack").w_full().growth(GrowthSpec::default());
+    if s.virtualized {
+        stack = stack.virtualize(40.0);
+    }
+    stack = stack.child(el().key("before").w_full().h(s.before_h).fill(Color::WHITE));
+    if s.show_thought {
+        let mut th = col()
+            .key("thought")
+            .w_full()
+            .child(el().key("thought-body").w_full().h(s.thought_h).fill(Color::BLACK));
+        th = match s.kind {
+            ClosingKind::Streaming => th.streaming(s.streaming_active),
+            ClosingKind::Plain => th,
+            ClosingKind::Whole => th.arrives_whole(),
+            ClosingKind::Fold => th.fold_glide(Spring::new(0.20, 0.0)),
+        };
+        stack = stack.child(th);
+    }
+    if s.show_group {
+        stack = stack.child(
+            el().key("group")
+                .w_full()
+                .h(28.0)
+                .fold_glide(Spring::new(0.32, 0.0))
+                .fill(Color::WHITE),
+        );
+    }
+    stack = stack.child(el().key("working").w_full().h(40.0).fill(Color::WHITE));
+    col()
+        .key("scroll")
+        .size(400.0, 800.0)
+        .scroll(ScrollSpec { stick_bottom: true })
+        .child(stack)
+}
+
+#[test]
+fn unmounted_tall_thought_at_pinned_end_collapses_on_spring_without_blank_void() {
+    let cases = [100.0_f32, 600.0, 3_000.0, 15_000.0, 50_000.0];
+    for &dh in &cases {
+        for &fps in &[60.0_f64, 120.0, 165.0] {
+            for &scale in &[1.0_f32, 1.25, 2.0] {
+                let mut rt = Runtime::new(
+                    ClosingThoughtState {
+                        before_h: 2_000.0,
+                        thought_h: dh,
+                        show_thought: true,
+                        show_group: false,
+                        kind: ClosingKind::Streaming,
+                        streaming_active: false,
+                        virtualized: true,
+                    },
+                    closing_thought_view,
+                    (400.0, 800.0),
+                    Env::new(true, scale),
+                );
+                rt.frame(0.0);
+                rt.frame(1.0 / fps);
+                // Activate streaming pace on a subsequent commit, matching a live thinking row.
+                rt.update(|s, _| {
+                    s.streaming_active = true;
+                    s.thought_h = dh + 20.0;
+                });
+                rt.frame(1.0 / fps);
+                let thought_id = rt
+                    .core()
+                    .tree
+                    .iter_nodes()
+                    .find(|n| n.key.as_deref() == Some("thought"))
+                    .unwrap()
+                    .id;
+                assert!(rt.core().motion.grows[&thought_id].paced());
+                let pre_els = rt.elements();
+                let working_y0 = pre_els
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("working"))
+                    .unwrap()
+                    .rect[1];
+                let before_bot0 = pre_els
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("before"))
+                    .map(|e| e.rect[1] + e.rect[3]);
+
+                // Tool arrives and absorbs the live thinking row (uninked live tail: no 0.15 s hold).
+                rt.core_mut().motion.motion_needs_cause = true;
+                rt.update(|s, tx| {
+                    s.show_thought = false;
+                    tx.grow_visible_tail("stack");
+                });
+                rt.frame(0.0);
+
+                let mut prev_h = rt.core().motion.grows.get(&thought_id).map_or(0.0, |g| g.h);
+                assert!(
+                    prev_h <= 761.0,
+                    "dh={dh} fps={fps} scale={scale}: offscreen height not cut: h={prev_h}",
+                );
+                let mut frames = 0usize;
+                let mut near_ms = None;
+                let mut blank_frames = 0usize;
+                let mut peak_v = 0.0_f32;
+                let mut max_drift_px = 0.0_f32;
+                let max_frames = (fps * 1.5) as usize;
+                while frames < max_frames {
+                    rt.frame(1.0 / fps);
+                    frames += 1;
+                    let (h, v) = rt
+                        .core()
+                        .motion
+                        .grows
+                        .get(&thought_id)
+                        .map_or((0.0, 0.0), |g| (g.h, g.v));
+                    assert!(
+                        h <= prev_h + 1e-4 && h >= 0.0,
+                        "dh={dh} fps={fps} scale={scale} f={frames}: non-monotone {prev_h} -> {h}",
+                    );
+                    if h > 760.5 {
+                        blank_frames += 1;
+                    }
+                    peak_v = peak_v.max(v.abs());
+                    if near_ms.is_none() && h <= 0.5 {
+                        near_ms = Some(frames as f64 * 1000.0 / fps);
+                    }
+                    let els = rt.elements();
+                    let wy = els
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("working"))
+                        .unwrap()
+                        .rect[1];
+                    max_drift_px = max_drift_px.max((wy - working_y0).abs() * scale);
+                    if frames == 1 && dh <= 600.0 && let Some(b0) = before_bot0 {
+                        let b1 = els
+                            .iter()
+                            .find(|e| e.key.as_deref() == Some("before"))
+                            .map(|e| e.rect[1] + e.rect[3])
+                            .unwrap();
+                        assert!(
+                            (b1 - b0).abs() < 40.0,
+                            "dh={dh} fps={fps} scale={scale}: visible row above teleported {b0} -> {b1}",
+                        );
+                    }
+                    prev_h = h;
+                    if !rt.core().motion.grows.contains_key(&thought_id) {
+                        break;
+                    }
+                }
+                let settle_ms = frames as f64 * 1000.0 / fps;
+                assert!(
+                    !rt.core().motion.grows.contains_key(&thought_id) && settle_ms < 850.0,
+                    "dh={dh} fps={fps} scale={scale}: did not settle quickly ({settle_ms:.1} ms, h={prev_h})",
+                );
+                assert_eq!(blank_frames, 0, "dh={dh} fps={fps} scale={scale}: blank_frames={blank_frames}");
+                // `scroll/drawn.rs` quantizes the drawn scroll offset to 1/64 device px (0.015625 px).
+                assert!(
+                    max_drift_px <= 1.0 / 64.0 + 1e-3,
+                    "dh={dh} fps={fps} scale={scale}: working drifted by {max_drift_px:.4} px",
+                );
+                assert_eq!(rt.scroll_pinned("scroll"), Some(true));
+                let (_, off) = rt.scroll_offset_f64("scroll").unwrap();
+                let (_, max) = rt.scroll_max_f64("scroll").unwrap();
+                assert!((max - off).abs() <= 1e-6, "dh={dh} fps={fps} scale={scale}: off={off} max={max}");
+                if fps == 120.0 {
+                    println!(
+                        "AFTER_STREAM dh={dh:.0} scale={scale} near_ms={:.0} settle_ms={settle_ms:.0} frames={frames} blank={blank_frames} peak_v={peak_v:.0} drift_px={max_drift_px:.4}",
+                        near_ms.unwrap_or(settle_ms),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unmounted_tall_row_variants_inked_hold_reversal_short_and_reduced_motion() {
+    // Sibling kinds (plain carrying-tail, arrives_whole commentary, fold_glide) + inked 0.15 s hold
+    // with a newly arriving 28 pt tool group row.
+    for kind in [ClosingKind::Streaming, ClosingKind::Plain, ClosingKind::Whole, ClosingKind::Fold] {
+        let mut rt = Runtime::new(
+            ClosingThoughtState {
+                before_h: 2_000.0,
+                thought_h: 15_000.0,
+                show_thought: true,
+                show_group: false,
+                kind,
+                streaming_active: kind == ClosingKind::Streaming,
+                virtualized: true,
+            },
+            closing_thought_view,
+            (400.0, 800.0),
+            Env::new(true, 1.25),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 120.0);
+        let thought_id = rt
+            .core()
+            .tree
+            .iter_nodes()
+            .find(|n| n.key.as_deref() == Some("thought"))
+            .unwrap()
+            .id;
+        let working_y0 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("working"))
+            .unwrap()
+            .rect[1];
+        rt.core_mut().motion.motion_needs_cause = true;
+        rt.update(|s, tx| {
+            s.show_thought = false;
+            s.show_group = true;
+            tx.grow_visible_tail_with_ink("stack");
+        });
+
+        let mut frames = 0usize;
+        let mut prev_h = rt.core().motion.grows.get(&thought_id).map_or(0.0, |g| g.h);
+        let mut max_drift_px = 0.0_f32;
+        while frames < 180 {
+            rt.frame(1.0 / 120.0);
+            frames += 1;
+            let h = rt.core().motion.grows.get(&thought_id).map_or(0.0, |g| g.h);
+            assert!(h <= prev_h + 1e-4 && h >= 0.0, "kind={kind:?}: {prev_h} -> {h}");
+            if kind != ClosingKind::Fold && frames <= 10 {
+                // During the 0.15 s fade hold, the lifted exiting row keeps its cut height.
+                assert!((h - 760.0).abs() <= 1.0, "kind={kind:?} f={frames}: h={h}");
+            }
+            let wy = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("working"))
+                .unwrap()
+                .rect[1];
+            max_drift_px = max_drift_px.max((wy - working_y0).abs() * 1.25);
+            prev_h = h;
+            if !rt.core().motion.grows.contains_key(&thought_id) {
+                break;
+            }
+        }
+        let settle_ms = frames as f32 * 1000.0 / 120.0;
+        let limit_ms = if kind == ClosingKind::Fold { 550.0 } else { 1_000.0 };
+        assert!(
+            !rt.core().motion.grows.contains_key(&thought_id) && settle_ms < limit_ms,
+            "kind={kind:?}: took {settle_ms:.1} ms",
+        );
+        assert!(
+            max_drift_px <= 1.0 / 64.0 + 1e-3,
+            "kind={kind:?}: working drifted {max_drift_px:.4} px",
+        );
+        println!("AFTER_VARIANT kind={kind:?} settle_ms={settle_ms:.0} frames={frames} drift_px={max_drift_px:.4}");
+    }
+
+    // Short content above (crosses zero overflow) settles cleanly at offset 0.
+    let mut short = Runtime::new(
+        ClosingThoughtState {
+            before_h: 200.0,
+            thought_h: 15_000.0,
+            show_thought: true,
+            show_group: false,
+            kind: ClosingKind::Fold,
+            streaming_active: false,
+            virtualized: false,
+        },
+        closing_thought_view,
+        (400.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    short.frame(0.0);
+    short.frame(1.0 / 120.0);
+    short.update(|s, _| s.show_thought = false);
+    for _ in 0..120 {
+        short.frame(1.0 / 120.0);
+    }
+    assert_eq!(short.scroll_offset_f64("scroll").unwrap().1, 0.0);
+    assert_eq!(short.scroll_max_f64("scroll").unwrap().1, 0.0);
+
+    // Mid-flight resurrection (re-inserting a closing fold row) recovers cleanly to full height.
+    let mut rev = Runtime::new(
+        ClosingThoughtState {
+            before_h: 2_000.0,
+            thought_h: 600.0,
+            show_thought: true,
+            show_group: false,
+            kind: ClosingKind::Fold,
+            streaming_active: false,
+            virtualized: false,
+        },
+        closing_thought_view,
+        (400.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rev.frame(0.0);
+    rev.frame(1.0 / 120.0);
+    rev.update(|s, _| s.show_thought = false);
+    for _ in 0..8 {
+        rev.frame(1.0 / 120.0);
+    }
+    rev.update(|s, _| s.show_thought = true);
+    for _ in 0..120 {
+        rev.frame(1.0 / 120.0);
+    }
+    let th = rev.elements().into_iter().find(|e| e.key.as_deref() == Some("thought")).unwrap();
+    assert!((th.rect[3] - 600.0).abs() <= 0.5, "got {}", th.rect[3]);
+
+    // Reduced motion removes a 15,000 pt row immediately with no closing track.
+    let mut rm = Runtime::new(
+        ClosingThoughtState {
+            before_h: 2_000.0,
+            thought_h: 15_000.0,
+            show_thought: true,
+            show_group: false,
+            kind: ClosingKind::Streaming,
+            streaming_active: true,
+            virtualized: true,
+        },
+        closing_thought_view,
+        (400.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rm.set_system_reduced_motion(true);
+    rm.core_mut().motion.motion_needs_cause = true;
+    rm.frame(0.0);
+    let rm_id = rm.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("thought")).unwrap().id;
+    rm.update(|s, tx| {
+        s.show_thought = false;
+        tx.grow_visible_tail_with_ink("stack");
+    });
+    rm.frame(0.0);
+    assert!(!rm.core().motion.grows.contains_key(&rm_id));
+}
