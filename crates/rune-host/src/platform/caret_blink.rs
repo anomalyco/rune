@@ -1,4 +1,5 @@
-//! Native caret blink timing: Windows `GetCaretBlinkTime`, macOS `NSUserDefaults`
+//! Native caret blink timing: Windows `GetCaretBlinkTime`, macOS
+//! `AXPrefersNonBlinkingTextInsertionIndicator` (15+) and `NSUserDefaults`
 //! `NSTextInsertionPointBlinkPeriodOn` / `Off`, Linux XDG Settings portal
 //! (`org.gnome.desktop.interface` `cursor-blink` and `cursor-blink-time`, falling back off the UI
 //! thread to `kdeglobals` `CursorBlinkRate` or GSettings), and 500 ms on / 500 ms off elsewhere.
@@ -38,11 +39,19 @@
     CaretBlinkTiming::from_millis(ms, ms)
 }
 
-/// Decodes macOS's `NSTextInsertionPointBlinkPeriodOn` / `NSTextInsertionPointBlinkPeriodOff`
-/// defaults (milliseconds). Missing keys default to AppKit's 560 ms; non-positive or non-finite
-/// values disable blinking (`None`).
+/// Decodes macOS's `AXPrefersNonBlinkingTextInsertionIndicator` preference and
+/// `NSTextInsertionPointBlinkPeriodOn` / `NSTextInsertionPointBlinkPeriodOff` defaults
+/// (milliseconds). `prefers_non_blinking` disables blinking (`None`); missing keys default to
+/// AppKit's 560 ms; non-positive or non-finite values disable blinking (`None`).
 #[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
-#[doc(hidden)] pub fn macos_caret_blink(on_ms: Option<f64>, off_ms: Option<f64>) -> Option<CaretBlinkTiming> {
+#[doc(hidden)] pub fn macos_caret_blink(
+    on_ms: Option<f64>,
+    off_ms: Option<f64>,
+    prefers_non_blinking: bool,
+) -> Option<CaretBlinkTiming> {
+    if prefers_non_blinking {
+        return None;
+    }
     let on = on_ms.unwrap_or(MACOS_DEFAULT_BLINK_MS);
     let off = off_ms.unwrap_or(MACOS_DEFAULT_BLINK_MS);
     CaretBlinkTiming::from_millis(on, off)
@@ -170,11 +179,53 @@ fn system_current() -> Option<CaretBlinkTiming> {
     windows_caret_blink(ms)
 }
 
+/// Queries Apple's public `AXPrefersNonBlinkingTextInsertionIndicator()` (macOS 15+,
+/// `Accessibility.framework`, System Settings -> Accessibility -> Display -> "Prefer non-blinking
+/// cursor"). Resolved once via `dlsym` (with a lazy `dlopen` of the public framework) so binaries
+/// still link and run on older macOS releases, returning `false` when the symbol is absent.
+#[cfg(target_os = "macos")]
+fn macos_prefers_non_blinking_cursor() -> bool {
+    type PrefersFn = unsafe extern "C" fn() -> rune_objc::BOOL;
+    static FN: std::sync::OnceLock<Option<PrefersFn>> = std::sync::OnceLock::new();
+    let Some(func) = *FN.get_or_init(|| {
+        const SYMBOL: &std::ffi::CStr = c"AXPrefersNonBlinkingTextInsertionIndicator";
+        const FRAMEWORK: &std::ffi::CStr =
+            c"/System/Library/Frameworks/Accessibility.framework/Accessibility";
+        // SAFETY: `RTLD_DEFAULT` searches already-loaded images and `SYMBOL` is NUL-terminated.
+        let mut sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, SYMBOL.as_ptr()) };
+        if sym.is_null() {
+            // SAFETY: `FRAMEWORK` is a NUL-terminated path to Apple's public Accessibility
+            // framework; the handle stays loaded for the process lifetime so `sym` stays valid.
+            let handle =
+                unsafe { libc::dlopen(FRAMEWORK.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+            if !handle.is_null() {
+                // SAFETY: `handle` is a live handle from `dlopen` and `SYMBOL` is NUL-terminated.
+                sym = unsafe { libc::dlsym(handle, SYMBOL.as_ptr()) };
+            }
+        }
+        if sym.is_null() {
+            None
+        } else {
+            // SAFETY: `<Accessibility/AXSettings.h>` declares
+            // `BOOL AXPrefersNonBlinkingTextInsertionIndicator(void)`.
+            Some(unsafe { std::mem::transmute::<*mut libc::c_void, PrefersFn>(sym) })
+        }
+    }) else {
+        return false;
+    };
+    // SAFETY: `func` is `AXPrefersNonBlinkingTextInsertionIndicator`, a public zero-argument C
+    // function returning Objective-C `BOOL`.
+    rune_objc::from_objc_bool(unsafe { func() })
+}
+
 #[cfg(target_os = "macos")]
 fn system_current() -> Option<CaretBlinkTiming> {
     use rune_objc::foundation::NSUserDefaults;
     use rune_objc::{NSString, autoreleasepool};
     autoreleasepool(|| {
+        if macos_prefers_non_blinking_cursor() {
+            return None;
+        }
         let defaults = NSUserDefaults::standard_user_defaults();
         let read = |name: &str| -> Option<f64> {
             let key = NSString::from_str(name);
@@ -184,6 +235,7 @@ fn system_current() -> Option<CaretBlinkTiming> {
         macos_caret_blink(
             read("NSTextInsertionPointBlinkPeriodOn"),
             read("NSTextInsertionPointBlinkPeriodOff"),
+            false,
         )
     })
 }

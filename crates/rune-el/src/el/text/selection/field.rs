@@ -123,7 +123,7 @@ impl El {
     /// Whether the insertion caret blinks while this text field (or [`El::caret_browsing`]
     /// selectable text) is focused in an active window. On by default, following the system's
     /// blink rate (or 0.5 s on / 0.5 s off where the platform exposes none) and staying solid
-    /// while typing, under reduced motion, or after 60 s idle. Pass `false` to keep a steady caret.
+    /// while typing, when the OS disables blinking, or after the idle timeout. Pass `false` for steady.
     pub fn caret_blink(mut self, on: bool) -> Self {
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.caret_blink = on;

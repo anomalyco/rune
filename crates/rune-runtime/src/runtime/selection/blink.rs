@@ -3,12 +3,14 @@
 //! A focused text field (or `El::caret_browsing(true)` selectable text) paints its caret solid on
 //! focus and after every edit, caret move, selection change, IME update, or window refocus. While
 //! idle in an active window (`window_focused == Some(true)`) or a visible non-activating overlay
-//! (`KeyPolicy::None`) with reduced motion off, blinking enabled by both the OS and the element,
-//! and a collapsed non-composing caret:
+//! (`KeyPolicy::None`) with blinking enabled by both the OS and the element, and a collapsed
+//! non-composing caret:
 //! - Hard blink (`BlinkMode::Hard`) alternates between `Visible` and `Hidden` at the platform's
-//!   on/off periods, requesting one render-side wake per transition (`BlinkEffect::WakeAt`).
+//!   on/off periods (including under reduced motion, since each OS exposes a dedicated cursor-blink
+//!   setting), requesting one render-side wake per transition (`BlinkEffect::WakeAt`).
 //! - Smooth pulse (`BlinkMode::Pulse`, configured via `CaretStyle::pulse`) eases opacity with a
-//!   cosine curve in `[PULSE_MIN_ALPHA, 1.0]` driven continuously without view rebuilds.
+//!   cosine curve in `[PULSE_MIN_ALPHA, 1.0]` driven continuously without view rebuilds, and stays
+//!   solid when reduced motion is enabled.
 //!
 //! Both modes rest solid after `IDLE_TIMEOUT_SECS` so a forgotten window stops waking/drawing.
 
@@ -111,8 +113,9 @@ impl CaretFingerprint {
 /// Explicit phase of the caret blink/pulse state machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[doc(hidden)] pub enum BlinkState {
-    /// No blinking or pulsing caret is active (unfocused, headless, reduced motion, OS blink
-    /// disabled, `El::caret_blink(false)`, range selection, IME composing, or caret clipped out).
+    /// No blinking or pulsing caret is active (unfocused, headless, OS blink disabled,
+    /// `CaretStyle::pulse` under reduced motion, `El::caret_blink(false)`, range selection, IME
+    /// composing, or caret clipped out).
     #[default]
     Inactive,
     /// Hard blink: caret is painted visible; flips to `Hidden` (or `Resting`) at `due`.
@@ -547,16 +550,16 @@ impl super::super::RuntimeCore {
         self.host.nonactivating_overlay || self.host.window_focused != Some(false)
     }
 
-    /// Whether this runtime's window and visibility state permit caret blinking or pulsing:
+    /// Whether this runtime's window and visibility state permit discrete caret blinking:
     /// either natively focused (`window_focused == Some(true)`) or a non-activating
-    /// (`KeyPolicy::None`) overlay, while visible (`live.visible()`) with reduced motion off and
-    /// positive time scale. Headless runtimes and unfocused regular/key-taking windows stay steady
-    /// with zero wakes.
+    /// (`KeyPolicy::None`) overlay, while visible (`live.visible()`) with positive time scale.
+    /// Hard blinking follows the platform's own cursor-blink setting even under reduced motion;
+    /// smooth `CaretStyle::pulse` additionally requires `!self.reduced_motion`. Headless runtimes
+    /// and unfocused regular/key-taking windows stay steady with zero wakes.
     #[inline]
     #[doc(hidden)] pub fn caret_blink_eligible(&self) -> bool {
         (self.host.window_focused == Some(true) || self.host.nonactivating_overlay)
             && self.frame.live.visible()
-            && !self.reduced_motion
             && self.time_scale > 0.0
     }
 
@@ -573,9 +576,11 @@ impl super::super::RuntimeCore {
         let mode = (allow_blink && self.caret_blink_eligible())
             .then_some(self.host.system_caret_blink)
             .flatten()
-            .map(|timing| match pulse {
-                Some(period) if !period.is_zero() => BlinkMode::Pulse { period: period.as_secs_f64() },
-                _ => BlinkMode::Hard(timing),
+            .and_then(|timing| match pulse {
+                Some(period) if !period.is_zero() => {
+                    (!self.reduced_motion).then(|| BlinkMode::Pulse { period: period.as_secs_f64() })
+                }
+                _ => Some(BlinkMode::Hard(timing)),
             });
         let Some(mode) = mode else {
             return 1.0;

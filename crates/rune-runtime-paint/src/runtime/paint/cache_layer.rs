@@ -404,8 +404,9 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             && self.paint.cache_inside_scratch.get(fi).copied().unwrap_or(false)
         {
             let blink_armed = self.caret_blink_eligible() && self.host.system_caret_blink.is_some();
+            let pulse_armed = blink_armed && !self.reduced_motion;
             let raw = tagged_hash(CACHE_TAG_BROWSE, self.tree.node(fi).id.0, |sh| {
-                (byte, matches!(aff, crate::text::Affinity::Upstream), blink_armed).hash(sh);
+                (byte, matches!(aff, crate::text::Affinity::Upstream), blink_armed, pulse_armed).hash(sh);
                 sh.write_u32(self.edit.caret_blink.alpha().to_bits());
             });
             fold_cache_hash(&mut self.paint.cache_paint_scratch, fi, raw);

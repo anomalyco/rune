@@ -522,6 +522,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         if has_caret_pulse
             && (!has_caret_pulse_slot
                 || !self.caret_blink_eligible()
+                || self.reduced_motion
                 || self.host.system_caret_blink.is_none())
         {
             return false;

@@ -189,7 +189,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         }
         match cp.mode {
             CaretSlotMode::Pulse { .. } => {
-                if !has_caret_pulse || self.host.system_caret_blink.is_none() {
+                if !has_caret_pulse || self.reduced_motion || self.host.system_caret_blink.is_none() {
                     return Err(err_ineligible);
                 }
             }

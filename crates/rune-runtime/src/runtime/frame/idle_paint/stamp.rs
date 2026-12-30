@@ -320,7 +320,9 @@ impl RuntimeCore {
             bh.write_u64(self.edit.caret_blink.paint_stamp());
         }
         self.paint.native_carets.hash(&mut bh);
-        self.caret_blink_eligible().hash(&mut bh);
+        let blink_eligible = self.caret_blink_eligible();
+        blink_eligible.hash(&mut bh);
+        (blink_eligible && !self.reduced_motion).hash(&mut bh);
         self.caret_window_focused().hash(&mut bh);
         if let Some(timing) = self.host.system_caret_blink {
             let (on, off) = timing.as_secs_pair();
