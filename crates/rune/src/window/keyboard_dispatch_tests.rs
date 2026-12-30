@@ -326,3 +326,108 @@ fn polled_keys_gate_skips_immediate_dispatch_when_nothing_queued_and_handles_mis
     }));
     assert_eq!(batched_calls, 1);
 }
+
+#[test]
+fn unidentified_key_press_disarms_lone_alt_tap_in_fifo_order() {
+    use crate::Modifier;
+    use crate::input::host_events::{keyboard_core_with_modifier, modifiers_core};
+
+    let mut rt = Runtime::new(
+        0usize,
+        |_, _| {
+            el().size(100.0, 100.0).on_menu_bar_key(|taps: &mut usize, ev, _| {
+                if matches!(ev.key, Key::Modifier { modifier: Modifier::AltLeft, pressed: false }) {
+                    *taps += 1;
+                    return true;
+                }
+                false
+            })
+        },
+        (100.0, 100.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+
+    let alt = Mods { alt: true, ..Mods::default() };
+    let none = Mods::default();
+    let send = |rt: &mut Runtime<usize>,
+                physical: Option<PhysicalKeyCode>,
+                mods: Mods,
+                pressed: bool,
+                logical_mod: Option<Modifier>| {
+        let (core, mut app) = rt.split_mut();
+        keyboard_core_with_modifier(
+            core,
+            &mut app,
+            KeyInput {
+                physical,
+                logical: None,
+                base: None,
+                mods,
+                pressed,
+                repeat: false,
+                unhandled: None,
+                text: None,
+                consumed_mods: Mods::default(),
+            },
+            logical_mod,
+        )
+    };
+    let send_mods = |rt: &mut Runtime<usize>, mods: Mods| {
+        let (core, mut app) = rt.split_mut();
+        modifiers_core(core, &mut app, mods);
+    };
+
+    // 1. Across frames (e.g. push-to-talk holding Left Alt, then injecting 0xE8 down/up before
+    //    replaying Left Alt up): mask press disarms without requesting a redraw and clears cues
+    //    on release.
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    rt.frame(0.0);
+    assert!(rt.keyboard_cues());
+    assert!(!send(&mut rt, None, alt, true, None));
+    assert!(!send(&mut rt, None, alt, false, None));
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), none, false, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state, 0, "masked Alt release must not activate the menu bar");
+    assert!(!rt.keyboard_cues());
+
+    // 2. Same-frame batch with Windows WM_SYSKEYUP ModifiersChanged ordering.
+    send_mods(&mut rt, alt);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    assert!(!send(&mut rt, None, alt, true, None));
+    assert!(!send(&mut rt, None, alt, false, None));
+    send_mods(&mut rt, none);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), none, false, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state, 0, "same-batch masked Alt release must stay disarmed");
+
+    // 3. An unidentified key release alone or an unidentified Alt modifier does not disarm.
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    rt.frame(0.0);
+    assert!(!send(&mut rt, None, alt, false, None));
+    assert!(!send(&mut rt, None, alt, true, Some(Modifier::AltLeft)));
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), none, false, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state, 1, "release-only or Alt-tagged unidentified event must not disarm");
+
+    // 4. An unidentified non-Alt logical modifier (such as AltGraph) does disarm.
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    rt.frame(0.0);
+    assert!(!send(&mut rt, None, alt, true, Some(Modifier::AltGraph)));
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), none, false, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state, 1);
+
+    // 5. Strict FIFO ordering in one batch: tap 1 (before mask) fires, tap 2 (masked) does not,
+    //    tap 3 (after masked tap) fires.
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), none, false, None);
+    send(&mut rt, None, none, true, None);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    send(&mut rt, None, alt, true, None);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), none, false, None);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), none, false, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state, 3);
+}

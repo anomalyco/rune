@@ -383,6 +383,17 @@ const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
             true
         }
     } else {
+        // Unmapped/unidentified key presses (such as Windows' unassigned `0xE8` mask key sent by
+        // hotkey and push-to-talk tools before releasing `Alt`) still break a lone-Alt tap and the
+        // `Ctrl+Shift` direction chord without requesting a redraw.
+        if input.pressed
+            && !matches!(
+                logical_modifier,
+                Some(crate::Modifier::AltLeft | crate::Modifier::AltRight)
+            )
+        {
+            rt.disarm_modifier_chords_in_order();
+        }
         false
     }
 }
