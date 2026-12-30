@@ -1,0 +1,1 @@
+- Web (`rune`, `rune-host`): capture each browser `WheelEvent`'s canvas-relative `clientX`/`clientY` (for pixel, line, and page wheel deltas) and route web wheel events at that point when no pointer is tracked or the tracked pointer is stale, so scrolling over an inactive macOS browser window works without clicking first or leaving stale hover state behind.

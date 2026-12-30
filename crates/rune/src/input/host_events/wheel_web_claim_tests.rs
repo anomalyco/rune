@@ -276,3 +276,111 @@ fn web_page_wheel_and_in_canvas_window_propagate_claim_status() {
     let _ = mgr.pointer_move((120.0, 50.0 + TITLEBAR_HEIGHT * 0.5));
     assert_eq!(mgr.mouse_wheel(sideways, false, false), Some((false, Some(true))));
 }
+
+#[test]
+fn web_wheel_at_scrolls_without_tracked_pointer_and_after_blur_without_hover() {
+    fn two_panes_view(_: &(), _: &mut Cx<()>) -> El {
+        row().size(400.0, 200.0).children([
+            col()
+                .key("left")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec::default())
+                .child(el().w(200.0).h(1200.0)),
+            col()
+                .key("right")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec::default())
+                .child(el().w(200.0).h(1200.0)),
+        ])
+    }
+
+    let mut rt = Runtime::new((), two_panes_view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.pointer(), None);
+
+    // Without a prior pointermove, `web_wheel` (no point) drops the event, while `web_wheel_at`
+    // scrolls the pane under the event's coordinate without storing a tracked pointer.
+    let down = web_px(0.0, 40.0, None, None);
+    assert_eq!(web_wheel(rt.core_mut(), down, false, false), (false, Some(false)));
+    assert_eq!(
+        web_wheel_at(rt.core_mut(), down, false, false, None, Some((100.0, 100.0))),
+        (true, Some(true)),
+    );
+    rt.frame(DT);
+    assert!(scroll_offset(&rt, "left").0 > 0.0);
+    assert_eq!(scroll_offset(&rt, "right").0, 0.0);
+    assert_eq!(rt.pointer(), None);
+
+    // Simulate focus -> hover left -> blur (clears pointer) -> wheel over right pane with no
+    // intervening pointermove (macOS inactive browser window).
+    rt.window_focus(true);
+    rt.pointer_move(100.0, 100.0);
+    rt.frame(DT);
+    rt.window_focus(false);
+    rt.frame(1.0);
+    assert_eq!(rt.pointer(), None);
+    let left_before = scroll_offset(&rt, "left").0;
+    assert_eq!(
+        web_wheel_at(rt.core_mut(), down, false, false, None, Some((300.0, 100.0))),
+        (true, Some(true)),
+    );
+    rt.frame(DT);
+    assert_eq!(scroll_offset(&rt, "left").0, left_before);
+    assert!(scroll_offset(&rt, "right").0 > 0.0);
+    assert_eq!(rt.pointer(), None);
+
+    // Explicit event point also overrides a stale tracked pointer after a new gesture begins, and
+    // non-finite points fall back to the tracked pointer.
+    rt.pointer_move(100.0, 100.0);
+    rt.frame(1.0);
+    let right_before = scroll_offset(&rt, "right").0;
+    assert_eq!(
+        web_wheel_at(rt.core_mut(), down, false, false, None, Some((300.0, 100.0))),
+        (true, Some(true)),
+    );
+    rt.frame(DT);
+    assert!(scroll_offset(&rt, "right").0 > right_before);
+    rt.frame(1.0);
+    assert_eq!(
+        web_wheel_at(rt.core_mut(), down, false, false, None, Some((f32::NAN, 100.0))),
+        (true, Some(true)),
+    );
+    rt.frame(DT);
+    assert!(scroll_offset(&rt, "left").0 > left_before);
+
+    // `fit_height` horizontal wheel also uses the explicit point when `rt.pointer()` is `None`.
+    fn strip_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 100.0).child(
+            row()
+                .key("strip")
+                .size(200.0, 100.0)
+                .scroll_x()
+                .child(el().w(1000.0).h(100.0)),
+        )
+    }
+    let mut fit_rt = Runtime::new((), strip_view, (200.0, 100.0), Env::new(true, 1.0));
+    fit_rt.frame(0.0);
+    assert_eq!(
+        web_wheel_at(fit_rt.core_mut(), web_px(0.0, 40.0, None, None), false, true, None, Some((50.0, 50.0))),
+        (false, None),
+    );
+    assert_eq!(
+        web_wheel_at(fit_rt.core_mut(), web_px(40.0, 0.0, None, None), false, true, None, Some((50.0, 50.0))),
+        (true, None),
+    );
+    fit_rt.frame(DT);
+    assert!(scroll_offset(&fit_rt, "strip").1 > 0.0);
+    assert_eq!(fit_rt.pointer(), None);
+
+    // InCanvasManager::mouse_wheel_at routes without a prior pointer_move (and falls through
+    // outside the panel even when a stale pointer was tracked inside it).
+    let mut mgr = InCanvasManager::new("main", (600.0, 400.0), 1.0, true, Arc::new(|| {}), Arc::new(|| {}));
+    let spec = WindowSpec::new("panel", AppSpec::new("Panel", (200.0, 200.0), || (), vertical_only_view))
+        .options(WindowOptions::default().position((40, 50)));
+    assert!(mgr.open_spec(AnyWindowSpec::from(spec)).is_some());
+    let _ = mgr.step_all(0.0);
+    let inside = (120.0, 50.0 + TITLEBAR_HEIGHT + 60.0);
+    assert_eq!(mgr.mouse_wheel_at(down, false, false, None, Some(inside)), Some((true, Some(true))));
+    let _ = mgr.pointer_move(inside);
+    assert_eq!(mgr.mouse_wheel_at(down, false, false, None, Some((500.0, 300.0))), None);
+}

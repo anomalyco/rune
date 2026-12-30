@@ -329,7 +329,33 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
     fit_height: bool,
     inverted: Option<bool>,
 ) -> (bool, Option<bool>) {
-    let Some((x, y)) = rt.pointer() else {
+    web_wheel_at(rt, input, document, fit_height, inverted, None)
+}
+
+/// Variant of [`web_wheel_with_inverted`] routing at an explicit view-space `point` sampled from
+/// the browser `WheelEvent` (`clientX`/`clientY`), falling back to `rt.pointer()` when absent (and
+/// keeping the locked pointer while pointer lock is active).
+///
+/// Browsers on macOS deliver `wheel` events to inactive windows without dispatching
+/// `pointermove`/`pointerover`, so `rt.pointer()` can be `None` or stale across panes after blur.
+/// Routing at `point` scrolls the viewport under the cursor without leaving persistent hover state
+/// on an inactive window.
+#[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
+#[doc(hidden)] pub fn web_wheel_at(
+    rt: &mut RuntimeCore,
+    input: WheelInput,
+    document: bool,
+    fit_height: bool,
+    inverted: Option<bool>,
+    point: Option<(f32, f32)>,
+) -> (bool, Option<bool>) {
+    let point = point.filter(|(x, y)| x.is_finite() && y.is_finite());
+    let target = if rt.pointer_locked() {
+        rt.pointer().or(point)
+    } else {
+        point.or_else(|| rt.pointer())
+    };
+    let Some((x, y)) = target else {
         return (false, (!fit_height).then_some(false));
     };
     // A page's pinch is the browser's zoom; elsewhere unclaimed Ctrl+wheel (without Alt/Option)
@@ -340,27 +366,28 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
     }
     // On a content-sized embedded canvas, vertical wheel belongs to the page unless a
     // horizontal strip is being scrolled.
-    if fit_height {
-        if input.dx.abs() <= input.dy.abs() {
-            return (false, None);
-        }
-        let outcome = wheel_core_with_inverted(rt, WheelInput { pinch: false, ..input }, inverted);
-        return (outcome != WheelOutcome::Ignored, None);
+    if fit_height && input.dx.abs() <= input.dy.abs() {
+        return (false, None);
     }
     let zoom = rt.zoom();
+    let ev = crate::WheelEvent::new(input.dx / zoom, input.dy / zoom)
+        .at(x, y)
+        .mods(input.mods)
+        .phase(input.phase)
+        .cancelled(input.cancelled)
+        .precise(input.precise)
+        .notch(input.notch)
+        .ticks(input.ticks.get())
+        .ticks_x(input.ticks_x.get())
+        .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
+        .page(input.page)
+        .inverted(inverted);
+    if fit_height {
+        rt.wheel_event_with_source(ev, input.source.is_known(), input.source.is_sub_detent());
+        return (true, None);
+    }
     let (redraw, claimed) = rt.web_wheel_event_with_source(
-        crate::WheelEvent::new(input.dx / zoom, input.dy / zoom)
-            .at(x, y)
-            .mods(input.mods)
-            .phase(input.phase)
-            .cancelled(input.cancelled)
-            .precise(input.precise)
-            .notch(input.notch)
-            .ticks(input.ticks.get())
-            .ticks_x(input.ticks_x.get())
-            .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
-            .page(input.page)
-            .inverted(inverted),
+        ev,
         input.source.is_known(),
         input.source.is_sub_detent(),
     );

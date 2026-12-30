@@ -492,6 +492,7 @@ impl Running {
         event: &WindowEvent,
         window: &Arc<Window>,
         wheel_meta: Option<crate::input::host_events::WebWheelMeta>,
+        wheel_point: Option<(f32, f32)>,
     ) -> Option<bool> {
         if !self.in_canvas.manager.has_visible() && self.in_canvas.manager.focused_slot().is_none() {
             return None;
@@ -570,16 +571,13 @@ impl Running {
                 let points = self.input.wheel_line_points(self.app.rt().wheel_line(), matches!(delta, MouseScrollDelta::LineDelta(_, _)));
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
                 let wheel = crate::input::host_events::web_mouse_wheel_input_with_meta(
-                    *delta,
-                    phase,
-                    cancelled,
-                    scale,
+                    *delta, phase, cancelled, scale,
                     crate::window::map_mods(self.input.mods),
                     self.input.is_mac,
                     points,
                     wheel_meta,
                 );
-                let (redraw, used) = self.in_canvas.manager.mouse_wheel_with_inverted(wheel, self.input.document, self.input.fit_height, *inverted)?;
+                let (redraw, used) = self.in_canvas.manager.mouse_wheel_at(wheel, self.input.document, self.input.fit_height, *inverted, wheel_point)?;
                 if let Some(used) = used {
                     input::sync_wheel(&self.input.handle, used);
                 }
