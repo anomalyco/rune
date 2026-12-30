@@ -89,6 +89,8 @@ mod shortcuts_inhibit_tests;
 mod pinch_tests;
 #[path = "../../src/platform/layer_shell/pointer_tests.rs"]
 mod pointer_tests;
+#[path = "../../src/platform/layer_shell/tablet_tests.rs"]
+mod tablet_tests;
 #[path = "../../src/platform/layer_shell/touch_tests.rs"]
 mod touch_tests;
 #[path = "../../src/platform/layer_shell/watch_tests.rs"]

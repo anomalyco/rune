@@ -16,6 +16,7 @@ use rune_wayland::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::Zw
 use rune_wayland::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use rune_wayland::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use rune_wayland::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
 use rune_wayland::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use rune_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
@@ -71,6 +72,11 @@ impl SharedGlobals {
     /// Returns the shared `zwp_pointer_gestures_v1`, binding it at most once while advertised.
     #[doc(hidden)] pub fn pointer_gestures(&self) -> Option<ZwpPointerGesturesV1> {
         self.bind_singleton("zwp_pointer_gestures_v1", 3, |s| &mut s.pointer_gestures)
+    }
+
+    /// Returns the shared `zwp_tablet_manager_v2`, binding it at most once while advertised.
+    #[doc(hidden)] pub fn tablet_manager(&self) -> Option<ZwpTabletManagerV2> {
+        self.bind_singleton("zwp_tablet_manager_v2", 1, |s| &mut s.tablet_manager)
     }
 
     /// Returns the shared `(wp_fractional_scale_manager_v1, wp_viewporter)` pair, lazily binding
@@ -495,6 +501,9 @@ impl SharedGlobals {
         }
         if let Some((_, p)) = &inner.state.pointer_gestures && let Some(d) = p.object_data() {
             out.push(("pointer_gestures", Arc::downgrade(d)));
+        }
+        if let Some((_, p)) = &inner.state.tablet_manager && let Some(d) = p.object_data() {
+            out.push(("tablet_manager", Arc::downgrade(d)));
         }
         if let Some((_, p)) = &inner.state.fractional_scale_manager && let Some(d) = p.object_data() {
             out.push(("fractional_scale_manager", Arc::downgrade(d)));

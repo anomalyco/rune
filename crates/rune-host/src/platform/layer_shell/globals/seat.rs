@@ -15,13 +15,21 @@ use super::super::seat::{
 use super::SharedGlobals;
 
 impl SharedGlobals {
-    fn fetch_seat_managers(&self, want_overlay_pointer: bool, want_keys: bool) -> SeatManagers {
+    fn fetch_seat_managers(
+        &self,
+        want_overlay_pointer: bool,
+        want_catcher_pointer: bool,
+        want_keys: bool,
+    ) -> SeatManagers {
         if self.is_dead() {
             return SeatManagers::default();
         }
         SeatManagers {
             cursor_shapes: want_overlay_pointer.then(|| self.cursor_shape_manager()).flatten(),
             pointer_gestures: want_overlay_pointer.then(|| self.pointer_gestures()).flatten(),
+            tablet_manager: (want_overlay_pointer || want_catcher_pointer)
+                .then(|| self.tablet_manager())
+                .flatten(),
             text_input: want_keys.then(|| self.text_input_manager()).flatten(),
         }
     }
@@ -111,7 +119,7 @@ impl SharedGlobals {
         if self.is_dead() {
             return (SurfaceToken(0), Arc::new(AtomicBool::new(false)));
         }
-        let managers = self.fetch_seat_managers(want_overlay_pointer, want_keys);
+        let managers = self.fetch_seat_managers(want_overlay_pointer, false, want_keys);
         if want_overlay_pointer || want_keys {
             self.ensure_seats_bound();
         } else {
@@ -136,7 +144,8 @@ impl SharedGlobals {
         if token.0 == 0 || self.is_dead() {
             return;
         }
-        let managers = self.fetch_seat_managers(want_overlay_pointer, want_keys);
+        let managers =
+            self.fetch_seat_managers(want_overlay_pointer, want_catcher_pointer, want_keys);
         if want_overlay_pointer || want_catcher_pointer || want_keys {
             self.ensure_seats_bound();
         } else {

@@ -18,13 +18,13 @@ macos = []
 # `Window::set_blur` is a no-op, and keyboard events arrive via public `NSResponder`.
 apple-private-apis = []
 windows = ["dep:rune-win32"]
-# Full Wayland backend: 8 core desktop protocols plus 6 extended protocols
+# Full Wayland backend: 8 core desktop protocols plus 7 extended protocols
 # (`xdg-toplevel-icon-v1`, `text-input-unstable-v3`, `pointer-warp-v1`,
-# `pointer-constraints-unstable-v1`, `pointer-gestures-unstable-v1`, and
-# `relative-pointer-unstable-v1`). Implies `wayland-core` and `wayland-full`.
+# `pointer-constraints-unstable-v1`, `pointer-gestures-unstable-v1`,
+# `relative-pointer-unstable-v1`, and `tablet-v2`). Implies `wayland-core` and `wayland-full`.
 wayland = ["wayland-core", "wayland-full"]
 # Minimal Wayland backend backed by `rune-wayland/wayland-core` (8 core desktop protocols / 38
-# interfaces); omits the 6 extended protocols gated behind `wayland-full`.
+# interfaces); omits the 7 extended protocols gated behind `wayland-full`.
 wayland-core = ["dep:rune-wayland", "rune-wayland/wayland-core"]
 # Additive extended Wayland protocol support (implies `rune-wayland/wayland`). Enabled by `wayland`;
 # omit by selecting `wayland-core` alone for minimal Linux builds.

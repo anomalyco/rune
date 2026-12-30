@@ -16,6 +16,7 @@ use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCur
 use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1;
 use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use rune_wayland::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
 use rune_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use rune_wayland::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 
@@ -37,6 +38,7 @@ use crate::platform::layer_shell_machine::{keyboard, pointer};
     Removed { name: u32 },
     ClearCursorShapes,
     ClearPointerGestures,
+    ClearTabletManager,
     ClearTextInputManager,
 }
 
@@ -45,6 +47,7 @@ use crate::platform::layer_shell_machine::{keyboard, pointer};
 #[doc(hidden)] pub struct SeatManagers {
     pub(crate) cursor_shapes: Option<WpCursorShapeManagerV1>,
     pub(crate) pointer_gestures: Option<ZwpPointerGesturesV1>,
+    pub(crate) tablet_manager: Option<ZwpTabletManagerV2>,
     pub(crate) text_input: Option<ZwpTextInputManagerV3>,
 }
 
@@ -113,6 +116,7 @@ use crate::platform::layer_shell_machine::{keyboard, pointer};
     #[doc(hidden)] pub keyboard: Option<u32>,
     #[doc(hidden)] pub touch: Option<u32>,
     #[doc(hidden)] pub pinch_gesture: Option<u32>,
+    #[doc(hidden)] pub tablet_seat: Option<u32>,
     #[doc(hidden)] pub text_input: Option<u32>,
 }
 
@@ -169,6 +173,7 @@ pub(super) struct SeatSlot {
     pub(super) shape: Option<WpCursorShapeDeviceV1>,
     pub(super) pinch_gesture: Option<ZwpPointerGesturePinchV1>,
     pub(super) touch: Option<WlTouch>,
+    pub(super) tablet_seat: Option<super::tablet::TabletSeatSlot>,
     pub(super) keyboard: Option<WlKeyboard>,
     pub(super) text_input: Option<ZwpTextInputV3>,
     pub(super) pointer_focus: Option<(SurfaceTarget, u32)>,
@@ -192,6 +197,7 @@ impl SeatSlot {
             shape: None,
             pinch_gesture: None,
             touch: None,
+            tablet_seat: None,
             keyboard: None,
             text_input: None,
             pointer_focus: None,
@@ -215,6 +221,7 @@ impl SeatSlot {
             keyboard: self.keyboard.as_ref().map(|k| k.id().protocol_id()),
             touch: self.touch.as_ref().map(|t| t.id().protocol_id()),
             pinch_gesture: self.pinch_gesture.as_ref().map(|p| p.id().protocol_id()),
+            tablet_seat: self.tablet_seat.as_ref().map(super::tablet::TabletSeatSlot::protocol_id),
             text_input: self.text_input.as_ref().map(|t| t.id().protocol_id()),
         }
     }
