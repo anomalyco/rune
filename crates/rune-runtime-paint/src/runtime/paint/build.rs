@@ -663,7 +663,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             } else {
                 [r_paint_exact[0] / s, r_paint_exact[1] / s]
             };
-            if marquee_snap && loop_drawn {
+            if marquee_snap && loop_drawn && !loop_still {
                 let mq_ok = can_snap && !snap_disabled && !gliding && !isolate && !skip_paint && !in_cache && unscaled && own_offset_snapped && node_turn.is_none();
                 self.note_marquee_for_build_cold(i, s, &pinh, pcold_buf.as_ref(), mq_ok, [clip, fade, fade_origin]);
             }

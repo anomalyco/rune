@@ -965,3 +965,27 @@ fn rotation_method_samples_continuous_paced_reduced_essential_and_disabled_track
     assert_eq!(LoopTrack::new(LoopSpec::conic_angle(1.0), 0.0).rotation(0.25, false), None);
     assert_eq!(LoopTrack::new(LoopSpec::dash_phase(1.0), 0.0).rotation(0.25, false), None);
 }
+
+#[test]
+fn has_ended_tracks_finite_completion_delay_envelope_and_retime() {
+    const BEATS: &[Beat] = &[Beat::new(0.0).opacity(0.0), Beat::new(0.2).opacity(1.0)];
+    let mut seq = LoopTrack::new(LoopSpec::sequence(Sequence::new(BEATS)), 1.0);
+    assert!(!seq.has_ended(1.0) && !seq.has_ended(1.19) && !seq.has_ended(f64::NAN));
+    // 1.0 + 0.2 rounds to 1.2 while 1.2 - 1.0 < 0.2; has_ended and phase agree with active().
+    assert!(!seq.active(1.2) && seq.has_ended(1.2) && seq.phase(1.2) == 1.0);
+    seq.retime(LoopSpec::sequence(Sequence::new(BEATS).delay(0.5)), 2.0);
+    assert!(!seq.has_ended(2.0) && !seq.has_ended(2.4) && !seq.has_ended(2.6) && seq.has_ended(2.7));
+    // Disabled mid-play does not falsely report ended until its duration elapses or finish() runs.
+    let mut mid = LoopTrack::new(LoopSpec::sequence(Sequence::new(BEATS)), 0.0);
+    mid.enabled(false, 0.05);
+    assert!(!mid.has_ended(0.1) && mid.has_ended(0.2));
+    let mut settled = LoopTrack::new(LoopSpec::sequence(Sequence::new(BEATS)), 0.0);
+    settled.finish();
+    assert!(settled.has_ended(0.0));
+    // Periodic tracks never end; finite slides wait for their cooling envelope to settle.
+    assert!(!LoopTrack::new(LoopSpec::sequence(Sequence::new(BEATS).repeating()), 0.0).has_ended(99.0));
+    let mut slide = LoopTrack::with_times(LoopSpec::slide(0.2, [0.0, 0.0], [1.0, 0.0]), 1, 0.0);
+    assert!(!slide.has_ended(0.1) && slide.has_ended(0.2));
+    slide.enabled(false, 0.2);
+    assert!(!slide.has_ended(0.25) && slide.has_ended(5.0));
+}

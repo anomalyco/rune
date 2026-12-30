@@ -395,23 +395,31 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 layers,
             );
             if loop_drawn {
-                let root_inh = self.root_inh();
-                self.paint.note_slide(
-                    &self.tree,
-                    self.tree.geom(&self.commit.layout),
-                    &self.motion,
-                    &self.scene,
-                    self.instances.len(),
-                    s,
-                    self.viewport,
-                    self.reduced_motion,
-                    root_inh,
-                    i,
-                    outer,
-                    rect_pt,
-                    rs,
-                    (if unscaled { 1.0 } else { sc }, sc),
-                );
+                // Skip counter-slide recording when either half has ended: `build` omits ended
+                // tracks from `drawn_loops`, so recording a 2-loop slide would exceed it.
+                let ended = |j: usize| {
+                    let id = self.tree.node(j).id;
+                    self.motion.loop_track(id).is_some_and(|tr| tr.has_ended(self.scene.store().node_time(id)))
+                };
+                if !ended(i) && !crate::runtime::paint::helpers::tree_sole_child(&self.tree, i).is_some_and(ended) {
+                    let root_inh = self.root_inh();
+                    self.paint.note_slide(
+                        &self.tree,
+                        self.tree.geom(&self.commit.layout),
+                        &self.motion,
+                        &self.scene,
+                        self.instances.len(),
+                        s,
+                        self.viewport,
+                        self.reduced_motion,
+                        root_inh,
+                        i,
+                        outer,
+                        rect_pt,
+                        rs,
+                        (if unscaled { 1.0 } else { sc }, sc),
+                    );
+                }
             }
         } else if n.collapsing() {
             *clip = intersect(r, *clip);
