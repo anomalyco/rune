@@ -229,9 +229,9 @@ fn view(m: &Model, _: &mut Cx<Model>) -> El {
     for i in 0..m.dummy_prefix {
         d = d.child(el().key(format!("d-{i}")).h(0.0));
     }
-    // Keep enough live ballast nodes so freeing 40 prefix slots stays below the compaction
+    // Keep enough live ballast nodes so freeing 16 prefix slots stays below the compaction
     // threshold and recycles low `SlotId`s into newly mounted inner growth stacks.
-    for i in 0..300 {
+    for i in 0..80 {
         d = d.child(el().key(format!("ballast-{i}")).h(0.0));
     }
     let keys = ["history", "user", "group", "working"];
@@ -272,11 +272,14 @@ fn slot_of_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
         .unwrap_or_else(|| panic!("missing node `{key}`"))
 }
 
-fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<[f32; 4]> {
-    rt.elements()
-        .into_iter()
+fn find_rect(els: &[crate::ElementInfo], key: &str) -> Option<[f32; 4]> {
+    els.iter()
         .find(|e| !e.exiting && e.key.as_deref() == Some(key))
         .map(|e| e.rect)
+}
+
+fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<[f32; 4]> {
+    find_rect(&rt.elements(), key)
 }
 
 fn resolve(nodes: &[SpatialNode], i: &Instance) -> ([f32; 4], [f32; 4]) {
@@ -316,7 +319,7 @@ fn glyph_y<S: 'static>(rt: &Runtime<S>, tag: Color) -> Option<f32> {
 
 fn make_inverted_rt(scale: f32, spatial: bool, history_h: f32, below_pad: f32) -> Runtime<Model> {
     let init = Model {
-        dummy_prefix: 80,
+        dummy_prefix: 32,
         history_h,
         below_pad,
         group_open: false,
@@ -336,9 +339,9 @@ fn make_inverted_rt(scale: f32, spatial: bool, history_h: f32, below_pad: f32) -
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
-    // Free dummy slots 40..80 first for `group-rows`, then 0..40 for `files-shown`, yielding
+    // Free dummy slots 16..32 first for `group-rows`, then 0..16 for `files-shown`, yielding
     // strictly inverted sparse `SlotId`s: `files-shown < group-rows < timeline`.
-    rt.update(|m, tx| { m.dummy_prefix = 40; tx.instant(); });
+    rt.update(|m, tx| { m.dummy_prefix = 16; tx.instant(); });
     rt.frame(0.0);
     rt.update(|m, tx| { m.group_open = true; tx.instant(); });
     rt.frame(0.0);
@@ -360,16 +363,16 @@ fn make_inverted_rt(scale: f32, spatial: bool, history_h: f32, below_pad: f32) -
     rt
 }
 
-fn assert_sticky_exact(rt: &Runtime<Model>, scale: f32, ctx: &str) {
-    if let (Some(gh), Some(gr)) = (rect_of(rt, "group-head"), rect_of(rt, "group")) {
+fn assert_sticky_exact_in(els: &[crate::ElementInfo], scale: f32, ctx: &str) {
+    if let (Some(gh), Some(gr)) = (find_rect(els, "group-head"), find_rect(els, "group")) {
         let expected = gr[1].max(0.0).min((gr[1] + gr[3] - GROUP_HDR_H).max(gr[1]));
         let err_px = (gh[1] - expected).abs() * scale;
         assert!(err_px <= 1e-3, "{ctx}: sticky group-head y={} expected={expected} (err={err_px} px)", gh[1]);
     }
 }
 
-fn assert_diff_clip_contained(rt: &Runtime<Model>, scale: f32, ctx: &str) {
-    let Some(item) = rect_of(rt, "diff-item") else { return };
+fn assert_diff_clip_contained_in(rt: &Runtime<Model>, els: &[crate::ElementInfo], scale: f32, ctx: &str) {
+    let Some(item) = find_rect(els, "diff-item") else { return };
     let item_top_px = item[1] * scale - 1.0;
     let item_bot_px = (item[1] + item[3]) * scale + 1.0;
     for tag in [C_DLINE_TOP, C_DLINE_BOT] {
@@ -413,8 +416,9 @@ fn run_expand_handoff_collapse(scale: f32, spatial: bool, label: &str, dts: &[f6
         assert_eq!(glyph_y(&rt, C_WORKING), Some(w0), "{ctx}: working drifted");
         assert_eq!(glyph_y(&rt, C_BELOW0), Some(b0), "{ctx}: below-0 drifted");
         assert_eq!(glyph_y(&rt, C_BELOWL), Some(bl0), "{ctx}: below-last drifted");
-        assert!((rect_of(&rt, "below-0").unwrap()[1] - b0_rect).abs() * scale <= 1e-3, "{ctx}: below-0 rect drifted");
-        assert!((rect_of(&rt, "below-3").unwrap()[1] - bl0_rect).abs() * scale <= 1e-3, "{ctx}: below-3 rect drifted");
+        let els = rt.elements();
+        assert!((find_rect(&els, "below-0").unwrap()[1] - b0_rect).abs() * scale <= 1e-3, "{ctx}: below-0 rect drifted");
+        assert!((find_rect(&els, "below-3").unwrap()[1] - bl0_rect).abs() * scale <= 1e-3, "{ctx}: below-3 rect drifted");
         let dh = glyph_y(&rt, C_DHDR).expect("diff-head glyph");
         assert!(dh <= prev_dh + 1e-4, "{ctx}: diff-head reversed downward {prev_dh} -> {dh}");
         prev_dh = dh;
@@ -429,8 +433,8 @@ fn run_expand_handoff_collapse(scale: f32, spatial: bool, label: &str, dts: &[f6
             let base = *dl_top_base.get_or_insert(dt_y);
             assert_eq!(dt_y, base, "{ctx}: top bottom-riding diff line drifted");
         }
-        assert_sticky_exact(&rt, scale, &ctx);
-        assert_diff_clip_contained(&rt, scale, &ctx);
+        assert_sticky_exact_in(&els, scale, &ctx);
+        assert_diff_clip_contained_in(&rt, &els, scale, &ctx);
         assert_eq!(rt.paint_keep_mismatches(), 0, "{ctx}: PaintKeep mismatch");
         k += 1;
     }
@@ -479,192 +483,197 @@ fn run_expand_handoff_collapse(scale: f32, spatial: bool, label: &str, dts: &[f6
         if let Some(dt_y) = glyph_y(&rt, C_DLINE_TOP) {
             assert!(((dt_y - dh) - rel0).abs() <= 1e-3, "{ctx}: diff line detached from header");
         }
-        assert_sticky_exact(&rt, scale, &ctx);
-        assert_diff_clip_contained(&rt, scale, &ctx);
+        let els = rt.elements();
+        assert_sticky_exact_in(&els, scale, &ctx);
+        assert_diff_clip_contained_in(&rt, &els, scale, &ctx);
         assert_eq!(rt.paint_keep_mismatches(), 0, "{ctx}: PaintKeep mismatch");
         kc += 1;
     }
 }
 
-#[test]
-fn inverted_slot_nested_fold_scales_and_rates_spatial_on() {
-    for &scale in &SCALES {
-        for &(label, dts) in &[
-            ("60Hz", &[1.0 / 60.0][..]),
-            ("120Hz", &[1.0 / 120.0][..]),
-            ("144Hz", &[1.0 / 144.0][..]),
-            ("var", &VAR_DTS[..]),
-        ] {
-            run_expand_handoff_collapse(scale, true, label, dts, 0.0);
-        }
+fn run_rates(scale: f32, spatial: bool) {
+    let rates: &[(&str, &[f64])] = if spatial {
+        &[
+            ("60Hz", &[1.0 / 60.0]),
+            ("120Hz", &[1.0 / 120.0]),
+            ("144Hz", &[1.0 / 144.0]),
+            ("var", &VAR_DTS),
+        ]
+    } else {
+        &[("60Hz", &[1.0 / 60.0]), ("144Hz", &[1.0 / 144.0]), ("var", &VAR_DTS)]
+    };
+    for &(label, dts) in rates {
+        run_expand_handoff_collapse(scale, spatial, label, dts, 0.0);
     }
 }
 
-#[test]
-fn inverted_slot_nested_fold_scales_and_rates_spatial_off() {
-    for &scale in &SCALES {
-        for &(label, dts) in &[
-            ("60Hz", &[1.0 / 60.0][..]),
-            ("144Hz", &[1.0 / 144.0][..]),
-            ("var", &VAR_DTS[..]),
-        ] {
-            run_expand_handoff_collapse(scale, false, label, dts, 0.0);
-        }
-    }
-}
-
-#[test]
-fn inverted_slot_ride_bottom_handoff_fractional_phases() {
+fn run_handoff_phases(scale: f32) {
     // Sweep sub-pixel bottom offsets so every fractional scale crosses a 0.5 px rounding boundary.
-    for &scale in &SCALES {
-        for &pad in &[0.0_f32, 0.25, 0.5, 0.75, 1.0, 1.3] {
-            run_expand_handoff_collapse(scale, true, "60Hz", &[1.0 / 60.0], pad);
+    for &pad in &[0.0_f32, 0.25, 0.5, 0.75, 1.0, 1.3] {
+        run_expand_handoff_collapse(scale, true, "60Hz", &[1.0 / 60.0], pad);
+    }
+}
+
+fn run_reversals_and_outer_collapse(scale: f32) {
+    for &spatial in &[true, false] {
+        let mut rt = make_inverted_rt(scale, spatial, 1200.0, 0.0);
+        let w0 = glyph_y(&rt, C_WORKING).unwrap();
+        let b0 = glyph_y(&rt, C_BELOW0).unwrap();
+        let bl0 = glyph_y(&rt, C_BELOWL).unwrap();
+
+        // Expand -> reverse collapse at 0.08 s -> reverse expand at 0.16 s -> settle.
+        rt.update(|m, tx| {
+            m.diff_open = true;
+            m.diff_ride_bottom = true;
+            tx.animated();
+        });
+        for k in 0..10 {
+            rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
+            assert_eq!(glyph_y(&rt, C_WORKING), Some(w0));
+            assert_eq!(glyph_y(&rt, C_BELOW0), Some(b0));
+            assert_eq!(glyph_y(&rt, C_BELOWL), Some(bl0));
+            assert_sticky_exact_in(&rt.elements(), scale, "rev-expand-1");
+        }
+        rt.update(|m, tx| {
+            m.diff_open = false;
+            m.diff_closing = true;
+            m.diff_ride_bottom = false;
+            tx.animated();
+        });
+        for k in 0..10 {
+            rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
+            assert_eq!(glyph_y(&rt, C_WORKING), Some(w0));
+            assert_eq!(glyph_y(&rt, C_BELOW0), Some(b0));
+            assert_eq!(glyph_y(&rt, C_BELOWL), Some(bl0));
+            assert_sticky_exact_in(&rt.elements(), scale, "rev-collapse");
+        }
+        rt.update(|m, tx| {
+            m.diff_open = true;
+            m.diff_closing = false;
+            tx.animated();
+        });
+        for k in 0..60 {
+            rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
+            assert_eq!(glyph_y(&rt, C_WORKING), Some(w0));
+            assert_eq!(glyph_y(&rt, C_BELOW0), Some(b0));
+            assert_eq!(glyph_y(&rt, C_BELOWL), Some(bl0));
+            assert_sticky_exact_in(&rt.elements(), scale, "rev-expand-2");
+        }
+
+        // Collapse outer tool group while the inner diff is open.
+        rt.update(|m, tx| {
+            m.group_open = false;
+            m.group_closing = true;
+            tx.animated();
+        });
+        let mut prev_gh = rect_of(&rt, "group-head").unwrap()[1];
+        for k in 0..60 {
+            rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
+            let ctx = format!("outer-close s={scale} sp={spatial} k={k}");
+            assert_eq!(glyph_y(&rt, C_WORKING), Some(w0), "{ctx}: working drifted");
+            let els = rt.elements();
+            assert_sticky_exact_in(&els, scale, &ctx);
+            let gh = find_rect(&els, "group-head").unwrap()[1];
+            assert!(gh >= prev_gh - 1e-3, "{ctx}: group-head reversed {prev_gh} -> {gh}");
+            prev_gh = gh;
+            assert_eq!(rt.paint_keep_mismatches(), 0, "{ctx}: PaintKeep mismatch");
         }
     }
 }
 
-#[test]
-fn inverted_slot_mid_flight_reversals_and_outer_collapse() {
-    for &scale in &SCALES {
-        for &spatial in &[true, false] {
-            let mut rt = make_inverted_rt(scale, spatial, 1200.0, 0.0);
-            let w0 = glyph_y(&rt, C_WORKING).unwrap();
-            let b0 = glyph_y(&rt, C_BELOW0).unwrap();
-            let bl0 = glyph_y(&rt, C_BELOWL).unwrap();
-
-            // Expand -> reverse collapse at 0.08 s -> reverse expand at 0.16 s -> settle.
-            rt.update(|m, tx| {
-                m.diff_open = true;
-                m.diff_ride_bottom = true;
-                tx.animated();
-            });
-            for k in 0..10 {
-                rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
-                assert_eq!(glyph_y(&rt, C_WORKING), Some(w0));
-                assert_eq!(glyph_y(&rt, C_BELOW0), Some(b0));
-                assert_eq!(glyph_y(&rt, C_BELOWL), Some(bl0));
-                assert_sticky_exact(&rt, scale, "rev-expand-1");
-            }
-            rt.update(|m, tx| {
-                m.diff_open = false;
-                m.diff_closing = true;
-                m.diff_ride_bottom = false;
-                tx.animated();
-            });
-            for k in 0..10 {
-                rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
-                assert_eq!(glyph_y(&rt, C_WORKING), Some(w0));
-                assert_eq!(glyph_y(&rt, C_BELOW0), Some(b0));
-                assert_eq!(glyph_y(&rt, C_BELOWL), Some(bl0));
-                assert_sticky_exact(&rt, scale, "rev-collapse");
-            }
-            rt.update(|m, tx| {
-                m.diff_open = true;
-                m.diff_closing = false;
-                tx.animated();
-            });
-            for k in 0..60 {
-                rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
-                assert_eq!(glyph_y(&rt, C_WORKING), Some(w0));
-                assert_eq!(glyph_y(&rt, C_BELOW0), Some(b0));
-                assert_eq!(glyph_y(&rt, C_BELOWL), Some(bl0));
-                assert_sticky_exact(&rt, scale, "rev-expand-2");
-            }
-
-            // Collapse outer tool group while the inner diff is open.
-            rt.update(|m, tx| {
-                m.group_open = false;
-                m.group_closing = true;
-                tx.animated();
-            });
-            let mut prev_gh = rect_of(&rt, "group-head").unwrap()[1];
-            for k in 0..60 {
-                rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
-                let ctx = format!("outer-close s={scale} sp={spatial} k={k}");
-                assert_eq!(glyph_y(&rt, C_WORKING), Some(w0), "{ctx}: working drifted");
-                assert_sticky_exact(&rt, scale, &ctx);
-                let gh = rect_of(&rt, "group-head").unwrap()[1];
-                assert!(gh >= prev_gh - 1e-3, "{ctx}: group-head reversed {prev_gh} -> {gh}");
-                prev_gh = gh;
-                assert_eq!(rt.paint_keep_mismatches(), 0, "{ctx}: PaintKeep mismatch");
-            }
-        }
-    }
-}
-
-#[test]
-fn inverted_slot_overflow_boundary_crossing() {
+fn run_overflow_boundary_crossing(scale: f32) {
     // Collapsed total height: 20 + 160 + ~548 + 36 = ~764 pt < VP_H (900 pt).
     // Expanded total height: ~764 + 553 = ~1317 pt > VP_H (900 pt).
-    for &scale in &SCALES {
-        for &spatial in &[true, false] {
-            let mut rt = make_inverted_rt(scale, spatial, 20.0, 0.0);
-            let w_start = rect_of(&rt, "working").unwrap()[1];
-            let b_start = rect_of(&rt, "below-0").unwrap()[1];
-            assert!(w_start + 36.0 < VP_H - 10.0, "must start non-overflowing, got {w_start}");
-            let gap0 = w_start - b_start;
+    for &spatial in &[true, false] {
+        let mut rt = make_inverted_rt(scale, spatial, 20.0, 0.0);
+        let els0 = rt.elements();
+        let w_start = find_rect(&els0, "working").unwrap()[1];
+        let b_start = find_rect(&els0, "below-0").unwrap()[1];
+        let mut prev_dh = find_rect(&els0, "diff-head").unwrap()[1];
+        assert!(w_start + 36.0 < VP_H - 10.0, "must start non-overflowing, got {w_start}");
+        let gap0 = w_start - b_start;
 
-            // Expand across H_k == V: `working - below-0` must stay exact on every frame (no
-            // 1-frame nested-deficit lag), `working` never overflows past `VP_H - 36`, and
-            // `diff-head` never moves downward.
-            rt.update(|m, tx| {
-                m.diff_open = true;
-                m.diff_ride_bottom = true;
-                tx.animated();
-            });
-            // `ElementInfo::rect` reflects the 1/64 device-pixel `grid_f64` drawn scroll offset,
-            // so allow one 1/64 px quantum on the pinned-bottom rect bound while requiring exact
-            // 0 px painted glyph invariance once `working` reaches the bottom edge.
-            let q_pt = 1.0 / (64.0 * scale) + 1e-4;
-            let mut prev_w = w_start;
-            let mut prev_dh = rect_of(&rt, "diff-head").unwrap()[1];
-            let mut pinned_w_glyph: Option<f32> = None;
-            let mut pinned_b_glyph: Option<f32> = None;
-            for k in 0..55 {
-                rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
-                let ctx = format!("ov-exp s={scale} sp={spatial} k={k}");
-                let w = rect_of(&rt, "working").unwrap()[1];
-                let b = rect_of(&rt, "below-0").unwrap()[1];
-                let dh = rect_of(&rt, "diff-head").unwrap()[1];
-                assert!(((w - b) - gap0).abs() * scale <= 1e-3, "{ctx}: below-0/working gap drifted");
-                assert!(w >= prev_w - q_pt && w <= VP_H - 36.0 + q_pt, "{ctx}: working={w} prev={prev_w}");
-                assert!(dh <= prev_dh + q_pt, "{ctx}: diff-head reversed {prev_dh} -> {dh}");
-                if (w - (VP_H - 36.0)).abs() <= q_pt {
-                    let wg = glyph_y(&rt, C_WORKING).unwrap();
-                    let bg = glyph_y(&rt, C_BELOW0).unwrap();
-                    assert_eq!(wg, *pinned_w_glyph.get_or_insert(wg), "{ctx}: pinned working glyph shifted");
-                    assert_eq!(bg, *pinned_b_glyph.get_or_insert(bg), "{ctx}: pinned below-0 glyph shifted");
-                }
-                assert_sticky_exact(&rt, scale, &ctx);
-                prev_w = w;
-                prev_dh = dh;
+        // Expand across H_k == V: `working - below-0` must stay exact on every frame (no
+        // 1-frame nested-deficit lag), `working` never overflows past `VP_H - 36`, and
+        // `diff-head` never moves downward.
+        rt.update(|m, tx| {
+            m.diff_open = true;
+            m.diff_ride_bottom = true;
+            tx.animated();
+        });
+        // `ElementInfo::rect` reflects the 1/64 device-pixel `grid_f64` drawn scroll offset,
+        // so allow one 1/64 px quantum on the pinned-bottom rect bound while requiring exact
+        // 0 px painted glyph invariance once `working` reaches the bottom edge.
+        let q_pt = 1.0 / (64.0 * scale) + 1e-4;
+        let mut prev_w = w_start;
+        let mut pinned_w_glyph: Option<f32> = None;
+        let mut pinned_b_glyph: Option<f32> = None;
+        for k in 0..55 {
+            rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
+            let ctx = format!("ov-exp s={scale} sp={spatial} k={k}");
+            let els = rt.elements();
+            let w = find_rect(&els, "working").unwrap()[1];
+            let b = find_rect(&els, "below-0").unwrap()[1];
+            let dh = find_rect(&els, "diff-head").unwrap()[1];
+            assert!(((w - b) - gap0).abs() * scale <= 1e-3, "{ctx}: below-0/working gap drifted");
+            assert!(w >= prev_w - q_pt && w <= VP_H - 36.0 + q_pt, "{ctx}: working={w} prev={prev_w}");
+            assert!(dh <= prev_dh + q_pt, "{ctx}: diff-head reversed {prev_dh} -> {dh}");
+            if (w - (VP_H - 36.0)).abs() <= q_pt {
+                let wg = glyph_y(&rt, C_WORKING).unwrap();
+                let bg = glyph_y(&rt, C_BELOW0).unwrap();
+                assert_eq!(wg, *pinned_w_glyph.get_or_insert(wg), "{ctx}: pinned working glyph shifted");
+                assert_eq!(bg, *pinned_b_glyph.get_or_insert(bg), "{ctx}: pinned below-0 glyph shifted");
             }
-            assert!((prev_w - (VP_H - 36.0)).abs() <= q_pt, "must end pinned at bottom");
-
-            // Collapse back across H_k == V.
-            rt.update(|m, tx| {
-                m.diff_open = false;
-                m.diff_closing = true;
-                m.diff_ride_bottom = false;
-                tx.animated();
-            });
-            for k in 0..55 {
-                rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
-                let ctx = format!("ov-col s={scale} sp={spatial} k={k}");
-                let w = rect_of(&rt, "working").unwrap()[1];
-                let b = rect_of(&rt, "below-0").unwrap()[1];
-                let dh = rect_of(&rt, "diff-head").unwrap()[1];
-                assert!(((w - b) - gap0).abs() * scale <= 1e-3, "{ctx}: below-0/working gap drifted");
-                assert!(w <= prev_w + q_pt && w >= w_start - q_pt, "{ctx}: working={w} prev={prev_w}");
-                assert!(dh >= prev_dh - q_pt, "{ctx}: diff-head reversed {prev_dh} -> {dh}");
-                assert_sticky_exact(&rt, scale, &ctx);
-                prev_w = w;
-                prev_dh = dh;
-            }
-            assert_eq!(rt.paint_keep_mismatches(), 0);
+            assert_sticky_exact_in(&els, scale, &ctx);
+            prev_w = w;
+            prev_dh = dh;
         }
+        assert!((prev_w - (VP_H - 36.0)).abs() <= q_pt, "must end pinned at bottom");
+
+        // Collapse back across H_k == V.
+        rt.update(|m, tx| {
+            m.diff_open = false;
+            m.diff_closing = true;
+            m.diff_ride_bottom = false;
+            tx.animated();
+        });
+        for k in 0..55 {
+            rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
+            let ctx = format!("ov-col s={scale} sp={spatial} k={k}");
+            let els = rt.elements();
+            let w = find_rect(&els, "working").unwrap()[1];
+            let b = find_rect(&els, "below-0").unwrap()[1];
+            let dh = find_rect(&els, "diff-head").unwrap()[1];
+            assert!(((w - b) - gap0).abs() * scale <= 1e-3, "{ctx}: below-0/working gap drifted");
+            assert!(w <= prev_w + q_pt && w >= w_start - q_pt, "{ctx}: working={w} prev={prev_w}");
+            assert!(dh >= prev_dh - q_pt, "{ctx}: diff-head reversed {prev_dh} -> {dh}");
+            assert_sticky_exact_in(&els, scale, &ctx);
+            prev_w = w;
+            prev_dh = dh;
+        }
+        assert_eq!(rt.paint_keep_mismatches(), 0);
     }
 }
+
+// Split per scale so each test stays well below nextest's 60 s CI slow-timeout under opt-level 0.
+macro_rules! per_scale_tests {
+    ($mod_name:ident, $scale:expr) => {
+        mod $mod_name {
+            use super::*;
+            #[test] fn spatial_on() { run_rates($scale, true); }
+            #[test] fn spatial_off() { run_rates($scale, false); }
+            #[test] fn handoff_phases() { run_handoff_phases($scale); }
+            #[test] fn reversals_and_outer_collapse() { run_reversals_and_outer_collapse($scale); }
+            #[test] fn overflow_boundary_crossing() { run_overflow_boundary_crossing($scale); }
+        }
+    };
+}
+
+per_scale_tests!(scale_100, 1.0);
+per_scale_tests!(scale_125, 1.25);
+per_scale_tests!(scale_150, 1.5);
+per_scale_tests!(scale_175, 1.75);
+per_scale_tests!(scale_200, 2.0);
 
 #[test]
 fn preexisting_ride_bottom_footer_stays_stationary_across_fractional_growth() {
