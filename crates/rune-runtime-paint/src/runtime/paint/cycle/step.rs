@@ -87,7 +87,8 @@ fn slide_spatial_holds(rt: &RuntimeCore, sl: &super::super::slide::Slide) -> boo
 
 impl CyclePaint {
     /// Paint drew node `node`'s loop, one a loop-only step has to draw too: not one reduced
-    /// motion holds still (`LoopTrack::held_still`), which records no slot and doesn't move.
+    /// motion holds still (`LoopTrack::held_still`) or a finished finite track
+    /// (`LoopTrack::has_ended`), which records no slot and doesn't move.
     #[inline]
     #[doc(hidden)] pub fn note_drawn_loop(&mut self, node: usize) {
         self.drawn_loops.push(node);

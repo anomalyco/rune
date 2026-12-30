@@ -353,7 +353,10 @@ impl LoopTrack {
     /// assert!(pulse.held_still(5.0, true));
     /// ```
     pub fn held_still(&self, now: f64, reduced_motion: bool) -> bool {
-        let ignores_envelope = match self.spec.kind {
+        self.held(reduced_motion) && (self.ignores_envelope() || !now.is_finite() || self.amplitude.is_settled(now))
+    }
+    fn ignores_envelope(&self) -> bool {
+        match self.spec.kind {
             LoopKind::OpacityCycle(_)
             | LoopKind::Rotation
             | LoopKind::RotationPaced { .. }
@@ -365,8 +368,21 @@ impl LoopTrack {
             LoopKind::Sequence(frames) => !frames.is_repeating(),
             LoopKind::Shadow(frames) => !frames.is_repeating(),
             _ => false,
+        }
+    }
+    /// Whether a finite track has played to its end and its resting pose no longer changes with
+    /// time (for a finite slide, also once its [`Self::enabled`] envelope has settled). Periodic
+    /// tracks, delayed tracks waiting on [`Self::pending_start`], and tracks still mid-play return
+    /// `false`.
+    pub fn has_ended(&self, now: f64) -> bool {
+        if !self.is_finite() {
+            return false;
+        }
+        let done = match self.phase {
+            Phase::Done => true,
+            Phase::Playing { since } => now.is_finite() && now >= since + self.total_duration(),
         };
-        self.held(reduced_motion) && (ignores_envelope || !now.is_finite() || self.amplitude.is_settled(now))
+        done && (self.ignores_envelope() || !now.is_finite() || self.amplitude.is_settled(now))
     }
     /// The finite repetition count for a slide track, or `None` when the loop repeats forever.
     ///
@@ -416,13 +432,16 @@ impl LoopTrack {
                 let n = self.times.unwrap_or(0);
                 if n == 0 { return 1.0; }
                 let elapsed = now - since;
-                if elapsed <= 0.0 { return 0.0; }
                 let total = self.spec.period * f64::from(n);
-                if elapsed >= total {
+                if elapsed >= total || now >= since + total {
                     return 1.0;
                 }
+                if elapsed <= 0.0 { return 0.0; }
                 let cycles = elapsed / self.spec.period;
                 return if cycles.is_finite() { cycles.rem_euclid(1.0) } else { 0.0 };
+            }
+            if now >= since + self.spec.period {
+                return 1.0;
             }
             let frac = (now - since) / self.spec.period;
             return if frac.is_nan() { 0.0 } else { frac.clamp(0.0, 1.0) };

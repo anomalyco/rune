@@ -506,3 +506,294 @@ fn paced_finite_and_delayed_sequences_rebuild_at_expiry_with_intact_idle_stamp()
         assert_bit_identical(&fast, &ref_rt, label);
     }
 }
+
+#[test]
+fn finished_oneshot_sequence_leaves_sibling_loop_stepping_loop_only() {
+    const MOVE_HOLD: &[Beat] = &[
+        Beat::new(0.0).opacity(0.0).translate(0.0, 8.0),
+        Beat::new(0.25).opacity(0.8).translate(4.0, 2.0).easing(Easing::LINEAR),
+    ];
+    const SCALE_HOLD: &[Beat] = &[
+        Beat::new(0.0).opacity(0.5).scale(0.8),
+        Beat::new(0.25).opacity(1.0).scale(1.0).easing(Easing::LINEAR),
+    ];
+    const OPACITY_SHORT: &[Beat] = &[
+        Beat::new(0.0).opacity(0.25),
+        Beat::new(0.25).opacity(0.75).easing(Easing::LINEAR),
+    ];
+
+    fn pair_view(oneshot: &Sequence, _: &mut Cx<Sequence>) -> El {
+        el().size(160.0, 80.0)
+            .fill(BG)
+            .child(
+                el().key("entrance")
+                    .absolute(16.0, 16.0)
+                    .size(20.0, 20.0)
+                    .fill(ACCENT)
+                    .a11y_hidden()
+                    .sequence(*oneshot),
+            )
+            .child(
+                el().key("pulse")
+                    .absolute(64.0, 16.0)
+                    .size(8.0, 8.0)
+                    .fill(Color::WHITE)
+                    .a11y_hidden()
+                    .sequence(Sequence::new(ACTIVE_16HZ).repeating()),
+            )
+    }
+
+    let cases = [
+        ("move-hold", Sequence::new(MOVE_HOLD), true),
+        ("move-release", Sequence::new(MOVE_HOLD).release(), true),
+        ("scale-hold", Sequence::new(SCALE_HOLD), true),
+        ("opacity-hold", Sequence::new(OPACITY_SHORT), false),
+        ("opacity-release", Sequence::new(OPACITY_SHORT).release(), false),
+    ];
+    for (label, oneshot, refuses_while_active) in cases {
+        let make = || {
+            let mut rt = Runtime::new(oneshot, pair_view, (160.0, 80.0), Env::new(true, 1.25));
+            attach_manual_clock(&mut rt, 1.0);
+            rt.frame(0.0);
+            rt
+        };
+        let (mut fast, mut ref_rt) = (make(), make());
+        if refuses_while_active {
+            fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + STEP);
+            assert!(fast.core_mut().loop_step(STEP).is_err(), "{label}: must refuse while active");
+        }
+        // Advance past the 0.25 s one-shot (plus extra frames for any scale-settle tail).
+        let mut now = 1.0;
+        for _ in 0..8 {
+            now += STEP;
+            fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            ref_rt.core_mut().clear_idle_stamp_for_test();
+            fast.frame(STEP);
+            ref_rt.frame(STEP);
+        }
+        assert_bit_identical(&fast, &ref_rt, &format!("{label}: post-expiry build"));
+        assert_eq!(
+            fast.core().paint.keep.or_init().cycles.drawn_loops.len(),
+            1,
+            "{label}: finished one-shot must leave drawn_loops"
+        );
+        assert_eq!(
+            fast.core().paint.keep.or_init().cycles.sequences.len(),
+            1,
+            "{label}: only repeating sibling stays recorded"
+        );
+
+        let builds0 = fast.core().tree.build_gen;
+        for k in 1..=4u32 {
+            now += STEP;
+            fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            let patched = fast
+                .core_mut()
+                .loop_step(STEP)
+                .unwrap_or_else(|why| panic!("{label}: loop_step refused at k={k}: {why}"));
+            assert_eq!(patched.len(), 1, "{label}: only repeating sibling patched at k={k}");
+            ref_rt.core_mut().clear_idle_stamp_for_test();
+            ref_rt.frame(STEP);
+            assert_bit_identical(&fast, &ref_rt, &format!("{label}: loop_step k={k}"));
+        }
+        let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
+        for k in 1..=2u32 {
+            now += STEP;
+            fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            ref_rt.core_mut().clear_idle_stamp_for_test();
+            assert!(fast.frame(STEP), "{label}: sibling still animates at quiet k={k}");
+            ref_rt.frame(STEP);
+            assert_bit_identical(&fast, &ref_rt, &format!("{label}: quiet k={k}"));
+        }
+        assert_eq!(fast.core().tree.build_gen, builds0, "{label}: must skip full build()");
+        assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + 2, "{label}");
+    }
+}
+
+#[test]
+fn finished_oneshot_sequence_replays_on_retarget_and_new_key_and_unmounts_cleanly() {
+    const FIRST: &[Beat] = &[
+        Beat::new(0.0).opacity(0.2).translate(0.0, 8.0),
+        Beat::new(0.125).opacity(1.0).translate(0.0, 0.0).easing(Easing::LINEAR),
+    ];
+    const SECOND: &[Beat] = &[
+        Beat::new(0.0).opacity(0.3).translate(-6.0, 0.0),
+        Beat::new(0.125).opacity(0.9).translate(6.0, 0.0).easing(Easing::LINEAR),
+    ];
+    #[derive(Clone, Copy)]
+    struct State {
+        key: &'static str,
+        seq: Option<Sequence>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el().size(160.0, 80.0).fill(BG).child(
+            el().key("pulse")
+                .absolute(64.0, 16.0)
+                .size(8.0, 8.0)
+                .fill(Color::WHITE)
+                .a11y_hidden()
+                .sequence(Sequence::new(ACTIVE_16HZ).repeating()),
+        );
+        if let Some(seq) = s.seq {
+            root = root.child(
+                el().key(s.key)
+                    .absolute(16.0, 16.0)
+                    .size(16.0, 16.0)
+                    .fill(ACCENT)
+                    .a11y_hidden()
+                    .sequence(seq),
+            );
+        }
+        root
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            State { key: "card-a", seq: Some(Sequence::new(FIRST)) },
+            view,
+            (160.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        attach_manual_clock(&mut rt, 1.0);
+        rt.frame(0.0);
+        rt
+    };
+    let (mut fast, mut ref_rt) = (make(), make());
+    let mut now = 1.0;
+    let step_both = |fast: &mut Runtime<State>, ref_rt: &mut Runtime<State>, now: &mut f64, n: usize| {
+        for _ in 0..n {
+            *now += STEP;
+            fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(*now);
+            ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(*now);
+            ref_rt.core_mut().clear_idle_stamp_for_test();
+            fast.frame(STEP);
+            ref_rt.frame(STEP);
+        }
+    };
+    let assert_loop_only = |fast: &mut Runtime<State>, ref_rt: &mut Runtime<State>, now: &mut f64, label: &str| {
+        *now += STEP;
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(*now);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(*now);
+        fast.core_mut()
+            .loop_step(STEP)
+            .unwrap_or_else(|why| panic!("{label}: loop_step refused: {why}"));
+        ref_rt.core_mut().clear_idle_stamp_for_test();
+        ref_rt.frame(STEP);
+        assert_bit_identical(fast, ref_rt, label);
+    };
+
+    step_both(&mut fast, &mut ref_rt, &mut now, 3);
+    assert_loop_only(&mut fast, &mut ref_rt, &mut now, "after first");
+
+    // Retargeting the sequence spec on the same key restarts it and blocks loop_step while moving.
+    for rt in [&mut fast, &mut ref_rt] {
+        rt.update(|s, _| s.seq = Some(Sequence::new(SECOND)));
+    }
+    step_both(&mut fast, &mut ref_rt, &mut now, 1);
+    assert_eq!(fast.core_mut().loop_step(STEP), Err("a sequence that moves"));
+    step_both(&mut fast, &mut ref_rt, &mut now, 2);
+    assert_loop_only(&mut fast, &mut ref_rt, &mut now, "after retarget");
+
+    // Swapping the key replays the same sequence spec cleanly; wait for the default presence
+    // spring to finish before asserting loop-only stepping.
+    for rt in [&mut fast, &mut ref_rt] {
+        rt.update(|s, _| s.key = "card-b");
+    }
+    step_both(&mut fast, &mut ref_rt, &mut now, 1);
+    assert_eq!(fast.core_mut().loop_step(STEP), Err("a sequence that moves"));
+    step_both(&mut fast, &mut ref_rt, &mut now, 2);
+    assert_eq!(fast.core().paint.keep.or_init().cycles.drawn_loops.len(), 1);
+    step_both(&mut fast, &mut ref_rt, &mut now, 14);
+    assert_loop_only(&mut fast, &mut ref_rt, &mut now, "after new key");
+
+    // Unmounting the one-shot keeps the sibling stepping loop-only once exit settles.
+    for rt in [&mut fast, &mut ref_rt] {
+        rt.update(|s, _| s.seq = None);
+    }
+    step_both(&mut fast, &mut ref_rt, &mut now, 16);
+    assert_loop_only(&mut fast, &mut ref_rt, &mut now, "after unmount");
+}
+
+#[test]
+fn finished_finite_slides_and_marquee_keep_loop_counts_balanced() {
+    fn marquee_view(_: &(), _: &mut Cx<()>) -> El {
+        let slide = LoopSpec::slide(0.125, [0.0, 0.0], [0.5, 0.0]).easing(Easing::LINEAR);
+        el().size(160.0, 64.0)
+            .fill(BG)
+            .child(
+                el().absolute(8.0, 8.0).size(80.0, 16.0).clip_soft(0.0).child(
+                    el().key("mq").size(40.0, 16.0).fill(ACCENT).looping(slide).loop_times(1),
+                ),
+            )
+            .child(
+                el().key("pulse")
+                    .absolute(120.0, 8.0)
+                    .size(8.0, 8.0)
+                    .fill(Color::WHITE)
+                    .a11y_hidden()
+                    .sequence(Sequence::new(ACTIVE_16HZ).repeating()),
+            )
+    }
+    let mut mq = Runtime::new((), marquee_view, (160.0, 64.0), Env::new(true, 1.0));
+    attach_manual_clock(&mut mq, 1.0);
+    mq.frame(0.0);
+    assert_eq!(mq.core().paint.keep.or_init().cycles.slides.len(), 1);
+    for k in 1..=3u32 {
+        mq.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + f64::from(k) * STEP);
+        mq.frame(STEP);
+    }
+    mq.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + 4.0 * STEP);
+    assert!(mq.core().paint.keep.or_init().cycles.slides.is_empty());
+    assert_eq!(mq.core().paint.keep.or_init().cycles.drawn_loops.len(), 1);
+    assert!(mq.core_mut().loop_step(STEP).is_ok(), "finished marquee must not block sibling");
+
+    // Mismatched counter-slide counts must never record a 2-loop slide when only 1 half remains.
+    fn pair_view(&(win_times, child_times): &(u32, u32), _: &mut Cx<(u32, u32)>) -> El {
+        let band = LoopSpec::slide(0.125, [0.0, 0.0], [1.0, 0.0]).easing(Easing::LINEAR);
+        let counter = LoopSpec::slide(0.125, [0.0, 0.0], [-0.5, 0.0]).easing(Easing::LINEAR);
+        el().size(240.0, 48.0)
+            .fill(BG)
+            .child(
+                el().key("win")
+                    .absolute(16.0, 12.0)
+                    .size(60.0, 24.0)
+                    .clip_fade(8.0, 0.0, 8.0, 0.0)
+                    .looping(band)
+                    .loop_times(win_times)
+                    .child(
+                        el().key("ctr")
+                            .absolute(0.0, 0.0)
+                            .size(120.0, 24.0)
+                            .looping(counter)
+                            .loop_times(child_times)
+                            .child(el().size(120.0, 24.0).fill(ACCENT)),
+                    ),
+            )
+            .child(
+                el().key("pulse")
+                    .absolute(200.0, 12.0)
+                    .size(8.0, 8.0)
+                    .fill(Color::WHITE)
+                    .a11y_hidden()
+                    .sequence(Sequence::new(ACTIVE_16HZ).repeating()),
+            )
+    }
+    for counts in [(1, 1), (1, 2), (2, 1)] {
+        let mut rt = Runtime::new(counts, pair_view, (240.0, 48.0), Env::new(true, 1.0));
+        attach_manual_clock(&mut rt, 1.0);
+        rt.frame(0.0);
+        for k in 1..=6u32 {
+            rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + f64::from(k) * STEP);
+            if rt.core_mut().loop_step(STEP).is_err() {
+                rt.frame(STEP);
+            }
+        }
+        rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + 7.0 * STEP);
+        assert!(rt.core().paint.keep.or_init().cycles.slides.is_empty(), "{counts:?}");
+        assert_eq!(rt.core().paint.keep.or_init().cycles.drawn_loops.len(), 1, "{counts:?}");
+        assert!(rt.core_mut().loop_step(STEP).is_ok(), "{counts:?}: sibling must step loop-only");
+    }
+}
