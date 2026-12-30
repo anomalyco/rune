@@ -552,6 +552,7 @@ impl Host {
                 #[cfg(target_os = "macos")]
                 if let Some(req) = self.app.rt_mut().host.take_look_up_requests().pop() && let Some(w) = shown { crate::platform::macos::lookup::show_definition_deferred(&w.window, req); }
                 if crate::runtime::hooks::user_presence_registered() && self.app.rt_mut().refuse_user_presence() && let Some(w) = shown { w.request_redraw(); }
+                if crate::runtime::hooks::payment_registered() && self.app.rt_mut().refuse_payment("payment sheets are unavailable on this platform") && let Some(w) = shown { w.request_redraw(); }
             } else {
                 self.refuse_offscreen_in_shell();
             }

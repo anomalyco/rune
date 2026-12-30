@@ -53,7 +53,7 @@ pub(super) use self::ime::{PendingImeState, PendingImeSync};
 pub(super) use self::emit::schedule_a11y_wake;
 pub(super) use self::jni::{
     deliver_file_pick_from_jni, deliver_ime_edit, deliver_key_up, deliver_text_input,
-    deliver_share_result_from_jni, deliver_user_presence_from_jni,
+    deliver_payment_from_jni, deliver_share_result_from_jni, deliver_user_presence_from_jni,
     query_ime_window,
 };
 pub(super) use self::selection::{

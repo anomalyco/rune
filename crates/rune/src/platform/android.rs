@@ -104,6 +104,8 @@ mod prewarm_tests;
 #[cfg(test)]
 mod saved_state_tests;
 #[cfg(target_os = "android")]
+pub(crate) mod pay_jni;
+#[cfg(target_os = "android")]
 mod presence_jni;
 pub(crate) mod selection;
 #[cfg(target_os = "android")]

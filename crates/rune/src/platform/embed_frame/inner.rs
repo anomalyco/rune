@@ -385,6 +385,9 @@ pub(crate) fn flush_requests_with(rt: &mut RuntimeCore, app: &mut dyn AppDriver,
     if !rt.host.user_presence_host {
         rt.refuse_user_presence();
     }
+    if !rt.host.payment_host {
+        rt.refuse_payment("payment sheets are unavailable (enable rune's `pay` feature on iOS/Android)");
+    }
     if !preserve_shell {
         rt.shell_request = None;
         rt.host.user_close_request = false;

@@ -517,7 +517,7 @@ impl RuntimeCore {
             || self.has_auth_session_answers()
             || self.has_open_with_results()
             || self.has_trash_answers()
-            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::AuthSession(..) | Action::UserPresence(..) | Action::UrlOpened(..) | Action::OpenWithDone(..) | Action::Trashed(..)))
+            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::AuthSession(..) | Action::UserPresence(..) | Action::Payment(..) | Action::UrlOpened(..) | Action::OpenWithDone(..) | Action::Trashed(..)))
     }
 
     /// Host time on the logical clock.

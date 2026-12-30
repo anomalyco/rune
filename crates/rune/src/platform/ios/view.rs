@@ -41,6 +41,7 @@ mod inspect;
 mod large_content;
 mod lifecycle;
 mod lookup;
+mod modals;
 mod pointer;
 mod scale;
 #[cfg(test)]
@@ -67,8 +68,11 @@ pub(super) use selection::{
     handle_floating_cursor_begin, handle_floating_cursor_end, handle_floating_cursor_update,
     handle_motion_ended, handle_shake_choice,
 };
-use step::ActiveModalPicker;
-pub(super) use step::{deliver_file_dialog_answer, step_view_retained};
+use modals::ActiveModalPicker;
+pub(super) use modals::deliver_file_dialog_answer;
+#[cfg(feature = "pay")]
+pub(super) use modals::deliver_payment_answer;
+pub(super) use step::step_view_retained;
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {}
@@ -90,6 +94,8 @@ pub(super) struct ViewInner {
     network_monitor: Option<crate::platform::network::apple::AppleNetworkWatch>,
     scroll_top: top::ScrollToTopSentinel,
     active_picker: Option<ActiveModalPicker>,
+    #[cfg(feature = "pay")]
+    active_payment: Option<super::pay::ActivePayment>,
     security_scopes: SecurityScopeTracker<SecurityScopedGuard>,
     pub(super) text_sessions: SessionManager,
     pub(super) field_touch: FieldTouchState,
@@ -433,6 +439,8 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             network_monitor,
             scroll_top,
             active_picker: None,
+            #[cfg(feature = "pay")]
+            active_payment: None,
             security_scopes: SecurityScopeTracker::default(),
             text_sessions: SessionManager::default(),
             field_touch: FieldTouchState::default(),

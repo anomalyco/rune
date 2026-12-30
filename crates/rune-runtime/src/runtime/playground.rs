@@ -130,6 +130,7 @@ impl RuntimeCore {
         self.cancel_shares(app);
         self.cancel_auth_sessions(app);
         self.cancel_user_presence(app);
+        self.cancel_payments(app);
         if let Some(p) = app.playground_mut() {
             if was_open {
                 self.time_scale = p.app_time_scale();

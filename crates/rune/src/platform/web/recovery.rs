@@ -35,6 +35,7 @@ impl Running {
         rt.refuse_share("the GPU device was lost");
         rt.refuse_auth_session("the GPU device was lost");
         rt.refuse_user_presence();
+        rt.refuse_payment("the GPU device was lost");
         let _ = rt.pointer_lock_lost();
         input::cancel_ime(&self.input.handle);
         input::hide_menu(&self.input.handle);

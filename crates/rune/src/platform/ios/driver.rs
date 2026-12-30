@@ -360,6 +360,7 @@ impl IosApp for BoxedApp {
             picker::enable_host_file_dialogs(rt);
             rt.host.share_sheets = true;
             rt.host.auth_session_host = true;
+            rt.host.payment_host = cfg!(feature = "pay");
         }
         self.state.set_live_visible(visible);
         self.state.window_focus(active);
@@ -660,6 +661,11 @@ impl IosApp for BoxedApp {
     fn cancel_shares(&mut self) { self.state.with_driver(&mut |rt, app| rt.cancel_shares(app)); }
     fn take_auth_session(&mut self, waker: Waker) -> Option<crate::auth_session::Shown> { self.state.core_mut()?.take_auth_session(waker) }
     fn cancel_auth_sessions(&mut self) { self.state.with_driver(&mut |rt, app| { super::browser::forget_auth_sessions(&rt.host.auth_sessions); rt.cancel_auth_sessions(app); }); }
+    #[cfg(feature = "pay")]
+    fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)> { self.state.core_mut()?.take_payment() }
+    #[cfg(feature = "pay")]
+    fn answer_payment(&mut self, id: u64, result: crate::PaymentResult) { if let Some(rt) = self.state.core_mut() { rt.answer_payment(id, result); } }
+    fn cancel_payments(&mut self) { self.state.with_driver(&mut |rt, app| rt.cancel_payments(app)); }
     fn take_inspect_socket(&mut self) -> Option<String> { self.inspect_socket.take() }
     fn receive_frame_captures(&mut self) -> bool { self.host.as_ref().zip(self.state.core_mut()).is_some_and(|(h, c)| h.receive_frame_captures(c)) }
 
@@ -703,6 +709,7 @@ impl IosApp for BoxedApp {
         self.cancel_file_dialogs();
         self.cancel_shares();
         self.cancel_auth_sessions();
+        self.cancel_payments();
         self.will_terminate();
         self.detach_layer();
         self.ready_notified = false;

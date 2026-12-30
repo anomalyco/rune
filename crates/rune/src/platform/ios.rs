@@ -85,6 +85,8 @@ mod machine_tests;
 pub mod pacing;
 #[cfg(test)]
 mod pacing_tests;
+#[cfg(all(target_os = "ios", feature = "pay"))]
+pub(crate) mod pay;
 #[cfg(target_os = "ios")]
 mod photos;
 #[cfg(not(target_arch = "wasm32"))]

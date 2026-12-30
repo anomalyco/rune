@@ -541,6 +541,11 @@ mod tests {
         fn cancel_shares(&mut self) {}
         fn take_auth_session(&mut self, _waker: Waker) -> Option<crate::auth_session::Shown> { None }
         fn cancel_auth_sessions(&mut self) {}
+        #[cfg(feature = "pay")]
+        fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)> { None }
+        #[cfg(feature = "pay")]
+        fn answer_payment(&mut self, _id: u64, _result: crate::PaymentResult) {}
+        fn cancel_payments(&mut self) {}
         fn current_system_chrome(&self) -> crate::SystemChrome { crate::SystemChrome::default() }
         fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome> { None }
         fn take_inspect_socket(&mut self) -> Option<String> { None }

@@ -150,6 +150,8 @@ pub mod motion_gate {
 #[cfg(feature = "full-runtime")]
 pub mod native_view;
 #[cfg(feature = "full-runtime")]
+pub mod pay;
+#[cfg(feature = "full-runtime")]
 #[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
 pub mod playground;
 #[cfg(feature = "full-runtime")]
@@ -702,6 +704,10 @@ pub use overlay::sizing::ContentSizing;
 pub use overlay::wayland_layer::{ExclusiveZone, WaylandLayer};
 #[cfg(feature = "full-runtime")]
 pub use overlay::{Availability, CommittedOutcome, OverlayHandle, OverlaySpec, ScreenEdge};
+#[cfg(feature = "full-runtime")]
+pub use pay::{
+    PaymentEnvironment, PaymentItem, PaymentNetwork, PaymentRequest, PaymentResult,
+};
 #[cfg(feature = "full-runtime")]
 pub use pixels::Pixels;
 #[cfg(feature = "full-runtime")]
