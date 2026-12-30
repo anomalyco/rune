@@ -277,15 +277,26 @@ fn stage_breadcrumb_tracks_nested_guards_when_enabled() {
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn run_crash_child(mode: &str, dir: &std::path::Path) -> std::process::ExitStatus {
+    run_crash_child_with_lib(mode, dir, None)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn run_crash_child_with_lib(
+    mode: &str,
+    dir: &std::path::Path,
+    late_lib: Option<&std::path::Path>,
+) -> std::process::ExitStatus {
     let exe = std::env::current_exe().expect("current_exe");
-    std::process::Command::new(exe)
-        .arg("--exact")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--exact")
         .arg("app::crash::tests::crash_subprocess_entry")
         .arg("--nocapture")
         .env("RUNE_TEST_CRASH_MODE", mode)
-        .env("RUNE_TEST_CRASH_DIR", dir)
-        .status()
-        .expect("spawn crash child")
+        .env("RUNE_TEST_CRASH_DIR", dir);
+    if let Some(lib) = late_lib {
+        cmd.env("RUNE_TEST_LATE_LIB", lib);
+    }
+    cmd.status().expect("spawn crash child")
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -360,6 +371,27 @@ fn crash_subprocess_entry() {
             "sigsegv_chain" => {
                 // SAFETY: Intentionally raise `SIGSEGV` in the dedicated test subprocess.
                 unsafe { libc::raise(libc::SIGSEGV) };
+            }
+            "late_library" => {
+                let lib_path =
+                    PathBuf::from(std::env::var_os("RUNE_TEST_LATE_LIB").expect("late lib"));
+                let mut c_path = lib_path.as_os_str().as_bytes().to_vec();
+                c_path.push(0);
+                // SAFETY: Load the freshly compiled test cdylib *after* `install_in` and
+                // `record_backend`, then invoke its faulting export in this dedicated child.
+                unsafe {
+                    let handle = libc::dlopen(c_path.as_ptr().cast(), libc::RTLD_NOW);
+                    assert!(!handle.is_null(), "dlopen failed for {}", lib_path.display());
+                    let sym = libc::dlsym(handle, c"rune_test_late_fault".as_ptr());
+                    assert!(!sym.is_null(), "dlsym failed for rune_test_late_fault");
+                    let mut info: libc::Dl_info = core::mem::zeroed();
+                    if libc::dladdr(sym, &mut info) != 0 && !info.dli_fbase.is_null() {
+                        let expected_off = (sym as usize).saturating_sub(info.dli_fbase as usize);
+                        let _ = std::fs::write(dir.join("expected.off"), expected_off.to_string());
+                    }
+                    let fault: extern "C" fn() = core::mem::transmute(sym);
+                    fault();
+                }
             }
             #[cfg(target_os = "macos")]
             "objc_exception" => {
@@ -478,6 +510,30 @@ fn crash_subprocess_entry() {
                 // SAFETY: Intentionally raise a non-continuable exception in the test subprocess.
                 unsafe { RaiseException(0xC000_0005, 1, 0, std::ptr::null()) };
             }
+            "late_library" => {
+                #[allow(clashing_extern_declarations)]
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+                    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+                }
+                let lib_path =
+                    PathBuf::from(std::env::var_os("RUNE_TEST_LATE_LIB").expect("late lib"));
+                let mut lib_wide: Vec<u16> = lib_path.as_os_str().encode_wide().collect();
+                lib_wide.push(0);
+                // SAFETY: Load the freshly compiled test DLL *after* `install_in` and
+                // `record_backend`, then invoke its faulting export in this dedicated child.
+                unsafe {
+                    let handle = LoadLibraryW(lib_wide.as_ptr());
+                    assert!(!handle.is_null(), "LoadLibraryW failed for {}", lib_path.display());
+                    let sym = GetProcAddress(handle, b"rune_test_late_fault\0".as_ptr());
+                    assert!(!sym.is_null(), "GetProcAddress failed for rune_test_late_fault");
+                    let expected_off = (sym as usize).saturating_sub(handle as usize);
+                    let _ = std::fs::write(dir.join("expected.off"), expected_off.to_string());
+                    let fault: extern "C" fn() = core::mem::transmute(sym);
+                    fault();
+                }
+            }
             "stack_overflow" => {
                 #[allow(unconditional_recursion)]
                 #[inline(never)]
@@ -571,4 +627,166 @@ fn forced_windows_exception_and_stack_overflow_produce_reports() {
     let reports2 = take_crash_reports_in(&dir2.0);
     assert_eq!(reports2.len(), 1);
     assert_eq!(reports2[0].kind, CrashKind::Exception(0xC000_00FD));
+}
+
+#[test]
+fn encode_u32_hex_and_late_module_cache() {
+    use super::format::{LateModuleCache, encode_u32_hex};
+
+    let mut buf = [0u8; 8];
+    assert_eq!(encode_u32_hex(0, &mut buf), 1);
+    assert_eq!(&buf[..1], b"0");
+    assert_eq!(encode_u32_hex(0x1a, &mut buf), 2);
+    assert_eq!(&buf[..2], b"1a");
+    assert_eq!(encode_u32_hex(u32::MAX, &mut buf), 8);
+    assert_eq!(&buf[..8], b"ffffffff");
+    let mut tiny = [0u8; 3];
+    assert_eq!(encode_u32_hex(0xabcde, &mut tiny), 3);
+    assert_eq!(&tiny, b"abc");
+
+    let mut cache = LateModuleCache::new();
+    assert!(cache.find(0x1500).is_none());
+    for i in 0..9usize {
+        let base = 0x1000 * (i + 1);
+        cache.insert(ModuleEntry::new(base, base + 0x100, base, b"lib", b"id"));
+    }
+    // Slot 0 (0x1000) was evicted by the 9th insert (0x9000).
+    assert!(cache.find(0x1010).is_none());
+    assert_eq!(cache.find(0x9010).map(|e| e.base), Some(0x9000));
+    cache.clear();
+    assert!(cache.find(0x9010).is_none());
+}
+
+#[test]
+fn dynamic_table_insert_update_remove_evict_and_skip_busy() {
+    use super::dynamic_table::DynamicTable;
+
+    let table = DynamicTable::with_capacity(2);
+    table.insert(&ModuleEntry::new(0x1000, 0x2000, 0x1000, b"a.dylib", b"11"));
+    table.insert(&ModuleEntry::new(0x3000, 0x4000, 0x3000, b"b.dylib", b"22"));
+    assert_eq!(table.find(0x1500).unwrap().name_bytes(), b"a.dylib");
+    assert_eq!(table.find(0x3500).unwrap().build_id_bytes(), b"22");
+
+    // Updating the same base replaces in place without evicting the other slot.
+    table.insert(&ModuleEntry::new(0x1000, 0x2500, 0x1000, b"a2.dylib", b"33"));
+    assert_eq!(table.find(0x2200).unwrap().name_bytes(), b"a2.dylib");
+    assert_eq!(table.find(0x3500).unwrap().name_bytes(), b"b.dylib");
+
+    // A slot marked mid-write (odd seq) is skipped without blocking.
+    table.test_set_slot_busy(0, true);
+    assert!(table.find(0x1500).is_none());
+    assert_eq!(table.find(0x3500).unwrap().name_bytes(), b"b.dylib");
+    table.test_set_slot_busy(0, false);
+    assert_eq!(table.find(0x1500).unwrap().name_bytes(), b"a2.dylib");
+
+    // Removing frees the slot for reuse.
+    table.remove(0x1000);
+    assert!(table.find(0x1500).is_none());
+    table.insert(&ModuleEntry::new(0x5000, 0x6000, 0x5000, b"c.dylib", b"44"));
+    assert_eq!(table.find(0x5500).unwrap().name_bytes(), b"c.dylib");
+    assert_eq!(table.find(0x3500).unwrap().name_bytes(), b"b.dylib");
+
+    // Inserting when full evicts in ring order so the newest library stays visible.
+    table.insert(&ModuleEntry::new(0x7000, 0x8000, 0x7000, b"d.dylib", b"55"));
+    assert_eq!(table.find(0x7500).unwrap().name_bytes(), b"d.dylib");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn parse_proc_maps_line_handles_paths_and_deleted_suffix() {
+    use super::modules_unix::parse_proc_maps_line;
+
+    let line = b"7f8a12001000-7f8a12002000 r-xp 00001000 08:0a 12345   /tmp/my dir/liblate.so (deleted)\n";
+    let parsed = parse_proc_maps_line(line).expect("valid maps line");
+    assert_eq!(parsed.start, 0x7f8a_1200_1000);
+    assert_eq!(parsed.end, 0x7f8a_1200_2000);
+    assert!(parsed.readable);
+    assert_eq!(parsed.offset, 0x1000);
+    assert_eq!(parsed.dev_major, 0x08);
+    assert_eq!(parsed.dev_minor, 0x0a);
+    assert_eq!(parsed.inode, 12345);
+    assert_eq!(parsed.path, b"/tmp/my dir/liblate.so");
+
+    let anon = parse_proc_maps_line(b"1000-2000 ---p 00000000 00:00 0\n").unwrap();
+    assert!(!anon.readable);
+    assert_eq!(anon.inode, 0);
+    assert!(anon.path.is_empty());
+    assert!(parse_proc_maps_line(b"not a maps line").is_none());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[test]
+fn late_loaded_library_crash_reports_module_offset_and_build_id() {
+    let dir = TempDir::new("late-lib");
+    let src = dir.0.join("late_fault.rs");
+    std::fs::write(
+        &src,
+        concat!(
+            "#[unsafe(no_mangle)]\n",
+            "#[inline(never)]\n",
+            "pub extern \"C\" fn rune_test_late_fault() {\n",
+            "    let ptr = core::hint::black_box(0x10usize as *mut u32);\n",
+            "    unsafe { core::ptr::write_volatile(ptr, 1); }\n",
+            "}\n",
+        ),
+    )
+    .expect("write late_fault.rs");
+
+    #[cfg(target_os = "macos")]
+    let lib_name = "librune_late_test.dylib";
+    #[cfg(target_os = "linux")]
+    let lib_name = "librune_late_test.so";
+    #[cfg(target_os = "windows")]
+    let lib_name = "rune_late_test.dll";
+
+    let lib_path = dir.0.join(lib_name);
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let mut build = std::process::Command::new(rustc);
+    build
+        .arg("--edition=2024")
+        .arg("--crate-type=cdylib")
+        .arg("-C")
+        .arg("opt-level=1")
+        .arg("-C")
+        .arg("panic=abort")
+        .arg("-o")
+        .arg(&lib_path)
+        .arg(&src);
+    #[cfg(target_os = "linux")]
+    build.arg("-C").arg("link-arg=-Wl,--build-id");
+    let out = build.output().expect("invoke rustc for late cdylib");
+    assert!(
+        out.status.success(),
+        "failed to compile test cdylib: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report_dir = dir.0.join("reports");
+    let status = run_crash_child_with_lib("late_library", &report_dir, Some(&lib_path));
+    assert!(!status.success(), "late-library crash child should fail");
+
+    let reports = take_crash_reports_in(&report_dir);
+    assert_eq!(reports.len(), 1, "expected one crash report");
+    let frame0 = reports[0]
+        .frames
+        .first()
+        .expect("expected faulting frame 0");
+    assert_eq!(
+        frame0.module, lib_name,
+        "expected late-loaded module name, got report:\n{}",
+        reports[0].details()
+    );
+    assert!(
+        frame0.build_id.as_deref().is_some_and(|id| !id.is_empty()),
+        "expected build ID for late-loaded library: {frame0:?}"
+    );
+    if let Ok(raw) = std::fs::read_to_string(report_dir.join("expected.off"))
+        && let Ok(sym_off) = raw.trim().parse::<u64>()
+    {
+        assert!(
+            frame0.offset >= sym_off && frame0.offset - sym_off < 0x200,
+            "expected offset near symbol offset 0x{sym_off:x}, got 0x{:x}",
+            frame0.offset
+        );
+    }
 }
