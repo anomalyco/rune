@@ -1,0 +1,1 @@
+- Defer Linux startup GPU prewarm (`prewarm_gpu_for`) until after `EventLoop::build()` and display-handle registration so background Vulkan loader and ICD `dlopen` calls do not contend with windowing-library loading on glibc's `dl_load_lock`, leaving macOS and Windows startup ordering unchanged.

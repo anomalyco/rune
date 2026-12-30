@@ -411,3 +411,70 @@ fn launch_config_forwards_custom_app_fonts_and_defaults_to_empty() {
     let windows_cfg = LaunchConfig::for_windows(crate::RunOptions::default(), crate::CpuFirst::Auto);
     assert!(windows_cfg.fonts.is_empty());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn launch_config_defers_gpu_prewarm_until_after_event_loop_only_on_linux() {
+    let spec = || crate::AppSpec::new("test", (200.0, 100.0), || (), |_, _| crate::el());
+    let expected_host = if cfg!(target_os = "linux") {
+        PrewarmTiming::AfterEventLoop
+    } else {
+        PrewarmTiming::BeforeEventLoop
+    };
+
+    let normal = LaunchConfig::for_app(&App::new(spec()));
+    assert_eq!(normal.prewarm_timing_for(true), PrewarmTiming::AfterEventLoop);
+    assert_eq!(normal.prewarm_timing_for(false), PrewarmTiming::BeforeEventLoop);
+    assert_eq!(normal.prewarm_timing(), expected_host);
+
+    for mode in [
+        crate::CpuFirst::Auto,
+        crate::CpuFirst::Gpu,
+        crate::CpuFirst::Only,
+        crate::CpuFirst::Off,
+    ] {
+        let cfg = LaunchConfig::for_windows(crate::RunOptions::default(), mode);
+        assert_eq!(cfg.cpu_first, mode);
+        assert_eq!(cfg.prewarm_timing_for(true), PrewarmTiming::AfterEventLoop);
+        assert_eq!(cfg.prewarm_timing_for(false), PrewarmTiming::BeforeEventLoop);
+    }
+
+    for skipped in [
+        LaunchConfig::for_app(&App::new(spec()).windowless()),
+        LaunchConfig::for_app(&App::new(spec()).accessory().windowless_at_login()),
+        LaunchConfig::for_windows(crate::RunOptions { accessory: true }, crate::CpuFirst::Auto),
+    ] {
+        assert_eq!(skipped.prewarm_timing_for(true), PrewarmTiming::Skip);
+        assert_eq!(skipped.prewarm_timing_for(false), PrewarmTiming::Skip);
+        assert_eq!(skipped.prewarm_timing(), PrewarmTiming::Skip);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn run_configured_orders_prewarm_around_event_loop_build() {
+    let src = include_str!("../../../rune-host/src/window/event_loop.rs").replace("\r\n", "\n");
+    let before = src
+        .find("if prewarm_timing == PrewarmTiming::BeforeEventLoop {")
+        .expect("pre-build GPU prewarm gate");
+    let macos_begin = src
+        .find("crate::platform::macos::launch::begin(")
+        .expect("macOS launch::begin call");
+    let build = src
+        .find("let event_loop = builder.build()")
+        .expect("EventLoop::build call");
+    let display_handle = src
+        .find("crate::render::set_linux_display_handle(Some(event_loop.owned_display_handle()));")
+        .expect("Linux display-handle registration");
+    let after = src
+        .find("if prewarm_timing == PrewarmTiming::AfterEventLoop {")
+        .expect("post-build GPU prewarm gate");
+    let run_app = src
+        .find("event_loop.run_app(&mut windows)")
+        .expect("EventLoop::run_app call");
+
+    assert!(before < macos_begin && macos_begin < build);
+    assert!(build < display_handle && display_handle < after && after < run_app);
+    assert_eq!(src.matches("crate::render::prewarm_gpu_for(config.cpu_first);").count(), 2);
+    assert!(!src.contains("if config.prewarm {"));
+}

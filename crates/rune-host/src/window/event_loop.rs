@@ -21,6 +21,20 @@ use super::Factory;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[doc(hidden)] pub use exit::{ExitAction, exit_action};
 
+/// When `run_configured` starts background GPU prewarm relative to `EventLoop::build()`.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum PrewarmTiming {
+    /// Skip startup GPU prewarm (windowless launch or caller-supplied GPU).
+    Skip,
+    /// Start before `EventLoop::build()` to overlap GPU setup with platform loop startup
+    /// (macOS and Windows).
+    BeforeEventLoop,
+    /// Start after `EventLoop::build()` so background Vulkan loader and ICD `dlopen` calls do not
+    /// contend with windowing-library `dlopen`s on glibc's `dl_load_lock` (Linux).
+    AfterEventLoop,
+}
+
 /// Process-level settings extracted from `App` or `RunOptions` before building the event loop.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +98,24 @@ impl LaunchConfig {
     #[cfg_attr(all(any(test, feature = "test-hooks"), target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub const fn macos_warm_launch(&self) -> bool {
         self.opens_at_launch && !self.accessory
+    }
+
+    /// Target-parameterized form of [`Self::prewarm_timing`] for cross-platform tests.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub const fn prewarm_timing_for(&self, is_linux: bool) -> PrewarmTiming {
+        if !self.prewarm {
+            PrewarmTiming::Skip
+        } else if is_linux {
+            PrewarmTiming::AfterEventLoop
+        } else {
+            PrewarmTiming::BeforeEventLoop
+        }
+    }
+
+    /// When `run_configured` should start background GPU prewarm on the current target.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub const fn prewarm_timing(&self) -> PrewarmTiming {
+        self.prewarm_timing_for(cfg!(target_os = "linux"))
     }
 }
 
@@ -198,12 +230,15 @@ fn run_configured(
     super::display_queue::reset_closed();
     super::tooling_hooks::launch_run_starts();
     crate::platform::ready_signal::run_starts();
-    // Start GPU and font prewarm before macOS `NSUserDefaults` / `launch::begin` and
+    // Start GPU (non-Linux) and font prewarm before macOS `NSUserDefaults` / `launch::begin` and
     // `EventLoop::build()` (`NSApplication::sharedApplication`). Neither touches AppKit or
     // SkyLight off the main thread, preserving macOS Dock handoff while maximizing overlap with
     // AppKit startup. On macOS, `prewarm_gpu_for` skips `CpuFirst::Only` synchronously and defers
     // the Metal device probe to the worker thread (returning immediately if already started).
-    if config.prewarm {
+    // Linux defers GPU prewarm until after `EventLoop::build()` below to avoid `dl_load_lock`
+    // contention between the Vulkan loader/ICD and windowing libraries.
+    let prewarm_timing = config.prewarm_timing();
+    if prewarm_timing == PrewarmTiming::BeforeEventLoop {
         crate::render::prewarm_gpu_for(config.cpu_first);
     }
     if config.opens_at_launch {
@@ -379,6 +414,13 @@ fn run_configured(
         crate::render::set_linux_display_handle(Some(event_loop.owned_display_handle()));
         Guard
     };
+    // On Linux, start GPU prewarm after `EventLoop::build()` and display-handle registration so
+    // background `libvulkan` / Vulkan ICD `dlopen` calls do not contend with windowing-library
+    // `dlopen`s on glibc's `dl_load_lock`, and so prewarm neither races
+    // `set_linux_display_handle` nor starts when building the event loop fails.
+    if prewarm_timing == PrewarmTiming::AfterEventLoop {
+        crate::render::prewarm_gpu_for(config.cpu_first);
+    }
     #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let wayland_owned_display = event_loop.owned_display_handle();
     let mut windows = Windows {
