@@ -14,7 +14,8 @@ use super::machine::{NodeGraphEvent, NodeGraphPhase};
 use super::navigation::{ArrowKeys, KeyTarget};
 use super::state::NodeGraphState;
 use super::types::{
-    GraphNode, GraphNodeId, GraphPortId, NodeGraphChange, NodeRenderCtx, PortDirection,
+    GraphNode, GraphNodeId, GraphPortId, MarqueeAction, NodeGraphChange, NodeRenderCtx,
+    PortDirection,
     PortEndpoint, PortSide, PortSpec,
 };
 use super::view::SharedCtx;
@@ -257,7 +258,10 @@ pub(super) fn build_node_el(
     } else {
         10 + depth_bias
     };
-    let cursor = if shared.read_only || !node.draggable {
+    let node_draggable = node.draggable;
+    let cursor = if state.box_zoom_mode() {
+        Cursor::Crosshair
+    } else if shared.read_only || !node_draggable {
         if node.selectable { Cursor::Pointer } else { Cursor::Default }
     } else if dragging {
         Cursor::Grabbing
@@ -295,25 +299,60 @@ pub(super) fn build_node_el(
             match d.phase {
                 Phase::Down => {
                     let graph = (drag_ctx.lens)(s.reborrow());
-                    tx.focus(node_el_key(&drag_ctx.graph_key, &drag_id), false);
-                    let already_selected = graph.is_node_selected(&drag_id);
-                    if (additive || !already_selected) && graph.select_node(&drag_id, additive) {
-                        changes.push(graph.selection_change());
-                    }
-                    if !drag_ctx.read_only {
-                        let origins = graph.drag_origins_for(&drag_id);
-                        if !origins.is_empty() {
-                            changes.extend(graph.step_interaction(
-                                NodeGraphEvent::NodeDown { anchor: drag_id.clone(), origins },
-                                tx,
-                                allow_live,
-                                |_| true,
-                            ));
+                    let shift_zoom = (drag_ctx.read_only || !node_draggable)
+                        && mods.shift
+                        && drag_ctx.marquee_action == MarqueeAction::Zoom;
+                    if graph.box_zoom_mode() || shift_zoom {
+                        tx.focus(drag_ctx.graph_key.clone(), false);
+                        let origin = graph.effective_world_position(&drag_id).unwrap_or([0.0, 0.0]);
+                        let world = [origin[0] + d.start_x, origin[1] + d.start_y];
+                        graph.active_marquee_action = MarqueeAction::Zoom;
+                        changes.extend(graph.step_interaction(
+                            NodeGraphEvent::BgDown {
+                                view: graph.camera().view(),
+                                world,
+                                marquee: true,
+                                additive: false,
+                            },
+                            tx,
+                            true,
+                            |_| true,
+                        ));
+                    } else {
+                        tx.focus(node_el_key(&drag_ctx.graph_key, &drag_id), false);
+                        let already_selected = graph.is_node_selected(&drag_id);
+                        if (additive || !already_selected) && graph.select_node(&drag_id, additive) {
+                            changes.push(graph.selection_change());
+                        }
+                        if !drag_ctx.read_only {
+                            let origins = graph.drag_origins_for(&drag_id);
+                            if !origins.is_empty() {
+                                changes.extend(graph.step_interaction(
+                                    NodeGraphEvent::NodeDown { anchor: drag_id.clone(), origins },
+                                    tx,
+                                    allow_live,
+                                    |_| true,
+                                ));
+                            }
                         }
                     }
                 }
                 Phase::Move => {
-                    if !drag_ctx.read_only {
+                    let marquee_start = match (drag_ctx.lens)(s.reborrow()).phase() {
+                        NodeGraphPhase::Marquee { start_world, .. } => Some(*start_world),
+                        _ => None,
+                    };
+                    if let Some(start_world) = marquee_start {
+                        let graph = (drag_ctx.lens)(s.reborrow());
+                        let sc = graph.scale().max(f32::EPSILON);
+                        let world = [start_world[0] + d.dx / sc, start_world[1] + d.dy / sc];
+                        changes.extend(graph.step_interaction(
+                            NodeGraphEvent::BgMove { travel: [d.dx, d.dy], world },
+                            tx,
+                            true,
+                            |_| true,
+                        ));
+                    } else if !drag_ctx.read_only {
                         let (snapped, pointer_world, excluded_ids) = {
                             let graph = (drag_ctx.lens)(s.reborrow());
                             let sc = graph.scale().max(f32::EPSILON);
@@ -372,14 +411,36 @@ pub(super) fn build_node_el(
                 }
                 Phase::Up if d.cancelled() => {
                     let graph = (drag_ctx.lens)(s.reborrow());
-                    changes.extend(graph.step_interaction(
-                        NodeGraphEvent::NodeCancel,
-                        tx,
-                        allow_live,
-                        |_| true,
-                    ));
+                    let ev = if matches!(graph.phase(), NodeGraphPhase::Marquee { .. }) {
+                        NodeGraphEvent::BgCancel
+                    } else {
+                        NodeGraphEvent::NodeCancel
+                    };
+                    changes.extend(graph.step_interaction(ev, tx, allow_live, |_| true));
                 }
                 Phase::Up => {
+                    let in_marquee = matches!(
+                        (drag_ctx.lens)(s.reborrow()).phase(),
+                        NodeGraphPhase::Marquee { .. }
+                    );
+                    if in_marquee {
+                        let graph = (drag_ctx.lens)(s.reborrow());
+                        let was_box_zoom = graph.box_zoom_mode();
+                        changes.extend(graph.step_interaction(
+                            NodeGraphEvent::BgUp { clicks: d.clicks },
+                            tx,
+                            true,
+                            |_| true,
+                        ));
+                        if !was_box_zoom
+                            && d.dx.hypot(d.dy) < DRAG_THRESHOLD
+                            && graph.select_node(&drag_id, true)
+                        {
+                            changes.push(graph.selection_change());
+                        }
+                        drag_ctx.emit(&mut s, changes, tx);
+                        return;
+                    }
                     let drop_info = {
                         let graph = (drag_ctx.lens)(s.reborrow());
                         if let NodeGraphPhase::DraggingNodes { origins, moved: true, .. } =

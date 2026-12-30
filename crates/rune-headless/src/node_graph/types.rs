@@ -559,6 +559,17 @@ impl GraphEdge {
     }
 }
 
+/// Action performed when committing a marquee drag (`Shift`+drag on the canvas).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MarqueeAction {
+    /// Select nodes intersecting the dragged rectangle (default).
+    #[default]
+    Select,
+    /// Zoom the camera into the dragged rectangle via
+    /// [`NodeGraphState::zoom_to_rect`](super::NodeGraphState::zoom_to_rect).
+    Zoom,
+}
+
 /// Background grid pattern rendered inside the unbounded canvas viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GridStyle {

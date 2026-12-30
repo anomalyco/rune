@@ -15,6 +15,7 @@ use super::routing::EdgeRouting;
 use super::types::{
     ConnectionError, ConnectionRequest, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_PORT_SNAP_RADIUS,
     EdgeRouter, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GridStyle, GroupLayout,
+    MarqueeAction,
     NodeGraphChange, NodeMove, PortEndpoint, PortSide, sanitize_point,
 };
 use super::validation::{
@@ -42,6 +43,8 @@ pub struct NodeGraphState {
     pub(super) hovered_edge: Option<GraphEdgeId>,
     pub(super) camera: ZoomPan,
     pub(super) phase: NodeGraphPhase,
+    pub(super) box_zoom_mode: bool,
+    pub(super) active_marquee_action: MarqueeAction,
     pub(super) snap_grid: Option<[f32; 2]>,
     pub(super) rules: ConnectionRules,
     pub(super) allow_self_loops: bool,
@@ -83,6 +86,7 @@ impl std::fmt::Debug for NodeGraphState {
             .field("hovered_edge", &self.hovered_edge)
             .field("camera", &self.camera)
             .field("phase", &self.phase)
+            .field("box_zoom_mode", &self.box_zoom_mode)
             .field("snap_grid", &self.snap_grid)
             .field("rules", &self.rules)
             .field("allow_self_loops", &self.allow_self_loops)
@@ -109,6 +113,8 @@ impl NodeGraphState {
             hovered_edge: None,
             camera: ZoomPan::new_unbounded(),
             phase: NodeGraphPhase::Idle,
+            box_zoom_mode: false,
+            active_marquee_action: MarqueeAction::Select,
             snap_grid: None,
             rules: ConnectionRules::default(),
             allow_self_loops: false,

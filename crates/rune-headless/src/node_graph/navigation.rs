@@ -231,7 +231,12 @@ impl SharedCtx {
                 let result = {
                     let graph = (self.lens)(state.reborrow());
                     if !matches!(graph.phase(), NodeGraphPhase::Idle) {
-                        Some((graph.cancel_interaction(tx), "Cancelled graph interaction"))
+                        let changes = graph.cancel_interaction(tx);
+                        graph.set_box_zoom_mode(false);
+                        Some((changes, "Cancelled graph interaction"))
+                    } else if graph.box_zoom_mode() {
+                        graph.set_box_zoom_mode(false);
+                        Some((Vec::new(), "Exited box zoom mode"))
                     } else if graph.clear_selection() {
                         Some((vec![graph.selection_change()], "Cleared selection"))
                     } else {

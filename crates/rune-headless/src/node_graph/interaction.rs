@@ -18,8 +18,10 @@ use super::scratch::{EMPTY_SLOT, resolve_edge_endpoints_into, with_node_graph_sc
 use super::state::NodeGraphState;
 use super::types::{
     ChangePhase, ConnectionRequest, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId,
-    NodeGraphChange, NodeMove, PortEndpoint, sanitize_point,
+    MarqueeAction, NodeGraphChange, NodeMove, PortEndpoint, sanitize_point,
 };
+
+const MIN_BOX_ZOOM_DRAG_PT: f32 = 8.0;
 
 fn apply_node_moves(nodes: &mut [GraphNode], moves: &[NodeMove], use_to: bool) {
     let target = |m: &NodeMove| sanitize_point(if use_to { m.to } else { m.from });
@@ -601,6 +603,8 @@ impl NodeGraphState {
         allow_live_only_move: bool,
         extra_validator: &dyn Fn(&ConnectionRequest) -> bool,
     ) -> Vec<NodeGraphChange> {
+        let cancelling_marquee = matches!(self.phase, NodeGraphPhase::Marquee { .. })
+            && matches!(event, NodeGraphEvent::BgCancel | NodeGraphEvent::CancelInteraction);
         let mut changes = Vec::new();
         for effect in step_phase(&mut self.phase, event) {
             match effect {
@@ -684,8 +688,27 @@ impl NodeGraphState {
                     }
                 }
                 NodeGraphEffect::MarqueeCommit { world_rect, additive } => {
-                    if self.select_in_rect(world_rect, additive) {
-                        changes.push(self.selection_change());
+                    let action = if self.box_zoom_mode {
+                        MarqueeAction::Zoom
+                    } else {
+                        self.active_marquee_action
+                    };
+                    self.active_marquee_action = MarqueeAction::Select;
+                    self.box_zoom_mode = false;
+                    match action {
+                        MarqueeAction::Select => {
+                            if self.select_in_rect(world_rect, additive) {
+                                changes.push(self.selection_change());
+                            }
+                        }
+                        MarqueeAction::Zoom => {
+                            let scale = self.camera.scale().max(f32::EPSILON);
+                            if world_rect[2] * scale >= MIN_BOX_ZOOM_DRAG_PT
+                                && world_rect[3] * scale >= MIN_BOX_ZOOM_DRAG_PT
+                            {
+                                self.zoom_to_rect(world_rect, tx);
+                            }
+                        }
                     }
                     tx.instant();
                 }
@@ -700,6 +723,13 @@ impl NodeGraphState {
                         tx.instant();
                     }
                 }
+            }
+        }
+        if cancelling_marquee {
+            self.active_marquee_action = MarqueeAction::Select;
+            if self.box_zoom_mode {
+                self.box_zoom_mode = false;
+                tx.instant();
             }
         }
         changes
