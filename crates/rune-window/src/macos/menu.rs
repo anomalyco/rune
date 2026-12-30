@@ -8,6 +8,11 @@ use rune_objc::{NSString, Retained, Sel, sel};
 
 use super::MainThreadMarker;
 
+/// Matches `rune_shell::native_menu::default_macos::APP_ITEM` (`"RUNF"`) so Rune can relabel every
+/// default app menu item (including `Services`, even when AppKit keeps an earlier `servicesMenu`
+/// registered in the same process).
+const APP_ITEM_TAG: isize = 0x5255_4e46;
+
 /// Hook registered for [`crate::platform::macos::install_default_menu`].
 pub(crate) fn install_default_menu_hook() {
     if MainThreadMarker::new().is_some() {
@@ -60,14 +65,19 @@ pub(crate) fn initialize_default_menu(app: &NSApplication) {
     let quit_title = NSString::from_str("Quit ").string_by_appending(&process_name);
     let quit_item = make_menu_item(&quit_title, Some(sel!(terminate:)), "q", None);
 
-    app_menu.add_item(&about_item);
-    app_menu.add_item(&sep_first);
-    app_menu.add_item(&services_item);
-    app_menu.add_item(&hide_item);
-    app_menu.add_item(&hide_others_item);
-    app_menu.add_item(&show_all_item);
-    app_menu.add_item(&sep_second);
-    app_menu.add_item(&quit_item);
+    for entry in [
+        &about_item,
+        &sep_first,
+        &services_item,
+        &hide_item,
+        &hide_others_item,
+        &show_all_item,
+        &sep_second,
+        &quit_item,
+    ] {
+        entry.set_tag(APP_ITEM_TAG);
+        app_menu.add_item(entry);
+    }
     app_menu_item.set_submenu(Some(&app_menu));
 
     app.set_services_menu(Some(&services_menu));

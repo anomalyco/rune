@@ -59,6 +59,14 @@ fn menu_index_of_item(menu: &NSMenu, item: &NSMenuItem) -> NSInteger {
     unsafe { msg_send![menu, indexOfItem: item.as_ptr()] }
 }
 
+fn app_services_menu(app: &NSApplication) -> Option<Retained<NSMenu>> {
+    // SAFETY: `app` is a live `NSApplication` on the main thread; `-servicesMenu` returns a
+    // nullable `+0` `NSMenu *`.
+    let raw: *mut NSMenu = unsafe { msg_send![app, servicesMenu] };
+    // SAFETY: `raw` is null or a valid `NSMenu *`.
+    unsafe { Retained::retain_raw(raw) }
+}
+
 /// Preserve any existing menu, including an app-supplied empty menu. AppKit owns
 /// the fallback for the app's lifetime; removing Rune's custom items leaves it alone.
 #[doc(hidden)] pub fn ensure_objc(app: &NSApplication) -> Retained<NSMenu> {
@@ -140,30 +148,47 @@ fn add_app_items(app: &NSApplication, menu: &NSMenu) {
         menu.add_item(&entry);
     }
     app.set_services_menu(Some(&services));
-    relabel_app_items(menu);
+    relabel_app_items(app, menu);
 }
 
-/// The app menu items `add_app_items` made, and winit's own About, Hide and Quit (titled with the
-/// process name, `opencode-desktop` for a bundled app), titled with the app's labels (`rune::set_labels`).
-fn relabel_app_items(menu: &NSMenu) {
+/// The app menu items `add_app_items` and `rune-window`'s `initialize_default_menu` made
+/// (`APP_ITEM`), plus any untagged default app menu items (nil-target standard selectors and
+/// `NSApp.servicesMenu`), titled with the app's labels (`rune::set_labels`). Matching by tag,
+/// selector, and Services submenu rather than title covers `Hide Others`, `Show All`, `Services`,
+/// and repeated language switches when a translated or bundled title no longer ends with the
+/// process name.
+fn relabel_app_items(app: &NSApplication, menu: &NSMenu) {
     let name = app_name();
-    let process = format!(" {}", NSProcessInfo::process_info().process_name());
-    let ours = |i: &NSMenuItem| i.tag() == APP_ITEM || i.title().to_string().ends_with(&process);
-    for entry in (0..menu.number_of_items()).filter_map(|i| menu.item_at_index(i)).filter(|i| ours(i))
-    {
-        let label = match item_action(&entry).and_then(|a| a.name().to_str().ok()) {
-            Some("orderFrontStandardAboutPanel:") => Label::About(&name),
-            Some("hide:") => Label::Hide(&name),
-            Some("hideOtherApplications:") => Label::HideOthers,
-            Some("unhideAllApplications:") => Label::ShowAll,
-            Some("terminate:") => Label::Quit(&name),
-            _ if entry.tag() == APP_ITEM
-                && !entry.is_separator_item()
-                && entry.submenu().is_some() =>
+    let services = app_services_menu(app);
+    for entry in (0..menu.number_of_items()).filter_map(|i| menu.item_at_index(i)) {
+        if entry.is_separator_item() {
+            continue;
+        }
+        let tag = entry.tag();
+        let is_tagged = tag == APP_ITEM;
+        let by_action = if is_tagged || (tag == 0 && item_target(&entry).is_none()) {
+            match item_action(&entry).and_then(|a| a.name().to_str().ok()) {
+                Some("orderFrontStandardAboutPanel:") => Some(Label::About(&name)),
+                Some("hide:") => Some(Label::Hide(&name)),
+                Some("hideOtherApplications:") => Some(Label::HideOthers),
+                Some("unhideAllApplications:") => Some(Label::ShowAll),
+                Some("terminate:") => Some(Label::Quit(&name)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let label = match by_action {
+            Some(label) => label,
+            None if entry.submenu().is_some_and(|sub| {
+                is_tagged
+                    || (tag == 0
+                        && services.as_ref().is_some_and(|s| ptr::eq(s.as_ptr(), sub.as_ptr())))
+            }) =>
             {
                 Label::Services
             }
-            _ => continue,
+            None => continue,
         };
         entry.set_title(&NSString::from_str(&crate::labels::label(label)));
     }
@@ -203,7 +228,7 @@ fn app_name() -> String {
     {
         let Some(menu) = top.submenu() else { continue };
         if index == 0 {
-            relabel_app_items(&menu);
+            relabel_app_items(app, &menu);
         }
         if let Some(name) = identifier(&top) {
             let title = NSString::from_str(&crate::labels::label(Label::Menu(&name)));
@@ -271,7 +296,7 @@ fn identifier(top: &NSMenuItem) -> Option<String> {
 
 /// Tags the items `add_standard` makes.
 const STANDARD: isize = 0x5255_4e45;
-/// Tags the app menu items `add_app_items` makes.
+/// Tags the app menu items `add_app_items` and `rune-window`'s `initialize_default_menu` make.
 const APP_ITEM: isize = 0x5255_4e46;
 /// Tags the Edit menu's system items `system_edit_items` makes.
 const SYSTEM: isize = 0x5255_4e47;
@@ -289,7 +314,7 @@ const SYSTEM: isize = 0x5255_4e47;
         .flatten()
         .and_then(|i| i.submenu())
     {
-        relabel_app_items(&first);
+        relabel_app_items(app, &first);
     }
     for standard in &super::standard::ITEMS {
         let menu = top(&root, standard.menu);
