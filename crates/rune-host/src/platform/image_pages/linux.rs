@@ -76,10 +76,21 @@ pub(super) fn probe_params(_has_list: bool) -> (u32, u32) {
 }
 
 #[allow(unsafe_code)]
+fn current_tid() -> Option<libc::id_t> {
+    // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread's Linux TID.
+    // Call the syscall directly instead of `libc::gettid`, which requires glibc 2.30+.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    libc::id_t::try_from(tid).ok().filter(|&tid| tid > 0)
+}
+
+#[allow(unsafe_code)]
 pub(super) fn lower_priority() {
+    let Some(tid) = current_tid() else {
+        return;
+    };
     // SAFETY: lowers only this worker thread's niceness; a refusal leaves priority unchanged.
     unsafe {
-        let _ = libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+        let _ = libc::setpriority(libc::PRIO_PROCESS, tid, 10);
     }
 }
 
@@ -280,4 +291,20 @@ pub(super) fn held(image: &Image) -> Option<Runs> {
         }
     }
     Some(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::current_tid;
+
+    #[test]
+    fn current_tid_is_positive_and_distinct_per_thread() {
+        let main_tid = current_tid().expect("SYS_gettid returns a positive TID");
+        assert!(main_tid > 0);
+        let worker_tid = std::thread::spawn(current_tid)
+            .join()
+            .expect("worker thread joins")
+            .expect("worker SYS_gettid returns a positive TID");
+        assert_ne!(main_tid, worker_tid);
+    }
 }

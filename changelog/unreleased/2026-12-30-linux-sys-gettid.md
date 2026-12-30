@@ -1,0 +1,1 @@
+- Use `libc::syscall(libc::SYS_gettid)` instead of `libc::gettid` when lowering the Linux `image_pages` prefetch worker thread priority in `rune-host`, restoring compatibility with glibc older than 2.30 such as RHEL 8 (glibc 2.28) (#13613).
