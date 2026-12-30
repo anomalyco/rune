@@ -65,17 +65,8 @@ impl<'a> Lookup<'a> {
         font_epoch: u64,
     ) -> Self {
         let web_gen = crate::web_state::web_module_generation();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        src.hash(&mut h);
-        style.hash(&mut h);
-        hover.hash(&mut h);
-        growing.hash(&mut h);
-        font_epoch.hash(&mut h);
-        if web_gen != 0 {
-            web_gen.hash(&mut h);
-        }
         Lookup {
-            hash: h.finish(),
+            hash: hash_key(src, style, hover, growing, font_epoch, web_gen),
             src,
             style,
             hover,
@@ -83,6 +74,18 @@ impl<'a> Lookup<'a> {
             font_epoch,
             web_gen,
         }
+    }
+
+    /// Hash of every key field except `style.max_width`, so rapid resizes of the same diagram
+    /// coalesce into one in-flight plus one latest-width worker job instead of queuing every
+    /// intermediate width.
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn widthless_hash(&self) -> u64 {
+        let style = DiagramStyle {
+            max_width: 0.0,
+            ..*self.style
+        };
+        hash_key(self.src, &style, self.hover, self.growing, self.font_epoch, self.web_gen)
     }
 
     /// Whether `self` and `other` match on every key field except `src`, `font_epoch`, and `web_gen`.
@@ -100,6 +103,36 @@ impl<'a> Lookup<'a> {
     }
 }
 
+fn hash_key(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+    growing: bool,
+    font_epoch: u64,
+    web_gen: u64,
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut h);
+    style.hash(&mut h);
+    hover.hash(&mut h);
+    growing.hash(&mut h);
+    font_epoch.hash(&mut h);
+    if web_gen != 0 {
+        web_gen.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Equal on every [`DiagramStyle`] field except `max_width`; `min_scale` compares by bits.
+fn same_style_except_width(a: &DiagramStyle, b: &DiagramStyle) -> bool {
+    let rest = |s: &DiagramStyle| DiagramStyle {
+        max_width: 0.0,
+        min_scale: 0.0,
+        ..*s
+    };
+    rest(a) == rest(b) && a.min_scale.to_bits() == b.min_scale.to_bits()
+}
+
 /// Equal exactly where [`DiagramStyle`]'s hash is: a NaN width matches itself, and the minimum
 /// scale compares by bits.
 pub(super) fn same_style(a: &DiagramStyle, b: &DiagramStyle) -> bool {
@@ -112,14 +145,7 @@ pub(super) fn same_style(a: &DiagramStyle, b: &DiagramStyle) -> bool {
             w.to_bits()
         }
     };
-    let rest = |s: &DiagramStyle| DiagramStyle {
-        max_width: 0.0,
-        min_scale: 0.0,
-        ..*s
-    };
-    rest(a) == rest(b)
-        && width(a.max_width) == width(b.max_width)
-        && a.min_scale.to_bits() == b.min_scale.to_bits()
+    same_style_except_width(a, b) && width(a.max_width) == width(b.max_width)
 }
 
 struct Entry {
@@ -199,6 +225,45 @@ impl Cache {
     pub(crate) fn get(&mut self, k: &Lookup<'_>) -> Option<Built> {
         let e = self.entries.iter_mut().find(|e| e.is(k))?;
         self.clock += 1;
+        e.used = self.clock;
+        e.commit = rune::runtime_commit_generation();
+        Some(e.built.clone())
+    }
+
+    /// The settled `Ok` scene matching `k` on every field except `style.max_width` whose width is
+    /// closest to `k.style.max_width` (ties broken by most recently used), marked as just used so
+    /// it stays warm while an off-thread resize layout is pending.
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn get_nearest_width(&mut self, k: &Lookup<'_>) -> Option<Built> {
+        let target = k.style.max_width;
+        let dist = |w: f32| {
+            if w.is_finite() && target.is_finite() {
+                (w - target).abs()
+            } else {
+                f32::INFINITY
+            }
+        };
+        let idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.built.0.is_ok()
+                    && e.growing == k.growing
+                    && e.hover == k.hover
+                    && e.font_epoch == k.font_epoch
+                    && e.web_gen == k.web_gen
+                    && *e.src == *k.src
+                    && same_style_except_width(&e.style, k.style)
+            })
+            .min_by(|(_, a), (_, b)| {
+                dist(a.style.max_width)
+                    .total_cmp(&dist(b.style.max_width))
+                    .then_with(|| b.used.cmp(&a.used))
+            })
+            .map(|(i, _)| i)?;
+        self.clock += 1;
+        let e = &mut self.entries[idx];
         e.used = self.clock;
         e.commit = rune::runtime_commit_generation();
         Some(e.built.clone())
@@ -388,6 +453,11 @@ pub(super) fn cached(k: &Lookup<'_>) -> Option<Built> {
     scenes_slot().borrow_mut().get(k)
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) fn cached_nearest_width(k: &Lookup<'_>) -> Option<Built> {
+    scenes_slot().borrow_mut().get_nearest_width(k)
+}
+
 /// Returns the epoch to tag a freshly built scene with, or `None` if `font_epoch()` changed
 /// mid-build (outside cold global font initialization `0 -> 1`, which runs in `ensure_fonts`
 /// before the first text measurement) so a potentially stale or torn build is not cached.
@@ -434,6 +504,12 @@ pub(crate) fn built(
     }
     let b = build(src, style, hover, prev);
     cache_built(&key, &b);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    if matches!(b.0, Err(MermaidError::ModuleUnavailable))
+        && let Some(held) = cached_nearest_width(&key)
+    {
+        return held;
+    }
     b
 }
 
@@ -511,7 +587,7 @@ pub(super) fn build(
     let prev_mem = prev.as_ref().and_then(|p| p.as_deref());
     let held = prev_mem.map_or([0.0; 2], |m| m.size);
     match crate::wasm_host::render_scene_or_enqueue(
-        JobKey::Scene(lookup.hash),
+        JobKey::Scene(lookup.widthless_hash()),
         lookup.hash,
         src,
         style,

@@ -335,3 +335,111 @@ fn scenes_trim_unused_at_sweeps_stale_commits_and_keeps_fresh_scenes() {
     assert!(cache.contains(&fresh_key), "fresh scene within STALE_COMMITS must stay warm");
     assert_eq!(cache.bytes(), 4_096);
 }
+
+#[test]
+fn nearest_width_holds_closest_settled_scene_without_crossing_other_key_fields() {
+    let base = DiagramStyle::neutral(true);
+    let src = "flowchart LR\n  A[Start] --> B[End]";
+    let at = |max_width: f32| DiagramStyle { max_width, ..base };
+    let s_680 = at(680.0);
+    let s_600 = at(600.0);
+    let s_640 = at(640.0);
+    let s_664 = at(664.0);
+    let s_660 = at(660.0);
+    let s_1200 = at(1200.0);
+    let s_inf = at(f32::INFINITY);
+    let s_nan = at(f32::NAN);
+
+    let b_680 = build(src, &s_680, None, None);
+    let b_600 = build(src, &s_600, None, None);
+    let b_1200 = build(src, &s_1200, None, None);
+    let b_inf = build(src, &s_inf, None, None);
+    let same = |x: &Built, y: &Built| Rc::ptr_eq(x.0.as_ref().unwrap(), y.0.as_ref().unwrap());
+
+    let mut c = Cache::default();
+    c.insert(&Lookup::with_epoch(src, &s_680, None, false, 3), b_680.clone());
+    c.insert(&Lookup::with_epoch(src, &s_600, None, false, 3), b_600.clone());
+    c.insert(&Lookup::with_epoch(src, &s_1200, None, false, 3), b_1200.clone());
+    c.insert(&Lookup::with_epoch(src, &s_inf, None, false, 3), b_inf.clone());
+    // A closer error entry must never be returned as a held fallback.
+    c.insert(&Lookup::with_epoch(src, &s_660, None, false, 3), none());
+
+    let k_664 = Lookup::with_epoch(src, &s_664, None, false, 3);
+    assert!(c.get(&k_664).is_none());
+    assert!(same(&c.get_nearest_width(&k_664).unwrap(), &b_680));
+    assert!(c.get(&k_664).is_none(), "fallback must not cache under the requested width");
+
+    // Equal distance (640 is 40 from both 600 and 680) picks the most recently used entry (680).
+    let k_640 = Lookup::with_epoch(src, &s_640, None, false, 3);
+    assert!(same(&c.get_nearest_width(&k_640).unwrap(), &b_680));
+    assert!(c.get(&Lookup::with_epoch(src, &s_600, None, false, 3)).is_some());
+    assert!(same(&c.get_nearest_width(&k_640).unwrap(), &b_600));
+
+    // Non-finite target widths still return a settled scene without panicking.
+    let k_nan = Lookup::with_epoch(src, &s_nan, None, false, 3);
+    assert!(same(&c.get_nearest_width(&k_nan).unwrap(), &b_600));
+
+    // Other key fields remain strictly isolated.
+    let other_scale = s_664.min_scale(0.5);
+    let other_color = DiagramStyle { text: Color::BLACK, ..s_664 };
+    let mut other_web_gen = k_664;
+    other_web_gen.web_gen = k_664.web_gen + 1;
+    for k in [
+        Lookup::with_epoch("flowchart LR\n  X --> Y", &s_664, None, false, 3),
+        Lookup::with_epoch(src, &s_664, Some((Hover::Edges, Color::WHITE)), false, 3),
+        Lookup::with_epoch(src, &s_664, None, true, 3),
+        Lookup::with_epoch(src, &s_664, None, false, 4),
+        Lookup::with_epoch(src, &other_scale, None, false, 3),
+        Lookup::with_epoch(src, &other_color, None, false, 3),
+        other_web_gen,
+    ] {
+        assert!(c.get_nearest_width(&k).is_none());
+    }
+}
+
+#[test]
+fn widthless_hash_coalesces_resize_jobs_to_latest_width() {
+    use crate::web_state::{JobKey, LatestCoalescer, SubmitOutcome};
+
+    let base = DiagramStyle::neutral(true);
+    let src = "flowchart LR\n  A --> B";
+    let s_664 = DiagramStyle { max_width: 664.0, ..base };
+    let s_648 = DiagramStyle { max_width: 648.0, ..base };
+    let s_632 = DiagramStyle { max_width: 632.0, ..base };
+    let s_inf = DiagramStyle { max_width: f32::INFINITY, ..base };
+    let s_other = s_664.min_scale(0.5);
+
+    let k_664 = Lookup::with_epoch(src, &s_664, None, false, 1);
+    let k_648 = Lookup::with_epoch(src, &s_648, None, false, 1);
+    let k_632 = Lookup::with_epoch(src, &s_632, None, false, 1);
+    let k_inf = Lookup::with_epoch(src, &s_inf, None, false, 1);
+    let k_other = Lookup::with_epoch(src, &s_other, None, false, 1);
+
+    assert_eq!(k_664.widthless_hash(), k_648.widthless_hash());
+    assert_eq!(k_664.widthless_hash(), k_632.widthless_hash());
+    assert_eq!(k_664.widthless_hash(), k_inf.widthless_hash());
+    assert_ne!(k_664.hash, k_648.hash);
+    assert_ne!(k_664.widthless_hash(), k_other.widthless_hash());
+
+    let mut coalescer = LatestCoalescer::default();
+    let first = coalescer.submit(JobKey::Scene(k_664.widthless_hash()), k_664.hash, 664u32);
+    let SubmitOutcome::DispatchNow { req_id } = first else {
+        panic!("expected initial width to dispatch immediately: {first:?}");
+    };
+    assert_eq!(
+        coalescer.submit(JobKey::Scene(k_648.widthless_hash()), k_648.hash, 648u32),
+        SubmitOutcome::CoalescedLatest
+    );
+    assert_eq!(
+        coalescer.submit(JobKey::Scene(k_632.widthless_hash()), k_632.hash, 632u32),
+        SubmitOutcome::CoalescedLatest
+    );
+    assert_eq!(coalescer.len(), 1);
+
+    let done = coalescer.complete(req_id).expect("first job completes");
+    assert_eq!(done.finished, 664);
+    let next_id = done.next_dispatch.expect("latest width is dispatched next");
+    let done_next = coalescer.complete(next_id).expect("latest job completes");
+    assert_eq!(done_next.finished, 632, "intermediate width 648 must be skipped");
+    assert_eq!(done_next.next_dispatch, None);
+}

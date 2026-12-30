@@ -362,6 +362,9 @@ pub(crate) fn growing_fence(
                 {
                     return (Ok(good), true);
                 }
+                if let Some((Ok(scene), _)) = super::scenes::cached_nearest_width(&lookup) {
+                    return (Ok(scene), true);
+                }
                 return (Err(MermaidError::ModuleUnavailable), false);
             }
             SceneDispatch::Settled(res, next_mem) => {
