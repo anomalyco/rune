@@ -91,6 +91,8 @@ pub(crate) enum CodecFrames {
     Avif(Box<crate::avif::AvifFrames>),
     #[cfg(all(feature = "heif", any(unix, windows)))]
     Heif(crate::heif::HeifFrames),
+    #[cfg(all(feature = "webm", any(unix, windows)))]
+    Webm(Box<crate::webm::WebmFrames>),
 }
 
 impl Iterator for CodecFrames {
@@ -111,6 +113,16 @@ impl Iterator for CodecFrames {
             Self::Avif(a) => a.next_frame(),
             #[cfg(all(feature = "heif", any(unix, windows)))]
             Self::Heif(h) => h.next_frame().map(|res| {
+                res.map(|f| RawAnimFrame {
+                    width: f.width,
+                    height: f.height,
+                    rgba: f.rgba,
+                    delay_ms: f.delay_ms,
+                })
+                .map_err(ImageError::from)
+            }),
+            #[cfg(all(feature = "webm", any(unix, windows)))]
+            Self::Webm(w) => w.next_frame().map(|res| {
                 res.map(|f| RawAnimFrame {
                     width: f.width,
                     height: f.height,

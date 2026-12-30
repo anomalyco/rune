@@ -17,6 +17,8 @@ pub(crate) mod exr_probe;
 pub(crate) mod heif_seq;
 pub(crate) mod jxl_probe;
 pub(crate) mod ktx2_probe;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) mod webm_probe;
 /// Maximum file prefix (in bytes) scanned for AVIF sequence (`avis`) container metadata.
 pub(super) const MAX_AVIS_SCAN_BYTES: usize = 256 * 1024;
 /// Maximum number of frames accepted in a web AVIF sequence (`avis`).
@@ -103,6 +105,10 @@ pub(crate) fn probe_with_limits(
     } else if ktx2_probe::is_ktx2(bytes) {
         ktx2_probe::probe_ktx2_dimensions(bytes, limits).map(|dims| (RasterFormat::Ktx2, dims))
     } else {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if webm_probe::is_webm(bytes) {
+            return webm_probe::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Webm, dims)).map_err(Into::into);
+        }
         Err(unsupported_web_format())
     }
 }

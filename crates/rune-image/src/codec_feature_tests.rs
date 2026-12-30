@@ -357,6 +357,7 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
         "svg",
         "test-hooks",
         "web-browser",
+        "webm",
         "webp",
     ] {
         let line = manifest
@@ -764,6 +765,8 @@ fn runtime_disabled_stubs_preserve_pixels_urls_and_font_file() {
     assert!(!crate::heif_available());
     assert!(!crate::avif_sequences_available());
     assert!(!crate::heif_sequences_available());
+    assert!(!crate::webm_available());
+    assert!(!crate::webm_release());
     assert!(crate::downsample_rgba(1, 1, &[0; 4], 1, 1).is_err());
     assert!(crate::probe_raster(b"", crate::ImageLimits::new()).is_err());
     let _ = (crate::CropRect::new(0, 0, 1, 1), crate::EncodeFormat::jpeg(80));

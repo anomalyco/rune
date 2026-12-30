@@ -501,6 +501,8 @@ pub use image::GpuStats;
 #[cfg(feature = "full-runtime")]
 pub use image::HeifError;
 #[cfg(feature = "full-runtime")]
+pub use image::WebmError;
+#[cfg(feature = "full-runtime")]
 pub use image::Image;
 #[cfg(feature = "full-runtime")]
 pub use image::ImageCache;
@@ -570,6 +572,10 @@ pub use image::heif_available;
 pub use image::heif_release;
 #[cfg(feature = "full-runtime")]
 pub use image::heif_sequences_available;
+#[cfg(feature = "full-runtime")]
+pub use image::webm_available;
+#[cfg(feature = "full-runtime")]
+pub use image::webm_release;
 #[cfg(feature = "full-runtime")]
 pub use image::probe_raster;
 #[cfg(feature = "full-runtime")]
