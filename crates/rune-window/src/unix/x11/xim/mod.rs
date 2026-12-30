@@ -1,4 +1,4 @@
-//! Optional X11 XIM manager (persistent preedit XIC across `set_ime_allowed`, IM reconnect
+//! Optional X11 XIM manager (persistent XIC across `set_ime_allowed`, IM reconnect
 //! preserving `allowed_windows`/`focused_windows`, zero `x11-dl`, zero callback aliasing).
 
 #![allow(unsafe_code)]
@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use rune_core::{FxHashMap, FxHashSet};
 use rune_x11::xproto::KeyPressEvent;
 
-use self::context::ImeContext;
+use self::context::{AllowTransition, ImeContext};
 use self::ffi::{
     Display, XEvent, XIM, XIMCallback, XIMPreeditCallbacks, XIMPreeditNone, XIMPreeditNothing,
     XIMStatusNone, XIMStatusNothing, XIMStyle, XIMStyles, XKeyEvent, XPointer, XlibFfi,
@@ -609,9 +609,9 @@ impl XimManager {
         self.inner.sync_im_lifecycle();
     }
 
-    /// Toggles IME permission for `window`, preserving any preedit-capable `XIC` across
+    /// Toggles IME permission for `window`, preserving any IME-capable `XIC` across
     /// `set_ime_allowed(false/true)` (`Xutf8ResetIC` + `XUnsetICFocus`/`XSetICFocus`) so `fcitx5`
-    /// keeps the user's active input method layout.
+    /// keeps the user's active input method even without `XIMPreeditCallbacks`.
     pub(crate) fn set_ime_allowed(&mut self, window: u32, allowed: bool) {
         self.inner.sync_im_lifecycle();
         let was_allowed = self.inner.allowed_windows.contains(&window);
@@ -633,33 +633,31 @@ impl XimManager {
 
         let was_focused = self.inner.focused_windows.contains(&window);
         if let Some(Some(ctx)) = self.inner.contexts.get_mut(&window) {
-            if allowed == ctx.is_allowed() {
-                return;
-            }
-            if ctx.has_preedit_style() {
-                if allowed {
-                    ctx.set_allowed(true);
-                    if was_focused {
-                        ctx.focus(&self.inner.xlib);
+            match ctx.allow_transition(allowed) {
+                AllowTransition::Unchanged => return,
+                AllowTransition::Reuse => {
+                    if allowed {
+                        ctx.set_allowed(true);
+                        if was_focused {
+                            ctx.focus(&self.inner.xlib);
+                        }
+                    } else {
+                        ctx.set_allowed(false);
+                        ctx.reset(&self.inner.xlib);
+                        ctx.unfocus(&self.inner.xlib);
                     }
-                } else {
-                    ctx.set_allowed(false);
-                    ctx.reset(&self.inner.xlib);
-                    ctx.unfocus(&self.inner.xlib);
+                    // SAFETY: `self.inner.display` is live.
+                    unsafe { (self.inner.xlib.XFlush)(self.inner.display) };
+                    let ev = if allowed { ImeEvent::Enabled } else { ImeEvent::Disabled };
+                    self.inner.event_sender.send((window, ev)).ok();
+                    self.inner.sync_im_lifecycle();
+                    return;
                 }
-                // SAFETY: `self.inner.display` is live.
-                unsafe { (self.inner.xlib.XFlush)(self.inner.display) };
-                let ev = if allowed { ImeEvent::Enabled } else { ImeEvent::Disabled };
-                self.inner.event_sender.send((window, ev)).ok();
-                self.inner.sync_im_lifecycle();
-                return;
+                AllowTransition::Recreate => {}
             }
         }
 
-        let prev_spot = self
-            .inner
-            .contexts
-            .get(&window)
+        let prev_spot = self.inner.contexts.get(&window)
             .and_then(|c| c.as_ref())
             .map(|c| c.spot)
             .filter(|s| s.x != 0 || s.y != 0);
