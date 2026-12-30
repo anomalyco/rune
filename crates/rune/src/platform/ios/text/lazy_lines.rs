@@ -572,6 +572,19 @@ impl LazyFieldLines {
         geometry::closest_position_to_point(doc, &candidates, point, clamp_range)
     }
 
+    pub(crate) fn closest_field_byte_to_point(
+        &self,
+        doc: &TextDoc,
+        point: (f32, f32),
+    ) -> Option<usize> {
+        if !point.0.is_finite() || !point.1.is_finite() {
+            return None;
+        }
+        let pl = self.upgrade_verified()?;
+        let candidates = self.candidates_for_y(&pl, point.1);
+        geometry::closest_field_byte_to_point(doc, &candidates, Some(self.content_bytes()), point)
+    }
+
     pub(crate) fn character_range_at_point(&self, doc: &TextDoc, point: (f32, f32)) -> Option<(usize, usize)> {
         if !point.0.is_finite() || !point.1.is_finite() {
             return None;

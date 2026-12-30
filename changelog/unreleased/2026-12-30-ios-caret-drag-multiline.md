@@ -1,0 +1,1 @@
+- iOS (`rune`): allow dragging the collapsed caret across paragraph boundaries in multi-line text fields by moving the selection to the full-field byte offset instead of clamping to the active paragraph window (#13633).

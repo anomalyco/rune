@@ -7,7 +7,7 @@ use crate::platform::ios::edit_actions::EditAction;
 use crate::platform::ios::edit_menu::{self, EditMenuContent, EditMenuEvent};
 use crate::platform::ios::field_touch::{self, FieldTouchEvent};
 use crate::platform::ios::machine::Event;
-use crate::platform::ios::text::session::SessionId;
+use crate::platform::ios::text::session::{SessionId, select_caret_field_byte};
 use crate::platform::ios::text::undo::{self, ShakeChoice, UndoEffect, UndoEvent};
 use crate::platform::ios::view::{cell_ptr, mutate_text_session, retain_live_view, step_view_retained};
 use crate::platform::ios::{pacing, touch};
@@ -146,7 +146,7 @@ pub(in crate::platform::ios::view) unsafe fn route_touch(
                 if session.needs_layout_rebind() {
                     inner.app.rebind_text_session(&inner.text_sessions, sid);
                 }
-                Some((sid, session.closest_position_to_point(pt, None)))
+                Some((sid, session.closest_field_byte_to_point(pt)?))
             });
             let claimed = was_claiming_handle || now_claiming;
             (claimed, wake, caret_move)
@@ -164,8 +164,10 @@ pub(in crate::platform::ios::view) unsafe fn route_touch(
             );
         }
     }
-    if let Some((sid, pos)) = caret_move {
-        unsafe { mutate_text_session(view, sid, |doc| doc.set_selected_range(pos, pos)) };
+    if let Some((sid, field_byte)) = caret_move {
+        unsafe {
+            mutate_text_session(view, sid, |doc| select_caret_field_byte(doc, field_byte));
+        }
     }
     if needs_wake {
         unsafe { step_view_retained(view, Event::Wake) };
