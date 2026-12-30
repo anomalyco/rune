@@ -478,13 +478,18 @@ fn explicit_a11y_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
 
 #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
 #[doc(hidden)] pub fn queue_delegate(host: &mut SemanticHost<'_>, i: usize, action: Ak) -> bool {
-    let node_id = host.view().node(i).id;
+    let view = host.view();
+    let node_id = view.node(i).id;
+    let proxy = view.node(i).a11y.more.as_deref().is_some_and(|m| m.proxy.actions.is_some()).then_some(node_id);
+    if proxy.is_some() && !explicit_a11y_allowed(view, i, action) {
+        return false;
+    }
     let fence = QueuedActionFence {
         target: element_id(node_id),
         node_id,
         fence: SemanticActionFence::Unfenced,
     };
-    queue_delegate_to(host, i, action, None, fence)
+    queue_delegate_to(host, i, action, proxy, fence)
 }
 
 /// Queues a delegated accessibility action for node `i` if it is enabled, allowed, not

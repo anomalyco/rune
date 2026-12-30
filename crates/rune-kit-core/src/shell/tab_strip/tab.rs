@@ -360,8 +360,8 @@ pub(super) fn needs_client_messages(slot: &El) -> bool {
 }
 
 /// Forwards non-memo `decorate` overrides attached on `t-{id}` onto its `pill` child so clicks,
-/// OS `drag_out`, touch long-press secondary menus, and ARIA relations stay on the `role="tab"` node.
-/// Skips memoized roots so `same_root_el` stays intact.
+/// OS `drag_out`, touch long-press secondary menus, labels, and ARIA relations stay on the
+/// `role="tab"` node. Skips memoized roots so `same_root_el` stays intact.
 #[inline(never)]
 fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f32>) {
     if slot.cold.memo_ref().is_some() { return; }
@@ -376,14 +376,19 @@ fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f3
         }
         None => (None, None, None, None, None, false),
     };
-    let (controls, desc) = match slot.cold.get().and_then(|c| c.a11y.more.as_deref()) {
-        Some(m) if m.controls.is_some() || m.description.is_some() => {
-            let mm = slot.cold.get_mut().a11y.more();
-            (mm.controls.take(), mm.description.take())
-        }
-        _ => (None, None),
+    let label = if slot.cold.get().is_some_and(|c| c.label.is_some()) {
+        slot.cold.get_mut().label.take()
+    } else {
+        None
     };
-    if sec.is_none() && drag_out.is_none() && start.is_none() && end.is_none() && thresh.is_none() && !down && controls.is_none() && desc.is_none() { return; }
+    let (controls, desc, labelled_by) = match slot.cold.get().and_then(|c| c.a11y.more.as_deref()) {
+        Some(m) if m.controls.is_some() || m.description.is_some() || m.labelled_by.is_some() => {
+            let mm = slot.cold.get_mut().a11y.more();
+            (mm.controls.take(), mm.description.take(), mm.labelled_by.take())
+        }
+        _ => (None, None, None),
+    };
+    if sec.is_none() && drag_out.is_none() && start.is_none() && end.is_none() && thresh.is_none() && !down && label.is_none() && controls.is_none() && desc.is_none() && labelled_by.is_none() { return; }
     let pill = &mut slot.children[pi];
     if let Some(f) = sec { pill.handlers.on_secondary_press = Some(f); }
     if let Some(f) = drag_out { pill.handlers.drag_out = Some(f); }
@@ -391,10 +396,12 @@ fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f3
     if let Some(f) = end { pill.handlers.on_drag_end = Some(f); }
     if let Some(t) = thresh { pill.handlers.drag_threshold = Some(t); }
     if down { pill.handlers.press_on_down = true; }
-    if controls.is_some() || desc.is_some() {
+    if let Some(l) = label { pill.cold.get_mut().label = Some(l); } else if labelled_by.is_some() { pill.cold.get_mut().label = None; }
+    if controls.is_some() || desc.is_some() || labelled_by.is_some() {
         let pm = pill.cold.get_mut().a11y.more();
         if let Some(c) = controls { pm.controls = Some(c); }
         if let Some(d) = desc { pm.description = Some(d); }
+        if let Some(lb) = labelled_by { pm.labelled_by = Some(lb); }
     }
 }
 

@@ -599,16 +599,17 @@ impl WebA11yTreeHelpers for RuntimeCore {
             }
         }
         let control_role = roles::web_control_role(n.role());
+        let proxy_actions = n.a11y.more.as_deref().and_then(|m| m.proxy.actions);
         let delegated_control = control_role.is_some()
             && !n.a11y.disabled
-            && self.a11y_role(i).is_some_and(roles::composite_item)
+            && proxy_actions.map_or_else(|| self.a11y_role(i).is_some_and(roles::composite_item), |b| b[0])
             && self.a11y_action_ancestor(i).is_some();
         let range_or_combo = matches!(control_role, Some("combobox" | "slider" | "spinbutton" | "scrollbar"));
         let stateful_control = control_role.is_some()
             && (n.a11y.disabled || self.takes_focus(n) || n.a11y.checked.is_some() || n.focus.selected || n.a11y.expanded.is_some());
         let button_like = raw_href.is_none()
             && n.handlers.on_a11y_action.is_none()
-            && (n.role() == "button" || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
+            && (matches!(n.role(), "button" | "link") || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
             && !n.window_drag().is_drag() && !matches!(n.window_drag(), crate::el::WindowDrag::Resize(_));
         // Only collapse a pressable container into one button when it doesn't wrap an entire
         // multi-block section with independent buttons inside, unless it has an explicit
@@ -630,7 +631,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 item.expanded = n.a11y.expanded;
                 if is_range { item.range = range; item.value_text = value; } else { item.value = value; }
                 self.stamp_mirror_item(&mut item, i, label, help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
-                item.disabled_pressable = item.disabled && !self.node_press_disabled(i) && n.handlers.on_press.is_some();
+                item.disabled_pressable = item.disabled && proxy_actions.is_none() && !self.node_press_disabled(i) && n.handlers.on_press.is_some();
                 if let Some(role) = control_role {
                     item.role = Some(role);
                     item.set = self.mirror_set_pos(i);
@@ -758,15 +759,16 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 if inline_candidate { sink.note_inline_candidate(); }
                 return dfs + 1;
             }
-        } else if !in_control && n.role() == "heading" && let (Some(lbl), _) = self.mirror_name_with_help(i, None) {
-            let mut item = A11yItem::new("heading", &n.path, rect);
-            item.font_size = round1(16.0 * zoom);
-            item.level = Some(n.a11y.level.unwrap_or(2).clamp(1, 6));
+        } else if !in_control
+            && (n.role() == "heading" || (n.role() == "paragraph" && n.text_spec().is_none() && (is_live_text || (rect[2] > 0.0 && rect[3] > 0.0))))
+            && let (Some(lbl), help_as_name) = self.mirror_name_with_help(i, None)
+        {
+            let is_heading = n.role() == "heading";
+            let mut item = A11yItem::new(if is_heading { "heading" } else { "text" }, &n.path, rect);
+            item.font_size = round1(if is_heading { 16.0 } else { 14.0 } * zoom);
+            item.level = is_heading.then(|| n.a11y.level.unwrap_or(2).clamp(1, 6));
             item.live = live;
-            item.busy = busy;
-            item.aria = self.mirror_aria_with(i, state.id_counts);
-            item.test_id = test_id;
-            item.text = lbl;
+            self.stamp_mirror_item(&mut item, i, lbl, help_as_name, !is_heading && self.node_disabled(i), busy, test_id, None, state.id_counts);
             item.id = self.mirror_node_id_with(i, state.id_counts);
             if parent != raw_parent { mark_lifted(sink, raw_parent, parent); }
             sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
