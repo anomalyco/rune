@@ -102,6 +102,8 @@ pub mod tooling {
         use super::*;
         #[path = "trace_tests.rs"]
         mod tests;
+        #[path = "trace/tree_tests.rs"]
+        mod tree_tests;
         #[doc(hidden)]
         #[path = "."]
         pub mod frame {

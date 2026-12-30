@@ -28,10 +28,19 @@ fn shadow_json(s: &crate::el::Shadow) -> Value {
     })
 }
 
+fn outline_json(o: &crate::el::Outline) -> Value {
+    json!({
+        "color": o.color.hex(),
+        "width": r2(o.width),
+        "offset": r2(o.offset),
+    })
+}
+
 #[doc(hidden)] pub fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> Value {
     #[cfg(feature = "media")]
     let videos = rt.videos();
     let shadows = rt.presented_shadows_by_path();
+    let outlines = rt.presented_outlines_by_path();
     let baselines = rt.presented_baselines_by_path();
     let ink_bounds = rt.presented_ink_bounds_by_path();
     // The pointer's shape (`Runtime::cursor`) and the element it is read from.
@@ -71,8 +80,14 @@ fn shadow_json(s: &crate::el::Shadow) -> Value {
                     v["text"] = t.clone().into();
                 }
             }
+            if let Some(c) = e.effective_fill {
+                v["effectiveFill"] = c.hex().into();
+            }
             if let Some(c) = e.border_color {
                 v["borderColor"] = c.hex().into();
+            }
+            if let Some(ol) = outlines.get(&e.path) {
+                v["outline"] = outline_json(ol);
             }
             if let Some(c) = e.text_color {
                 v["color"] = c.hex().into();
