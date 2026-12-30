@@ -36,12 +36,26 @@ use super::{APP_ENTRY, HOST, Host, PENDING_SPECS, ViewBridge, apply_exclude_from
 /// # Safety
 /// `vm` must be the valid `JavaVM*` supplied by ART to `JNI_OnLoad`.
 pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
+    // SAFETY: forwarded directly from caller contract.
+    unsafe { jni_on_load_with_options(vm, entry, true) }
+}
+
+/// Entry point invoked by `rune::android_main!` inside `JNI_OnLoad` with explicit stdio
+/// redirection control.
+///
+/// # Safety
+/// `vm` must be the valid `JavaVM*` supplied by ART to `JNI_OnLoad`.
+pub unsafe fn jni_on_load_with_options(
+    vm: *mut c_void,
+    entry: fn(),
+    redirect_stdio: bool,
+) -> i32 {
     jni_guard(JNI_ERR, || {
         if vm.is_null() { return JNI_ERR; }
         let vm = vm.cast::<JavaVM>();
         bridge::set_java_vm(vm);
         let _ = APP_ENTRY.set(entry);
-        logcat::install();
+        logcat::install(redirect_stdio);
 
         let mut env_ptr: *mut c_void = ptr::null_mut();
         // SAFETY: `vm` is non-null and valid per caller contract; `GetEnv` writes into `env_ptr`.

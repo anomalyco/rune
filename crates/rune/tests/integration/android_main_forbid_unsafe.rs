@@ -8,6 +8,8 @@
 fn start() {}
 
 rune::android_main!(start);
+#[cfg(not(target_os = "android"))]
+rune::android_main!(start, redirect_stdio = false);
 
 #[test]
 fn android_main_compiles_under_forbid_unsafe_code() {

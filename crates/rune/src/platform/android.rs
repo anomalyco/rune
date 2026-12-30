@@ -74,8 +74,10 @@ mod incoming_share_tests;
 pub(crate) mod links;
 #[cfg(test)]
 mod links_tests;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(test, unix)))]
 mod logcat;
+#[cfg(all(test, unix))]
+mod logcat_tests;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
@@ -137,7 +139,7 @@ pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir}
 pub use widget::{notify_widget_view_data_changed, request_widget_update};
 #[cfg(target_os = "android")]
 #[doc(hidden)]
-pub use host::jni_on_load;
+pub use host::{jni_on_load, jni_on_load_with_options};
 #[cfg(target_os = "android")]
 #[allow(unused_imports)]
 pub(crate) use host::{notify_opened, run, run_windows};
