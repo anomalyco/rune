@@ -78,6 +78,8 @@ fn register_native_menu_cold() {
             #[cfg(all(target_os = "linux", feature = "dbus"))]
             shutdown: linux::shutdown,
             #[cfg(target_os = "macos")]
+            shutdown: standard_macos::shutdown,
+            #[cfg(target_os = "macos")]
             bar_waits: || {
                 super::guard::bar_waits_impl();
                 true

@@ -4,19 +4,27 @@
 
 #![allow(unsafe_code)]
 
-use std::{cell::Cell, ptr, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    ptr::{self, NonNull},
+    sync::Arc,
+};
 
 use super::default_macos;
-use super::standard::{self, KeyDown, Standard};
+use super::standard::{self, ArmedRepeat, KeyDown, RepeatBypass, RepeatKeyDown, Standard};
 use crate::runtime::Unhandled;
 use rune_objc::app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowButton,
+    NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSMenu,
+    NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification, NSView, NSWindow,
+    NSWindowButton,
 };
-use rune_objc::foundation::{NSProcessInfo, NSThread};
+use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSProcessInfo, NSThread};
 use rune_objc::{
-    AnyObject, BOOL, NSPoint, NSString, Retained, Sel, class, from_objc_bool, lookup_class,
-    msg_send, objc_bool,
+    AnyObject, BOOL, NSPoint, NSString, RcBlock, Retained, Sel, Weak, class, from_objc_bool,
+    lookup_class, msg_send, objc_bool, sel,
 };
+
+const DID_RESIGN_ACTIVE: &str = "NSApplicationDidResignActiveNotification";
 
 thread_local! {
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
@@ -27,6 +35,282 @@ thread_local! {
     /// What the key a menu item is handing Rune does if no handler takes it: a standard item's
     /// own ⌘-letter, or whatever key an app's `keys_first` item was picked by.
     static UNHANDLED: Cell<Option<(Option<char>, Unhandled)>> = const { Cell::new(None) };
+    /// Held standard menu shortcut allowed to bypass `NSMenu::performKeyEquivalent:` on repeat.
+    static ARMED_REPEAT: RefCell<RepeatBypass> = const { RefCell::new(RepeatBypass::Idle) };
+    /// Weak handle to the `RuneView` that armed `ARMED_REPEAT`, preventing pointer-reuse ABA.
+    static ARMED_VIEW: RefCell<Option<Weak<NSView>>> = const { RefCell::new(None) };
+    /// Lazily installed pre-menu `KeyDown` monitor and tracking/resign-active observers.
+    static REPEAT_MONITOR: RefCell<Option<StandardRepeatMonitor>> = const { RefCell::new(None) };
+    /// Independent from `repeat_macos`'s tracking depth so dropping `Native::repeats` never resets it.
+    static STANDARD_TRACKING_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct StandardRepeatMonitor {
+    token: Retained<AnyObject>,
+    observers: Vec<Retained<AnyObject>>,
+}
+
+impl StandardRepeatMonitor {
+    fn new() -> Option<Self> {
+        if !NSThread::is_main_thread() {
+            return None;
+        }
+        let block = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+            let raw = event.as_ptr();
+            let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: AppKit supplies a live `NSEvent` for this main-thread callback.
+                forward_standard_repeat(unsafe { event.as_ref() })
+            }))
+            .unwrap_or(false);
+            if handled { ptr::null_mut() } else { raw }
+        });
+        // SAFETY: main thread; AppKit copies the block, returns a retained token removed in `Drop`,
+        // and the handler returns either the incoming `NSEvent *` or null.
+        let token = unsafe { NSEvent::add_local_monitor(NSEventMask::KeyDown, &block) }?;
+        let mut monitor = Self { token, observers: Vec::new() };
+        let center = NSNotificationCenter::default_center();
+        // SAFETY: AppKit exports immutable, process-lifetime notification name `NSString *` globals.
+        let tracking = unsafe {
+            [
+                (NSString::retain_ptr(NSMenuDidBeginTrackingNotification), true),
+                (NSString::retain_ptr(NSMenuDidEndTrackingNotification), false),
+            ]
+        };
+        for (name, begin) in tracking {
+            let Some(name) = name else { continue };
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                if !NSThread::is_main_thread() {
+                    return;
+                }
+                STANDARD_TRACKING_DEPTH.with(|depth| {
+                    depth.set(if begin {
+                        depth.get().saturating_add(1)
+                    } else {
+                        depth.get().saturating_sub(1)
+                    });
+                });
+            });
+            // SAFETY: nil object/queue observes AppKit's synchronous tracking notifications; the
+            // block captures only a bool and touches the main-thread cell there; removed in `Drop`.
+            let observer = unsafe { center.add_observer_for_name(Some(&name), None, None, &block) };
+            monitor.observers.push(observer);
+        }
+        let resign_name = NSString::from_str(DID_RESIGN_ACTIVE);
+        let resign_block = RcBlock::new(|_: NonNull<NSNotification>| {
+            if NSThread::is_main_thread() {
+                disarm_repeat();
+            }
+        });
+        // SAFETY: nil object/queue observes `NSApplicationDidResignActiveNotification`; the block
+        // captures nothing and disarms only on the main thread; removed in `Drop`.
+        let resign_observer =
+            unsafe { center.add_observer_for_name(Some(&resign_name), None, None, &resign_block) };
+        monitor.observers.push(resign_observer);
+        Some(monitor)
+    }
+}
+
+impl Drop for StandardRepeatMonitor {
+    fn drop(&mut self) {
+        if !NSThread::is_main_thread() {
+            return;
+        }
+        // SAFETY: `self.token` came from `NSEvent::add_local_monitor` on the main thread.
+        unsafe { NSEvent::remove_monitor(&self.token) };
+        let center = NSNotificationCenter::default_center();
+        for observer in &self.observers {
+            center.remove_observer(observer);
+        }
+        STANDARD_TRACKING_DEPTH.try_with(|depth| depth.set(0)).ok();
+    }
+}
+
+/// Clears any armed standard-menu repeat bypass (for example when the menu bar changes or the app
+/// resigns active) so the next press routes through AppKit's `NSMenu` again.
+#[doc(hidden)] pub fn disarm_repeat() {
+    ARMED_REPEAT
+        .try_with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                guard.disarm();
+            }
+        })
+        .ok();
+    ARMED_VIEW
+        .try_with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                *guard = None;
+            }
+        })
+        .ok();
+}
+
+/// Removes the lazily installed standard-menu repeat monitor and observers before process exit.
+#[doc(hidden)] pub fn shutdown() {
+    if !NSThread::is_main_thread() {
+        return;
+    }
+    disarm_repeat();
+    REPEAT_MONITOR
+        .try_with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                drop(guard.take());
+            }
+        })
+        .ok();
+}
+
+fn is_repeat_armed() -> bool {
+    ARMED_REPEAT.with(|slot| slot.try_borrow().is_ok_and(|g| g.is_armed()))
+}
+
+fn arm_repeat(
+    view: &NSView,
+    window_number: isize,
+    role: standard::Role,
+    key_code: u16,
+    event: &NSEvent,
+) {
+    let has_monitor = REPEAT_MONITOR.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = StandardRepeatMonitor::new();
+        }
+        guard.is_some()
+    });
+    if !has_monitor {
+        disarm_repeat();
+        return;
+    }
+    let chars = event.characters_ignoring_modifiers().map(|s| s.to_string()).unwrap_or_default();
+    let armed = ARMED_REPEAT.with(|slot| {
+        slot.borrow_mut().arm(ArmedRepeat {
+            role,
+            window_number,
+            view_addr: ptr::from_ref(view).addr(),
+            key_code,
+            flags: event.modifier_flags().0,
+            chars,
+        })
+    });
+    ARMED_VIEW.with(|slot| {
+        *slot.borrow_mut() = armed.then(|| Weak::new(view));
+    });
+}
+
+fn menu_has_available_responder_item(menu: &NSMenu, action: Sel) -> bool {
+    for i in 0..menu.number_of_items() {
+        let Some(item) = menu.item_at_index(i) else { continue };
+        if super::repeat_macos::item_is_hidden(&item)
+            || !super::repeat_macos::item_is_enabled(&item)
+        {
+            continue;
+        }
+        if let Some(submenu) = item.submenu() {
+            if menu_has_available_responder_item(&submenu, action) {
+                return true;
+            }
+            continue;
+        }
+        // SAFETY: `item` is a live `NSMenuItem` on the main thread; `-action` returns a nullable
+        // `SEL` and `-target` returns a nullable `+0` `id`.
+        let (item_action, target): (Option<Sel>, *mut AnyObject) =
+            unsafe { (msg_send![&item, action], msg_send![&item, target]) };
+        if item_action == Some(action)
+            && target.is_null()
+            && (!item.key_equivalent().is_empty()
+                || super::repeat_macos::has_user_key_equivalent(&item))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `app.mainMenu` currently contains a visible, enabled, nil-target `NSMenuItem` for
+/// `action` with a non-empty key equivalent (or System Settings user override).
+#[doc(hidden)] pub fn has_available_responder_item(app: &NSApplication, action: Sel) -> bool {
+    app.main_menu().is_some_and(|menu| menu_has_available_responder_item(&menu, action))
+}
+
+fn forward_standard_repeat(event: &NSEvent) -> bool {
+    // Zero ObjC sends on the common path when no repeatable standard shortcut is armed.
+    if !NSThread::is_main_thread() || !is_repeat_armed() {
+        return false;
+    }
+    if !event.is_a_repeat().unwrap_or(false) || STANDARD_TRACKING_DEPTH.with(Cell::get) > 0 {
+        disarm_repeat();
+        return false;
+    }
+    // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
+    let app = unsafe { NSApplication::shared_application() };
+    // SAFETY: `app` is a live `NSApplication` on the main thread; `-modalWindow` returns nullable `NSWindow *`.
+    let modal: *mut AnyObject = unsafe { msg_send![&app, modalWindow] };
+    if !modal.is_null() {
+        disarm_repeat();
+        return false;
+    }
+    let Some(window) = app.key_window() else {
+        disarm_repeat();
+        return false;
+    };
+    // SAFETY: `window` is a live `NSWindow` on the main thread; `-attachedSheet` returns nullable `NSWindow *`.
+    let sheet: *mut NSWindow = unsafe { msg_send![window.as_objc_ptr(), attachedSheet] };
+    if !sheet.is_null() {
+        disarm_repeat();
+        return false;
+    }
+    let Some(class) = lookup_class(c"RuneView") else {
+        disarm_repeat();
+        return false;
+    };
+    let Some(responder) = window.first_responder().filter(|r| r.is_kind_of_class(class)) else {
+        disarm_repeat();
+        return false;
+    };
+    // SAFETY: `RuneView` is a subclass of `NSView`, verified via `is_kind_of_class`.
+    let view: Retained<NSView> = unsafe { responder.cast::<NSView>() };
+    let same_live_view = ARMED_VIEW.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(Weak::load)
+            .is_some_and(|armed| ptr::eq(armed.as_ptr(), view.as_ptr()))
+    });
+    if !same_live_view {
+        disarm_repeat();
+        return false;
+    }
+    let chars = event.characters_ignoring_modifiers().map(|s| s.to_string()).unwrap_or_default();
+    let press = RepeatKeyDown {
+        repeat: true,
+        key_code: event.key_code(),
+        flags: event.modifier_flags().0,
+        chars: &chars,
+        event_window_number: event.window_number(),
+        key_window_number: window.window_number(),
+        responder_addr: ptr::from_ref::<NSView>(&view).addr(),
+    };
+    let Some(role) = ARMED_REPEAT.with(|slot| slot.borrow_mut().match_or_disarm(press)) else {
+        ARMED_VIEW.with(|slot| *slot.borrow_mut() = None);
+        return false;
+    };
+    let Some(item) = standard::by_role(role) else {
+        disarm_repeat();
+        return false;
+    };
+    let action = match role {
+        standard::Role::Paste => sel!(paste:),
+        _ => {
+            disarm_repeat();
+            return false;
+        }
+    };
+    if !has_available_responder_item(&app, action) {
+        disarm_repeat();
+        return false;
+    }
+    // SAFETY: main thread; `view` is a live `RuneView` and `event` is the incoming `KeyDown`.
+    unsafe { perform_with_event(&view, item, Some(event), false) };
+    true
 }
 
 /// At a window's start: the standard items, when the app asked (`App::standard_menus`) or the
@@ -194,7 +478,32 @@ fn validate_standard_item(view: &NSView, item: &rune_objc::app_kit::NSMenuItem) 
 }
 
 unsafe fn perform(view: &NSView, item: &Standard) {
+    // SAFETY: caller guarantees main-thread execution (menu action).
+    let app = unsafe { NSApplication::shared_application() };
+    let current = app.current_event().filter(|e| e.event_type() == NSEventType::KeyDown);
+    // SAFETY: caller guarantees main-thread execution and a live `RuneView`.
+    unsafe { perform_with_event(view, item, current.as_deref(), true) };
+}
+
+unsafe fn perform_with_event(
+    view: &NSView,
+    item: &Standard,
+    current: Option<&NSEvent>,
+    from_menu: bool,
+) {
     let window = view.window();
+    if from_menu {
+        // Arm before forwarding `keyDown:` so a synchronous menu update or deactivation inside the
+        // handler keeps the bypass disarmed instead of being overwritten on return.
+        if item.role.bypasses_menu_flash_on_repeat()
+            && let (Some(event), Some(win)) = (current, window.as_deref())
+            && let Some(key_code) = event.key_code()
+        {
+            arm_repeat(view, win.window_number(), item.role, key_code, event);
+        } else {
+            disarm_repeat();
+        }
+    }
     let (kind, then) = match item.role {
         standard::Role::Close => (Some(NSWindowButton::CloseButton), Some(Unhandled::Close)),
         standard::Role::Minimize => {
@@ -212,10 +521,7 @@ unsafe fn perform(view: &NSView, item: &Standard) {
                 from_objc_bool(ok)
             },
         );
-    // SAFETY: caller guarantees main-thread execution (menu action).
-    let app = unsafe { NSApplication::shared_application() };
-    let current = app.current_event().filter(|e| e.event_type() == NSEventType::KeyDown);
-    let route = standard::route(item, button, current.as_deref().map(key_down).as_ref());
+    let route = standard::route(item, button, current.map(key_down).as_ref());
     // winit hands the press to the host synchronously, which takes this; clear it anyway.
     UNHANDLED.with(|u| u.set(then.filter(|_| route.then_button).map(|then| (Some(item.key), then))));
     // SAFETY: main thread; `view` is a live `RuneView`.
