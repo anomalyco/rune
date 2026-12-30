@@ -19,6 +19,9 @@ use super::image_stamps::ImageStamps;
 use super::shade::{Clip, has_sides, is_slanted};
 use rune_paint::{INSTANCE_WORDS, Instance, Kind, SpatialNode, corner_extent, shader_consts, word};
 
+mod spatial;
+use self::spatial::{clip_edges_compatible, effective_instance, overlap_rect, spatial_compatible};
+
 /// What the last frame drew, kept for the next frame's comparison.
 pub(super) struct Prev {
     pub instances: Vec<Instance>,
@@ -358,32 +361,15 @@ fn movable(kind: Option<Kind>) -> bool {
     }
 }
 
-/// Whether each clip edge of `a` either stayed equal to `b` or shifted with `(dx, dy)`.
-#[inline]
-fn clip_edges_compatible(a: [f32; 4], b: [f32; 4], dx: i32, dy: i32) -> bool {
-    let (fdx, fdy) = (dx as f32, dy as f32);
-    let ok = |ae: f32, be: f32, d: f32| ae == be || ae == be + d;
-    ok(a[0], b[0], fdx) && ok(a[1], b[1], fdy) && ok(a[2], b[2], fdx) && ok(a[3], b[3], fdy)
-}
-
-/// Pixels whose centres lie where `a`'s clip is whole now and `b`'s clip was whole `(dx, dy)` back.
-fn overlap_rect(a: &Instance, b: &Instance, dx: i32, dy: i32, size: (u32, u32)) -> [u32; 4] {
-    let inset = Clip::of(a).inset();
-    let (w, h) = (size.0 as f32, size.1 as f32);
-    let whole = |c: [f32; 4]| [(c[0] + inset[0]).max(0.0), (c[1] + inset[1]).max(0.0), (c[2] - inset[2]).min(w), (c[3] - inset[3]).min(h)];
-    let (nw, ow) = (whole(a.clip), whole(b.clip));
-    let (x0, y0) = (nw[0].max(ow[0] + dx as f32), nw[1].max(ow[1] + dy as f32));
-    let (x1, y1) = (nw[2].min(ow[2] + dx as f32), nw[3].min(ow[3] + dy as f32));
-    [
-        (x0 - 0.5).ceil().max(0.0) as u32,
-        (y0 - 0.5).ceil().max(0.0) as u32,
-        ((x1 - 0.5).floor() + 1.0).max(0.0) as u32,
-        ((y1 - 0.5).floor() + 1.0).max(0.0) as u32,
-    ]
-}
-
-fn vote_axis(old: &[Instance], scene: &Scene<'_>, scratch: &mut ScrollScratch, axis: Axis) -> Option<(i32, i32, [u32; 4])> {
+fn vote_axis(
+    old: &[Instance],
+    old_nodes: &[SpatialNode],
+    scene: &Scene<'_>,
+    scratch: &mut ScrollScratch,
+    axis: Axis,
+) -> Option<(i32, i32, [u32; 4])> {
     let voter = |i: &Instance| matches!(i.kind(), Some(Kind::Glyph | Kind::Rect));
+    let new_nodes = scene.spatial_nodes;
     scratch.by_key.clear();
     scratch.by_key.extend(old.iter().enumerate().filter(|(_, i)| voter(i)).map(|(m, i)| (key_for(i, axis), m as u32)));
     scratch.peak_by_key = scratch.peak_by_key.max(scratch.by_key.len());
@@ -398,22 +384,28 @@ fn vote_axis(old: &[Instance], scene: &Scene<'_>, scratch: &mut ScrollScratch, a
         if end == 0 || (axis == Axis::Both && end > MAX_2D_BUCKET) { continue; }
         // One vote each, for the smallest move that explains it: repeated glyphs match other
         // positions too, and staying put (0, 0) beats them.
-        let mut best: Option<(i32, i32, u32, &Instance)> = None;
+        let a = effective_instance(new_nodes, i);
+        let mut best: Option<(i32, i32, u32, Instance)> = None;
         for e in &bucket[..end] {
             let o = &old[e.1 as usize];
-            let dx = if axis == Axis::Vertical { 0.0 } else { i.rect[0] - o.rect[0] };
-            let dy = if axis == Axis::Horizontal { 0.0 } else { i.rect[1] - o.rect[1] };
+            let sid = o.spatial_id();
+            let off = if sid == 0 { [0.0, 0.0] } else { crate::spatial_node_at(old_nodes, sid).offset };
+            let ox = if off[0] != 0.0 { o.rect[0] + off[0] } else { o.rect[0] };
+            let oy = if off[1] != 0.0 { o.rect[1] + off[1] } else { o.rect[1] };
+            let dx = if axis == Axis::Vertical { 0.0 } else { a.rect[0] - ox };
+            let dy = if axis == Axis::Horizontal { 0.0 } else { a.rect[1] - oy };
             if dx.fract() != 0.0 || dy.fract() != 0.0 || dx.abs() >= max_dx || dy.abs() >= max_dy { continue; }
             let (idx, idy) = (dx as i32, dy as i32);
             let dist = idx.unsigned_abs().saturating_add(idy.unsigned_abs());
             if best.is_some_and(|b| dist >= b.2) { continue; }
-            if !clip_edges_compatible(i.clip, o.clip, idx, idy) || !moved_by(i, o, idx, idy) { continue; }
-            best = Some((idx, idy, dist, o));
+            let b = effective_instance(old_nodes, o);
+            if !clip_edges_compatible(a.clip, b.clip, idx, idy) || !moved_by(&a, &b, idx, idy) { continue; }
+            best = Some((idx, idy, dist, b));
             if dist == 0 { break; }
         }
-        let Some((dx, dy, _, o)) = best else { continue };
+        let Some((dx, dy, _, b)) = best else { continue };
         if dx == 0 && dy == 0 { continue; }
-        let r = overlap_rect(i, o, dx, dy, scene.size);
+        let r = overlap_rect(&a, &b, dx, dy, scene.size);
         if r[2] <= r[0] || r[3] <= r[1] { continue; }
         match scratch.votes.iter_mut().find(|v| v.0 == (dx, dy)) {
             Some(v) => {
@@ -441,9 +433,10 @@ pub(super) fn plan<'a>(
     scratch.used_since_trim = true;
     if prev.bins.cols != bins.cols || prev.bins.rows != bins.rows || !super::painter::same_render_flags(prev.flags, scene.flags()) { return None; }
     let old = &prev.instances;
-    let (dx, dy, rect) = vote_axis(old, scene, scratch, Axis::Vertical)
-        .or_else(|| vote_axis(old, scene, scratch, Axis::Horizontal))
-        .or_else(|| vote_axis(old, scene, scratch, Axis::Both))?;
+    let old_nodes = &prev.spatial_nodes;
+    let (dx, dy, rect) = vote_axis(old, old_nodes, scene, scratch, Axis::Vertical)
+        .or_else(|| vote_axis(old, old_nodes, scene, scratch, Axis::Horizontal))
+        .or_else(|| vote_axis(old, old_nodes, scene, scratch, Axis::Both))?;
     // Precompute current-frame texel hashes once per `Kind::Image` instance when any page stamp
     // changed or is untracked, so `same` verifies pixel content in O(log K) per tile without
     // re-hashing an image across every tile it spans.
@@ -573,13 +566,14 @@ fn same(
     back: [f32; 4],
     both: [f32; 4],
 ) -> bool {
-    let (a, b) = (&scene.instances[n as usize], &prev.instances[m as usize]);
-    let kind = a.kind();
+    let (a_raw, b_raw) = (&scene.instances[n as usize], &prev.instances[m as usize]);
+    let kind = a_raw.kind();
     if !movable(kind) { return false; }
     // Resolve `Layer` and `LayerEnd` before `words(a) == words(b)` so zero-payload `LayerEnd`
     // records compare via their opening `Kind::Layer` across `(dx, dy)` instead of `(0, 0)`.
     if matches!(kind, Some(Kind::Layer | Kind::LayerEnd)) {
-        if b.kind() != kind { return false; }
+        if b_raw.kind() != kind { return false; }
+        if a_raw.spatial_id() != 0 || b_raw.spatial_id() != 0 { return false; }
         let (Some(&p), Some(&q)) = (bins.scope.get(&n), prev.bins.scope.get(&m)) else { return false };
         let (l, o) = (&bins.layers[p as usize], &prev.bins.layers[q as usize]);
         if l.turn.is_some() || l.cache_ref.is_some() || l.cpu_effect
@@ -595,9 +589,36 @@ fn same(
             _ => scope_marker_same(scene, prev, (l, n), (o, m), (dx, dy), (r, back, both)),
         };
     }
+    let (a_sid, b_sid) = (a_raw.spatial_id(), b_raw.spatial_id());
+    if a_sid != 0 || b_sid != 0 {
+        if a_sid != b_sid
+            || !spatial_compatible(
+                scene.spatial_nodes,
+                &prev.spatial_nodes,
+                a_sid,
+                dx,
+                dy,
+                r,
+                back,
+                scene.fade_stops,
+            )
+        {
+            return false;
+        }
+    }
+    let (a_eff, b_eff);
+    let (a, b): (&Instance, &Instance) = if a_sid == 0 && b_sid == 0 {
+        (a_raw, b_raw)
+    } else {
+        a_eff = effective_instance(scene.spatial_nodes, a_raw);
+        b_eff = effective_instance(&prev.spatial_nodes, b_raw);
+        (&a_eff, &b_eff)
+    };
     if words(a) == words(b) {
         // In place: it must look the same everywhere it reaches over both.
-        return flat_over(a, both) || (dx == 0 && rows_alike(a, both, scene.dither)) || (dy == 0 && cols_alike(a, both));
+        return flat_over(a, both)
+            || (a_sid == 0
+                && ((dx == 0 && rows_alike(a, both, scene.dither)) || (dy == 0 && cols_alike(a, both))));
     }
     if !moved_by(a, b, dx, dy) { return false; }
     if scene.dither && is_dithered(a, kind) && !dither_shift_exact(a, b, dx, dy) { return false; }
@@ -697,6 +718,9 @@ fn inline_cutout_moved(
     }) { return false; }
     let (Some(ba), Some(bb)) = (scene.instances.get(l.begin as usize), prev.instances.get(o.begin as usize)) else { return false };
     let (Some(la), Some(lb)) = (scene.instances.get(sa.leaf as usize), prev.instances.get(sb.leaf as usize)) else { return false };
+    if ba.spatial_id() != 0 || bb.spatial_id() != 0 || la.spatial_id() != 0 || lb.spatial_id() != 0 {
+        return false;
+    }
     moved_by(ba, bb, dx, dy) && clip_same(ba, bb, dx, dy, r, back, both)
         && moved_by(la, lb, dx, dy) && clip_same(la, lb, dx, dy, r, back, both)
         && !(la.kind() == Some(Kind::Image) && stamps.page_changed(scene, la) && !image_same(prev, new_images, sa.leaf, sb.leaf))
@@ -710,6 +734,7 @@ fn scope_marker_same(
 ) -> bool {
     let (Some(ba), Some(bb)) = (scene.instances.get(l.begin as usize), prev.instances.get(o.begin as usize)) else { return false };
     if ba.kind() != Some(Kind::Layer) || bb.kind() != Some(Kind::Layer) { return false; }
+    if ba.spatial_id() != 0 || bb.spatial_id() != 0 { return false; }
     if words(ba) == words(bb) {
         return layer_props_same(l, o, n, m, 0, 0) && layer_covers(scene, l, both, dx, dy);
     }
