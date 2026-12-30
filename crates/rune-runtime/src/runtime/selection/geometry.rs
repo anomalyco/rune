@@ -7,6 +7,54 @@ use super::*;
 use crate::TextCaretGeometry;
 
 impl RuntimeCore {
+    /// Resolves text field `i`'s unturned window-space border box, unturned pointer `(ux, uy)`,
+    /// and drawn scale `z`.
+    ///
+    /// When an intervening same-frame commit clears `tree.built` before the next paint pass,
+    /// reuses the field's last-painted slot so scroll offsets (including active `SpatialNode`
+    /// offsets), scale, rotation, and live transforms stay aligned with what was pressed.
+    /// Falls back to the scrolled, sticky- and anchor-adjusted layout box when no valid
+    /// painted slot remains.
+    pub(super) fn input_box_and_point(&self, i: usize, x: f32, y: f32) -> ([f32; 4], f32, f32, f32) {
+        let drawn_len = self.paint.drawn.len();
+        if self.tree.built && drawn_len == self.tree.slot_cap() {
+            let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
+            let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+            return (rect, ux, uy, z);
+        }
+        if drawn_len > 0
+            && !self.tree.built_compacted()
+            && drawn_len == self.tree.built_slot_cap()
+            && let Some(bi) = self.tree.built_slot_of_id(i, self.tree.node(i).id)
+            && self.built_slot_has_drawn_box(bi)
+        {
+            let (rect, ux, uy) = self.unturned_box_and_point(bi, x, y);
+            let z = self.paint.drawn_scale.get(bi).copied().unwrap_or(1.0).max(1e-4);
+            return (rect, ux, uy, z);
+        }
+        let win = self.anchor_window_bounds(false);
+        let mut rect = self.anchored_target_tree(i, win);
+        let dy = self.stack_row_dy_in_tree(i) + self.root_y_offset();
+        rect[1] += dy;
+        rect[3] += dy;
+        (rect, x, y, 1.0)
+    }
+
+    /// Whether `unturned_box_and_point(bi, ..)` can read last-painted buffers for built slot `bi`
+    /// without indexing `self.tree` at `bi` (which may hold a different node after a commit).
+    fn built_slot_has_drawn_box(&self, bi: usize) -> bool {
+        if self.turn_of(bi).is_some() && self.paint.unturned_drawn.get(bi).is_some() {
+            return true;
+        }
+        let has_rect = self.paint.drawn.get(bi).is_some_and(|d| d[2] > 0.0 || d[3] > 0.0);
+        if !has_rect {
+            return false;
+        }
+        !self.paint.spatial.is_active()
+            || self.paint.spatial.cur_sid_of(bi) != 0
+            || self.paint.seen().get(bi).copied().unwrap_or(false)
+    }
+
     fn queryable_text_field(
         &self,
         key: &str,
