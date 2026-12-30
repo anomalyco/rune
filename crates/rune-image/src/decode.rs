@@ -497,13 +497,13 @@ pub(crate) fn is_svg(bytes: &[u8]) -> bool {
     bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<')
 }
 
-#[cfg(all(unix, any(feature = "avif", feature = "heif")))]
+#[cfg(all(unix, any(feature = "avif", feature = "heif", feature = "webm")))]
 const UNIX_O_NONBLOCK: Option<i32> = Some(libc::O_NONBLOCK);
-#[cfg(all(unix, not(any(feature = "avif", feature = "heif")), target_vendor = "apple"))]
+#[cfg(all(unix, not(any(feature = "avif", feature = "heif", feature = "webm")), target_vendor = "apple"))]
 const UNIX_O_NONBLOCK: Option<i32> = Some(0x0004);
-#[cfg(all(unix, not(any(feature = "avif", feature = "heif")), any(target_os = "linux", target_os = "android"), any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv64")))]
+#[cfg(all(unix, not(any(feature = "avif", feature = "heif", feature = "webm")), any(target_os = "linux", target_os = "android"), any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv64")))]
 const UNIX_O_NONBLOCK: Option<i32> = Some(0x0800);
-#[cfg(all(unix, not(any(feature = "avif", feature = "heif", target_vendor = "apple", all(any(target_os = "linux", target_os = "android"), any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv64"))))))]
+#[cfg(all(unix, not(any(feature = "avif", feature = "heif", feature = "webm", target_vendor = "apple", all(any(target_os = "linux", target_os = "android"), any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv64"))))))]
 const UNIX_O_NONBLOCK: Option<i32> = None;
 
 /// Reads a regular file up to [`MAX_ALLOC`] bytes, refusing directories, FIFOs, sockets and
@@ -597,7 +597,9 @@ fn may_be_animated(bytes: &[u8]) -> bool {
     }
     #[cfg(all(any(feature = "animated", test), feature = "heif", any(unix, windows)))]
     if crate::header::heif_seq::is_heif_sequence(bytes) { return true; }
-    #[cfg(not(any(feature = "png", all(any(feature = "animated", test), not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "heif", any(unix, windows)))))))]
+    #[cfg(all(any(feature = "animated", test), feature = "webm", any(unix, windows)))]
+    if crate::header::webm_probe::is_webm(bytes) { return true; }
+    #[cfg(not(any(feature = "png", all(any(feature = "animated", test), not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))))))]
     let _ = bytes;
     false
 }
@@ -704,7 +706,7 @@ pub(crate) fn decode_alive(
         };
         #[cfg(any(
             feature = "png",
-            all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "heif", any(unix, windows))))
+            all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))
         ))]
         if let Some(target) = resize
             && target.preserve_intrinsic
@@ -752,6 +754,14 @@ pub(crate) fn decode_alive(
         if !alive() { return None; }
         if bmff::is_heif(&bytes) {
             let (w, h, rgba, gamut) = match heif::rgba_with_limits(&bytes, src_limits) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e.into())),
+            };
+            return finish_rgba_decoded_alive(w, h, rgba, gamut, resize, limits, alive);
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if crate::header::webm_probe::is_webm(&bytes) {
+            let (w, h, rgba, gamut) = match crate::webm::rgba_with_limits(&bytes, src_limits) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e.into())),
             };

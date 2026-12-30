@@ -396,6 +396,11 @@ exr = ["rune-image?/exr"]
 # system `libheif` (`libheif.so.1` / `libheif.1.dylib` / `heif.dll`) with no compile-time C
 # headers required. Off, HEIF/HEIC bytes resolve to `Image::error`. No effect on web.
 heif = ["rune-image?/heif"]
+# WebM `V_VP9` clips with optional `AlphaMode = 1` (`BlockAdditions`) transparency, demuxed in
+# pure Rust and decoded natively via runtime-loaded `libvpx` (`libvpx.so.*` / `libvpx.dylib` /
+# `vpx.dll`, decoder ABI 12) with no compile-time C headers required. Off, WebM bytes resolve to
+# `Image::error`. No effect on web.
+webm = ["rune-image?/webm"]
 # Platform text-to-speech synthesis (`rune::speech`): AVSpeechSynthesizer on macOS/iOS,
 # SAPI 5 on Windows, pure-Rust SSIP (`speech-dispatcher`) on Linux, Web Speech API on
 # browser `wasm32`, and deterministic `FakeSpeech` everywhere. Off by default so apps

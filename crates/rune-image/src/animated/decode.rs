@@ -39,6 +39,10 @@ fn sniff(bytes: &[u8]) -> Option<Kind> {
     if crate::header::heif_seq::is_heif_sequence(bytes) {
         return Some(Kind::Heif);
     }
+    #[cfg(all(feature = "webm", any(unix, windows)))]
+    if crate::header::webm_probe::is_webm(bytes) {
+        return Some(Kind::Webm);
+    }
     None
 }
 
@@ -80,6 +84,11 @@ pub(crate) fn open_frames(
         Kind::Heif => {
             let opened = crate::heif::HeifFrames::open(bytes, limits, scaled)?;
             Ok((CodecFrames::Heif(opened.frames), opened.size))
+        }
+        #[cfg(all(feature = "webm", any(unix, windows)))]
+        Kind::Webm => {
+            let opened = crate::webm::WebmFrames::open(bytes, limits, scaled)?;
+            Ok((CodecFrames::Webm(Box::new(opened.frames)), opened.size))
         }
         _ => {
             let _ = (bytes, limits, scaled);
@@ -205,6 +214,20 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
                     limits,
                 ),
                 Err(crate::HeifError::CodecUnavailable(_)) => AnimatedFirstFrame::NotAnimated,
+                Err(err) => AnimatedFirstFrame::Done(Err(err.into())),
+            }
+        }
+        #[cfg(all(feature = "webm", any(unix, windows)))]
+        Kind::Webm => {
+            match crate::webm::rgba_with_limits(bytes, limits.for_source_decode()) {
+                Ok((w, h, raw, gamut)) => finish_first_frame_rgba(
+                    (w, h),
+                    raw,
+                    None,
+                    Some(gamut),
+                    crate::decode::orient::Orientation::NoTransforms,
+                    limits,
+                ),
                 Err(err) => AnimatedFirstFrame::Done(Err(err.into())),
             }
         }
@@ -406,6 +429,17 @@ pub(crate) fn decode_with_limits(
             Err(crate::HeifError::CodecUnavailable(_)) => return AnimatedDecode::NotAnimated,
             Err(err) => return AnimatedDecode::Done(Err(err.into())),
         },
+        #[cfg(all(feature = "webm", any(unix, windows)))]
+        Kind::Webm => match crate::webm::WebmFrames::open(Arc::clone(bytes), limits, scaled) {
+            Ok(opened) => (
+                opened.size,
+                None::<Vec<u8>>,
+                Some(opened.gamut),
+                CodecFrames::Webm(Box::new(opened.frames)),
+                opened.plays,
+            ),
+            Err(err) => return AnimatedDecode::Done(Err(err.into())),
+        },
         _ => return AnimatedDecode::NotAnimated,
     };
     let (w, h) = size;
@@ -474,6 +508,21 @@ pub(crate) fn decode_with_limits(
             #[cfg(all(feature = "heif", any(unix, windows)))]
             Kind::Heif => match &frames {
                 CodecFrames::Heif(h) => h.scan_delays_ms().map(|delays| {
+                    let mut elapsed = 0.0;
+                    delays
+                        .into_iter()
+                        .map(|ms| {
+                            elapsed += scan::frame_duration_secs(ms);
+                            elapsed
+                        })
+                        .collect::<Vec<f64>>()
+                }),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            },
+            #[cfg(all(feature = "webm", any(unix, windows)))]
+            Kind::Webm => match &frames {
+                CodecFrames::Webm(w) => w.scan_delays_ms().map(|delays| {
                     let mut elapsed = 0.0;
                     delays
                         .into_iter()

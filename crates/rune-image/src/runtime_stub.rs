@@ -484,6 +484,7 @@ pub(crate) mod probe {
         Exr,
         Ktx2,
         Heif,
+        Webm,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

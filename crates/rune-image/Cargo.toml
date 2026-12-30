@@ -129,6 +129,13 @@ exr = ["runtime", "dep:rune-exr"]
 # before pixel decoding, decodes on the caller's thread, and applies embedded ICC / nclx colour
 # metadata. Off, HEIF/HEIC bytes resolve to `Image::error` and nothing extra is linked.
 heif = ["runtime", "dep:libc"]
+# WebM `V_VP9` clips with optional `AlphaMode = 1` (`BlockAdditions`) transparency (for silent
+# looping video stickers and inline custom emoji; audio tracks are ignored), demuxed in pure Rust
+# and decoded natively via runtime-loaded `libvpx` (`libvpx.so.*` / `libvpx.dylib` / `vpx.dll`,
+# decoder ABI 12 / `libvpx` 1.8+) with no compile-time C headers or static linkage required. Plays
+# all frames when `animated` is also enabled, or decodes frame 0 as a still when `animated` is off
+# or `first_frame_only` is set. Off, WebM bytes resolve to `Image::error`. No effect on web.
+webm = ["runtime", "dep:libc"]
 # Exposes internal per-thread mip-build counters to `rune`'s unit test suite (`[dev-dependencies]` only).
 test-hooks = ["runtime"]
 

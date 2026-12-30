@@ -6,7 +6,7 @@
 
 /// Converts a frame delay in milliseconds to seconds using browser timing rules:
 /// delays of 10 ms or less display for 100 ms so "as fast as possible" files do not spin.
-#[cfg_attr(not(any(test, feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)), all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(crate) fn frame_duration_secs(ms: f64) -> f64 {
     if !ms.is_finite() || ms <= 10.0 { 0.1 } else { ms / 1000.0 }
 }

@@ -46,6 +46,8 @@ pub enum RasterFormat {
     Ktx2,
     /// HEIF/HEIC ISO-BMFF container (excluding AVIF).
     Heif,
+    /// WebM EBML container with a `V_VP9` video track (probed on native targets).
+    Webm,
 }
 
 /// Bounded raster header metadata returned by [`probe_raster`] and [`probe_raster_with_format`]
@@ -190,7 +192,7 @@ fn upright_size_for_validated(format: RasterFormat, bytes: &[u8], w: u32, h: u32
         RasterFormat::Png => png_upright_size(bytes, w, h),
         RasterFormat::Jpeg => jpeg_upright_size(bytes, w, h),
         RasterFormat::Webp => webp_upright_size(bytes, w, h),
-        RasterFormat::Gif | RasterFormat::Bmp | RasterFormat::Ico | RasterFormat::Exr => {
+        RasterFormat::Gif | RasterFormat::Bmp | RasterFormat::Ico | RasterFormat::Exr | RasterFormat::Webm => {
             Some([w, h])
         }
         RasterFormat::Avif | RasterFormat::Heif => header::bmff::upright_size(bytes, w, h),

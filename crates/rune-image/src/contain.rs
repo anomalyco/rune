@@ -154,6 +154,19 @@ pub fn raster_rgba_contain(
         }
         heif::rgba_with_limits(bytes, limits.for_source_decode()).map_err(ImageError::from)?
     } else {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if crate::header::webm_probe::is_webm(bytes) {
+            #[cfg(all(feature = "webm", any(unix, windows)))]
+            {
+                let (cw, ch) = crate::header::webm_probe::dimensions_with_limits(bytes, limits.for_source_decode())?;
+                let (out_w, out_h) = contain_dimensions(cw, ch, max_width, max_height);
+                if !limits.fits(out_w, out_h, 4) {
+                    return Err(over_budget());
+                }
+            }
+            let (w, h, rgba, gamut) = crate::webm::rgba_with_limits(bytes, limits.for_source_decode())?;
+            return finish_contain(w, h, rgba, gamut, max_width, max_height, limits);
+        }
         decode_other_raster(bytes, max_width, max_height, limits)?
     };
 

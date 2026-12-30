@@ -391,14 +391,14 @@ fn push_unique_source(
 /// Shared handle for a memory-bounded streamed animation.
 pub(crate) struct StreamMotion {
     pub(super) id: u64,
-    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))), allow(dead_code))]
     pub(super) kind: Kind,
     pub(super) bytes: Arc<[u8]>,
-    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))), allow(dead_code))]
     pub(super) max_px: Option<u32>,
-    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))), allow(dead_code))]
     pub(super) limits: ImageLimits,
-    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))), allow(dead_code))]
     pub(super) transform: Option<icc::Transform>,
     ends: Vec<f64>,
     valid_frames: AtomicUsize,
@@ -409,7 +409,7 @@ pub(crate) struct StreamMotion {
 }
 
 impl StreamMotion {
-    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))), allow(dead_code))]
     pub(super) fn new(
         kind: Kind,
         bytes: Arc<[u8]>,
@@ -625,7 +625,7 @@ impl StreamMotion {
             let mip = mips.first()?;
             return Some((mip.width, mip.height, crate::mips::straight_rgba_native(&mip.pixels)));
         }
-        #[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))]
+        #[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))]
         {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (mut frames, _) = super::open_frames(
@@ -666,7 +666,7 @@ impl StreamMotion {
             .ok()
             .flatten()
         }
-        #[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))))]
+        #[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))))]
         {
             None
         }

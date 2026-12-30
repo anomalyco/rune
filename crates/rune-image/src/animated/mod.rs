@@ -17,7 +17,7 @@
 use std::sync::Arc;
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), test)
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)), test)
 ))]
 use std::sync::Weak;
 
@@ -27,14 +27,14 @@ use super::Mip;
 
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
 pub(crate) mod clock;
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
@@ -43,12 +43,12 @@ pub(crate) mod control;
 mod control_tests;
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))
 ))]
 mod decode;
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))
 ))]
 mod frames;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
@@ -57,21 +57,21 @@ mod frames_tests;
 mod pause_tests;
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
 pub(crate) mod scan;
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), test)
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)), test)
 ))]
 pub(crate) mod stream;
 #[cfg(any(
     test,
     not(any(
         feature = "png",
-        all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+        all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
         all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     ))
 ))]
@@ -80,27 +80,27 @@ mod stub;
 mod tests;
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
 pub(crate) mod web;
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), test)
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)), test)
 ))]
 mod worker;
 
 #[cfg(not(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 )))]
 pub(crate) use stub::{Motion, clock, control};
 #[cfg(not(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 )))]
@@ -108,29 +108,29 @@ pub(crate) use stub::{Motion, clock, control};
 pub(crate) use stub::web;
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), test))
+    not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)), test))
 ))]
 pub(crate) use stub::StreamMotion;
 
 pub use control::AnimationControl;
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))
 ))]
 pub(super) use decode::{AnimatedFirstFrame, decode_first_frame_rgba, decode_with_limits};
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))
 ))]
 pub(super) use decode::{decode_frame_mips, open_frames};
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))
 ))]
 pub(super) use frames::{CodecFrames, RawAnimFrame};
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), test)
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)), test)
 ))]
 pub(crate) use stream::StreamMotion;
 
@@ -138,7 +138,7 @@ pub(crate) use stream::StreamMotion;
 /// the browser (WebCodecs `ImageDecoder` when available, falling back to `createImageBitmap`).
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
@@ -154,13 +154,15 @@ pub(crate) enum Kind {
     Png,
     #[cfg(all(feature = "heif", any(unix, windows)))]
     Heif,
+    #[cfg(all(feature = "webm", any(unix, windows)))]
+    Webm,
 }
 
 /// Decoded pixels the frames of one eager animation may take, mips included; above this an
 /// eager load shows its first frame still.
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
@@ -169,7 +171,7 @@ pub(crate) const BUDGET: u64 = 256 << 20;
 /// Approximate CPU bytes retained by one animation frame's mip chain (`w * h * 4 * 4/3`).
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
@@ -180,7 +182,7 @@ pub(crate) fn eager_frame_bytes(width: u32, height: u32) -> u64 {
 /// Maximum total bytes an eager animation may retain under `limits`.
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
@@ -193,7 +195,7 @@ pub(crate) fn eager_animation_budget(limits: ImageLimits) -> u64 {
 /// Whether `frame_count` frames of `per_frame` bytes fit within `eager_budget`.
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
@@ -204,7 +206,7 @@ pub(crate) fn fits_eager_budget(frame_count: usize, per_frame: u64, eager_budget
 /// Eagerly decoded frames after frame 0 (which lives in `Decoded::mips`) and frame timing.
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
@@ -221,14 +223,14 @@ pub(crate) struct EagerMotion {
 /// Animation playback data attached to a [`Decoded`] image.
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
 pub(crate) enum Motion {
     Eager(EagerMotion),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))), allow(dead_code))]
     Stream(Arc<StreamMotion>),
 }
 
@@ -236,7 +238,7 @@ pub(crate) enum Motion {
 #[cfg_attr(
     not(any(
         feature = "png",
-        all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+        all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
         all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
         test
     )),
@@ -257,7 +259,7 @@ pub(crate) enum ReconstructedFrame<'a> {
 /// frame shows; `None` once the last play has ended.
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
@@ -275,7 +277,7 @@ pub(crate) fn at_ends(ends: &[f64], plays: Option<u32>, t: f64) -> (usize, Optio
 
 #[cfg(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))),
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))),
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 ))]
@@ -491,7 +493,7 @@ impl Motion {
 
 #[cfg(not(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))
 )))]
 #[allow(dead_code)]
 pub(crate) enum AnimatedFirstFrame {
@@ -501,7 +503,7 @@ pub(crate) enum AnimatedFirstFrame {
 
 #[cfg(not(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))
 )))]
 #[allow(dead_code)]
 #[inline]
@@ -519,7 +521,7 @@ pub(crate) enum AnimatedDecode {
     #[cfg_attr(
         not(any(
             feature = "png",
-            all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))
+            all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))
         )),
         allow(dead_code)
     )]
@@ -530,7 +532,7 @@ pub(crate) enum AnimatedDecode {
 /// `wasm32`), animated decoding defers to the still/disabled-codec path (or the browser on web).
 #[cfg(not(any(
     feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))
 )))]
 pub(super) fn decode_with_limits(
     _bytes: &Arc<[u8]>,
