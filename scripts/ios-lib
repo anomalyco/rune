@@ -399,6 +399,8 @@ if [ ! -f "$STAGED_HEADERS/module.modulemap" ]; then
     link framework "UIKit"
     link framework "UniformTypeIdentifiers"
     link framework "PhotosUI"
+    link framework "AuthenticationServices"
+    link framework "SafariServices"
     link framework "QuartzCore"
     link framework "Metal"
     link framework "CoreText"

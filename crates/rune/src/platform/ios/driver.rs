@@ -359,6 +359,7 @@ impl IosApp for BoxedApp {
             rt.set_wide_color_depth(self.surface_config.wide_color_depth);
             picker::enable_host_file_dialogs(rt);
             rt.host.share_sheets = true;
+            rt.host.auth_session_host = true;
         }
         self.state.set_live_visible(visible);
         self.state.window_focus(active);
@@ -657,6 +658,8 @@ impl IosApp for BoxedApp {
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown> { self.state.core_mut()?.take_share(waker) }
     fn take_look_up(&mut self) -> Option<crate::LookUpRequest> { self.state.core_mut()?.host.take_look_up_requests().pop() }
     fn cancel_shares(&mut self) { self.state.with_driver(&mut |rt, app| rt.cancel_shares(app)); }
+    fn take_auth_session(&mut self, waker: Waker) -> Option<crate::auth_session::Shown> { self.state.core_mut()?.take_auth_session(waker) }
+    fn cancel_auth_sessions(&mut self) { self.state.with_driver(&mut |rt, app| { super::browser::forget_auth_sessions(&rt.host.auth_sessions); rt.cancel_auth_sessions(app); }); }
     fn take_inspect_socket(&mut self) -> Option<String> { self.inspect_socket.take() }
     fn receive_frame_captures(&mut self) -> bool { self.host.as_ref().zip(self.state.core_mut()).is_some_and(|(h, c)| h.receive_frame_captures(c)) }
 
@@ -699,6 +702,7 @@ impl IosApp for BoxedApp {
         self.cancel_frame_captures(crate::CaptureError::WindowClosed);
         self.cancel_file_dialogs();
         self.cancel_shares();
+        self.cancel_auth_sessions();
         self.will_terminate();
         self.detach_layer();
         self.ready_notified = false;

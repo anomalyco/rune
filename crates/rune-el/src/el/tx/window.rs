@@ -341,7 +341,7 @@ impl Tx {
     /// [`Tx::open_url_redacted`] / [`Tx::open_url_redacted_then`] omit the URL completely.
     pub fn open_url(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
         let url = crate::open_url::check(url)?;
-        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: false, redact_logs: false, opened: None });
+        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: false, in_app: false, redact_logs: false, opened: None });
         Ok(())
     }
 
@@ -354,7 +354,7 @@ impl Tx {
     /// the URL completely from failure logs.
     pub fn open_url_same_tab(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
         let url = crate::open_url::check_same_tab(url)?;
-        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: true, redact_logs: false, opened: None });
+        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: true, in_app: false, redact_logs: false, opened: None });
         Ok(())
     }
 

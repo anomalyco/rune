@@ -11,7 +11,7 @@ use rune_el::open_path::{OpenPathError, TrashError};
 #[cfg(feature = "media")]
 use super::{MEDIA_HEADLESS, MediaHeadlessHooks};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-use super::{SHARE_HOST, ShareHostHooks};
+use super::{AUTH_SESSION_HOST, AuthSessionHostHooks, SHARE_HOST, ShareHostHooks};
 use super::{
     PLATFORM, PlatformRuntimeHooks, SUBTREE_CPU, SubtreeCpuHooks, WINDOW, WindowRuntimeHooks,
 };
@@ -163,6 +163,13 @@ static DEFAULT_SHARE_HOST: ShareHostHooks = ShareHostHooks {
     forget_native: |_| {},
 };
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+static DEFAULT_AUTH_SESSION_HOST: AuthSessionHostHooks = AuthSessionHostHooks {
+    show_in_window: |_, _, _| false,
+    #[cfg(target_os = "macos")]
+    forget_native: |_| {},
+};
+
 static DEFAULT_SUBTREE_CPU: SubtreeCpuHooks = SubtreeCpuHooks {
     paint_prepared_subtree_pixels: |_, _, _, _| {
         Err("CPU subtree capture host hook is not registered".to_owned())
@@ -178,6 +185,8 @@ static PLATFORM_BOOTSTRAP: OnceLock<fn() -> &'static PlatformRuntimeHooks> = Onc
 static WINDOW_BOOTSTRAP: OnceLock<fn() -> &'static WindowRuntimeHooks> = OnceLock::new();
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static SHARE_HOST_BOOTSTRAP: OnceLock<fn() -> &'static ShareHostHooks> = OnceLock::new();
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+static AUTH_SESSION_HOST_BOOTSTRAP: OnceLock<fn() -> &'static AuthSessionHostHooks> = OnceLock::new();
 static SUBTREE_CPU_BOOTSTRAP: OnceLock<fn() -> &'static SubtreeCpuHooks> = OnceLock::new();
 #[cfg(feature = "media")]
 static MEDIA_HEADLESS_BOOTSTRAP: OnceLock<fn() -> &'static MediaHeadlessHooks> = OnceLock::new();
@@ -204,6 +213,13 @@ pub fn register_window_bootstrap(boot: fn() -> &'static WindowRuntimeHooks) {
 #[doc(hidden)]
 pub fn register_share_host_bootstrap(boot: fn() -> &'static ShareHostHooks) {
     SHARE_HOST_BOOTSTRAP.get_or_init(|| boot);
+}
+
+/// Registers the lazy auth-session host-hook bootstrap callback; the first registration wins.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)]
+pub fn register_auth_session_host_bootstrap(boot: fn() -> &'static AuthSessionHostHooks) {
+    AUTH_SESSION_HOST_BOOTSTRAP.get_or_init(|| boot);
 }
 
 /// Registers the lazy CPU subtree-capture bootstrap callback; the first registration wins.
@@ -287,6 +303,13 @@ pub fn register_share_host(hooks: ShareHostHooks) -> &'static ShareHostHooks {
     SHARE_HOST.get_or_init(|| hooks)
 }
 
+/// Registers the lazy auth-session host hook table; the first registration wins.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)]
+pub fn register_auth_session_host(hooks: AuthSessionHostHooks) -> &'static AuthSessionHostHooks {
+    AUTH_SESSION_HOST.get_or_init(|| hooks)
+}
+
 /// Registers the lazy CPU subtree-capture hook table; the first registration wins.
 #[doc(hidden)]
 pub fn register_subtree_cpu(hooks: SubtreeCpuHooks) -> &'static SubtreeCpuHooks {
@@ -326,6 +349,16 @@ pub(super) fn share_host_cold() -> &'static ShareHostHooks {
         return boot();
     }
     &DEFAULT_SHARE_HOST
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cold]
+#[inline(never)]
+pub(super) fn auth_session_host_cold() -> &'static AuthSessionHostHooks {
+    if let Some(boot) = AUTH_SESSION_HOST_BOOTSTRAP.get() {
+        return boot();
+    }
+    &DEFAULT_AUTH_SESSION_HOST
 }
 
 #[cold]

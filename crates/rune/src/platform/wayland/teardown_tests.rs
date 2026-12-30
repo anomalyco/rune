@@ -497,7 +497,7 @@ mod wire_tests {
         let guest_surf_1 = WlSurface::from_id(&guest_act, surf_id_1).expect("guest surf 1");
         let mut activator = Activator::from_connection(guest_act, guest_surf_1).expect("activator bound");
         let pending_launch = activator.request_external_link(
-            Link { url: "https://example.com/teardown".into(), same_tab: false, redact_logs: false, opened: None },
+            Link { url: "https://example.com/teardown".into(), same_tab: false, in_app: false, redact_logs: false, opened: None },
             None,
             true,
             crate::time::now(),

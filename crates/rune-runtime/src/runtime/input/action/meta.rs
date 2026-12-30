@@ -172,6 +172,7 @@ use super::*;
         Action::CopyImageDone(..) => "a `copy_image_then` callback",
         Action::FileDialog(..) => "a file dialog callback",
         Action::Shared(..) => "a `share` callback",
+        Action::AuthSession(..) => "an `open_auth` callback",
         Action::UserPresence(..) => "a `request_user_presence` callback",
         Action::UrlOpened(..) => "an `open_url_then` callback",
         Action::OpenWithDone(..) => "an `open_paths_with` callback",

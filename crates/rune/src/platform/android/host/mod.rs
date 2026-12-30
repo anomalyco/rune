@@ -81,6 +81,7 @@ pub(super) struct ViewBridge {
     pub(super) start_photo_pick: jmethodID,
     pub(super) start_user_presence: jmethodID,
     pub(super) start_share: jmethodID,
+    pub(super) start_auth_session: jmethodID,
     pub(super) open_document: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
@@ -146,6 +147,7 @@ impl ViewBridge {
                 return None;
             }
             let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
+            let open_in_app = get_method(c"openInAppBrowser", c"(Ljava/lang/String;)Ljava/lang/String;");
             let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
             let get_credentials = get_method(c"getCredentials", c"()Ldev/rune/RuneCredentials;");
             let get_app_widget = get_method(c"getAppWidget", c"()Ldev/rune/RuneAppWidget;");
@@ -164,12 +166,13 @@ impl ViewBridge {
                 get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
             let start_photo_pick = get_method(c"startPhotoPick", c"(JII)V");
             let start_share = super::share::jni::lookup_method(env, cls);
+            let start_auth_session = super::auth::jni::lookup_method(env, cls);
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
             let cancel_wake_timer = get_method(c"cancelWakeTimer", c"()V");
             let on_first_frame_presented = first_frame::lookup_method(env, cls);
             let on_render_error_reported = render_error::lookup_method(env, cls);
             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
-            if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
+            if !open_url.is_null() { bridge::set_link_target(env, view, open_url, open_in_app); }
             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
             if !get_credentials.is_null() { super::credentials_jni::init_credentials(env, view, get_credentials); }
             if !get_app_widget.is_null() { super::widget::init_app_widget(env, view, get_app_widget); }
@@ -201,6 +204,7 @@ impl ViewBridge {
                 start_photo_pick,
                 start_user_presence,
                 start_share,
+                start_auth_session,
                 open_document,
                 update_selection_ui,
                 set_surface_translucent,

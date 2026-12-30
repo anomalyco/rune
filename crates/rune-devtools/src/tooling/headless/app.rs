@@ -145,6 +145,9 @@ impl dyn HeadlessApp + '_ {
     #[doc(hidden)] pub fn cancel_shares(&mut self) {
         self.driver(|rt, app| rt.cancel_shares(app));
     }
+    #[doc(hidden)] pub fn cancel_auth_sessions(&mut self) {
+        self.driver(|rt, app| rt.cancel_auth_sessions(app));
+    }
     #[doc(hidden)] pub fn cancel_user_presence(&mut self) {
         self.driver(|rt, app| rt.cancel_user_presence(app));
     }

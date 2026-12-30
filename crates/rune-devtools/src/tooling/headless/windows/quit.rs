@@ -133,6 +133,7 @@ impl HostedWindow {
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
+        self.app.cancel_auth_sessions();
         self.app.cancel_user_presence();
         self.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
         self.app.rt_mut().shell_request = None;
@@ -262,6 +263,7 @@ impl WindowPool {
             w.app.cancel_popups();
             w.app.cancel_file_dialogs();
             w.app.cancel_shares();
+            w.app.cancel_auth_sessions();
             w.app.cancel_user_presence();
             w.app.rt_mut().shell_request = None;
             let _ = w.app.rt_mut().take_quit_consent();

@@ -50,6 +50,7 @@ impl PageStack {
                 page.cancel_file_dialogs();
                 page.cancel_user_presence();
                 page.cancel_shares();
+                page.cancel_auth_sessions();
                 page.run_on_close(env.clone(), &wake);
                 page.mark_closed();
             }
@@ -62,6 +63,7 @@ impl PageStack {
                 page.cancel_file_dialogs();
                 page.cancel_user_presence();
                 page.cancel_shares();
+                page.cancel_auth_sessions();
                 page.mark_closed();
             }
         }

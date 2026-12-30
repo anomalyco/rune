@@ -66,6 +66,7 @@ impl ActiveModalPicker {
 struct PendingModal {
     pick: Option<(Arc<WakeSlot>, IosModalPick)>,
     share: Option<crate::share::Shown>,
+    auth: Option<crate::auth_session::Shown>,
     look_up: Option<crate::LookUpRequest>,
 }
 
@@ -163,6 +164,10 @@ pub(in crate::platform::ios) unsafe fn step_view_retained(
     if let Some(shown) = pending.share {
         // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
         unsafe { share::present(&**view, shown) };
+    }
+    if let Some(shown) = pending.auth {
+        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+        unsafe { crate::platform::ios::browser::present_auth_session(&**view, shown) };
     }
     if let Some(req) = pending.look_up {
         // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
@@ -270,21 +275,10 @@ unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) -> Pe
                 &mut pending_large_content_teardown,
             )
         };
-        if let Some(p) = pick.pick
-            && pending.pick.is_none()
-        {
-            pending.pick = Some(p);
-        }
-        if let Some(s) = pick.share
-            && pending.share.is_none()
-        {
-            pending.share = Some(s);
-        }
-        if let Some(lu) = pick.look_up
-            && pending.look_up.is_none()
-        {
-            pending.look_up = Some(lu);
-        }
+        pending.pick = pending.pick.or(pick.pick);
+        pending.share = pending.share.or(pick.share);
+        pending.auth = pending.auth.or(pick.auth);
+        pending.look_up = pending.look_up.or(pick.look_up);
         suppress_option_ime = Some(inner.state.is_option_as_alt_held());
         true
     });
@@ -712,10 +706,11 @@ unsafe fn run_event(
                         {
                             pending.pick = Some((Arc::clone(slot), req));
                         }
-                        if pending.share.is_none()
-                            && let Some(shown) = inner.app.take_share(inner.waker.clone())
-                        {
-                            pending.share = Some(shown);
+                        if pending.share.is_none() {
+                            pending.share = inner.app.take_share(inner.waker.clone());
+                        }
+                        if pending.auth.is_none() {
+                            pending.auth = inner.app.take_auth_session(inner.waker.clone());
                         }
                         if pending.look_up.is_none()
                             && let Some(req) = inner.app.take_look_up()
@@ -769,6 +764,7 @@ unsafe fn run_event(
                     inner.a11y.deactivate();
                     pending.pick = None;
                     pending.share = None;
+                    pending.auth = None;
                     pending.look_up = None;
                     if let Some(active) = inner.active_picker.take() {
                         active.dismiss_and_cleanup();
