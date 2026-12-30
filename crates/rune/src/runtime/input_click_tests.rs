@@ -830,3 +830,153 @@ fn clicking_and_dragging_below_last_line_of_multiline_input_snaps_to_end() {
     press(&mut rt, s_x, s_below);
     assert_eq!((rt.state.single.anchor, rt.state.single.focus), (6, 6));
 }
+
+#[test]
+fn first_drag_in_vertically_scrolled_multiline_input_keeps_scroll_offset() {
+    use crate::{ScrollSpec, WheelEvent, el};
+    for spatial in [false, true] {
+        for grow_on_focus in [false, true] {
+            let text = TextEdit::new("0123456789 abcdefghijklmnopqrstuv\n".repeat(120));
+            let mut rt = Runtime::new(
+                (text, grow_on_focus),
+                |(e, grow), _| {
+                    let mut root = col().size(640.0, 320.0).scroll(ScrollSpec::default()).child(
+                        text_input(e, TextStyle::new(15.0, 400.0).lh(24.0))
+                            .key("field")
+                            .size(640.0, 3000.0)
+                            .on_edit(|(e, _): &mut (TextEdit, bool)| e),
+                    );
+                    if *grow && e.focused {
+                        root = root.child(el().key("focus-badge").size(10.0, 10.0));
+                    }
+                    root
+                },
+                (640.0, 320.0),
+                Env::new(true, 2.0),
+            );
+            rt.set_spatial_nodes_enabled(spatial);
+            rt.frame(0.0);
+            rt.pointer_move(130.0, 132.0);
+            rt.wheel_event(WheelEvent::new(0.0, -192.0).at(130.0, 132.0).precise(true));
+            for _ in 0..60 {
+                rt.frame(0.016);
+            }
+            let scrolled_y = rt.core().scroll.scrolls.values().next().unwrap().offset;
+            assert!(scrolled_y > 150.0, "spatial={spatial} grow={grow_on_focus}: scrolled_y={scrolled_y}");
+
+            // Same-frame pointer_down, modifier sync (flushes a commit, clearing tree.built),
+            // and first pointer_move must keep the scrolled field origin.
+            rt.pointer_down(130.0, 132.0);
+            rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+            rt.pointer_move(130.0, 132.23);
+            rt.frame(0.016);
+            let first = (rt.state.0.anchor, rt.state.0.focus);
+
+            rt.pointer_move(130.0, 132.24);
+            rt.frame(0.016);
+            let second = (rt.state.0.anchor, rt.state.0.focus);
+            assert_eq!(first.0, first.1, "spatial={spatial} grow={grow_on_focus}: first={first:?}");
+            assert_eq!(first, second, "spatial={spatial} grow={grow_on_focus}: first={first:?} second={second:?}");
+            assert!(first.0 > 300, "spatial={spatial} grow={grow_on_focus}: expected scrolled caret, got {first:?}");
+
+            // Without a built slot (e.g. after compaction), both point helpers still stay scrolled.
+            let i = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
+            let painted_text = rt.core().input_text_point(i, 130.0, 132.0).unwrap();
+            let painted_geom = rt.core().input_geometry_point(i, 130.0, 132.0).unwrap();
+            rt.core_mut().tree.built = false;
+            rt.core_mut().paint.drawn.clear();
+            let fallback_text = rt.core().input_text_point(i, 130.0, 132.0).unwrap();
+            let fallback_geom = rt.core().input_geometry_point(i, 130.0, 132.0).unwrap();
+            assert!((painted_text[0] - fallback_text[0]).abs() < 1.0 && (painted_text[1] - fallback_text[1]).abs() < 1.0,
+                "spatial={spatial}: painted={painted_text:?} fallback={fallback_text:?}");
+            assert!((painted_geom[0] - fallback_geom[0]).abs() < 1.0 && (painted_geom[1] - fallback_geom[1]).abs() < 1.0,
+                "spatial={spatial}: painted={painted_geom:?} fallback={fallback_geom:?}");
+        }
+    }
+}
+
+#[test]
+fn first_drag_in_horizontally_scrolled_single_line_input_keeps_scroll_offset() {
+    use crate::WheelEvent;
+    let long = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(6);
+    for spatial in [false, true] {
+        // 1. Single-line field inside a horizontally scrolled viewport.
+        let mut rt = Runtime::new(
+            TextEdit::new(long.clone()),
+            |e, _| {
+                col().size(240.0, 48.0).scroll_x().child(
+                    text_input(e, TextStyle::new(15.0, 400.0).lh(24.0))
+                        .single_line()
+                        .key("field")
+                        .size(1600.0, 32.0)
+                        .on_edit(|e: &mut TextEdit| e),
+                )
+            },
+            (240.0, 48.0),
+            Env::new(true, 2.0),
+        );
+        rt.set_spatial_nodes_enabled(spatial);
+        rt.frame(0.0);
+        rt.pointer_move(100.0, 16.0);
+        rt.wheel_event(WheelEvent::new(-200.0, 0.0).at(100.0, 16.0).precise(true));
+        for _ in 0..60 {
+            rt.frame(0.016);
+        }
+        let scrolled_x = rt.core().scroll.scrolls.values().next().unwrap().x.offset;
+        assert!(scrolled_x > 150.0, "spatial={spatial}: scrolled_x={scrolled_x}");
+
+        rt.pointer_down(100.0, 16.0);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        rt.pointer_move(100.2, 16.0);
+        rt.frame(0.016);
+        let first = (rt.state.anchor, rt.state.focus);
+        rt.pointer_move(100.25, 16.0);
+        rt.frame(0.016);
+        let second = (rt.state.anchor, rt.state.focus);
+        assert_eq!(first, second, "spatial={spatial}: first={first:?} second={second:?}");
+        assert!(first.0 > 20, "spatial={spatial}: expected scrolled caret, got {first:?}");
+
+        // 2. Narrow single-line field with its own internal horizontal scroll.
+        let mut rt = Runtime::new(
+            TextEdit::new(long.clone()),
+            |e, _| {
+                col().size(200.0, 48.0).child(
+                    text_input(e, TextStyle::new(15.0, 400.0).lh(24.0))
+                        .single_line()
+                        .key("narrow")
+                        .size(160.0, 32.0)
+                        .on_edit(|e: &mut TextEdit| e),
+                )
+            },
+            (200.0, 48.0),
+            Env::new(true, 2.0),
+        );
+        rt.set_spatial_nodes_enabled(spatial);
+        rt.frame(0.0);
+        rt.pointer_down(80.0, 16.0);
+        rt.pointer_up(80.0, 16.0);
+        rt.frame(0.016);
+        let len = rt.state.text.len();
+        rt.state.anchor = len;
+        rt.state.focus = len;
+        rt.core_mut().commit.dirty = true;
+        rt.frame(0.016);
+        let path = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("narrow"))
+            .map(|i| rt.core().tree.node(i).path.to_string())
+            .unwrap();
+        let inner_scroll = rt.core().edit.single_line_scroll(&path);
+        assert!(inner_scroll > 200.0, "spatial={spatial}: inner_scroll={inner_scroll}");
+
+        rt.frame(1.0);
+        rt.pointer_down(80.0, 16.0);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        rt.pointer_move(80.2, 16.0);
+        rt.frame(0.016);
+        let first = (rt.state.anchor, rt.state.focus);
+        rt.pointer_move(80.25, 16.0);
+        rt.frame(0.016);
+        let second = (rt.state.anchor, rt.state.focus);
+        assert_eq!(first, second, "spatial={spatial}: first={first:?} second={second:?}");
+        assert!(first.0 > 50, "spatial={spatial}: expected scrolled caret, got {first:?}");
+    }
+}

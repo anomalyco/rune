@@ -472,9 +472,7 @@ impl RuntimeCore {
     /// [`crate::el::TextGeometryLine`] coordinates.
     #[doc(hidden)] pub fn input_geometry_point(&self, i: usize, x: f32, y: f32) -> Option<[f32; 2]> {
         let _ = self.tree.get_node(i)?;
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
-        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (self.node_target(i), x, y) };
-        let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
+        let (rect, ux, uy, z) = self.input_box_and_point(i, x, y);
         Some([(ux - rect[0]) / z, (uy - rect[1]) / z])
     }
 

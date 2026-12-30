@@ -1,0 +1,1 @@
+- Runtime (`rune-runtime`): preserve scroll offsets and transforms on the first `text_input` drag when a same-frame commit (such as modifier sync) clears `tree.built` before paint, reusing the field's last-painted slot and falling back to the scrolled, anchor-adjusted layout box (#13602).
