@@ -73,7 +73,9 @@ fn shadow_x(x: f32, y: f32, sigma: f32, radii: vec4<f32>, half: vec2<f32>) -> f3
 }
 fn shadow(p: vec2<f32>, half: vec2<f32>, sigma: f32, radii: vec4<f32>) -> f32 {
     let corner = max(max(radii.x, radii.y), max(radii.z, radii.w));
-    if (abs(p.x) <= half.x - 6.0 * sigma && abs(p.y) <= half.y - corner - 6.0 * sigma) { return SHADOW_INSIDE; }
+    let q = abs(p) - half + vec2<f32>(corner);
+    let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - corner;
+    if (d <= -6.0 * sigma) { return SHADOW_INSIDE; }
     let lo = p.y - half.y; let hi = p.y + half.y;
     let start = clamp(-3.0 * sigma, lo, hi); let end = clamp(3.0 * sigma, lo, hi);
     let step = (end - start) / 4.0; var y = start + step * 0.5; var v = 0.0;

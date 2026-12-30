@@ -28,7 +28,7 @@ fn a_big_shadow_draws_as_four_bands_around_the_box() {
     let grow = 4.0 * 3.0 + 1.0;
     let bands = windows(&out, grow);
     let quad = [100.0 - grow, 104.0 - grow, 1100.0 + grow, 704.0 + grow];
-    let hole = [117.0, 117.0, 1083.0, 683.0];
+    let hole = [106.0, 106.0, 1094.0, 694.0];
     let total: f32 = bands.iter().map(|&b| area(b)).sum();
     assert_eq!(total, area(quad) - area(hole), "the bands tile the quad around the hole");
     for (a, b) in bands.iter().enumerate().flat_map(|(k, a)| bands[k + 1..].iter().map(move |b| (a, b))) {
@@ -128,7 +128,7 @@ fn crisp_offset_shadow_bands_omit_occluded_sides_and_fail_closed() {
     let bands = windows(&out, 1.0);
     assert_disjoint(&bands, "rounded -0.5px crisp shadow");
     let quad = [259.0, 38.5, 1261.0, 840.5];
-    let hole = [271.0, 51.0, 1249.0, 829.0];
+    let hole = [264.0, 44.0, 1256.0, 836.0];
     let total: f32 = bands.iter().map(|&b| area(b)).sum();
     assert_eq!(total, area(quad) - area(hole));
     assert!(total < area(quad) * 0.10);
@@ -498,7 +498,11 @@ fn push_shadow_hole_frames_large_cutout_and_handles_edge_cases() {
         let mut out = Vec::new();
         push_shadow_hole(&mut out, inst, hole_r);
         assert_eq!(out.len(), 4, "hole_r={hole_r}: expected 4 frame bands");
-        let e = (corner_extent(hole_r) + 1.0).ceil();
+        let e = if hole_r < 0.0 {
+            (corner_extent(hole_r) + 1.0).ceil()
+        } else {
+            (1.0 + (hole_r - 1.0).max(0.0) * (1.0 - core::f32::consts::FRAC_1_SQRT_2)).ceil()
+        };
         let (hx0, hy0, hx1, hy1) = (40.0 + e, 40.0 + e, 440.0 - e, 340.0 - e);
         assert_eq!(out[0].clip, [NO_CLIP[0], NO_CLIP[1], NO_CLIP[2], hy0]);
         assert_eq!(out[1].clip, [NO_CLIP[0], hy0, hx0, hy1]);
@@ -518,8 +522,8 @@ fn push_shadow_hole_frames_large_cutout_and_handles_edge_cases() {
     let mut out = Vec::new();
     push_shadow_hole(&mut out, partial, 12.0);
     assert_eq!(out.len(), 2, "only top and right bands remain when left and bottom are clipped away");
-    assert_eq!(out[0].clip, [0.0, 0.0, 500.0, 53.0]);
-    assert_eq!(out[1].clip, [347.0, 53.0, 500.0, 300.0]);
+    assert_eq!(out[0].clip, [0.0, 0.0, 500.0, 45.0]);
+    assert_eq!(out[1].clip, [355.0, 45.0, 500.0, 300.0]);
 
     // 3. Panel whose clear hole covers the entire clip emits zero shadow instances.
     let covered = hole_shadow([-50.0, -50.0, 600.0, 500.0], [0.0, 0.0, 600.0, 500.0], 10.0, [0.0, 0.0, 400.0, 300.0]);
@@ -557,7 +561,7 @@ fn push_shadow_hole_frames_large_cutout_and_handles_edge_cases() {
     // 6. Small, faded, no-hole, and non-finite inputs stay a single unframed instance.
     let base = hole_shadow([40.0, 40.0, 400.0, 300.0], [0.0, 0.0, 400.0, 300.0], 12.0, NO_CLIP);
     let cases = [
-        (hole_shadow([40.0, 40.0, 110.0, 110.0], [0.0, 0.0, 110.0, 110.0], 12.0, NO_CLIP), 12.0),
+        (hole_shadow([40.0, 40.0, 104.0, 104.0], [0.0, 0.0, 104.0, 104.0], 12.0, NO_CLIP), 12.0),
         (Instance { fade: [1, 0, 0, 0], ..base }, 12.0),
         (Instance { uv: [0.0; 4], ..base }, 12.0),
         (Instance { clip: [0.0, 0.0, f32::INFINITY, 300.0], ..base }, 12.0),
@@ -569,5 +573,220 @@ fn push_shadow_hole_frames_large_cutout_and_handles_edge_cases() {
         push_shadow_hole(&mut out, inst, r);
         assert_eq!(out.len(), 1);
         assert_eq!(bytemuck::bytes_of(&out[0]), bytemuck::bytes_of(&inst));
+    }
+}
+
+#[test]
+fn circular_pill_and_asymmetric_shadows_band_around_inscribed_interior() {
+    let sd_circ = |px: f32, py: f32, rect: [f32; 4], r: f32| {
+        let (hx, hy) = (rect[2] * 0.5, rect[3] * 0.5);
+        let rc = r.min(hx.min(hy));
+        let qx = (px - (rect[0] + hx)).abs() - hx + rc;
+        let qy = (py - (rect[1] + hy)).abs() - hy + rc;
+        qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - rc
+    };
+
+    // Large 1800x1800 circle (r = 900) with spread + offset cuts out its inscribed square.
+    let caster = [0.0, 0.0, 1800.0, 1800.0];
+    let sh = Instance { radii: [926.0; 4], ..shadow([-26.0, -20.0, 1852.0, 1852.0], 45.0) };
+    let mut circle = Vec::new();
+    push_shadow(&mut circle, sh, caster, [900.0; 4]);
+    assert_eq!(circle.len(), 4, "large circular shadow must emit 4 bands");
+    let grow = 45.0 * 3.0 + 1.0;
+    let bw = windows(&circle, grow);
+    assert_disjoint(&bw, "1800x1800 circle shadow");
+    let hole = [bw[1][2], bw[0][3], bw[2][0], bw[3][1]];
+    assert_eq!(hole, [265.0, 265.0, 1535.0, 1535.0]);
+    for (cx, cy) in [(hole[0], hole[1]), (hole[2], hole[1]), (hole[2], hole[3]), (hole[0], hole[3])] {
+        assert!(sd_circ(cx, cy, caster, 900.0) <= -1.0, "hole corner ({cx}, {cy}) must stay >= 1 px inside circle");
+    }
+    let quad = [-26.0 - grow, -20.0 - grow, 1826.0 + grow, 1832.0 + grow];
+    let total: f32 = bw.iter().map(|&b| area(b)).sum();
+    assert!((total - (area(quad) - area(hole))).abs() < 1.0);
+    assert!(area(hole) > area([0.0, 0.0, 1800.0, 1800.0]) * 0.49, "inscribed hole skips ~50% of caster box");
+
+    // Over-clamped radii clamp to min(w, h) * 0.5 and emit identical bands.
+    let mut clamped = Vec::new();
+    push_shadow(&mut clamped, sh, caster, [9999.0; 4]);
+    assert_eq!(
+        clamped.iter().map(|i| i.uv).collect::<Vec<_>>(),
+        circle.iter().map(|i| i.uv).collect::<Vec<_>>(),
+    );
+
+    // Pill / stadium (600x200, r = 100 and over-clamped 9999) bands cleanly.
+    let pill = [10.0, 20.0, 600.0, 200.0];
+    let mut pill_out = Vec::new();
+    push_shadow(&mut pill_out, shadow([10.0, 24.0, 600.0, 200.0], 8.0), pill, [9999.0; 4]);
+    assert_eq!(pill_out.len(), 4, "600x200 pill shadow must emit 4 bands");
+    let pb = windows(&pill_out, 8.0 * 3.0 + 1.0);
+    assert_disjoint(&pb, "600x200 pill shadow");
+    assert_eq!([pb[1][2], pb[0][3], pb[2][0], pb[3][1]], [40.0, 50.0, 580.0, 190.0]);
+
+    // Asymmetric corners inset each edge by only its two adjacent corners (bottom sheet keeps 1 px).
+    let sheet = [0.0, 0.0, 600.0, 400.0];
+    let mut sheet_out = Vec::new();
+    push_shadow(&mut sheet_out, shadow([0.0, 0.0, 600.0, 400.0], 10.0), sheet, [200.0, 200.0, 0.0, 0.0]);
+    assert_eq!(sheet_out.len(), 4);
+    let sb = windows(&sheet_out, 31.0);
+    assert_disjoint(&sb, "asymmetric bottom-sheet shadow");
+    assert_eq!([sb[1][2], sb[0][3], sb[2][0], sb[3][1]], [60.0, 60.0, 540.0, 399.0]);
+
+    // Mixed circular + square + continuous corners keep `corner_extent` on the continuous corner.
+    let mut mixed_out = Vec::new();
+    push_shadow(&mut mixed_out, shadow([0.0, 0.0, 500.0, 400.0], 6.0), [0.0, 0.0, 500.0, 400.0], [120.0, 0.0, 80.0, -16.0]);
+    assert_eq!(mixed_out.len(), 4);
+    let mb = windows(&mixed_out, 19.0);
+    assert_disjoint(&mb, "mixed-corner shadow");
+    let e_bl = (corner_extent(-16.0) + 1.0).ceil();
+    assert_eq!([mb[1][2], mb[0][3], mb[2][0], mb[3][1]], [36.0, 36.0, 475.0, 400.0 - e_bl]);
+
+    // Continuous-corner circle keeps its conservative `corner_extent` inset (stays 1 quad).
+    let mut cont = Vec::new();
+    push_shadow(&mut cont, shadow([0.0, 0.0, 500.0, 500.0], 8.0), [0.0, 0.0, 500.0, 500.0], [-250.0; 4]);
+    assert_eq!(cont.len(), 1);
+    assert_eq!(cont[0].uv, [0.0; 4]);
+
+    // Large circular cutout-hole shadow (`push_shadow_hole`) also frames around the inscribed square.
+    for hole_r in [250.0_f32, 9999.0] {
+        let inst = Instance {
+            radii: [250.0, 250.0, 250.0, hole_r],
+            uv: [0.0, 0.0, 500.0, 500.0],
+            ..shadow([40.0, 40.0, 500.0, 500.0], 12.0)
+        };
+        let mut out = Vec::new();
+        push_shadow_hole(&mut out, inst, hole_r);
+        assert_eq!(out.len(), 4, "circular hole_r={hole_r} must emit 4 frame bands");
+        assert_eq!([out[1].clip[2], out[0].clip[3], out[2].clip[0], out[3].clip[1]], [114.0, 114.0, 466.0, 466.0]);
+    }
+
+    // Non-finite radii / caster_rel, non-positive caster size, and below-MIN_HOLE circle fail closed.
+    let base = shadow([0.0, 0.0, 500.0, 500.0], 8.0);
+    let bad = [
+        ("NaN radius", [0.0, 0.0, 500.0, 500.0], [250.0, f32::NAN, 250.0, 250.0]),
+        ("inf radius", [0.0, 0.0, 500.0, 500.0], [f32::INFINITY; 4]),
+        ("-inf radius", [0.0, 0.0, 500.0, 500.0], [f32::NEG_INFINITY; 4]),
+        ("NaN caster_rel", [f32::NAN, 0.0, 500.0, 500.0], [0.0; 4]),
+        ("zero width", [0.0, 0.0, 0.0, 500.0], [0.0; 4]),
+        ("negative height", [0.0, 0.0, 500.0, -10.0], [0.0; 4]),
+        ("small circle", [0.0, 0.0, 100.0, 100.0], [50.0; 4]),
+    ];
+    for (label, rel, radii) in bad {
+        let mut out = Vec::new();
+        push_shadow_rel(&mut out, base, rel, radii);
+        assert_eq!(out.len(), 1, "{label}: must fail closed to 1 quad");
+        assert_eq!(out[0].uv, [0.0; 4], "{label}: fallback must stay unbanded");
+    }
+}
+
+#[test]
+fn banded_circular_and_asymmetric_shadows_match_unbanded_cpu_boot_pixels() {
+    use crate::pixels::ImageAtlas;
+    use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
+    use crate::text::Atlas;
+    use crate::{Color, Cx, Env, Runtime, Shadow, el};
+
+    let (w, h) = (280u32, 280u32);
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let paint = |insts: &[Instance], size: (u32, u32)| {
+        let mut bgra = vec![0u8; (size.0 * size.1 * 4) as usize];
+        let scene = CpuScene::new(insts, &atlas, &images, size, [0.05, 0.06, 0.08, 1.0]);
+        assert_eq!(scene.needs_gpu(), None);
+        cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, size.0, size.1), 1).expect("cpu_boot paints");
+        bgra
+    };
+
+    let cases: [(&str, [f32; 4], [f32; 4], [f32; 4], f32, bool); 5] = [
+        ("circle soft offset+spread", [39.37, 37.63, 200.0, 200.0], [100.0; 4], [33.37, 35.63, 212.0, 212.0], 8.0, false),
+        ("circle crisp offset", [40.25, 40.75, 200.0, 200.0], [9999.0; 4], [43.75, 38.25, 200.0, 200.0], 0.0, true),
+        ("pill soft", [19.5, 59.25, 240.0, 160.0], [80.0; 4], [15.5, 63.25, 248.0, 168.0], 6.5, false),
+        ("asymmetric sheet", [30.2, 35.8, 220.0, 200.0], [100.0, 100.0, 0.0, 0.0], [26.2, 39.8, 228.0, 208.0], 7.0, false),
+        ("mixed circular+continuous", [35.4, 34.6, 210.0, 210.0], [105.0, 0.0, 9999.0, -18.0], [31.4, 36.6, 218.0, 218.0], 5.0, false),
+    ];
+    for (label, caster_rect, caster_radii, sh_rect, sigma, crisp) in cases {
+        let sh_inst = Instance {
+            rect: sh_rect,
+            radii: caster_radii.map(|r| if r > 0.0 { r + 4.0 } else { r.abs() }),
+            fill: [0.9, 0.85, 0.8, 0.9],
+            border: [0.0; 4],
+            params: [0.0, if crisp { KIND_RECT } else { KIND_SHADOW }, sigma, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        };
+        let caster_inst = Instance {
+            rect: caster_rect,
+            radii: caster_radii,
+            fill: [0.02, 0.03, 0.04, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        };
+        let mut banded = Vec::new();
+        push_shadow(&mut banded, sh_inst, caster_rect, caster_radii);
+        assert_eq!(banded.len(), 4, "{label}: expected 4 shadow bands");
+        banded.push(caster_inst);
+        assert_eq!(paint(&banded, (w, h)), paint(&[sh_inst, caster_inst], (w, h)), "{label}: banded pixels must match unbanded bytes");
+    }
+
+    // Circular cutout-hole shadow with fractional origin and fractional outer clip.
+    let hole_inst = Instance {
+        rect: [34.25, 38.75, 210.0, 210.0],
+        radii: [105.0, 105.0, 105.0, 100.0],
+        fill: [0.85, 0.85, 0.85, 0.85],
+        border: [0.0; 4],
+        params: [0.0, KIND_SHADOW, 7.5, 1.0],
+        uv: [5.0, 2.0, 200.0, 200.0],
+        clip: [12.25, 14.5, 268.75, 266.25],
+        fade: [0; 4],
+    };
+    let mut framed = Vec::new();
+    push_shadow_hole(&mut framed, hole_inst, 100.0);
+    assert_eq!(framed.len(), 4, "circular hole shadow must emit 4 clip-framed bands");
+    assert_eq!(paint(&framed, (w, h)), paint(&[hole_inst], (w, h)), "circular hole shadow must match unframed bytes");
+
+    // End-to-end Runtime parity across integer and fractional display scales.
+    let sh = Shadow { x: 2.0, y: 4.0, blur: 12.0, spread: 4.0, color: Color::WHITE.alpha(0.75), inset: false };
+    for scale in [1.0_f32, 1.25, 4.0 / 3.0, 1.5, 1.75, 2.0] {
+        let mut rt = Runtime::new(
+            sh,
+            |&sh, _: &mut Cx<Shadow>| {
+                el().size(220.0, 220.0).fill(Color::BLACK).child(
+                    el().absolute(30.3, 28.7)
+                        .size(160.0, 160.0)
+                        .radius(80.0)
+                        .fill(Color { r: 0.08, g: 0.12, b: 0.18, a: 1.0 })
+                        .box_shadow(sh),
+                )
+            },
+            (220.0, 220.0),
+            Env::new(true, scale),
+        );
+        rt.frame(0.0);
+        let band_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Shadow) && i.uv[2] < 0.0).count();
+        assert_eq!(band_count, 4, "scale={scale}: opaque circle shadow must emit 4 bands");
+        let mut unbanded = Vec::with_capacity(rt.instances.len());
+        for &inst in &rt.instances {
+            if inst.kind() == Some(crate::render::Kind::Shadow) && inst.uv[2] < 0.0 {
+                let whole = Instance { uv: [0.0; 4], ..inst };
+                if unbanded.last().is_none_or(|prev| bytemuck::bytes_of(prev) != bytemuck::bytes_of(&whole)) {
+                    unbanded.push(whole);
+                }
+            } else {
+                unbanded.push(inst);
+            }
+        }
+        let px_dim = (220.0 * scale).ceil() as u32;
+        let paint_rt = |insts: &[Instance]| {
+            let mut bgra = vec![0u8; (px_dim * px_dim * 4) as usize];
+            let scene = CpuScene::new(insts, &rt.text.atlas, &rt.images, (px_dim, px_dim), rt.clear_color())
+                .spatial_nodes(rt.spatial_nodes());
+            assert_eq!(scene.needs_gpu(), None);
+            cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, px_dim, px_dim), 1).expect("cpu_boot paints");
+            bgra
+        };
+        assert_eq!(paint_rt(&rt.instances), paint_rt(&unbanded), "scale={scale}: banded circle shadow must match unbanded bytes");
     }
 }

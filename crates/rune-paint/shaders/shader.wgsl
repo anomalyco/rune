@@ -479,7 +479,9 @@ fn shadow(p: vec2<f32>, half: vec2<f32>, sigma: f32, radii: vec4<f32>) -> f32 {
     // A big panel's shadow is mostly interior, and its erf rows there cost a 5K frame
     // milliseconds. 6σ in, each row is within 1e-6 of fully covered.
     let corner = max(max(radii.x, radii.y), max(radii.z, radii.w));
-    if (abs(p.x) <= half.x - 6.0 * sigma && abs(p.y) <= half.y - corner - 6.0 * sigma) {
+    let q = abs(p) - half + vec2<f32>(corner);
+    let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - corner;
+    if (d <= -6.0 * sigma) {
         return SHADOW_INSIDE;
     }
     let lo = p.y - half.y;

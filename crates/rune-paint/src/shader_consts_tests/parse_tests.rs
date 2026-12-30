@@ -302,8 +302,7 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
     let (_, erf2_c) = parse_f32(shader_path, "ERF_POLY[2]", erf_caps[2]);
 
     let shadow_fn = wgsl_block(shader_path, &shader_code, "fn", "shadow");
-    let s_in = capture_once(shader_path, "shadow inside sigma", &shadow_fn, "abs(p.x) <= half.x - {} * sigma && abs(p.y) <= half.y - corner - {} * sigma");
-    assert_eq!(s_in[0], s_in[1]);
+    let s_in = capture_once(shader_path, "shadow inside sigma", &shadow_fn, "if (d <= -{} * sigma)");
     let (_, shadow_inside_sigma_lit) = parse_f32(shader_path, "SHADOW_INSIDE_SIGMA", s_in[0]);
     let s_win = capture_once(shader_path, "shadow window sigma", &shadow_fn, "let start = clamp(-{} * sigma, lo, hi); let end = clamp({} * sigma, lo, hi);");
     assert_eq!(s_win[0], s_win[1]);

@@ -9,30 +9,53 @@ use crate::render::{Instance, Kind, NO_CLIP, corner_extent};
 /// The middle must be at least this many device pixels both ways for bands to pay.
 const MIN_HOLE: f32 = 96.0;
 
+/// Inset from both edges meeting at a corner of signed radius `r` (clamped to `max_r`, negative
+/// for continuous corners) so every point inside has `sd_rounded <= -m`.
+///
+/// Circular corners only need the hole's corner inside the inner arc of radius `r - m`, giving
+/// `m + (r - m) * (1 - 1/sqrt(2))`; continuous corners keep their full `corner_extent` inset.
+#[inline]
+fn corner_inset(r: f32, max_r: f32, m: f32) -> f32 {
+    if r < 0.0 {
+        corner_extent(-(-r).min(max_r)) + m
+    } else {
+        let r = r.min(max_r);
+        m + (r - m).max(0.0) * (1.0 - core::f32::consts::FRAC_1_SQRT_2)
+    }
+}
+
 /// Pushes the outer shadow `inst` (`KIND_SHADOW` or crisp `KIND_RECT`) of an opaque box at
 /// `caster_rel` (`[x - inst.rect[0], y - inst.rect[1], w, h]` in device px) with corner `radii`
 /// (negative for continuous corners): the box hides the shadow inside it. Taking the relative
 /// offset directly keeps band `uv`s position-invariant across f32 exponent boundaries.
 #[doc(hidden)] pub fn push_shadow_rel(out: &mut Vec<Instance>, inst: Instance, caster_rel: [f32; 4], radii: [f32; 4]) {
+    let [x, y, w, h] = caster_rel;
     // Soft/faded or rounded clips (`inst.fade != [0; 4]`) can reduce the caster's own clip coverage
     // below 1.0 inside the clip rect, letting the shadow bleed through the caster; keep whole.
     if inst.fade != [0; 4]
         || !inst.clip.into_iter().all(f32::is_finite)
         || !inst.rect.into_iter().all(f32::is_finite)
+        || !caster_rel.into_iter().all(f32::is_finite)
+        || !radii.into_iter().all(f32::is_finite)
+        || !(w > 0.0 && h > 0.0)
     {
         out.push(inst);
         return;
     }
-    let e = radii.map(corner_extent).into_iter().fold(0.0, f32::max) + 1.0;
-    let [x, y, w, h] = caster_rel;
+    // Clamp radii to half the shorter side as `sd_rounded` does and round each corner's inset up
+    // to a whole device pixel so every skipped pixel satisfies `sd_rounded <= -1.0` (0.5 px past
+    // the AA edge) and relative band offsets stay exact across f32 exponent boundaries.
+    let max_r = (w.min(h) * 0.5).max(0.0);
+    let [tl, tr, br, bl] = radii.map(|r| corner_inset(r, max_r, 1.0).ceil());
+    let (el, et, er, eb) = (tl.max(bl), tl.max(tr), tr.max(br), bl.max(br));
     // Restrict the skipped hole to pixels strictly inside `inst.clip` (`clip_alpha == 1.0`): any
     // pixel straddling a fractional clip edge has `clip_alpha < 1.0`, so the clipped caster lets
     // `shadow * clip_alpha * (1 - clip_alpha)` show through.
     let [rx, ry, _, _] = inst.rect;
-    let hx0 = (x + e).max(inst.clip[0].ceil() - rx);
-    let hy0 = (y + e).max(inst.clip[1].ceil() - ry);
-    let hx1 = (x + w - e).min(inst.clip[2].floor() - rx);
-    let hy1 = (y + h - e).min(inst.clip[3].floor() - ry);
+    let hx0 = (x + el).max(inst.clip[0].ceil() - rx);
+    let hy0 = (y + et).max(inst.clip[1].ceil() - ry);
+    let hx1 = (x + w - er).min(inst.clip[2].floor() - rx);
+    let hy1 = (y + h - eb).min(inst.clip[3].floor() - ry);
     let grow = if inst.kind() == Some(Kind::Shadow) {
         inst.params[2] * 3.0 + 1.0
     } else {
@@ -92,16 +115,11 @@ const MIN_HOLE: f32 = 96.0;
     }
     // Match `shader.wgsl`: the hole sits at `rect.xy + uv.xy` with size `uv.zw` and corner radius
     // `radii.w` (`hole_radius`), clamped to half the shorter side. Every pixel center at least
-    // `corner_extent(r) + 1.0` inside every edge has `sd_rounded <= -1.0`, so `0.5 + sd <= 0.0`
-    // (strictly clear). Rounding `e` up first keeps integer-origin offsets invariant across f32
-    // exponent boundaries.
+    // `corner_inset(hole_radius, max_r, 1.0)` inside every edge has `sd_rounded <= -1.0`, so
+    // `0.5 + sd <= 0.0` (strictly clear). Rounding `e` up first keeps integer-origin offsets
+    // invariant across f32 exponent boundaries.
     let max_r = (hw.min(hh) * 0.5).max(0.0);
-    let r = if hole_radius < 0.0 {
-        -(-hole_radius).min(max_r)
-    } else {
-        hole_radius.min(max_r)
-    };
-    let e = (corner_extent(r) + 1.0).ceil();
+    let e = corner_inset(hole_radius, max_r, 1.0).ceil();
     let (hx, hy) = (rx + ux, ry + uy);
     let hx0 = (hx + e).ceil().max(cx0.ceil());
     let hy0 = (hy + e).ceil().max(cy0.ceil());
@@ -157,18 +175,7 @@ const MIN_HOLE: f32 = 96.0;
     }
     let max_r = (w.min(h) * 0.5).max(0.0);
     let m = inst.params[0].max(0.0) + inst.params[2].max(0.5) + 1.0;
-    // Clamp radii to half the shorter side as `sd_rounded` does. Circular corners only need the
-    // hole's corner inside the inner arc of radius `r - m` (where `sd_rounded <= -m`), leaving a
-    // `sqrt(2)`-tighter inset; continuous corners keep their full `corner_extent` inset.
-    let e = inst.radii.into_iter().fold(m, |acc, r| {
-        let inset = if r < 0.0 {
-            corner_extent(-(-r).min(max_r)) + m
-        } else {
-            let r = r.min(max_r);
-            m + (r - m).max(0.0) * (1.0 - core::f32::consts::FRAC_1_SQRT_2)
-        };
-        acc.max(inset)
-    });
+    let e = inst.radii.into_iter().fold(m, |acc, r| acc.max(corner_inset(r, max_r, m)));
     push(out, inst, [e, e, w - e, h - e], 1.0 + inst.params[2] * 2.0);
 }
 
