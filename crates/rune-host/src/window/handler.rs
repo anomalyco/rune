@@ -127,21 +127,20 @@ fn clear_pending_display_ticks() {
 }
 
 /// Explicit state machine syncing `ActiveEventLoop::listen_device_events` with raw motion demand
-/// on macOS and Windows (X11 is left untouched because winit only applies `RAW_MOTION` on focus
-/// transitions, so toggling `Never -> WhenFocused` while focused would break pointer lock).
-#[cfg(any(target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+/// on desktop hosts (macOS, Windows, and Unix X11/Wayland).
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")), all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub enum DeviceEventListenState { #[default] Unknown, Never, WhenFocused }
 
-#[cfg(any(target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")), all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum DeviceEventListenEvent { Sync { wants_raw_motion: bool }, Reset }
 
-#[cfg(any(target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")), all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum DeviceEventListenEffect { Set(winit::event_loop::DeviceEvents) }
 
-#[cfg(any(target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")), all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 #[doc(hidden)] pub fn step_device_event_listen(
     state: &mut DeviceEventListenState,
     event: DeviceEventListenEvent,
@@ -164,7 +163,7 @@ type WindowPendingHover = PendingHover<WindowId, winit::dpi::PhysicalPosition<f6
 thread_local! {
     static PENDING_HOVER: std::cell::Cell<HoverCoalesceState<WindowId, winit::dpi::PhysicalPosition<f64>, Instant>> =
         const { std::cell::Cell::new(HoverCoalesceState::Idle) };
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     static DEVICE_EVENT_LISTEN: std::cell::Cell<DeviceEventListenState> =
         const { std::cell::Cell::new(DeviceEventListenState::Unknown) };
 }
@@ -193,7 +192,7 @@ fn step_pending_hover(
     PENDING_HOVER.with(|c| { let mut s = c.get(); let _ = step_hover_coalesce(&mut s, HoverCoalesceEvent::Discard); c.set(s); });
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
 fn sync_device_events(hosts: &[Option<Box<dyn AnyHost>>], event_loop: &ActiveEventLoop) {
     let wants_raw_motion = hosts.iter().flatten().any(|h| {
         h.as_inspect_host_ref().is_some_and(|host| !host.life.finished() && host.app.rt().wants_raw_pointer_motion())
@@ -207,7 +206,7 @@ fn sync_device_events(hosts: &[Option<Box<dyn AnyHost>>], event_loop: &ActiveEve
     for DeviceEventListenEffect::Set(mode) in effects { event_loop.listen_device_events(mode); }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
 fn reset_device_events() {
     DEVICE_EVENT_LISTEN.with(|c| { let mut s = c.get(); let _ = step_device_event_listen(&mut s, DeviceEventListenEvent::Reset); c.set(s); });
 }

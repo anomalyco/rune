@@ -74,6 +74,7 @@ pub(crate) struct X11WindowState {
     pub(crate) cursor_visible: bool,
     pub(crate) transient_cursor: Option<xproto::Cursor>,
     pub(crate) cursor_grab: CursorGrabMode,
+    pub(crate) locked_cursor_pos: Option<(i16, i16)>,
 }
 
 /// Shared inner X11 window owned by both [`X11Window`] and the event loop's window map.
@@ -289,6 +290,7 @@ impl X11WindowInner {
                 cursor_visible: true,
                 transient_cursor: None,
                 cursor_grab: CursorGrabMode::None,
+                locked_cursor_pos: None,
             }),
             wm_state_changed: AtomicBool::new(false),
             hidden_state: AtomicU8::new(0),

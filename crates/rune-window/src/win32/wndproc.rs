@@ -702,6 +702,7 @@ fn gain_active_focus(window: HWND, window_id: WindowId, userdata: &WindowData) {
 }
 
 fn lose_active_focus(window: HWND, window_id: WindowId, userdata: &WindowData) {
+    raw_input::reset_absolute_mouse();
     userdata.window_state_lock().modifiers_state = ModifiersState::empty();
     MouseProperties::sync_os_cursor_for_window(&userdata.window_state, window, false);
     userdata.send_window_event(
@@ -753,7 +754,7 @@ pub(crate) unsafe extern "system" fn thread_event_target_callback(
             WM_INPUT_DEVICE_CHANGE => {
                 let event = match wparam as u32 {
                     GIDC_ARRIVAL => DeviceEvent::Added,
-                    GIDC_REMOVAL => DeviceEvent::Removed,
+                    GIDC_REMOVAL => { raw_input::reset_absolute_mouse_device(DeviceId(lparam as usize as u64)); DeviceEvent::Removed }
                     _ => return 0,
                 };
                 userdata.event_loop_runner.send_event(InternalEvent::DeviceEvent {

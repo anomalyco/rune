@@ -508,7 +508,9 @@ fn consts0() {
     check_ptr_mut!(Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     check_val!(Win32::UI::HiDpi::MDT_EFFECTIVE_DPI);
     check_val!(Win32::UI::HiDpi::PROCESS_PER_MONITOR_DPI_AWARE);
+    check_val!(Win32::UI::Input::MOUSE_ATTRIBUTES_CHANGED);
     check_val!(Win32::UI::Input::MOUSE_MOVE_ABSOLUTE);
+    check_val!(Win32::UI::Input::MOUSE_VIRTUAL_DESKTOP);
     check_val!(Win32::UI::Input::RID_INPUT);
     check_val!(Win32::UI::Input::RIDEV_DEVNOTIFY);
     check_val!(Win32::UI::Input::RIDEV_INPUTSINK);

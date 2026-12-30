@@ -22,7 +22,10 @@ use crate::window::{CursorGrabMode, Fullscreen, WindowButtons, WindowLevel};
 use super::connection::{bounded_property_long_length, take_bounded_property_bytes};
 use super::cursor::plan_put_image_row_band;
 use super::dnd::MAX_DND_URI_LIST_BYTES;
-use super::event_loop::{restore_scratch, root_xinput_event_mask, should_drain_ime};
+use super::event_loop::{restore_scratch, should_drain_ime};
+use super::input::{
+    root_xinput_event_mask, root_xinput_raw_event_mask, should_select_raw_device_events,
+};
 use super::events::{
     MAP_CLEAR_OCCLUSION_MASK, VISIBILITY_FULLY_OBSCURED, apply_configure_notify_state,
     apply_map_notify_state, apply_reparent_notify_state, apply_unmap_notify_state,
@@ -73,6 +76,7 @@ fn make_window_state(
         cursor_visible: true,
         transient_cursor: None,
         cursor_grab: CursorGrabMode::None,
+        locked_cursor_pos: None,
     })
 }
 
@@ -586,20 +590,75 @@ fn visibility_notify_obscured_tracks_occlusion_separately_from_minimized_and_cle
 
 #[test]
 fn root_xinput_event_mask_always_tracks_hierarchy_and_device_changes() {
+    use crate::event::DeviceEvents;
     use rune_x11::xinput::XIEventMask;
 
     let base = XIEventMask::HIERARCHY | XIEventMask::DEVICE_CHANGED;
-    assert_eq!(root_xinput_event_mask(false), base);
-
-    let with_raw = root_xinput_event_mask(true);
+    assert_eq!(root_xinput_event_mask(), base);
+    assert_eq!(root_xinput_raw_event_mask(false), XIEventMask::default());
     assert_eq!(
-        with_raw,
-        base | XIEventMask::RAW_MOTION
+        root_xinput_raw_event_mask(true),
+        XIEventMask::RAW_MOTION
             | XIEventMask::RAW_BUTTON_PRESS
             | XIEventMask::RAW_BUTTON_RELEASE
             | XIEventMask::RAW_KEY_PRESS
             | XIEventMask::RAW_KEY_RELEASE,
     );
+
+    assert!(!should_select_raw_device_events(DeviceEvents::Never, false));
+    assert!(!should_select_raw_device_events(DeviceEvents::Never, true));
+    assert!(!should_select_raw_device_events(DeviceEvents::WhenFocused, false));
+    assert!(should_select_raw_device_events(DeviceEvents::WhenFocused, true));
+    assert!(should_select_raw_device_events(DeviceEvents::Always, false));
+    assert!(should_select_raw_device_events(DeviceEvents::Always, true));
+}
+
+#[test]
+fn x11_locked_cursor_pos_saves_restores_clamps_and_skips_unfocused() {
+    use super::window::step_locked_cursor_pos;
+
+    let size = PhysicalSize::new(480, 320);
+    let mut saved = None;
+
+    // Entering Locked records the queried position; re-applying Locked preserves it.
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::None, CursorGrabMode::Locked, Some((120, 80)), true, size),
+        None,
+    );
+    assert_eq!(saved, Some((120, 80)));
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::Locked, CursorGrabMode::Locked, Some((300, 200)), true, size),
+        None,
+    );
+    assert_eq!(saved, Some((120, 80)));
+
+    // Leaving Locked while focused restores the saved point, clamped to the current window size.
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::Locked, CursorGrabMode::None, None, true, PhysicalSize::new(100, 60)),
+        Some((99, 59)),
+    );
+    assert_eq!(saved, None);
+
+    // Leaving Locked on blur clears the saved point without warping the cursor.
+    saved = Some((120, 80));
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::Locked, CursorGrabMode::None, None, false, size),
+        None,
+    );
+    assert_eq!(saved, None);
+
+    // Leaving Locked to Confined while focused restores; zero-sized window skips warping.
+    saved = Some((-5, 40));
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::Locked, CursorGrabMode::Confined, None, true, size),
+        Some((0, 40)),
+    );
+    saved = Some((10, 10));
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::Locked, CursorGrabMode::None, None, true, PhysicalSize::new(0, 100)),
+        None,
+    );
+    assert_eq!(saved, None);
 }
 
 #[test]

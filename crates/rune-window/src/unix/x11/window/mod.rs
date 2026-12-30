@@ -38,6 +38,38 @@ use super::hints::{cast_size_to_hint, move_to_fullscreen_monitor, set_motif_deco
 use super::make_window_id;
 use super::xim::ImeRequest;
 
+/// Updates the saved pre-lock pointer position across a [`CursorGrabMode`] transition and returns
+/// the window-local `(x, y)` to warp back to when leaving [`CursorGrabMode::Locked`] while focused.
+pub(in crate::unix::x11) fn step_locked_cursor_pos(
+    saved: &mut Option<(i16, i16)>,
+    prev: CursorGrabMode,
+    next: CursorGrabMode,
+    queried: Option<(i16, i16)>,
+    has_focus: bool,
+    inner_size: PhysicalSize<u32>,
+) -> Option<(i16, i16)> {
+    match (prev, next) {
+        (CursorGrabMode::Locked, CursorGrabMode::Locked) => None,
+        (_, CursorGrabMode::Locked) => {
+            *saved = queried;
+            None
+        }
+        (CursorGrabMode::Locked, _) => {
+            let (x, y) = saved.take()?;
+            if !has_focus || inner_size.width == 0 || inner_size.height == 0 {
+                return None;
+            }
+            let max_x = (inner_size.width - 1).min(i16::MAX as u32) as i16;
+            let max_y = (inner_size.height - 1).min(i16::MAX as u32) as i16;
+            Some((x.clamp(0, max_x), y.clamp(0, max_y)))
+        }
+        _ => {
+            *saved = None;
+            None
+        }
+    }
+}
+
 /// Public X11 window handle wrapped by [`crate::window::Window`].
 pub struct X11Window {
     pub(crate) inner: Arc<X11WindowInner>,
@@ -495,29 +527,53 @@ impl WindowBackend for X11Window {
     fn set_cursor_position(&self, position: Position) -> Result<(), ExternalError> {
         let scale = self.scale_factor();
         let phys = position.to_physical::<i32>(scale);
+        let x = phys.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let y = phys.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         self.inner
             .xconn
             .xcb()
-            .warp_pointer(
-                x11::NONE,
-                self.inner.xwindow,
-                0,
-                0,
-                0,
-                0,
-                phys.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                phys.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            )
+            .warp_pointer(x11::NONE, self.inner.xwindow, 0, 0, 0, 0, x, y)
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 warp_pointer failed: {e}"))))?
             .ignore_error();
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.cursor_grab == CursorGrabMode::Locked {
+                st.locked_cursor_pos = Some((x, y));
+            }
+        }
         self.inner.xconn.xcb().flush().ok();
         Ok(())
     }
 
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), ExternalError> {
         let xcb = self.inner.xconn.xcb();
+        let prev = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).cursor_grab;
+        let queried = if mode == CursorGrabMode::Locked && prev != CursorGrabMode::Locked {
+            xcb.query_pointer(self.inner.xwindow)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .filter(|p| p.same_screen)
+                .map(|p| (p.win_x, p.win_y))
+        } else {
+            None
+        };
+        let warp_back = |x: i16, y: i16| {
+            if let Ok(c) = xcb.warp_pointer(x11::NONE, self.inner.xwindow, 0, 0, 0, 0, x, y) {
+                c.ignore_error();
+            }
+        };
         match mode {
             CursorGrabMode::None => {
+                let restore = {
+                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev_mode = st.cursor_grab;
+                    let (has_focus, inner_size) = (st.has_focus, st.inner_size);
+                    st.cursor_grab = mode;
+                    step_locked_cursor_pos(&mut st.locked_cursor_pos, prev_mode, mode, None, has_focus, inner_size)
+                };
+                if let Some((x, y)) = restore {
+                    warp_back(x, y);
+                }
                 xcb.ungrab_pointer(x11::CURRENT_TIME).ok();
             }
             CursorGrabMode::Confined | CursorGrabMode::Locked => {
@@ -537,9 +593,18 @@ impl WindowBackend for X11Window {
                 .map_err(|e| ExternalError::Os(OsError::new(format!("X11 grab_pointer failed: {e}"))))?
                 .reply()
                 .map_err(|e| ExternalError::Os(OsError::new(format!("X11 grab_pointer reply failed: {e}"))))?;
+                let restore = {
+                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev_mode = st.cursor_grab;
+                    let (has_focus, inner_size) = (st.has_focus, st.inner_size);
+                    st.cursor_grab = mode;
+                    step_locked_cursor_pos(&mut st.locked_cursor_pos, prev_mode, mode, queried, has_focus, inner_size)
+                };
+                if let Some((x, y)) = restore {
+                    warp_back(x, y);
+                }
             }
         }
-        self.inner.state.lock().unwrap().cursor_grab = mode;
         xcb.flush().ok();
         Ok(())
     }
