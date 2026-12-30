@@ -516,6 +516,8 @@ pub mod runtime {
                 mod contain_tests;
                 #[path = "paint/shift/fade_tests.rs"]
                 mod fade_tests;
+                #[path = "paint/shift/fade_text_hit_tests.rs"]
+                mod fade_text_hit_tests;
                 #[path = "paint/shift/fling_virtual_tests.rs"]
                 mod fling_virtual_tests;
                 #[path = "paint/shift/hidden_hover_tests.rs"]
