@@ -487,3 +487,326 @@ fn active_drags_rest_prunes_stale_entries_and_isolates_runtimes() {
     assert!(!is_dragging(&drags_b, "d"));
     assert_eq!(drags_b.borrow().0.capacity(), 0);
 }
+
+fn row_edge_fades<S>(rt: &Runtime<S>, fill_rgb: [f32; 3]) -> ([f32; 2], bool) {
+    let nodes = rt.spatial_nodes();
+    let mut found = false;
+    let mut top = 0.0_f32;
+    let mut bottom = 0.0_f32;
+    for inst in &rt.instances {
+        if (inst.fill[0] - fill_rgb[0]).abs() > 0.05
+            || (inst.fill[1] - fill_rgb[1]).abs() > 0.05
+            || (inst.fill[2] - fill_rgb[2]).abs() > 0.05
+        {
+            continue;
+        }
+        found = true;
+        let (w, _) = rune::render::unpack_fade(inst.fade);
+        let mut t = w[1];
+        let mut b = w[3];
+        let mut sid = usize::from(inst.spatial_id());
+        for _ in 0..4 {
+            let Some(sn) = (sid != 0).then(|| nodes.get(sid)).flatten() else { break };
+            let (sw, _) = rune::render::unpack_fade(sn.fade);
+            t = t.max(sw[1]);
+            b = b.max(sw[3]);
+            sid = ((sn.meta >> 8) & 0xFF) as usize;
+        }
+        top = top.max(t);
+        bottom = bottom.max(b);
+    }
+    ([top, bottom], found)
+}
+
+#[test]
+fn body_scroll_edge_fade_defaults_to_none_and_applies_in_padded_and_unpadded_modes() {
+    const ROW_MARKER: rune::Color = rune::Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+    const ROW_RGB: [f32; 3] = [0.0, 1.0, 0.0];
+    const SCALE: f32 = 2.0;
+
+    struct FadeState {
+        padded: bool,
+        scrollable: bool,
+        fade: Option<f32>,
+        fade_before_scrollable: bool,
+        raw_fade: Option<f32>,
+    }
+
+    fn view(s: &FadeState, _: &mut Cx<FadeState>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut dlg = Dialog::new("fade", "Scrollable")
+            .open(true)
+            .width(420.0)
+            .height(260.0)
+            .body_padded(s.padded)
+            .footer(
+                row().child(Button::new("Close").on_press(|_: &mut FadeState| {}).build(&k).key("ok")),
+            );
+        if s.fade_before_scrollable {
+            if let Some(fade) = s.fade {
+                dlg = dlg.body_scroll_edge_fade(fade);
+            }
+            dlg = dlg.body_scrollable(s.scrollable);
+        } else {
+            dlg = dlg.body_scrollable(s.scrollable);
+            if let Some(fade) = s.fade {
+                dlg = dlg.body_scroll_edge_fade(fade);
+            }
+        }
+        if let Some(raw) = s.raw_fade {
+            dlg.body_scroll_edge_fade = raw;
+        }
+        for i in 0..30 {
+            dlg = dlg.child(
+                el().key(format!("row-{i}"))
+                    .w_full()
+                    .h(24.0)
+                    .fill(ROW_MARKER)
+                    .child(text(format!("Line {i}"))),
+            );
+        }
+        dlg.build(&k, &mut layer);
+        crate::root(col().w_full().h_full(), layer)
+    }
+
+    let mount = |state: FadeState| {
+        let mut rt = Runtime::new(state, view, (640.0, 480.0), Env::new(true, SCALE));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt
+    };
+
+    // Default Dialog::body_scrollable(true) keeps fade off (backwards-compatible) in both padding modes.
+    for padded in [false, true] {
+        let rt = mount(FadeState {
+            padded,
+            scrollable: true,
+            fade: None,
+            fade_before_scrollable: false,
+            raw_fade: None,
+        });
+        let (edges, found) = row_edge_fades(&rt, ROW_RGB);
+        assert!(found, "expected rendered body rows (padded={padded})");
+        assert_eq!(edges, [0.0, 0.0], "default scrollable body has no edge fade (padded={padded})");
+    }
+
+    // Opt-in body_scroll_edge_fade(16.0) fades active edges across top, middle, and bottom scroll
+    // positions in both body_padded(false) and body_padded(true) modes, regardless of builder order.
+    for (padded, fade_before_scrollable) in [(false, false), (true, false), (true, true)] {
+        let mut rt = mount(FadeState {
+            padded,
+            scrollable: true,
+            fade: Some(16.0),
+            fade_before_scrollable,
+            raw_fade: None,
+        });
+        let body = elem(&rt, "body");
+        let (edges, found) = row_edge_fades(&rt, ROW_RGB);
+        assert!(found, "expected rendered body rows (padded={padded})");
+        assert_eq!(edges[0], 0.0, "at scroll top, top edge has no fade (padded={padded})");
+        assert_near(
+            edges[1],
+            16.0 * SCALE,
+            &format!("at scroll top, bottom edge fades by 16 pt (padded={padded})"),
+        );
+
+        // Scroll partway down so content is hidden past both top and bottom edges.
+        rt.wheel(body.rect[0] + body.rect[2] * 0.5, body.rect[1] + body.rect[3] * 0.5, -120.0);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (mid_edges, _) = row_edge_fades(&rt, ROW_RGB);
+        assert_near(
+            mid_edges[0],
+            16.0 * SCALE,
+            &format!("mid-scroll top edge fades by 16 pt (padded={padded})"),
+        );
+        assert_near(
+            mid_edges[1],
+            16.0 * SCALE,
+            &format!("mid-scroll bottom edge fades by 16 pt (padded={padded})"),
+        );
+
+        // Scroll all the way to the bottom: bottom edge returns to hard, top stays faded.
+        for _ in 0..20 {
+            rt.wheel(body.rect[0] + body.rect[2] * 0.5, body.rect[1] + body.rect[3] * 0.5, -400.0);
+            rt.frame(1.0 / 60.0);
+        }
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (end_edges, _) = row_edge_fades(&rt, ROW_RGB);
+        assert_near(
+            end_edges[0],
+            16.0 * SCALE,
+            &format!("at scroll bottom, top edge fades by 16 pt (padded={padded})"),
+        );
+        assert_eq!(end_edges[1], 0.0, "at scroll bottom, bottom edge has no fade (padded={padded})");
+    }
+
+    // Without body_scrollable(true), body_scroll_edge_fade is ignored and does not enable scroll.
+    let mut rt_static = mount(FadeState {
+        padded: true,
+        scrollable: false,
+        fade: Some(16.0),
+        fade_before_scrollable: false,
+        raw_fade: None,
+    });
+    let (static_edges, found) = row_edge_fades(&rt_static, ROW_RGB);
+    assert!(found);
+    assert_eq!(static_edges, [0.0, 0.0], "non-scrollable body ignores body_scroll_edge_fade");
+    let body_static = elem(&rt_static, "body");
+    let row0_before = elem(&rt_static, "row-0").rect[1];
+    rt_static.wheel(
+        body_static.rect[0] + body_static.rect[2] * 0.5,
+        body_static.rect[1] + body_static.rect[3] * 0.5,
+        -180.0,
+    );
+    for _ in 0..20 {
+        rt_static.frame(1.0 / 60.0);
+    }
+    assert_near(elem(&rt_static, "row-0").rect[1], row0_before, "non-scrollable body does not scroll");
+
+    // Negative, zero, and non-finite fade values sanitize cleanly to +0.0 (both via builder and raw field).
+    for bad in [-24.0, -0.5, -0.0, 0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            Dialog::new("f", "F").body_scroll_edge_fade(bad).body_scroll_edge_fade.to_bits(),
+            0.0_f32.to_bits(),
+            "bad={bad} sanitizes to +0.0"
+        );
+        assert_eq!(
+            Dialog::new("f", "F")
+                .body_scroll_edge_fade(16.0)
+                .body_scroll_edge_fade(bad)
+                .body_scroll_edge_fade
+                .to_bits(),
+            0.0_f32.to_bits(),
+            "bad={bad} clears prior fade to +0.0"
+        );
+
+        let rt_bad = mount(FadeState {
+            padded: true,
+            scrollable: true,
+            fade: Some(bad),
+            fade_before_scrollable: false,
+            raw_fade: None,
+        });
+        let (bad_edges, found) = row_edge_fades(&rt_bad, ROW_RGB);
+        assert!(found);
+        assert_eq!(bad_edges, [0.0, 0.0], "bad={bad} produces no rendered fade");
+    }
+
+    for raw in [-12.0, f32::NAN, f32::INFINITY] {
+        let rt_raw = mount(FadeState {
+            padded: false,
+            scrollable: true,
+            fade: None,
+            fade_before_scrollable: false,
+            raw_fade: Some(raw),
+        });
+        let (raw_edges, found) = row_edge_fades(&rt_raw, ROW_RGB);
+        assert!(found);
+        assert_eq!(raw_edges, [0.0, 0.0], "raw={raw} safely sanitized in build");
+    }
+}
+
+#[test]
+fn body_scroll_edge_fade_sets_scroll_margin_and_handles_fit_and_light_theme() {
+    const ROW_MARKER: rune::Color = rune::Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+    const ROW_RGB: [f32; 3] = [0.0, 1.0, 0.0];
+    const FADE: f32 = 16.0;
+    const SCALE: f32 = 2.0;
+
+    struct FitFadeState {
+        rows: usize,
+        dark: bool,
+    }
+
+    fn view(s: &FitFadeState, _: &mut Cx<FitFadeState>) -> El {
+        let k = Kit::neutral(s.dark);
+        let mut layer = Vec::new();
+        let mut dlg = Dialog::new("fit-fade", "Items")
+            .open(true)
+            .width(400.0)
+            .fit()
+            .body_padded(true)
+            .body_scrollable(true)
+            .body_scroll_edge_fade(FADE);
+        for i in 0..s.rows {
+            dlg = dlg.child(
+                el().key(format!("item-{i}"))
+                    .w_full()
+                    .h(24.0)
+                    .fill(ROW_MARKER)
+                    .child(text(format!("Item {i}"))),
+            );
+        }
+        dlg.build(&k, &mut layer);
+        crate::root(col().w_full().h_full(), layer)
+    }
+
+    // Non-overflowing fit() dialog in light theme keeps both edges hard.
+    let mut rt_short = Runtime::new(
+        FitFadeState { rows: 2, dark: false },
+        view,
+        (640.0, 480.0),
+        Env::new(false, SCALE),
+    );
+    rt_short.frame(0.0);
+    rt_short.settle_all();
+    rt_short.frame(0.0);
+    let (short_edges, found) = row_edge_fades(&rt_short, ROW_RGB);
+    assert!(found);
+    assert_eq!(short_edges, [0.0, 0.0], "non-overflowing fit() body has no edge fade");
+
+    // Overflowing fit() dialog in light theme fades active edges and reveals rows clear of FADE.
+    let mut rt = Runtime::new(
+        FitFadeState { rows: 30, dark: false },
+        view,
+        (640.0, 260.0),
+        Env::new(false, SCALE),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let (top_edges, found) = row_edge_fades(&rt, ROW_RGB);
+    assert!(found);
+    assert_eq!(top_edges[0], 0.0);
+    assert_near(top_edges[1], FADE * SCALE, "overflowing light-theme fit() bottom edge fades");
+
+    let body = elem(&rt, "body").rect;
+    let settle = |rt: &mut Runtime<FitFadeState>| {
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) {
+                return;
+            }
+        }
+        panic!("dialog scroll reveal never settled");
+    };
+
+    rt.update(|_, tx| tx.scroll_into_view("item-15"));
+    settle(&mut rt);
+    let r15 = elem(&rt, "item-15").rect;
+    assert_near(
+        body[1] + body[3] - (r15[1] + r15[3]),
+        FADE,
+        "revealed lower row stops clear of bottom edge fade",
+    );
+
+    rt.update(|_, tx| tx.scroll_into_view("item-3"));
+    settle(&mut rt);
+    let r3 = elem(&rt, "item-3").rect;
+    assert_near(
+        r3[1] - body[1],
+        FADE,
+        "revealed upper row stops clear of top edge fade",
+    );
+
+    rt.update(|_, tx| tx.scroll_into_view("item-0"));
+    settle(&mut rt);
+    let r0 = elem(&rt, "item-0").rect;
+    assert_near(r0[1], body[1], "first row still lands flush at the top with a hard edge");
+    assert_eq!(row_edge_fades(&rt, ROW_RGB).0[0], 0.0);
+}

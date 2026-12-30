@@ -18,7 +18,8 @@ impl Dialog {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
             modal: true, outside: true, role: "dialog", content_key: None, focus_return: None,
             modal_scope: None, on_key: None, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT),
-            layer_margin: DEFAULT_LAYER_MARGIN, body_padded: false, body_scrollable: false, header: true,
+            layer_margin: DEFAULT_LAYER_MARGIN, body_padded: false, body_scrollable: false,
+            body_scroll_edge_fade: 0.0, header: true,
             header_actions: Vec::new(), close_label: None, close_disabled: false, close: None,
             close_button: true, close_variant: IconButtonVariant::Ghost,
             footer: None, footer_fill: None, preserve_focus_on_body_press: true,
@@ -347,6 +348,34 @@ impl Dialog {
     /// ```
     pub fn body_scrollable(mut self, scrollable: bool) -> Self {
         self.body_scrollable = scrollable;
+        self
+    }
+    /// Fades the top and bottom edges of the dialog's built-in scrollable body viewport over
+    /// `fade` points ([`El::scroll_edge_fade`](rune::El::scroll_edge_fade)) and pairs it with
+    /// [`El::scroll_margin`](rune::El::scroll_margin) of the same width whenever
+    /// [`Self::body_scrollable`] is enabled (`0.0` by default — no edge fade). Each edge fades
+    /// only while content is hidden past it, and revealed or focused controls stop clear of the
+    /// fade. Negative, zero, and non-finite values sanitize to `0.0` (disabling the fade and
+    /// leaving the scroll margin unset). Ignored when [`Self::body_scrollable`] is `false`; call
+    /// order relative to [`Self::body_scrollable`] and [`Self::body_padded`] does not matter.
+    ///
+    /// ```
+    /// # use rune_kit_core::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("notes", "Release notes")
+    ///     .open(s.open)
+    ///     .fit()
+    ///     .body_padded(true)
+    ///     .body_scrollable(true)
+    ///     .body_scroll_edge_fade(16.0)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn body_scroll_edge_fade(mut self, fade: f32) -> Self {
+        self.body_scroll_edge_fade = if fade.is_finite() && fade > 0.0 { fade } else { 0.0 };
         self
     }
     /// Shows the built-in header row (title, optional description, any [`Self::header_action`]

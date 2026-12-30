@@ -6052,6 +6052,7 @@ edits and unrelated parallel PRs stay churn- and conflict-free.
 - `pub struct Dialog` [crates/rune-kit-core/src/overlays/dialog.rs]
 - `pub fn Dialog::alert(key: impl Into<String>, title: impl Into<String>) -> Self` [crates/rune-kit-core/src/overlays/dialog/builder.rs]
 - `pub fn Dialog::body_padded(self, padded: bool) -> Self` [crates/rune-kit-core/src/overlays/dialog/builder.rs]
+- `pub fn Dialog::body_scroll_edge_fade(self, fade: f32) -> Self` [crates/rune-kit-core/src/overlays/dialog/builder.rs]
 - `pub fn Dialog::body_scrollable(self, scrollable: bool) -> Self` [crates/rune-kit-core/src/overlays/dialog/builder.rs]
 - `pub fn Dialog::build(self, k: &Kit, layer: &mut Vec<El>)` [crates/rune-kit-core/src/overlays/dialog.rs]
 - `pub fn Dialog::child(self, body: El) -> Self` [crates/rune-kit-core/src/overlays/dialog/builder.rs]
