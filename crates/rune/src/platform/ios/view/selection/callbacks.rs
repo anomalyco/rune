@@ -128,9 +128,9 @@ pub(in crate::platform::ios::view) unsafe fn route_touch(
                 TouchPhase::Cancelled => FieldTouchEvent::TouchCancelled { id },
             };
             let ft_effs = field_touch::step_field_touch(&mut inner.field_touch, ft_ev);
-            let (w, target) = apply_field_touch_effects(inner, ft_effs, &mut pending);
-            wake |= w;
             let now_claiming = inner.field_touch.claims_touch(id);
+            // Cancel Rune's in-flight touch BEFORE applying `GrabHandle` / `DragHandle`, because
+            // pointer cancellation releases any active runtime selection-handle drag.
             if !was_claiming_handle && now_claiming && phase == TouchPhase::Moved {
                 for (tid, kind) in inner.state.touches.cancel_all_with_kind() {
                     let telemetry = crate::el::PointerTelemetry { kind, id: tid, metrics: None };
@@ -138,6 +138,8 @@ pub(in crate::platform::ios::view) unsafe fn route_touch(
                     wake = true;
                 }
             }
+            let (w, target) = apply_field_touch_effects(inner, ft_effs, &mut pending);
+            wake |= w;
             let caret_move = target.and_then(|pt| {
                 let session = inner.text_sessions.active()?;
                 let sid = session.id;
