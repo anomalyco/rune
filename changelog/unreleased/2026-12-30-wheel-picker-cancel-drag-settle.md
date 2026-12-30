@@ -1,0 +1,1 @@
+- `rune-kit` (`WheelPicker`): cancelling a drag that caught a glide (or started at a fractional offset) now settles or snaps back to a centered enabled row instead of stopping idle between two rows, scheduling a wake when `momentum_poll` is active and snapping immediately under `reduced_motion` or zero-`poll` mode.

@@ -165,6 +165,173 @@ fn state_drag_rubber_band_cancel_and_momentum_poll() {
 }
 
 #[test]
+fn cancel_drag_after_catching_glide_centers_on_row() {
+    // Non-looping glide caught between rows settles back onto the captured row.
+    let mut st = WheelPickerState::at(0);
+    st.start_glide(5, 10, false, 0.0);
+    let _ = st.step_motion(0.04);
+    let caught_off = st.offset();
+    let caught_sel = st.selected_index().expect("live row during glide");
+    assert!((caught_off - caught_off.round()).abs() > 0.05, "expected mid-row offset, got {caught_off}");
+
+    st.begin_drag(caught_off, Some(caught_sel));
+    let _ = st.update_drag(40.0, 40.0, 10, false, |_| false);
+    st.cancel_drag();
+    assert!(st.is_settling(), "cancelling a drag that caught a glide should settle back to the row");
+
+    let mut settled = None;
+    for step in 1..=120 {
+        let (moving, _, done) = st.step_motion(0.04 + step as f64 / 60.0);
+        if let Some(idx) = done {
+            assert!(!moving);
+            settled = Some(idx);
+            break;
+        }
+    }
+    assert_eq!(settled, Some(caught_sel));
+    assert_eq!(st.phase(), WheelPhase::Idle);
+    assert_eq!(st.selected_index(), Some(caught_sel));
+    assert_eq!(st.offset(), caught_sel as f64);
+
+    // Looping glide caught across the 11 -> 0 seam settles via the shortest arc to row 0.
+    let mut wrap = WheelPickerState::at(11);
+    wrap.start_glide(0, 12, true, 0.0);
+    let mut t = 0.0;
+    for _ in 0..30 {
+        t += 0.01;
+        let _ = wrap.step_motion(t);
+        if wrap.offset() > 11.6 && wrap.offset() < 11.95 {
+            break;
+        }
+    }
+    assert!(wrap.offset() > 11.6 && wrap.offset() < 11.95, "offset={}", wrap.offset());
+    assert_eq!(wrap.selected_index(), Some(0));
+    wrap.begin_drag(wrap.offset(), wrap.selected_index());
+    let _ = wrap.update_drag(-20.0, 40.0, 12, true, |_| false);
+    wrap.cancel_drag();
+    assert!(wrap.is_settling());
+    let mut wrap_settled = None;
+    for step in 1..=120 {
+        let (moving, _, done) = wrap.step_motion(t + step as f64 / 60.0);
+        if moving {
+            assert!(wrap.offset() > 11.0, "expected shortest arc past 11, got {}", wrap.offset());
+        }
+        if let Some(idx) = done {
+            wrap_settled = Some(idx);
+            break;
+        }
+    }
+    assert_eq!(wrap_settled, Some(0));
+    assert_eq!(wrap.phase(), WheelPhase::Idle);
+    assert_eq!(wrap.offset(), 0.0);
+
+    // A non-settling fractional offset (zero-poll caller) snaps immediately instead of waiting on poll.
+    let mut snap = WheelPickerState::at(2);
+    snap.set_offset(2.4);
+    snap.begin_drag(2.4, Some(2));
+    let _ = snap.update_drag(-40.0, 40.0, 6, false, |_| false);
+    snap.cancel_drag();
+    assert_eq!(snap.phase(), WheelPhase::Idle);
+    assert_eq!(snap.selected_index(), Some(2));
+    assert_eq!(snap.offset(), 2.0);
+
+    // Also snaps when len has not yet been synced (no update_drag before cancel).
+    let mut unsynced = WheelPickerState::at(1);
+    unsynced.begin_drag(1.3, Some(1));
+    unsynced.cancel_drag();
+    assert_eq!(unsynced.phase(), WheelPhase::Idle);
+    assert_eq!(unsynced.offset(), 1.0);
+}
+
+#[test]
+fn runtime_cancelled_touch_drag_mid_glide_settles_or_snaps_to_enabled_row() {
+    struct App {
+        wheel: WheelPickerState,
+        items: Vec<WheelOption<i32>>,
+        value: i32,
+        reduced_motion: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col().padding(16.0).child(
+            WheelPicker::new(&s.wheel, &s.items)
+                .key("w")
+                .value(Some(s.value))
+                .width(120.0)
+                .item_height(40.0)
+                .visible_count(5)
+                .momentum_poll(true)
+                .reduced_motion(s.reduced_motion)
+                .label("Item")
+                .on_edit(|st: &mut App| &mut st.wheel)
+                .on_change(|st: &mut App, v| st.value = v)
+                .build(&k),
+        )
+    }
+
+    let items: Vec<_> = (0..10).map(|i| WheelOption::new(i, i.to_string()).disabled(i == 1)).collect();
+    let mut rt = Runtime::new(
+        App { wheel: WheelPickerState::at(0), items, value: 0, reduced_motion: false },
+        view,
+        (220.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Glide from 0 -> 5 and catch it while passing over disabled row 1 (offset ~1.13).
+    rt.update(|s, _| {
+        s.wheel.start_glide(5, 10, false, 0.0);
+        let _ = s.wheel.step_motion(0.04);
+    });
+    assert_eq!(rt.state.wheel.selected_index(), Some(1));
+    assert!(rt.state.wheel.offset() > 1.0 && rt.state.wheel.offset() < 1.5);
+
+    let r = el_info(&rt, "w").rect;
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.touch(1, TouchPhase::Started, cx, cy, 0.04);
+    rt.touch(1, TouchPhase::Moved, cx, cy - 40.0, 0.08);
+    rt.touch(1, TouchPhase::Cancelled, cx, cy - 40.0, 0.12);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.wheel.is_settling());
+    let mut settled = None;
+    for step in 1..=180 {
+        let now = 0.12 + step as f64 / 60.0;
+        rt.update(|s, tx| {
+            if let Some(idx) = s.wheel.poll(now, tx) {
+                settled = Some(idx);
+            }
+        });
+        if settled.is_some() {
+            break;
+        }
+    }
+    assert_eq!(settled, Some(2), "should skip disabled row 1 and settle on nearest enabled row 2");
+    assert_eq!(rt.state.wheel.phase(), WheelPhase::Idle);
+    assert_eq!(rt.state.wheel.offset(), 2.0);
+
+    // Under reduced_motion, cancelling a drag that caught a glide snaps immediately to the row.
+    rt.update(|s, _| {
+        s.reduced_motion = true;
+        s.wheel.start_glide(6, 10, false, 1.0);
+        let _ = s.wheel.step_motion(1.08);
+    });
+    rt.frame(1.0 / 60.0);
+    let mid_sel = rt.state.wheel.selected_index().expect("live row");
+    assert!(mid_sel >= 2, "expected glide past disabled row 1, got {mid_sel}");
+    assert!((rt.state.wheel.offset() - rt.state.wheel.offset().round()).abs() > 0.01);
+
+    rt.touch(2, TouchPhase::Started, cx, cy, 1.08);
+    rt.touch(2, TouchPhase::Moved, cx, cy - 40.0, 1.12);
+    rt.touch(2, TouchPhase::Cancelled, cx, cy - 40.0, 1.16);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.wheel.phase(), WheelPhase::Idle);
+    assert_eq!(rt.state.wheel.selected_index(), Some(mid_sel));
+    assert_eq!(rt.state.wheel.offset(), mid_sel as f64);
+}
+
+#[test]
 fn headless_offset_and_programmatic_scroll_shortest_arc() {
     let items: Vec<_> = (0..12).map(|i| WheelOption::new(i, format!("{i:02}"))).collect();
     let mut st = WheelPickerState::new();
