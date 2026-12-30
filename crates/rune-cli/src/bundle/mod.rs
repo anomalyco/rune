@@ -13,6 +13,7 @@ pub mod cli;
 pub mod config;
 pub mod dmg;
 pub mod linux;
+mod linux_config;
 pub mod macos;
 pub mod nested_sign;
 pub mod pipeline;

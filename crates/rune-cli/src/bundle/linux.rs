@@ -18,6 +18,11 @@ use crate::bundle::config::{
     ResolvedBundleConfig, env_path, env_str, expect_string, invalid_field, read_optional_file,
     resolve_relative, validate_single_line_text,
 };
+pub use crate::bundle::linux_config::{
+    FileLinuxConfig, LinuxBundleConfig, StagedLinuxIcon, read_png_dimensions, resolve_linux_icons,
+    validate_deb_relation,
+};
+use crate::bundle::linux_config::{select_appdir_icon, validate_deb_relations};
 use crate::bundle::macos::icon_composer_stem;
 use crate::bundle::pipeline::run_command_spec;
 use crate::bundle::windows::DEFAULT_MSIX_ICON_PNG;
@@ -96,7 +101,8 @@ fn linux_icon_file(cfg: &ResolvedBundleConfig) -> Option<&Path> {
 
 /// Renders an injection-safe FreeDesktop `<app_id>.desktop` file.
 pub fn render_desktop_entry(cfg: &ResolvedBundleConfig) -> Result<String, CliError> {
-    render_desktop_entry_with_icon(cfg, linux_icon_file(cfg).is_some())
+    let has_icon = !cfg.linux.icons.is_empty() || linux_icon_file(cfg).is_some();
+    render_desktop_entry_with_icon(cfg, has_icon)
 }
 
 fn render_desktop_entry_with_icon(
@@ -178,6 +184,14 @@ pub fn render_deb_control(
     writeln!(out, "Priority: optional").ok();
     writeln!(out, "Architecture: {}", cfg.arch.deb_arch()).ok();
     writeln!(out, "Installed-Size: {}", installed_size_kib.max(1)).ok();
+    if !cfg.linux.deb_depends.is_empty() {
+        let deps = validate_deb_relations("deb.depends", &cfg.linux.deb_depends)?;
+        writeln!(out, "Depends: {}", deps.join(", ")).ok();
+    }
+    if !cfg.linux.deb_recommends.is_empty() {
+        let recs = validate_deb_relations("deb.recommends", &cfg.linux.deb_recommends)?;
+        writeln!(out, "Recommends: {}", recs.join(", ")).ok();
+    }
     writeln!(out, "Maintainer: {maintainer}").ok();
     writeln!(out, "Description: {}", cfg.name).ok();
     Ok(out)
@@ -416,7 +430,11 @@ pub fn assemble_linux_dir(cfg: &ResolvedBundleConfig, binary: &Path) -> Result<P
     fs::write(apps_dir.join(format!("{}.desktop", cfg.app_id)), desktop.as_bytes())
         .map_err(|err| error_fmt(format_args!("failed to write .desktop file: {err}")))?;
 
-    if let (Some(icon), Some(rel)) = (linux_icon_file(cfg), icon_fhs_rel_path(cfg)) {
+    if !cfg.linux.icons.is_empty() {
+        for staged in resolve_linux_icons(&cfg.linux.icons, &cfg.app_id)? {
+            copy_path_recursive(&staged.src, &dir.join(staged.rel_path))?;
+        }
+    } else if let (Some(icon), Some(rel)) = (linux_icon_file(cfg), icon_fhs_rel_path(cfg)) {
         copy_path_recursive(icon, &dir.join(rel))?;
     }
     let res_root = dir.join("usr").join("share").join(debian_package_name(&cfg.package));
@@ -484,7 +502,17 @@ pub fn stage_appdir(
     fs::write(&apprun_path, apprun.as_bytes())
         .map_err(|err| error_fmt(format_args!("failed to write AppRun: {err}")))?;
     set_executable_permissions(&apprun_path)?;
-    if let Some(icon) = linux_icon_file(cfg) {
+    let staged_icons = if cfg.linux.icons.is_empty() {
+        Vec::new()
+    } else {
+        resolve_linux_icons(&cfg.linux.icons, &cfg.app_id)?
+    };
+    let primary_icon = if cfg.linux.icons.is_empty() {
+        linux_icon_file(cfg)
+    } else {
+        select_appdir_icon(&staged_icons).map(|icon| icon.src.as_path())
+    };
+    if let Some(icon) = primary_icon {
         let ext = icon
             .extension()
             .and_then(|s| s.to_str())

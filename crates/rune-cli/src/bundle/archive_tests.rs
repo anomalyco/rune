@@ -46,7 +46,7 @@ fn parse_zip_cd_metadata(zip: &[u8]) -> Vec<(String, u16, u16, u16, u16, u16, u3
 
 /// Parses POSIX ustar / GNU LongLink entries from an uncompressed tar buffer.
 /// Returns `(full_path, mode, mtime, uid, gid, uname, gname, payload)`.
-fn parse_tar_entries(tar: &[u8]) -> Vec<(String, u32, u64, u64, u64, String, String, Vec<u8>)> {
+pub(super) fn parse_tar_entries(tar: &[u8]) -> Vec<(String, u32, u64, u64, u64, String, String, Vec<u8>)> {
     let mut pos = 0usize;
     let mut pending_long_name: Option<String> = None;
     let mut out = Vec::new();
@@ -110,7 +110,7 @@ fn parse_tar_entries(tar: &[u8]) -> Vec<(String, u32, u64, u64, u64, String, Str
 }
 
 /// Parses Unix `ar` archive members, returning `(name, mode, data)`.
-fn parse_ar_members(ar: &[u8]) -> Vec<(String, String, Vec<u8>)> {
+pub(super) fn parse_ar_members(ar: &[u8]) -> Vec<(String, String, Vec<u8>)> {
     assert_eq!(&ar[..8], b"!<arch>\n");
     let mut pos = 8usize;
     let mut out = Vec::new();
