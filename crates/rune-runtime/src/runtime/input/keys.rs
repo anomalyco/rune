@@ -744,6 +744,10 @@ impl RuntimeCore {
         }
         let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection(), e.is_composing()));
         let after_composing = after.as_ref().is_none_or(|(_, _, c)| *c);
+        // Preedit skips `on_input_change`, so keep pinned edges riding animated multi-line wraps.
+        if animate_layout && !single_line && !ran_cb && !out.submit && after.is_some() && (before_composing || after_composing) {
+            tx.follow_edge();
+        }
         if let Some((after_sel, _has_sel, _)) = after && !before_sel.same_carets(&after_sel) {
             if let Some(selection_change) = selection_change {
                 if ran_cb { tx.chain_step(|tx| selection_change(app.states(), tx)); } else { selection_change(app.states(), tx); }
