@@ -6,6 +6,9 @@
 //!   inside the signal handler.
 //! - Loaded modules and build IDs are snapshotted at install time (and refreshed once on first GPU
 //!   device creation) into an immutable `ModuleSnapshot` published via `AtomicPtr` and never freed.
+//!   Libraries loaded later are resolved via a bounded lock-free atomic table updated by public
+//!   dyld add/remove callbacks on macOS, and via raw `/proc/self/maps` reads plus self-pipe ELF
+//!   inspection on Linux.
 //! - Frame-pointer chains are read through a pre-opened non-blocking self-pipe (`write` + `read`,
 //!   both POSIX async-signal-safe) so an unmapped or corrupted frame pointer returns `EFAULT`
 //!   instead of triggering a nested `SIGSEGV`.
@@ -24,8 +27,16 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicUsize;
 
-use super::format::{MAX_FRAMES, ModuleSnapshot, REPORT_BUF_LEN, RawCrash, write_report};
+use super::format::{
+    MAX_FRAMES, ModuleEntry, ModuleSnapshot, REPORT_BUF_LEN, RawCrash, write_report_with,
+};
+#[cfg(target_os = "linux")]
+use super::format::LateModuleCache;
 use super::modules_unix::snapshot_modules;
+#[cfg(target_os = "macos")]
+use super::modules_unix::{find_dynamic_module, register_image_callbacks};
+#[cfg(target_os = "linux")]
+use super::modules_unix::lookup_proc_maps;
 use super::{CrashKind, current_backend, current_frame_stage};
 
 const SIGNALS: [libc::c_int; 6] = [
@@ -62,6 +73,8 @@ static PROBE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 static REPORT_PATH: SyncCell<[u8; MAX_PATH_LEN]> = SyncCell(UnsafeCell::new([0u8; MAX_PATH_LEN]));
 static REPORT_BUF: SyncCell<[u8; REPORT_BUF_LEN]> =
     SyncCell(UnsafeCell::new([0u8; REPORT_BUF_LEN]));
+#[cfg(target_os = "linux")]
+static LATE_CACHE: SyncCell<LateModuleCache> = SyncCell(UnsafeCell::new(LateModuleCache::new()));
 static PREV_ACTIONS: SyncCell<[libc::sigaction; SIGNALS.len()]> = SyncCell(UnsafeCell::new(
     // SAFETY: `libc::sigaction` is a plain C struct where all-zero bytes represent `SIG_DFL`
     // with an empty mask and zero flags.
@@ -111,6 +124,8 @@ pub(super) fn install(report_path: &Path) -> bool {
 
     open_probe_pipe();
     publish_modules();
+    #[cfg(target_os = "macos")]
+    register_image_callbacks();
     install_alt_stack();
 
     for (idx, &sig) in SIGNALS.iter().enumerate() {
@@ -143,6 +158,16 @@ fn publish_modules() {
     // Intentionally never freed so a concurrent signal handler on any thread can safely read an
     // earlier snapshot without locks or hazard pointers (called at most twice per process).
     let _prev = MODULES.swap(Box::into_raw(snapshot), Ordering::AcqRel);
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn snapshot_contains_base(base: usize) -> bool {
+    let ptr = MODULES.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `MODULES` only ever stores leaked, immutable `ModuleSnapshot` pointers.
+    unsafe { (*ptr).contains_base(base) }
 }
 
 fn open_probe_pipe() {
@@ -278,7 +303,27 @@ fn write_report_file(kind: CrashKind, fault_address: Option<u64>, pcs: &[usize])
     // POSIX async-signal-safe.
     unsafe {
         let buf = &mut *REPORT_BUF.0.get();
-        let len = write_report(buf, &raw);
+        #[cfg(target_os = "macos")]
+        let len = write_report_with(buf, &raw, |pc| -> Option<ModuleEntry> {
+            // Prefer the live dyld table so a newly loaded image reusing an unloaded address wins.
+            find_dynamic_module(pc).or_else(|| raw.modules.and_then(|m| m.find(pc)).copied())
+        });
+        #[cfg(target_os = "linux")]
+        let len = {
+            let cache = &mut *LATE_CACHE.0.get();
+            cache.clear();
+            write_report_with(buf, &raw, |pc| -> Option<ModuleEntry> {
+                if let Some(entry) = raw.modules.and_then(|m| m.find(pc)).copied() {
+                    return Some(entry);
+                }
+                if let Some(entry) = cache.find(pc) {
+                    return Some(entry);
+                }
+                let entry = lookup_proc_maps(pc, probe_read)?;
+                cache.insert(entry);
+                Some(entry)
+            })
+        };
         let path_ptr = (*REPORT_PATH.0.get()).as_ptr().cast::<libc::c_char>();
         let fd = libc::open(
             path_ptr,
@@ -381,36 +426,57 @@ fn strip_pc(addr: usize) -> usize {
     }
 }
 
-fn read_frame_pair(fp: usize) -> Option<(usize, usize)> {
-    if fp == 0 || fp % core::mem::align_of::<usize>() != 0 {
-        return None;
+/// Reads `dst.len()` bytes from `addr` through the pre-opened non-blocking self-pipe so unmapped
+/// addresses fail with `EFAULT` instead of raising a nested `SIGSEGV`.
+///
+/// Must only be called by the single thread holding `SIGNAL_HANDLED` / `WRITING`.
+fn probe_read(addr: usize, dst: &mut [u8]) -> bool {
+    if addr == 0 || dst.is_empty() {
+        return false;
     }
     let rfd = PROBE_READ_FD.load(Ordering::Acquire);
     let wfd = PROBE_WRITE_FD.load(Ordering::Acquire);
     if rfd < 0 || wfd < 0 {
-        return None;
+        return false;
     }
-    let bytes = 2 * core::mem::size_of::<usize>();
-    // SAFETY: Writing `fp` into a pipe asks the kernel to validate user-space readability and
-    // return `EFAULT` on unmapped memory instead of faulting the process.
-    let wrote = unsafe { libc::write(wfd, fp as *const c_void, bytes) };
-    if wrote != bytes as isize {
-        if wrote > 0 {
-            let mut drain = [0u8; 16];
-            // SAFETY: Drain any partial bytes written so the pipe stays empty.
-            unsafe {
-                libc::read(rfd, drain.as_mut_ptr().cast::<c_void>(), wrote as usize);
-            }
+    let mut off = 0usize;
+    while off < dst.len() {
+        // Stay well under POSIX `PIPE_BUF` (512) so each write is atomic on an empty pipe.
+        let chunk = (dst.len() - off).min(256);
+        let Some(src) = addr.checked_add(off) else {
+            return false;
+        };
+        // SAFETY: Writing `src` into a pipe asks the kernel to validate user-space readability and
+        // return `EFAULT` on unmapped memory instead of faulting the process.
+        let wrote = unsafe { libc::write(wfd, src as *const c_void, chunk) };
+        if wrote <= 0 {
+            return false;
         }
+        let wrote = wrote as usize;
+        // SAFETY: Read back the exact `wrote` bytes just written so the pipe stays empty.
+        let read = unsafe { libc::read(rfd, dst[off..].as_mut_ptr().cast::<c_void>(), wrote) };
+        if read != wrote as isize || wrote != chunk {
+            return false;
+        }
+        off += chunk;
+    }
+    true
+}
+
+fn read_frame_pair(fp: usize) -> Option<(usize, usize)> {
+    const WORD: usize = core::mem::size_of::<usize>();
+    if fp == 0 || fp % core::mem::align_of::<usize>() != 0 {
         return None;
     }
-    let mut pair = [0usize; 2];
-    // SAFETY: Read back the exact `bytes` just written into the pipe.
-    let read = unsafe { libc::read(rfd, pair.as_mut_ptr().cast::<c_void>(), bytes) };
-    if read != bytes as isize {
+    let mut buf = [0u8; 2 * WORD];
+    if !probe_read(fp, &mut buf) {
         return None;
     }
-    Some((pair[0], pair[1]))
+    let mut first = [0u8; WORD];
+    let mut second = [0u8; WORD];
+    first.copy_from_slice(&buf[..WORD]);
+    second.copy_from_slice(&buf[WORD..]);
+    Some((usize::from_ne_bytes(first), usize::from_ne_bytes(second)))
 }
 
 fn capture_frames(ucontext: *mut c_void, out: &mut [usize; MAX_FRAMES]) -> usize {

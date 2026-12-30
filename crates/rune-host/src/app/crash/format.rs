@@ -88,6 +88,12 @@ impl ModuleSnapshot {
         }
     }
 
+    /// Returns whether any entry in this snapshot has load base `base`.
+    #[cfg(target_os = "macos")]
+    pub(super) fn contains_base(&self, base: usize) -> bool {
+        self.entries.iter().any(|e| e.base == base)
+    }
+
     /// Finds the module containing `addr` without allocating or locking.
     pub(super) fn find(&self, addr: usize) -> Option<&ModuleEntry> {
         let slice = &*self.entries;
@@ -146,6 +152,65 @@ pub(super) fn encode_hex(src: &[u8], dst: &mut [u8]) -> usize {
         dst[i * 2 + 1] = HEX[usize::from(b & 0x0f)];
     }
     count * 2
+}
+
+/// Encodes `v` as lowercase ASCII hex without leading zeros into `dst`, returning bytes written.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn encode_u32_hex(mut v: u32, dst: &mut [u8]) -> usize {
+    let mut tmp = [0u8; 8];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = HEX[(v & 0x0f) as usize];
+        v >>= 4;
+        if v == 0 {
+            break;
+        }
+    }
+    let digits = &tmp[i..];
+    let n = digits.len().min(dst.len());
+    dst[..n].copy_from_slice(&digits[..n]);
+    n
+}
+
+/// Small, fixed-capacity ring cache that deduplicates crash-time lookups for libraries loaded
+/// after the initial module snapshot, avoiding repeated OS queries across frames of one library.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(super) struct LateModuleCache {
+    entries: [Option<ModuleEntry>; 8],
+    next: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+impl LateModuleCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: [None; 8],
+            next: 0,
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries = [None; 8];
+        self.next = 0;
+    }
+
+    pub(super) fn find(&self, addr: usize) -> Option<ModuleEntry> {
+        for slot in &self.entries {
+            if let Some(entry) = slot
+                && addr >= entry.start
+                && addr < entry.end
+            {
+                return Some(*entry);
+            }
+        }
+        None
+    }
+
+    pub(super) fn insert(&mut self, entry: ModuleEntry) {
+        self.entries[self.next] = Some(entry);
+        self.next = (self.next + 1) % self.entries.len();
+    }
 }
 
 /// Fixed-capacity, non-allocating byte writer that silently truncates past capacity.
@@ -247,8 +312,19 @@ pub(super) struct RawCrash<'a> {
 }
 
 /// Serializes `raw` into `out` with zero heap allocation, returning the written byte length.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg(test)]
 pub(super) fn write_report(out: &mut [u8], raw: &RawCrash<'_>) -> usize {
+    write_report_with(out, raw, |pc| raw.modules.and_then(|m| m.find(pc)).copied())
+}
+
+/// Serializes `raw` into `out` with zero heap allocation, resolving each frame address through
+/// `resolve` (which must be async-signal-safe on POSIX and non-allocating on all targets).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+pub(super) fn write_report_with(
+    out: &mut [u8],
+    raw: &RawCrash<'_>,
+    mut resolve: impl FnMut(usize) -> Option<ModuleEntry>,
+) -> usize {
     let mut w = BufWriter::new(out);
     w.push(HEADER);
     match raw.kind {
@@ -307,7 +383,7 @@ pub(super) fn write_report(out: &mut [u8], raw: &RawCrash<'_>) -> usize {
         }
         let saved = w.pos;
         w.push(b"frame=");
-        if let Some(module) = raw.modules.and_then(|m| m.find(pc)) {
+        if let Some(module) = resolve(pc) {
             let offset = pc.saturating_sub(module.base) as u64;
             w.push_u64_hex(offset);
             w.push_byte(b'\t');

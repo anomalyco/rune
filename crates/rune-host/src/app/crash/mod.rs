@@ -566,3 +566,6 @@ mod delivery {
 
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
 use delivery::schedule_delivery;
+
+#[cfg(any(target_os = "macos", test))]
+mod dynamic_table;
