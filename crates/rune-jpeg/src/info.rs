@@ -4,6 +4,7 @@
 use alloc::vec::Vec;
 
 use crate::error::{JpegError, try_alloc_vec};
+use crate::scale::{IdctScale, supports_reduced_idct};
 
 /// Maximum number of supported components in a JPEG frame.
 pub(crate) const MAX_COMPONENTS: usize = 4;
@@ -167,6 +168,25 @@ impl JpegInfo {
     pub const fn raw_byte_len(&self) -> Option<usize> {
         self.byte_len(self.color_space.channels())
     }
+
+    /// Returns the [`IdctScale`] that scaled decode entrypoints will actually apply for
+    /// `requested`, falling back to [`IdctScale::Full`] when the frame's subsampling ratios do
+    /// not evenly divide the frame maximum (for example `3:2`).
+    #[inline]
+    pub fn effective_scale(&self, requested: IdctScale) -> IdctScale {
+        if requested == IdctScale::Full || !supports_reduced_idct(self.components()) {
+            IdctScale::Full
+        } else {
+            requested
+        }
+    }
+
+    /// Returns the decoded output dimensions `(width, height)` produced for `requested`,
+    /// accounting for any fallback to [`IdctScale::Full`].
+    #[inline]
+    pub fn scaled_dimensions(&self, requested: IdctScale) -> (u32, u32) {
+        self.effective_scale(requested).dimensions(self.width, self.height)
+    }
 }
 
 /// Validated `SOF` frame geometry.
@@ -218,6 +238,25 @@ impl FrameHeader {
             }
         }
         true
+    }
+
+    /// Resolves `requested` to [`IdctScale::Full`] when reduced IDCT is unsupported.
+    #[inline]
+    pub(crate) fn effective_scale(&self, requested: IdctScale) -> IdctScale {
+        if requested == IdctScale::Full
+            || !supports_reduced_idct(&self.components[..self.num_components])
+        {
+            IdctScale::Full
+        } else {
+            requested
+        }
+    }
+
+    /// Returns a copy of `self` with `width` and `height` reduced by `scale`.
+    #[inline]
+    pub(crate) fn scaled(&self, scale: IdctScale) -> Self {
+        let (width, height) = scale.dimensions(self.width, self.height);
+        Self { width, height, ..*self }
     }
 }
 

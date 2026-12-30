@@ -3,7 +3,7 @@
 //! EXIF orientation, APP2 ICC profile extraction, bounded allocation, mid-decode cancellation
 //! polling, row-streamed RGB8 downsampling (when shrinking), and unzeroed RGBA8 decode (at 1:1).
 
-use rune_jpeg::{DecodeLimits, Encoding, JpegError};
+use rune_jpeg::{DecodeLimits, DecodeOptions, Encoding, IdctScale, JpegError};
 
 use crate::mips::ResizeTarget;
 use crate::scaled::RowDownsampler;
@@ -88,11 +88,15 @@ pub(crate) fn decode_jpeg_alive(
         .as_deref()
         .and_then(Orientation::from_exif_chunk)
         .unwrap_or(Orientation::NoTransforms);
-    let icc_profile = info.icc_profile;
-
     let sensor_resize = resize.map(|r| r.for_sensor_orientation(swaps_axes(orientation)));
     let (tw, th) = sensor_resize.map_or((dw, dh), |r| r.dimensions(dw, dh));
     let downscaling = (tw, th) != (dw, dh);
+    let idct_scale = if downscaling {
+        info.effective_scale(IdctScale::for_target(dw, dh, tw, th))
+    } else {
+        IdctScale::Full
+    };
+    let icc_profile = info.icc_profile;
     let intrinsic = oriented_intrinsic(dw, dh, orientation, resize);
 
     if resize.is_some() {
@@ -124,7 +128,8 @@ pub(crate) fn decode_jpeg_alive(
         if (out_size as u64) > source_alloc {
             return Some(Err(over_budget()));
         }
-        let Some(row_bytes) = (dw as usize).checked_mul(3) else {
+        let (src_w, src_h) = idct_scale.dimensions(dw, dh);
+        let Some(row_bytes) = (src_w as usize).checked_mul(3) else {
             return Some(Err(over_budget()));
         };
         // Classify ICC before streaming: untagged, sRGB, and Display P3 profiles keep pixels
@@ -142,29 +147,50 @@ pub(crate) fn decode_jpeg_alive(
             }
             row_buf.resize(row_bytes, 0);
         }
-        // Matches streaming PNG/EXR; 24-bit separable weights stay overflow-free and within ±1 LSB of `downsample_rgb_to_rgba` (`[0,6;6,6]` -> 5 vs 4).
-        let mut downsampler = match RowDownsampler::new(dw, dh, tw, th, true) {
-            Ok(d) => d,
-            Err(e) => return Some(Err(e)),
+        // When reduced IDCT already lands on the exact target dimensions, expand RGB8->RGBA8
+        // directly without an sRGB->linear->sRGB resampling round-trip. Otherwise stream into
+        // `RowDownsampler` (matching PNG/EXR; 24-bit separable weights stay overflow-free and
+        // within ±1 LSB of `downsample_rgb_to_rgba`).
+        let mut direct_rgba = Vec::new();
+        let mut downsampler = if (src_w, src_h) == (tw, th) {
+            let Some(dst_bytes) = (tw as usize).checked_mul(th as usize).and_then(|n| n.checked_mul(4)) else {
+                return Some(Err(over_budget()));
+            };
+            if direct_rgba.try_reserve_exact(dst_bytes).is_err() {
+                return Some(Err(over_budget()));
+            }
+            None
+        } else {
+            match RowDownsampler::new(src_w, src_h, tw, th, true) {
+                Ok(d) => Some(d),
+                Err(e) => return Some(Err(e)),
+            }
         };
         let mut abort = None;
         let mut row_idx = 0u32;
-        let decode_res = rune_jpeg::decode_rgb8_rows(bytes, decode_limits, |row| {
+        let decode_opts = DecodeOptions::new(decode_limits);
+        let decode_res = rune_jpeg::decode_rgb8_rows_scaled(bytes, decode_opts, idct_scale, |row| {
             if row_idx % 64 == 0 && !alive() {
                 abort = Some(RowAbort::Cancelled);
                 return Err(JpegError::UnexpectedEof);
             }
             row_idx += 1;
-            let push_res = if let Some(t) = &rgb_icc {
+            let src_row = if let Some(t) = &rgb_icc {
                 row_buf.copy_from_slice(row);
                 t.apply_rgb(&mut row_buf);
-                downsampler.push_rgb_row(&row_buf)
+                row_buf.as_slice()
             } else {
-                downsampler.push_rgb_row(row)
+                row
             };
-            if let Err(e) = push_res {
-                abort = Some(RowAbort::Error(e));
-                return Err(JpegError::UnexpectedEof);
+            if let Some(ds) = &mut downsampler {
+                if let Err(e) = ds.push_rgb_row(src_row) {
+                    abort = Some(RowAbort::Error(e));
+                    return Err(JpegError::UnexpectedEof);
+                }
+            } else {
+                for px in src_row.as_chunks::<3>().0 {
+                    direct_rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
             }
             Ok(())
         });
@@ -179,9 +205,12 @@ pub(crate) fn decode_jpeg_alive(
         if !alive() {
             return None;
         }
-        let (sw, sh, rgba) = match downsampler.finish() {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
+        let (sw, sh, rgba) = match downsampler {
+            Some(ds) => match ds.finish() {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            },
+            None => (tw, th, direct_rgba),
         };
         if !alive() {
             return None;

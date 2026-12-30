@@ -43,6 +43,7 @@ mod idct_tests;
 mod info;
 mod markers;
 mod render;
+mod scale;
 mod scan;
 
 pub use color::UpsampleFilter;
@@ -76,3 +77,7 @@ pub use info::DensityUnit;
 pub use info::Encoding;
 pub use info::JfifInfo;
 pub use info::JpegInfo;
+pub use scale::IdctScale;
+pub use scale::decode_rgb8_rows_scaled;
+pub use scale::decode_rgb8_scaled;
+pub use scale::decode_rgba8_scaled;
