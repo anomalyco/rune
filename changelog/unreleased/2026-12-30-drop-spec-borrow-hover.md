@@ -1,0 +1,1 @@
+- Drag and drop (`rune-el`, `rune-runtime`): borrow dragged file paths during hover target selection via `DropSpec::accepts_any` instead of cloning the full `Vec<PathBuf>` in `DropSpec::split`, short-circuiting on the first accepted path and avoiding path clones on drop when all files are accepted or rejected (#13687).

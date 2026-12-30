@@ -171,7 +171,7 @@ impl RuntimeCore {
         chain.iter().copied().find_map(|i| {
             let drop = self.tree.node(i).handlers.drop.as_ref()?;
             drop.takes_offer_drop()
-                .then_some(Target { i, files: Vec::new(), rejected: Vec::new(), opaque: true })
+                .then_some(Target::opaque(i))
         })
     }
 

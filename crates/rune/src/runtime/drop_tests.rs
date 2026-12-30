@@ -959,3 +959,33 @@ fn file_drag_move_updates_local_point_on_scroll_within_same_target() {
     assert!((y1 - 250.0).abs() <= 1e-3, "expected local y ~250, got {y1}");
     assert!(!rt.frame(1.0 / 60.0), "should settle idle after scroll");
 }
+
+#[test]
+fn drag_hover_short_circuits_and_drop_keeps_pre_leave_accepts_drag_verdict() {
+    use std::{cell::Cell, rc::Rc};
+    struct S { allow: bool, checks: Rc<Cell<usize>>, dropped: Vec<String>, rejected: Vec<String> }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let checks = s.checks.clone();
+        el().key("zone").size(200.0, 200.0)
+            .accepts_drag(|s: &S, _| s.allow)
+            .accepts_files(move |p| { checks.set(checks.get() + 1); p.extension().is_some_and(|e| e == "png") })
+            .on_drop_hover(|s: &mut S, over, _| if !over { s.allow = false; })
+            .on_drop_files(|s: &mut S, fs, _| s.dropped = names(fs))
+            .on_drop_rejected(|s: &mut S, fs, _| s.rejected = names(fs))
+    }
+    let checks = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(S { allow: true, checks: checks.clone(), dropped: vec![], rejected: vec![] }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let batch: Vec<PathBuf> = (0..50).map(|i| PathBuf::from(if i == 0 { "keep.png".into() } else { format!("skip-{i}.txt") })).collect();
+    rt.drag_files(batch.clone(), Some((50.0, 50.0)));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(checks.get(), 1, "hover should stop at the first accepted path");
+    rt.drag_files_to(Some((60.0, 60.0)));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(checks.get(), 2, "subsequent hover move should also short-circuit");
+    rt.drop_files(batch, Some((60.0, 60.0)));
+    rt.frame(3.0 / 60.0);
+    assert!(!rt.state.allow, "on_drop_hover(false) ran during drop");
+    assert_eq!(rt.state.dropped, ["keep.png"]);
+    assert_eq!(rt.state.rejected.len(), 49);
+}

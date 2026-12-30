@@ -134,16 +134,18 @@ struct Over {
 /// to reject it).
 type Aim = (String, bool);
 
-/// Where a drag or drop lands: the target, the files it takes and the rest.
+/// Where a drag or drop lands: the target node, whether it accepts any item (else it stops a
+/// non-empty path drag to reject it), and whether its payload is opaque (no path list).
+#[derive(Clone, Copy)]
 struct Target {
     #[doc(hidden)] pub i: usize,
-    #[doc(hidden)] pub files: Vec<PathBuf>,
-    rejected: Vec<PathBuf>,
+    accepted: bool,
     opaque: bool,
 }
 
 impl Target {
-    fn accepted(&self) -> bool { self.opaque || !self.files.is_empty() }
+    fn opaque(i: usize) -> Self { Self { i, accepted: true, opaque: true } }
+    fn accepted(&self) -> bool { self.accepted }
 }
 
 fn set_tx_drag(tx: &mut Tx, id: Option<FileDragId>, point: Option<PointerEvent>, paths: Option<Rc<[PathBuf]>>, meta: DragMeta, op: Option<DragOperation>) {
@@ -577,11 +579,22 @@ impl RuntimeCore {
         let payload = DragPayload::Paths(paths.clone());
         let target = self.drop_target_in_chain(&chain, Some(app.states_ref()), &payload);
         let base_feedback = self.evaluate_target_feedback(app.states_ref(), target.as_ref(), id, &paths, at, meta);
+        // Partition only on drop and before `clear_drop_hover` can mutate app state; reuse the
+        // `accepts_drag` verdict from target selection and borrow `paths` when unfiltered.
+        let split = target.and_then(|t| {
+            let drop = self.drop_spec(t.i)?;
+            (t.accepted && drop.accepts.is_some()).then(|| drop.split(None, &paths))
+        });
         let mut ran = self.clear_drop_hover(app, tx);
         let (mut claimed, mut ask_armed) = (false, false);
-        if let Some(Target { i, files, rejected, .. }) = target
+        if let Some(Target { i, accepted, .. }) = target
             && let Some(drop) = self.tree.node(i).handlers.drop.as_deref().cloned()
         {
+            let (files, rejected): (&[PathBuf], &[PathBuf]) = match &split {
+                Some((files, rejected)) => (files, rejected),
+                None if accepted => (&paths, &[]),
+                None => (&[], &paths),
+            };
             let path = self.tree.node(i).path.clone();
             let mut resolved_op = operation.or_else(|| base_feedback.resolved_operation(meta.mods));
             let mut had_override = drop.feedback.is_some();
@@ -594,15 +607,15 @@ impl RuntimeCore {
                 self.pointer.file_drag.pending_ask_id = Some(id);
                 ask_armed = true;
             }
-            set_tx_drag(tx, Some(id), self.drop_point(&path, at), Some(paths), meta, resolved_op);
+            set_tx_drag(tx, Some(id), self.drop_point(&path, at), Some(paths.clone()), meta, resolved_op);
             if !files.is_empty() && !refused_by_feedback
-                && self.deliver_drop_paths(app, &path, &files, drop.on_drop.as_ref(), drop.on_drop_handles.as_ref(), "drop-files", "drop-file-handles", tx)
+                && self.deliver_drop_paths(app, &path, files, drop.on_drop.as_ref(), drop.on_drop_handles.as_ref(), "drop-files", "drop-file-handles", tx)
             {
                 ran = true;
                 claimed = true;
             }
             if !rejected.is_empty() {
-                if self.deliver_drop_paths(app, &path, &rejected, drop.on_reject.as_ref(), drop.on_reject_handles.as_ref(), "drop-rejected", "drop-rejected-file-handles", tx) {
+                if self.deliver_drop_paths(app, &path, rejected, drop.on_reject.as_ref(), drop.on_reject_handles.as_ref(), "drop-rejected", "drop-rejected-file-handles", tx) {
                     ran = true;
                     claimed = true;
                 }
