@@ -1,6 +1,5 @@
 use rune_layout::prelude::{CompactLength, CoreStyle, Display, FlexboxContainerStyle};
-#[cfg(feature = "media")] use super::super::HashMap;
-use super::super::{Color, HashSet, LayoutEngine, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore, anchor, group_paint_lit, over, paint, paint_tracks, premul, types};
+use super::super::{Color, HashMap, HashSet, LayoutEngine, Node, P_FILL, P_HOVER, P_HOVER_C, P_OUTLINE, P_PRESS, P_PRESS_C, RuntimeCore, anchor, group_paint_lit, over, paint, paint_tracks, premul, types};
 pub use rune_el::runtime::elements::inspect::{FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage};
 #[doc(hidden)] pub use rune_el::runtime::elements::inspect::LastDamage;
 
@@ -385,5 +384,44 @@ impl RuntimeCore {
             paint::blend::unpremul_to_color(over(overlay, base_pre), srgb)
         };
         (final_fill.a > 0.0005).then_some(final_fill)
+    }
+
+    /// Resolved visible outline painted on node `i` (active focus ring, falling back to
+    /// `El::outline` with animated `P_OUTLINE` colour) in logical points, prior to element
+    /// opacity. Returns `None` for `display: contents` nodes or when no visible outline resolves
+    /// (`width <= 0.0`, `color.a <= 0.0`, or non-finite geometry).
+    #[doc(hidden)] pub fn presented_outline_at(
+        &self,
+        i: usize,
+        default_ring: Option<usize>,
+    ) -> Option<crate::el::Outline> {
+        let n = self.tree.node(i);
+        if n.is_contents_active() {
+            return None;
+        }
+        let focus_ring = self.node_focus_ring(i, default_ring);
+        let (ol, is_focus_ring) = match focus_ring {
+            Some(ring) => (ring, true),
+            None => (n.vis.cold.rare_extra_get().and_then(|e| e.outline)?, false),
+        };
+        let color = if is_focus_ring {
+            ol.color
+        } else {
+            self.color(n.id, P_OUTLINE, ol.color)
+        };
+        (color.a > 0.0 && ol.width > 0.0 && ol.width.is_finite() && ol.offset.is_finite())
+            .then_some(crate::el::Outline { width: ol.width, offset: ol.offset, color })
+    }
+
+    /// Visible outlines (active focus rings and `El::outline`) for every presented node that
+    /// draws one, keyed by element path, for `--tree` JSON.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub fn presented_outlines_by_path(&self) -> HashMap<String, crate::el::Outline> {
+        let default_ring = self.default_ring_owner();
+        self.tree.walk_nodes().filter_map(|(i, n)| {
+            self.scene_presented_at(i, n.id)?;
+            let ol = self.presented_outline_at(i, default_ring)?;
+            Some((n.path.to_string(), ol))
+        }).collect()
     }
 }
