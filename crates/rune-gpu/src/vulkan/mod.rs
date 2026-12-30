@@ -50,6 +50,9 @@ mod shader_f16_tests;
 pub(crate) mod spv_entry;
 #[cfg(test)]
 mod spv_entry_tests;
+pub(crate) mod subgroup;
+#[cfg(test)]
+mod subgroup_tests;
 pub mod query;
 pub mod readback;
 pub mod surface;

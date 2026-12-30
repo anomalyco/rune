@@ -494,6 +494,7 @@ impl<'a> MslWriter<'a> {
                 }
                 _ => self
                     .resolve_bit_builtin_type(callee, args, expected)
+                    .or_else(|| self.resolve_subgroup_builtin_type(callee, args, expected))
                     .or_else(|| self.resolve_expr_type(expr)),
             },
             _ => self.resolve_expr_type(expr),
@@ -528,6 +529,9 @@ impl<'a> MslWriter<'a> {
         expected: Option<Scalar>,
     ) -> Option<Scalar> {
         if let Some(exp) = self.bit_builtin_arg_expected(callee, args, idx, expected) {
+            return exp;
+        }
+        if let Some(exp) = self.subgroup_builtin_arg_expected(callee, idx, expected) {
             return exp;
         }
         match callee {
@@ -723,6 +727,9 @@ impl<'a> MslWriter<'a> {
         }
         if let Some(bit) = self.emit_msl_bit_builtin_call(callee, args, &a, expected) {
             return bit;
+        }
+        if let Some(sg) = self.emit_msl_subgroup_call(callee, &a) {
+            return sg;
         }
         match callee {
             "bitcast" if a.len() == 1 => {

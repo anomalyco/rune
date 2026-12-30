@@ -77,6 +77,7 @@ pub(super) fn validate_all_bodies(
     validate_call_graph(&ast.functions)?;
     let mut fn_usage = super::io::FnUsageCsr::new(&ast.functions);
     let mut deriv_fns: HashMap<&str, (String, Span)> = HashMap::new();
+    let mut subgroup_fns: HashMap<&str, (String, Span)> = HashMap::new();
     let mut scopes: Vec<(&str, Binding)> = Vec::new();
     let mut used_globals: Vec<usize> = Vec::new();
     let mut called_fns: Vec<u32> = Vec::new();
@@ -113,6 +114,7 @@ pub(super) fn validate_all_bodies(
             used_globals,
             called_fns,
             first_deriv: None,
+            first_subgroup: None,
         };
         bc.check_block(&f.body)?;
         if bc.ret_ty != Type::Void && !ops::block_always_returns(&f.body) {
@@ -121,15 +123,15 @@ pub(super) fn validate_all_bodies(
                 format!("function '{}' does not return a value on all control paths", f.name),
             ));
         }
-        if let Some(deriv) = bc.first_deriv {
-            deriv_fns.insert(f.name.as_str(), deriv);
-        }
+        if let Some(deriv) = bc.first_deriv { deriv_fns.insert(f.name.as_str(), deriv); }
+        if let Some(sg) = bc.first_subgroup { subgroup_fns.insert(f.name.as_str(), sg); }
         fn_usage.push(&bc.used_globals, &bc.called_fns);
         scopes = bc.scopes;
         used_globals = bc.used_globals;
         called_fns = bc.called_fns;
     }
     super::io::validate_entry_point_derivatives(ast, &fn_usage, &deriv_fns)?;
+    super::io::validate_entry_point_subgroups(ast, &fn_usage, &subgroup_fns)?;
     super::io::validate_entry_point_bindings(ast, globals, &fn_usage)
 }
 
@@ -149,6 +151,7 @@ pub(super) struct BodyChecker<'a> {
     used_globals: Vec<usize>,
     called_fns: Vec<u32>,
     first_deriv: Option<(String, Span)>,
+    first_subgroup: Option<(String, Span)>,
 }
 
 impl<'a> BodyChecker<'a> {
@@ -174,6 +177,7 @@ impl<'a> BodyChecker<'a> {
             used_globals: Vec::new(),
             called_fns: Vec::new(),
             first_deriv: None,
+            first_subgroup: None,
         }
     }
 
@@ -758,9 +762,21 @@ impl<'a> BodyChecker<'a> {
             if let Some(ty) = ops::resolve_std_builtin_return(callee, args, arg_tys, &lookup, span)? {
                 return Ok(Some(ty));
             }
-            tex_builtins::resolve_math_or_derivative_builtin(callee, args, arg_tys, &lookup, &|n| self.lookup_abs_vec(n), span)?
+            if let Some(ty) = super::subgroup::resolve_subgroup_builtin(callee, args, arg_tys, self.ctx.subgroups_enabled, self.ctx.f16_enabled, &lookup, span)? {
+                Some(ty)
+            } else {
+                tex_builtins::resolve_math_or_derivative_builtin(callee, args, arg_tys, &lookup, &|n| self.lookup_abs_vec(n), span)?
+            }
         };
         if let Some(ty) = resolved {
+            if super::subgroup::is_subgroup_builtin(callee) {
+                if self.stage == Some(WgslStage::Vertex) {
+                    return Err(WgslError::at(span, format!("`{callee}` is only valid in compute or fragment shaders")));
+                }
+                if self.stage.is_none() {
+                    self.first_subgroup.get_or_insert_with(|| (callee.to_owned(), span));
+                }
+            }
             if tex_builtins::is_derivative_builtin(callee) {
                 if matches!(self.stage, Some(WgslStage::Vertex | WgslStage::Compute)) {
                     return Err(WgslError::at(span, format!("`{callee}` is only valid in fragment shaders")));

@@ -18,6 +18,7 @@ mod image;
 mod layout;
 mod matrix;
 mod ptr_wg;
+pub(crate) mod subgroup;
 mod texture;
 pub(crate) use fn_emit::{emit_io_var, field_binding_is_flat};
 use image::{PrivConstCtx, reject_runtime_array, validate_storage_runtime_array};
@@ -329,6 +330,7 @@ pub(crate) struct SpvBuilder<'a> {
     pub(crate) need_storage_read_without_fmt: bool,
     pub(crate) need_storage_write_without_fmt: bool,
     pub(crate) f16_caps: f16::F16Caps,
+    pub(crate) subgroup_caps: subgroup::SubgroupCaps,
     pub(crate) entry_points: Vec<u32>,
     pub(crate) exec_modes: Vec<u32>,
     pub(crate) decorations: Vec<u32>,
@@ -364,6 +366,7 @@ impl<'a> SpvBuilder<'a> {
             need_storage_read_without_fmt: false,
             need_storage_write_without_fmt: false,
             f16_caps: f16::F16Caps::default(),
+            subgroup_caps: subgroup::SubgroupCaps::default(),
             entry_points: Vec::new(),
             exec_modes: Vec::new(),
             decorations: Vec::new(),
@@ -792,6 +795,7 @@ impl<'a> SpvBuilder<'a> {
         if self.need_derivative_control { push_inst(&mut out, OP_CAPABILITY, &[CAP_DERIVATIVE_CONTROL]); }
         if self.need_storage_read_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]); }
         if self.need_storage_write_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]); }
+        self.subgroup_caps.emit(&mut out);
         if self.need_multi_view { push_inst(&mut out, OP_CAPABILITY, &[CAP_MULTI_VIEW]); }
         self.emit_f16_capabilities(&mut out);
         self.emit_binding_array_caps_and_ext(&mut out);

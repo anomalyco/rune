@@ -4,14 +4,20 @@
 
 use crate::{WgslCapabilities, WgslError};
 
+/// Module-level WGSL extensions enabled by `enable` directives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EnabledExtensions {
+    pub(super) dual_source_blending: bool,
+    pub(super) f16: bool,
+    pub(super) subgroups: bool,
+}
+
 /// Validates module-level `enable` extensions against `caps`.
-///
-/// Returns `true` when `dual_source_blending` is enabled.
 pub(super) fn validate_enables(
     enables: &[String],
     caps: WgslCapabilities,
-) -> Result<bool, WgslError> {
-    let mut dual_enabled = false;
+) -> Result<EnabledExtensions, WgslError> {
+    let mut out = EnabledExtensions::default();
     for ext in enables {
         match ext.as_str() {
             "dual_source_blending" => {
@@ -20,17 +26,23 @@ pub(super) fn validate_enables(
                         "shader requires `enable dual_source_blending;` capability",
                     ));
                 }
-                dual_enabled = true;
+                out.dual_source_blending = true;
             }
-            "f16" | "clip_distances" => {}
-            "subgroups" | "subgroups_f16" => {
-                return Err(WgslError::msg(format!(
-                    "unsupported WGSL enable extension '{ext}': subgroup extensions and built-ins \
-                     are not yet implemented in `rune-wgsl`; use portable `var<workgroup>` \
-                     reductions, precompiled backend shaders (`create_shader_metallib`, \
-                     `create_shader_spv`, or `create_shader_dxbc`), or `rune_gpu::wgsl_hooks` if \
-                     custom subgroup operations are needed",
-                )));
+            "f16" => out.f16 = true,
+            "clip_distances" => {}
+            "subgroups" => {
+                if !caps.contains(WgslCapabilities::SUBGROUPS) {
+                    return Err(WgslError::msg(
+                        "shader requires `enable subgroups;` capability (`WgslCapabilities::SUBGROUPS` / `Features::SUBGROUP`)",
+                    ));
+                }
+                out.subgroups = true;
+            }
+            "subgroups_f16" => {
+                return Err(WgslError::msg(
+                    "unsupported WGSL enable extension 'subgroups_f16': WebGPU removed \
+                     `subgroups_f16`; combine `enable f16;` and `enable subgroups;` instead",
+                ));
             }
             other => {
                 return Err(WgslError::msg(format!(
@@ -39,5 +51,5 @@ pub(super) fn validate_enables(
             }
         }
     }
-    Ok(dual_enabled)
+    Ok(out)
 }

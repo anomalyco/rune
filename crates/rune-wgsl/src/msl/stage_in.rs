@@ -34,6 +34,8 @@ pub(super) fn is_param_only_builtin(b: &str) -> bool {
             | "workgroup_id"
             | "local_invocation_index"
             | "num_workgroups"
+            | "subgroup_invocation_id"
+            | "subgroup_size"
     )
 }
 

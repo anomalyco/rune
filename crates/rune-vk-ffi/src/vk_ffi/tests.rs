@@ -196,6 +196,8 @@ fn default_s_types_and_push_next_chain_order() {
     assert_eq!(PhysicalDeviceMultiviewFeatures::default().s_type, StructureType::PHYSICAL_DEVICE_MULTIVIEW_FEATURES);
     assert_eq!(PhysicalDeviceMultiviewProperties::default().s_type, StructureType::PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES);
     assert_eq!(RenderPassMultiviewCreateInfo::default().s_type, StructureType::RENDER_PASS_MULTIVIEW_CREATE_INFO);
+    assert_eq!(StructureType::PHYSICAL_DEVICE_SUBGROUP_PROPERTIES.as_raw(), 1_000_094_000);
+    assert_eq!(PhysicalDeviceSubgroupProperties::default().s_type, StructureType::PHYSICAL_DEVICE_SUBGROUP_PROPERTIES);
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(size_of::<PhysicalDeviceMultiviewFeatures>(), 32);
@@ -207,6 +209,11 @@ fn default_s_types_and_push_next_chain_order() {
         assert_eq!(offset_of!(RenderPassMultiviewCreateInfo, p_view_masks), 24);
         assert_eq!(offset_of!(RenderPassMultiviewCreateInfo, p_view_offsets), 40);
         assert_eq!(offset_of!(RenderPassMultiviewCreateInfo, p_correlation_masks), 56);
+        assert_eq!(size_of::<PhysicalDeviceSubgroupProperties>(), 32);
+        assert_eq!(offset_of!(PhysicalDeviceSubgroupProperties, subgroup_size), 16);
+        assert_eq!(offset_of!(PhysicalDeviceSubgroupProperties, supported_stages), 20);
+        assert_eq!(offset_of!(PhysicalDeviceSubgroupProperties, supported_operations), 24);
+        assert_eq!(offset_of!(PhysicalDeviceSubgroupProperties, quad_operations_in_all_stages), 28);
     }
     #[cfg(target_pointer_width = "32")]
     {

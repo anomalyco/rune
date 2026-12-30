@@ -22,6 +22,7 @@ mod order;
 mod order_tests;
 #[cfg(all(test, feature = "spv"))]
 mod soundness_tests;
+pub(crate) mod subgroup;
 
 pub use io::{EntryPointIo, InterpolationSampling, InterpolationType};
 #[cfg(any(feature = "hlsl", feature = "msl"))]
@@ -295,7 +296,7 @@ pub fn validate_module(
     mut ast: Module,
     caps: WgslCapabilities,
 ) -> Result<ValidatedModule, WgslError> {
-    let dual_enabled = enable::validate_enables(&ast.enables, caps)?;
+    let enables = enable::validate_enables(&ast.enables, caps)?;
 
     let mut ctx = CheckCtx {
         aliases: HashMap::new(),
@@ -307,7 +308,9 @@ pub fn validate_module(
         composite_consts: HashSet::new(),
         f16_consts: HashSet::new(),
         overrides: BTreeMap::new(),
-        dual_enabled,
+        dual_enabled: enables.dual_source_blending,
+        f16_enabled: enables.f16,
+        subgroups_enabled: enables.subgroups,
         multiview_enabled: caps.contains(WgslCapabilities::MULTIVIEW),
     };
 
@@ -460,7 +463,7 @@ pub fn validate_module(
             validate_frag_depth(&ctx, f, &ep)?;
             entry_points.push(ep);
         } else {
-            io::validate_helper_builtins(f, ctx.multiview_enabled)?;
+            io::validate_helper_builtins(f, ctx.multiview_enabled, ctx.subgroups_enabled)?;
         }
     }
 
@@ -511,6 +514,8 @@ pub(super) struct CheckCtx {
     pub(super) f16_consts: HashSet<String>,
     pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(super) dual_enabled: bool,
+    pub(super) f16_enabled: bool,
+    pub(super) subgroups_enabled: bool,
     pub(super) multiview_enabled: bool,
 }
 

@@ -20,9 +20,7 @@ use crate::wgsl_hooks::{ParsedWgsl, SpvStageEmitRequest};
 
 use super::Device;
 use super::super::pipeline::{ShaderError, VulkanShaderModule};
-use super::super::shader_f16::{
-    F16_UNSUPPORTED_ERR, ShaderF16Mode, check_spv_capabilities, wgsl_enables_f16,
-};
+use super::super::shader_f16::{ShaderF16Mode, check_spv_capabilities};
 use super::super::spv_entry::{
     EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_VERTEX, extract_single_entry_point,
     has_multiple_entry_points, needs_separate_entry_points,
@@ -202,8 +200,8 @@ impl Device {
         let src = src.as_ref();
         let f16_mode = ShaderF16Mode::from_features(self.0.shared.features);
         let shader_f16 = f16_mode.allows_arithmetic();
-        if !shader_f16 && wgsl_enables_f16(src) {
-            report_vk_error(&self.0.shared.error_hub, &VulkanError::Unsupported(F16_UNSUPPORTED_ERR));
+        if let Err(err) = super::super::subgroup::check_wgsl_features(self.0.shared.features, src) {
+            report_vk_error(&self.0.shared.error_hub, &err);
             return ShaderModule::invalid();
         }
         let device_key = self.0.shared.key;
@@ -222,6 +220,12 @@ impl Device {
                     super::super::multiview::check_spv_multiview(
                         words,
                         self.0.shared.features.contains(crate::types::Features::MULTIVIEW),
+                    )
+                })
+                .and_then(|()| {
+                    super::super::subgroup::check_spv_subgroup(
+                        words,
+                        self.0.shared.features.contains(crate::types::Features::SUBGROUP),
                     )
                 }) {
                     report_vk_error(

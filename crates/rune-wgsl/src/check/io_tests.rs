@@ -82,7 +82,21 @@ fn rejects_builtin_typos_and_unimplemented_wgsl_builtins() {
     assert_eq!(span.line, 3, "repro span should point to line 3: {repro_err}");
     assert!(span.start > first_builtin, "repro span should point at second @builtin: {repro_err}");
 
-    for name in ["subgroup_size", "subgroup_invocation_id", "subgroup_id", "num_subgroups"] {
+    for name in ["subgroup_size", "subgroup_invocation_id"] {
+        let src = format!("@compute @workgroup_size(1) fn cs(@builtin({name}) x: u32) {{ _ = x; }}");
+        for caps in [WgslCapabilities::empty(), WgslCapabilities::all()] {
+            let err = parse_and_validate_with_caps(&src, caps).expect_err(name);
+            assert!(
+                err.message.contains(&format!("@builtin({name}) requires `enable subgroups;`")),
+                "{name}: unexpected message: {err}",
+            );
+            assert_builtin_span(&src, &err, name);
+        }
+        let enabled = format!("enable subgroups;\n{src}");
+        parse_and_validate_with_caps(&enabled, WgslCapabilities::SUBGROUPS)
+            .unwrap_or_else(|e| panic!("{name} must succeed with enable subgroups;: {e}"));
+    }
+    for name in ["subgroup_id", "num_subgroups"] {
         let src = format!("@compute @workgroup_size(1) fn cs(@builtin({name}) x: u32) {{ _ = x; }}");
         for caps in [WgslCapabilities::empty(), WgslCapabilities::all()] {
             let err = parse_and_validate_with_caps(&src, caps).expect_err(name);

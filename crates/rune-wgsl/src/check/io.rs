@@ -211,6 +211,7 @@ fn validate_builtin_name(
     name: &str,
     span: Span,
     multiview_enabled: bool,
+    subgroups_enabled: bool,
 ) -> Result<(), WgslError> {
     match name {
         "vertex_index"
@@ -229,15 +230,17 @@ fn validate_builtin_name(
         "view_index" => {
             Err(WgslError::at(span, "@builtin(view_index) requires WgslCapabilities::MULTIVIEW"))
         }
-        "subgroup_size" | "subgroup_invocation_id" | "subgroup_id" | "num_subgroups" => {
-            Err(WgslError::at(
-                span,
-                format!(
-                    "unsupported @builtin value '{name}': subgroup built-ins are not yet \
-                     implemented in `rune-wgsl`"
-                ),
-            ))
+        "subgroup_size" | "subgroup_invocation_id" if subgroups_enabled => Ok(()),
+        "subgroup_size" | "subgroup_invocation_id" => {
+            Err(WgslError::at(span, format!("@builtin({name}) requires `enable subgroups;`")))
         }
+        "subgroup_id" | "num_subgroups" => Err(WgslError::at(
+            span,
+            format!(
+                "unsupported @builtin value '{name}': subgroup built-ins are not yet \
+                 implemented in `rune-wgsl`"
+            ),
+        )),
         other => Err(WgslError::at(span, format!("unknown @builtin value '{other}'"))),
     }
 }
@@ -245,6 +248,7 @@ fn validate_builtin_name(
 fn parse_builtin_attr(
     attrs: &[Attribute],
     multiview_enabled: bool,
+    subgroups_enabled: bool,
 ) -> Result<Option<(String, Span)>, WgslError> {
     let mut found: Option<(String, Span)> = None;
     for attr in attrs {
@@ -260,7 +264,7 @@ fn parse_builtin_attr(
         let AttrArg::Ident(name) = arg else {
             return Err(WgslError::at(attr.span, "@builtin argument must be an identifier"));
         };
-        validate_builtin_name(name, attr.span, multiview_enabled)?;
+        validate_builtin_name(name, attr.span, multiview_enabled, subgroups_enabled)?;
         found = Some((name.clone(), attr.span));
     }
     Ok(found)
@@ -277,8 +281,9 @@ fn validate_helper_builtin_attrs(
     attrs: &[Attribute],
     span: Span,
     multiview_enabled: bool,
+    subgroups_enabled: bool,
 ) -> Result<(), WgslError> {
-    let Some((_, builtin_span)) = parse_builtin_attr(attrs, multiview_enabled)? else {
+    let Some((_, builtin_span)) = parse_builtin_attr(attrs, multiview_enabled, subgroups_enabled)? else {
         return Ok(());
     };
     reject_location_builtin_conflict(attrs, span)?;
@@ -292,11 +297,12 @@ fn validate_helper_builtin_attrs(
 pub(super) fn validate_helper_builtins(
     f: &FnDecl,
     multiview_enabled: bool,
+    subgroups_enabled: bool,
 ) -> Result<(), WgslError> {
     for p in &f.params {
-        validate_helper_builtin_attrs(&p.attrs, p.span, multiview_enabled)?;
+        validate_helper_builtin_attrs(&p.attrs, p.span, multiview_enabled, subgroups_enabled)?;
     }
-    validate_helper_builtin_attrs(&f.return_attrs, f.span, multiview_enabled)
+    validate_helper_builtin_attrs(&f.return_attrs, f.span, multiview_enabled, subgroups_enabled)
 }
 
 fn validate_view_index_io(
@@ -320,6 +326,26 @@ fn validate_view_index_io(
             "@builtin(view_index) is only valid on vertex or fragment inputs",
         ));
     }
+    fn is_sg(b: Option<&FieldBinding>) -> Option<&str> {
+        match b {
+            Some(FieldBinding::Builtin(name)) if super::subgroup::is_subgroup_builtin_value(name) => {
+                Some(name.as_str())
+            }
+            _ => None,
+        }
+    }
+    let sg = is_sg(binding).or_else(|| match ty {
+        Type::Struct(sn) => ctx.structs.get(sn)?.fields.iter().find_map(|f| is_sg(f.binding.as_ref())),
+        _ => None,
+    });
+    if let Some(name) = sg
+        && (!is_input || !matches!(stage, WgslStage::Compute | WgslStage::Fragment))
+    {
+        return Err(WgslError::at(
+            span,
+            format!("@builtin({name}) is only valid on compute or fragment inputs"),
+        ));
+    }
     Ok(())
 }
 
@@ -335,11 +361,13 @@ pub(super) fn resolve_io_item(
         return Err(WgslError::at(span, "@blend_src requires `enable dual_source_blending;`"));
     }
     let location = ctx.attr_u32(attrs, "location")?;
-    let builtin = parse_builtin_attr(attrs, ctx.multiview_enabled)?;
+    let builtin = parse_builtin_attr(attrs, ctx.multiview_enabled, ctx.subgroups_enabled)?;
     let binding = if let Some((name, builtin_span)) = builtin {
         reject_location_builtin_conflict(attrs, span)?;
-        if name == "view_index" && *ty != Type::Scalar(Scalar::U32) {
-            return Err(WgslError::at(builtin_span, "@builtin(view_index) requires type u32"));
+        if (name == "view_index" || super::subgroup::is_subgroup_builtin_value(&name))
+            && *ty != Type::Scalar(Scalar::U32)
+        {
+            return Err(WgslError::at(builtin_span, format!("@builtin({name}) requires type u32")));
         }
         Some(FieldBinding::Builtin(name))
     } else {
@@ -553,6 +581,41 @@ pub(super) fn validate_entry_point_bindings(
                         g.name, globals[prev_idx].name, ep.name
                     ),
                 ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates that no `@vertex` entry point statically reaches a helper calling a subgroup builtin.
+pub(super) fn validate_entry_point_subgroups(
+    ast: &Module,
+    fn_usage: &FnUsageCsr<'_>,
+    subgroup_fns: &HashMap<&str, (String, Span)>,
+) -> Result<(), WgslError> {
+    if subgroup_fns.is_empty() {
+        return Ok(());
+    }
+    let mut visited = vec![0u64; fn_usage.fn_count().div_ceil(64)];
+    let mut stack: Vec<u32> = Vec::new();
+    for ep in &ast.functions {
+        if !ep.attrs.iter().any(|a| a.name == "vertex") {
+            continue;
+        }
+        let Some(start) = fn_usage.index_of(ep.name.as_str()) else { continue };
+        visited.fill(0);
+        stack.clear();
+        if mark_visited(&mut visited, start) { stack.push(start); }
+        while let Some(fn_idx) = stack.pop() {
+            let fn_name = ast.functions[fn_idx as usize].name.as_str();
+            if let Some((builtin, span)) = subgroup_fns.get(fn_name) {
+                return Err(WgslError::at(
+                    *span,
+                    format!("`{builtin}` in helper '{fn_name}' is only valid in compute or fragment shaders (called from @vertex entry point '{}')", ep.name),
+                ));
+            }
+            for &callee in fn_usage.callees(fn_idx) {
+                if mark_visited(&mut visited, callee) { stack.push(callee); }
             }
         }
     }

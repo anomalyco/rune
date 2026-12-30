@@ -7,56 +7,43 @@ use crate::{WgslCapabilities, parse_and_validate, parse_and_validate_with_caps};
 const EMPTY_COMPUTE: &str = "@compute @workgroup_size(1) fn main() {}";
 
 #[test]
-fn rejects_unimplemented_subgroups_enable_directives() {
-    for ext in ["subgroups", "subgroups_f16"] {
-        let src = format!("enable {ext};\n{EMPTY_COMPUTE}");
-        for caps in [
-            WgslCapabilities::empty(),
-            WgslCapabilities::IMMEDIATES | WgslCapabilities::EXTERNAL_TEXTURE,
-            WgslCapabilities::all(),
-        ] {
-            let err = match parse_and_validate_with_caps(&src, caps) {
-                Err(err) => err,
-                Ok(_) => panic!("`enable {ext};` must be rejected with caps {caps:?}"),
-            };
-            let expected_prefix = format!("unsupported WGSL enable extension '{ext}'");
-            assert!(
-                err.message.starts_with(&expected_prefix),
-                "unexpected message for `{ext}`: {err}",
-            );
-            assert!(
-                err.message.contains("not yet implemented"),
-                "missing reason: {err}"
-            );
-            assert!(
-                err.message.contains("create_shader_metallib")
-                    && err.message.contains("create_shader_spv")
-                    && err.message.contains("create_shader_dxbc")
-                    && err.message.contains("wgsl_hooks"),
-                "missing actionable guidance for `{ext}`: {err}",
-            );
-            assert_eq!(err.span, None, "enable errors omit span: {err}");
-        }
+fn gates_subgroups_and_rejects_removed_subgroups_f16() {
+    let sg_src = format!("enable subgroups;\n{EMPTY_COMPUTE}");
+    for caps in [
+        WgslCapabilities::empty(),
+        WgslCapabilities::IMMEDIATES | WgslCapabilities::EXTERNAL_TEXTURE,
+    ] {
+        let err = parse_and_validate_with_caps(&sg_src, caps)
+            .expect_err("`enable subgroups;` must fail without WgslCapabilities::SUBGROUPS");
+        assert!(err.message.contains("subgroups"), "unexpected message: {err}");
+        assert!(err.message.contains("WgslCapabilities::SUBGROUPS"), "missing cap hint: {err}");
+        assert_eq!(err.span, None, "enable errors omit span: {err}");
     }
 
-    let default_err = parse_and_validate(&format!("enable subgroups;\n{EMPTY_COMPUTE}"))
+    let default_err = parse_and_validate(&sg_src)
         .expect_err("`enable subgroups;` must fail default validation");
-    assert!(
-        default_err
-            .message
-            .starts_with("unsupported WGSL enable extension 'subgroups'"),
-        "unexpected default error: {default_err}",
-    );
+    assert!(default_err.message.contains("subgroups"), "unexpected default error: {default_err}");
+
+    let m = parse_and_validate_with_caps(&sg_src, WgslCapabilities::SUBGROUPS)
+        .expect("`enable subgroups;` must pass with WgslCapabilities::SUBGROUPS");
+    assert!(m.enables_subgroups());
 
     let combined = format!("enable f16, subgroups;\n{EMPTY_COMPUTE}");
-    let combined_err = parse_and_validate_with_caps(&combined, WgslCapabilities::all())
-        .expect_err("comma-separated `subgroups` must fail validation");
-    assert!(
-        combined_err
-            .message
-            .starts_with("unsupported WGSL enable extension 'subgroups'"),
-        "unexpected combined error: {combined_err}",
-    );
+    let combined_mod = parse_and_validate_with_caps(&combined, WgslCapabilities::all())
+        .expect("comma-separated `f16, subgroups` must pass with all caps");
+    assert!(combined_mod.enables_f16() && combined_mod.enables_subgroups());
+    assert!(parse_and_validate(&combined).is_err());
+
+    let f16_sg = format!("enable subgroups_f16;\n{EMPTY_COMPUTE}");
+    for caps in [WgslCapabilities::empty(), WgslCapabilities::all()] {
+        let err = parse_and_validate_with_caps(&f16_sg, caps)
+            .expect_err("`enable subgroups_f16;` must remain rejected");
+        assert!(
+            err.message.starts_with("unsupported WGSL enable extension 'subgroups_f16'"),
+            "unexpected message: {err}",
+        );
+        assert!(err.message.contains("enable f16;") && err.message.contains("enable subgroups;"));
+    }
 
     let unknown_err = parse_and_validate(&format!("enable nonexistent_ext;\n{EMPTY_COMPUTE}"))
         .expect_err("unknown enable extension must fail validation");

@@ -14,6 +14,10 @@
 /// fallback floor is `2.3` (`crate::msl_version::MSL_VERSIONS`).
 pub(crate) const SHADER_F16_MIN_MSL: (u8, u8) = (2, 3);
 
+/// Minimum MSL `(major, minor)` version required to offer `SUBGROUP` (SIMD-group and quad-group
+/// permute/reduction operations in compute and fragment shaders on macOS and iOS).
+pub(crate) const SUBGROUP_MIN_MSL: (u8, u8) = (2, 3);
+
 /// Sample-and-copy-only texture usages (no render/transient attachment or storage binding), used
 /// for compressed (BC, ETC2/EAC, ASTC) formats, `Rgb9e5Ufloat`, and `Rg11b10Ufloat` without
 /// `RG11B10UFLOAT_RENDERABLE`.
@@ -46,6 +50,7 @@ pub(crate) const METAL_FEATURES: crate::types::Features = crate::types::Features
     .union(crate::types::Features::FLOAT32_FILTERABLE)
     .union(crate::types::Features::RG11B10UFLOAT_RENDERABLE)
     .union(crate::types::Features::SHADER_F16)
+    .union(crate::types::Features::SUBGROUP)
     .union(crate::types::Features::TEXTURE_COMPRESSION_BC)
     .union(crate::types::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
     .union(crate::types::Features::TEXTURE_COMPRESSION_ETC2)
@@ -85,6 +90,8 @@ pub(crate) struct MetalCapabilities {
     pub(crate) apple3: bool,
     /// `supportsFamily(MTLGPUFamily::Apple6)` (Apple A13+, Apple Silicon M1+: ASTC HDR formats).
     pub(crate) apple6: bool,
+    /// `supportsFamily(MTLGPUFamily::Apple7)` (Apple A14+, Apple Silicon M1+: SIMD-scoped reductions).
+    pub(crate) apple7: bool,
     /// `supportsFamily(MTLGPUFamily::Apple9)` (Apple A17 Pro, M3+, etc.).
     pub(crate) apple9: bool,
     /// `supportsFamily(MTLGPUFamily::Mac2)` (all macOS Mac 2 family GPUs: Intel, AMD, Apple Silicon).
@@ -178,6 +185,26 @@ pub(crate) const fn supports_shader_f16(caps: MetalCapabilities) -> bool {
             >= crate::msl_version::encode_msl_version(SHADER_F16_MIN_MSL)
 }
 
+/// Whether `caps` supports the full WebGPU `subgroups` extension (`SUBGROUP`).
+///
+/// Matches Apple's Metal Feature Set Tables and `wgpu-hal`: SIMD-scoped reductions require
+/// `Apple7+` (A14+/M1+), `Mac2`, or `Metal3` (unlike permutes alone, which start at `Apple6`),
+/// plus at least [`SUBGROUP_MIN_MSL`] (`2.3`).
+pub(crate) const fn supports_subgroup(caps: MetalCapabilities) -> bool {
+    (caps.apple7 || caps.mac2 || caps.metal3)
+        && crate::msl_version::encode_msl_version(caps.msl_version)
+            >= crate::msl_version::encode_msl_version(SUBGROUP_MIN_MSL)
+}
+
+/// Returns `(subgroup_min_size, subgroup_max_size)` for a Metal adapter.
+///
+/// Physical Apple-family GPUs have a fixed 32-wide SIMD-group. Non-Apple and paravirtual Metal
+/// GPUs report `4..=64` (minimum quad width up to MSL's 64-bit `simd_vote::vote_t` ballot).
+#[cfg_attr(not(any(all(target_vendor = "apple", feature = "metal-backend"), test)), allow(dead_code))]
+pub(crate) const fn metal_subgroup_size_range(is_physical_apple_gpu: bool) -> (u32, u32) {
+    if is_physical_apple_gpu { (32, 32) } else { (4, 64) }
+}
+
 /// Whether `caps` supports BC1–BC7 compressed texture formats (`TEXTURE_COMPRESSION_BC` and
 /// `TEXTURE_COMPRESSION_BC_SLICED_3D`).
 ///
@@ -267,6 +294,7 @@ pub(crate) fn metal_features(caps: MetalCapabilities) -> crate::types::Features 
         supports_rg11b10ufloat_renderable(caps),
     );
     features.set(crate::types::Features::SHADER_F16, supports_shader_f16(caps));
+    features.set(crate::types::Features::SUBGROUP, supports_subgroup(caps));
     features.set(crate::types::Features::TEXTURE_COMPRESSION_BC, bc);
     features.set(crate::types::Features::TEXTURE_COMPRESSION_BC_SLICED_3D, bc);
     features.set(
