@@ -70,7 +70,7 @@ fn rejects_non_http_urls_and_unsafe_callback_schemes() {
         "//example.com/path",
         "https://",
         "https://bad host.example/login",
-        "https://example.com/login\n",
+        "https://example.com/lo\ngin",
         "https://example.com/login\0",
     ] {
         let res = AuthSessionOptions::new(bad_url, "myapp").validate();
