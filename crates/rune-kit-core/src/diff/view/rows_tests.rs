@@ -811,3 +811,154 @@ fn handlers_version_rebuilds_memoised_rows_keeping_focus_and_scroll() {
         "changing handlers_version must keep scroll position: before={rows_y}, after={rows_y_after}"
     );
 }
+
+#[test]
+fn diff_view_in_region_memo_repaints_line_mark_immediately_after_scroll() {
+    use std::cell::Cell;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use rune::Tracked;
+    use crate::diff::{FoldRow, parse};
+
+    struct App {
+        diff: Tracked<DiffState>,
+        memo_builds: Rc<Cell<usize>>,
+    }
+
+    fn dep_ver(st: &DiffState) -> u64 {
+        let mut h = DefaultHasher::new();
+        (st.keys_rev(), st.rev(), st.mode() == DiffMode::Split, st.only(), st.sticky_file()).hash(&mut h);
+        h.finish()
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        // Mirror a plugin surface whose enclosing `region_with` does not directly read the
+        // `Tracked<DiffState>` cell while `memo_with_hash` hashes only layout/sticky state.
+        let v = dep_ver(Tracked::untracked(&s.diff));
+        let body = rune::region_with("side-body", v, || {
+            let inner = rune::memo::memo_with_hash("panel-surf", v, || {
+                s.memo_builds.set(s.memo_builds.get() + 1);
+                col().w_full().grow(1.0).min_h(0.0).child(
+                    DiffView::new(|a: &App| &*a.diff, |a: &mut App| &mut *a.diff)
+                        .key("custom-diff-1")
+                        .fold_row(FoldRow::LineInfo)
+                        .sticky_headers(true)
+                        .header_height(33.0)
+                        .scroll_bar(true)
+                        .build(s, &k),
+                )
+            });
+            col().w_full().grow(1.0).min_h(0.0).clip_soft(0.0).child(inner)
+        });
+        col().w_full().h_full().child(body)
+    }
+
+    fn find_line_rect(rt: &Runtime<App>, line: u32, suffix: &str) -> Option<[f32; 4]> {
+        let (s1, s2) = (format!("/df0.c{line}{suffix}"), format!("/df0.n{line}{suffix}"));
+        rt.elements().into_iter().find(|e| !e.exiting && (e.path.ends_with(&s1) || e.path.ends_with(&s2))).map(|e| e.rect)
+    }
+
+    fn row_selected(rt: &Runtime<App>, line: u32) -> bool {
+        let (k1, k2) = (format!("df0.c{line}"), format!("df0.n{line}"));
+        rt.core()
+            .tree
+            .iter_nodes()
+            .find(|n| n.key.as_deref() == Some(k1.as_str()) || n.key.as_deref() == Some(k2.as_str()))
+            .is_some_and(|n| n.cold.focus.selected)
+    }
+
+    fn row_paint(rt: &Runtime<App>, r: [f32; 4]) -> Vec<([u32; 4], [u32; 4])> {
+        let (px, py) = (450.0f32, r[1] + r[3] * 0.5);
+        let sn = rt.spatial_nodes();
+        rt.instances
+            .iter()
+            .filter(|inst| {
+                let off = sn.get(usize::from(inst.spatial_id())).map_or([0.0; 2], |n| n.offset);
+                let (x0, y0) = (inst.rect[0] + off[0], inst.rect[1] + off[1]);
+                let (x1, y1) = (x0 + inst.rect[2], y0 + inst.rect[3]);
+                inst.rect[3] <= r[3] + 2.0 && px >= x0 && px < x1 && py >= y0 && py < y1
+            })
+            .map(|inst| (inst.fill.map(f32::to_bits), inst.border.map(f32::to_bits)))
+            .collect()
+    }
+
+    let mut patch = String::from("diff --git a/foo.rs b/foo.rs\n--- a/foo.rs\n+++ b/foo.rs\n@@ -1,120 +1,120 @@\n");
+    for i in 1..=120 {
+        if i % 10 == 0 {
+            patch.push_str(&format!("-let old_{i} = {i};\n+let new_{i} = {};\n", i + 1));
+        } else {
+            patch.push_str(&format!(" let ctx_{i} = {i};\n"));
+        }
+    }
+
+    let (w, h) = (600u32, 400u32);
+    for spatial in [true, false] {
+        for (ticks, dy) in [(2usize, -40.0f32), (12usize, -100.0f32)] {
+            let mut st = DiffState::new(parse(&patch));
+            st.set_mode(DiffMode::Unified);
+            st.set_wrap(true);
+            let mut rt = Runtime::new(
+                App { diff: Tracked::new(st), memo_builds: Rc::new(Cell::new(0)) },
+                view,
+                (w as f32, h as f32),
+                Env::new(true, 1.0),
+            );
+            rt.set_spatial_nodes_enabled(spatial);
+            rt.set_paint_keep_strict(true);
+            let settle_all = |rt: &mut Runtime<App>| {
+                for _ in 0..120 {
+                    if !rt.frame(1.0 / 60.0) {
+                        break;
+                    }
+                }
+            };
+            rt.frame(0.0);
+            settle_all(&mut rt);
+
+            for _ in 0..ticks {
+                rt.wheel(300.0, 200.0, dy);
+                rt.frame(1.0 / 60.0);
+            }
+            settle_all(&mut rt);
+
+            let vis: Vec<u32> = (1..=120)
+                .filter(|&l| find_line_rect(&rt, l, "/gutter/nn").is_some_and(|r| r[1] >= 80.0 && r[1] + r[3] <= 320.0))
+                .collect();
+            let (la, lb) = (vis[vis.len() - 2], vis[1]);
+            let (ra, rb) = (find_line_rect(&rt, la, "/gutter/nn").unwrap(), find_line_rect(&rt, lb, "/gutter/nn").unwrap());
+            let (ax, ay) = (ra[0] + ra[2] * 0.5, ra[1] + ra[3] * 0.5);
+            let (bx, by) = (rb[0] + rb[2] * 0.5, rb[1] + rb[3] * 0.5);
+
+            rt.pointer_move(ax, ay);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_down(ax, ay);
+            rt.frame(0.0);
+            rt.pointer_up(ax, ay);
+            rt.frame(0.0);
+            settle_all(&mut rt);
+            assert!(row_selected(&rt, la), "spatial={spatial} ticks={ticks}: line {la} must be marked");
+
+            // Settle hover on `lb` before pressing so pixel diffs reflect only the mark move.
+            rt.pointer_move(bx, by);
+            settle_all(&mut rt);
+            let (row_a, row_b) = (find_line_rect(&rt, la, "").unwrap(), find_line_rect(&rt, lb, "").unwrap());
+            let (pre_a, pre_b) = (row_paint(&rt, row_a), row_paint(&rt, row_b));
+            assert!(!pre_a.is_empty() && !pre_b.is_empty(), "expected painted row instances");
+            rt.state.memo_builds.set(0);
+
+            rt.pointer_down(bx, by);
+            rt.frame(0.0);
+            rt.pointer_up(bx, by);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            let (post_a, post_b) = (row_paint(&rt, row_a), row_paint(&rt, row_b));
+
+            assert_eq!(rt.state.diff.selection().map(|s| s.start.line), Some(lb));
+            assert_eq!(rt.state.memo_builds.get(), 0, "outer memo_with_hash must stay cached on line click");
+            assert!(!row_selected(&rt, la), "spatial={spatial} ticks={ticks}: old line {la} mark must clear");
+            assert!(row_selected(&rt, lb), "spatial={spatial} ticks={ticks}: new line {lb} mark must set");
+            assert_ne!(pre_a, post_a, "spatial={spatial} ticks={ticks}: old line {la} must repaint immediately");
+            assert_ne!(pre_b, post_b, "spatial={spatial} ticks={ticks}: new line {lb} must repaint immediately");
+        }
+    }
+}

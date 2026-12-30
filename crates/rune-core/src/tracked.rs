@@ -520,6 +520,10 @@ pub fn shrink_tracked_slab() {
 #[doc(hidden)]
 #[inline] pub fn is_recording() -> bool { RECORDING.try_with(Cell::get).unwrap_or(0) > 0 }
 
+/// Current active (unpaused) `ReadScope` nesting depth on this thread.
+#[doc(hidden)]
+#[inline] pub fn recording_depth() -> u32 { RECORDING.try_with(Cell::get).unwrap_or(0) }
+
 /// Temporarily suppress raw reads, while allowing nested regions to record their own.
 #[doc(hidden)]
 pub struct Paused(u32);

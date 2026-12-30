@@ -276,7 +276,7 @@ impl RowSource {
         let Some(deps) = &self.deps else { return crate::memo::recording(build) };
         deps.retain(|_| false);
         let out = build();
-        (out, deps.reads())
+        (out, deps.row_reads(self.tracked))
     }
 
     #[doc(hidden)] pub fn record_row<R>(&self, index: usize, build: impl FnOnce() -> R) -> R {
@@ -424,7 +424,7 @@ impl RowSource {
             ops,
             deps: crate::memo::deferred::Deferred::capture(),
             provided: crate::runtime::capture_provided(),
-            tracked: crate::tracked::is_recording(),
+            tracked: crate::memo::deferred::is_tracked_for_row_source(),
             evicted: None,
             plain_text: None,
         }

@@ -1,0 +1,1 @@
+- Keep mounted and parked `virtual_rows` inside a plain `memo`, `memo_with_hash`, or `cached` wrapper reactive to raw `Tracked` and `Selector` reads when held by an enclosing `region`, without invalidating the manual-version memo itself. Fixes `DiffView` (including `ui.diffView`) leaving a stale line-selection mark after scrolling until the next scroll (#13652).
