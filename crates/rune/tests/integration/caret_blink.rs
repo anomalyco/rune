@@ -129,7 +129,7 @@ fn typing_caret_move_and_ime_keep_caret_visible_and_restart_cycle() {
 }
 
 #[test]
-fn unfocused_headless_selection_reduced_motion_os_off_and_opt_out_schedule_zero_wakes() {
+fn unfocused_headless_selection_os_off_and_opt_out_schedule_zero_wakes() {
     // 1. Headless runtime (no window_focus call): solid caret, zero wakes.
     let mut headless = Runtime::new(FieldState::focused("hello"), view, (240.0, 120.0), Env::new(true, 1.0));
     headless.frame(0.0);
@@ -172,25 +172,8 @@ fn unfocused_headless_selection_reduced_motion_os_off_and_opt_out_schedule_zero_
     assert_eq!(caret_quads(&rt), 1);
     assert!(rt.wake_deadline().is_some());
 
-    // 5. System reduced motion keeps caret solid with zero wakes.
-    rt.set_system_reduced_motion(true);
-    rt.frame(0.5);
-    assert_eq!(caret_quads(&rt), 1);
-    assert_eq!(rt.wake_deadline(), None, "system reduced motion schedules zero wakes");
-    rt.set_system_reduced_motion(false);
-    rt.frame(0.0);
-    assert!(rt.wake_deadline().is_some());
-
-    // 6. View-level cx.reduced_motion(true) keeps caret solid with zero wakes.
-    rt.update(|s, _| s.reduced = true);
-    rt.frame(0.5);
-    assert_eq!(caret_quads(&rt), 1);
-    assert_eq!(rt.wake_deadline(), None, "cx.reduced_motion schedules zero wakes");
-    rt.update(|s, _| s.reduced = false);
-    rt.frame(0.0);
-    assert!(rt.wake_deadline().is_some());
-
-    // 7. OS blink disabled (e.g. Windows INFINITE / Linux cursor-blink=false) keeps caret solid.
+    // 5. OS blink disabled (e.g. Windows INFINITE / Linux cursor-blink=false / macOS non-blinking)
+    //    keeps caret solid.
     rt.set_system_caret_blink(None);
     rt.frame(0.5);
     assert_eq!(caret_quads(&rt), 1);
@@ -199,11 +182,55 @@ fn unfocused_headless_selection_reduced_motion_os_off_and_opt_out_schedule_zero_
     rt.frame(0.0);
     assert!(rt.wake_deadline().is_some());
 
-    // 8. El::caret_blink(false) opt-out keeps caret solid with zero wakes.
+    // 6. El::caret_blink(false) opt-out keeps caret solid with zero wakes.
     rt.update(|s, _| s.blink = false);
     rt.frame(0.5);
     assert_eq!(caret_quads(&rt), 1);
     assert_eq!(rt.wake_deadline(), None, "El::caret_blink(false) schedules zero wakes");
+}
+
+#[test]
+fn hard_caret_blink_follows_system_setting_under_reduced_motion() {
+    let mut rt = Runtime::new(FieldState::focused("hello"), view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.window_focus(true);
+    rt.set_system_caret_blink(Some((0.5, 0.5)));
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let commits = rt.stats.commits;
+    assert_eq!(caret_quads(&rt), 1);
+    assert!(rt.wake_deadline().is_some(), "hard blink stays armed under system reduced motion");
+
+    rt.frame(0.5);
+    assert_eq!(caret_quads(&rt), 0, "hard blink hides caret under system reduced motion");
+    assert!(rt.wake_deadline().is_some());
+    assert_eq!(rt.stats.commits, commits, "hard blink under reduced motion stays render-side");
+
+    rt.frame(0.5);
+    assert_eq!(caret_quads(&rt), 1, "hard blink reappears under system reduced motion");
+    assert_eq!(rt.stats.commits, commits);
+
+    // Disabling the OS cursor-blink setting still keeps the caret solid with zero wakes.
+    rt.set_system_caret_blink(None);
+    rt.frame(0.5);
+    assert_eq!(caret_quads(&rt), 1);
+    assert_eq!(rt.wake_deadline(), None, "OS blink disabled wins under reduced motion");
+
+    // View-level cx.reduced_motion(true) also leaves hard blinking to the system setting.
+    rt.set_system_reduced_motion(false);
+    rt.set_system_caret_blink(Some((0.5, 0.5)));
+    rt.update(|s, _| s.reduced = true);
+    rt.frame(0.0);
+    assert_eq!(caret_quads(&rt), 1);
+    rt.frame(0.5);
+    assert_eq!(caret_quads(&rt), 0, "hard blink hides caret under cx.reduced_motion(true)");
+    rt.frame(0.5);
+    assert_eq!(caret_quads(&rt), 1, "hard blink reappears under cx.reduced_motion(true)");
+
+    // Element-level opt-out still keeps the caret solid with zero wakes.
+    rt.update(|s, _| s.blink = false);
+    rt.frame(0.5);
+    assert_eq!(caret_quads(&rt), 1);
+    assert_eq!(rt.wake_deadline(), None, "El::caret_blink(false) wins under reduced motion");
 }
 
 #[test]

@@ -239,8 +239,9 @@ pub mod caret_blink {
     ///
     /// Browsers expose no API to read the OS cursor blink rate (such as Windows'
     /// `GetCaretBlinkTime`), so web apps that want a user-configured blink rate can call this
-    /// setter or supply it from the host page. Reduced motion (`prefers-reduced-motion: reduce` /
-    /// `Cx::reduced_motion`) and `El::caret_blink(false)` still keep carets steady.
+    /// setter or supply it from the host page. `El::caret_blink(false)` still keeps carets steady,
+    /// and reduced motion (`prefers-reduced-motion: reduce` / `Cx::reduced_motion`) keeps smooth
+    /// `CaretStyle::pulse` carets steady while leaving discrete on/off blinking to this setting.
     pub fn set_caret_blink_rate(rate: CaretBlinkRate) {
         use std::sync::atomic::Ordering;
         let next = encode_rate_override(rate.override_timing());
