@@ -647,6 +647,9 @@ impl<'a> HlslWriter<'a> {
                 if let Some(mat_elem) = self.try_emit_split_mat_array_read(base, index) {
                     return mat_elem;
                 }
+                if self.is_binding_array_expr(base) && !matches!(index.as_ref(), Expr::Lit(_)) {
+                    return format!("{}[NonUniformResourceIndex({})]", self.emit_expr(base), self.emit_expr(index));
+                }
                 format!("{}[{}]", self.emit_expr(base), self.emit_expr(index))
             }
             Expr::Call { callee, template_args, args } => {

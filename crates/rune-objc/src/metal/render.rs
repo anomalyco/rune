@@ -7,7 +7,8 @@ use crate::msg_send;
 use crate::runtime::{NSInteger, NSUInteger, objc_bool};
 
 use super::enums::{
-    MTLCullMode, MTLDepthClipMode, MTLIndexType, MTLPrimitiveType, MTLTriangleFillMode,
+    MTLCullMode, MTLDepthClipMode, MTLIndexType, MTLPrimitiveType, MTLRenderStages,
+    MTLResourceUsage, MTLTriangleFillMode,
     MTLVisibilityResultMode, MTLWinding,
 };
 use super::objects::{
@@ -166,6 +167,30 @@ impl MTLRenderCommandEncoder {
                 self.as_objc_ptr(),
                 setFragmentTexture: opt_ptr(texture),
                 atIndex: index,
+            ];
+        }
+    }
+
+    /// Declares that `texture` is accessed through an argument buffer during `stages`.
+    ///
+    /// # Safety
+    ///
+    /// `texture` must belong to the same `MTLDevice` and remain alive until the command buffer
+    /// completes.
+    #[inline]
+    pub unsafe fn use_texture_resource(
+        &self,
+        texture: &MTLTexture,
+        usage: MTLResourceUsage,
+        stages: MTLRenderStages,
+    ) {
+        // SAFETY: `self` and `texture` are valid; caller keeps `texture` alive through completion.
+        unsafe {
+            let (): () = msg_send![
+                self.as_objc_ptr(),
+                useResource: texture.as_objc_ptr(),
+                usage: usage,
+                stages: stages,
             ];
         }
     }

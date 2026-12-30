@@ -101,6 +101,8 @@ pub struct Device {
     cmd_draw_indexed: unsafe extern "system" fn(CommandBuffer, u32, u32, u32, i32, u32),
     cmd_draw_indirect: unsafe extern "system" fn(CommandBuffer, Buffer, DeviceSize, u32, u32),
     cmd_draw_indexed_indirect: unsafe extern "system" fn(CommandBuffer, Buffer, DeviceSize, u32, u32),
+    cmd_draw_indirect_count_khr: Option<unsafe extern "system" fn(CommandBuffer, Buffer, DeviceSize, Buffer, DeviceSize, u32, u32)>,
+    cmd_draw_indexed_indirect_count_khr: Option<unsafe extern "system" fn(CommandBuffer, Buffer, DeviceSize, Buffer, DeviceSize, u32, u32)>,
     cmd_dispatch: unsafe extern "system" fn(CommandBuffer, u32, u32, u32),
     cmd_dispatch_indirect: unsafe extern "system" fn(CommandBuffer, Buffer, DeviceSize),
     cmd_copy_buffer: unsafe extern "system" fn(CommandBuffer, Buffer, Buffer, u32, *const BufferCopy),
@@ -247,6 +249,8 @@ impl Device {
             cmd_draw_indirect: load_dev_req!(gdpa, h, c"vkCmdDrawIndirect", _),
             cmd_draw_indexed_indirect: load_dev_req!(gdpa, h, c"vkCmdDrawIndexedIndirect", _),
             cmd_dispatch: load_dev_req!(gdpa, h, c"vkCmdDispatch", _),
+            cmd_draw_indirect_count_khr: load_dev_opt!(gdpa, h, exts.khr_draw_indirect_count, c"vkCmdDrawIndirectCountKHR", _),
+            cmd_draw_indexed_indirect_count_khr: load_dev_opt!(gdpa, h, exts.khr_draw_indirect_count, c"vkCmdDrawIndexedIndirectCountKHR", _),
             cmd_dispatch_indirect: load_dev_req!(gdpa, h, c"vkCmdDispatchIndirect", _),
             cmd_copy_buffer: load_dev_req!(gdpa, h, c"vkCmdCopyBuffer", _),
             cmd_copy_image: load_dev_req!(gdpa, h, c"vkCmdCopyImage", _),
@@ -288,6 +292,9 @@ impl Device {
     #[inline] #[must_use] pub const fn handle(&self) -> DeviceHandle { self.handle }
     #[inline] #[must_use] pub const fn has_timeline_semaphore(&self) -> bool {
         self.get_semaphore_counter_value.is_some() && self.wait_semaphores.is_some()
+    }
+    #[inline] #[must_use] pub const fn has_draw_indirect_count(&self) -> bool {
+        self.cmd_draw_indirect_count_khr.is_some() && self.cmd_draw_indexed_indirect_count_khr.is_some()
     }
     #[inline] #[must_use] pub const fn has_display_timing(&self) -> bool {
         self.get_refresh_cycle_duration_google.is_some() && self.get_past_presentation_timing_google.is_some()
@@ -578,6 +585,20 @@ impl Device {
     pub unsafe fn cmd_draw_indexed_indirect(&self, cmd: CommandBuffer, buf: Buffer, offset: DeviceSize, count: u32, stride: u32) {
         // SAFETY: `cmd` is inside a render pass and `buf` holds indexed indirect commands.
         unsafe { (self.cmd_draw_indexed_indirect)(cmd, buf, offset, count, stride) };
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn cmd_draw_indirect_count(&self, cmd: CommandBuffer, buf: Buffer, offset: DeviceSize, count_buf: Buffer, count_offset: DeviceSize, max_count: u32, stride: u32) {
+        if let Some(f) = self.cmd_draw_indirect_count_khr {
+            // SAFETY: caller verified `VK_KHR_draw_indirect_count` is enabled and both buffers are valid.
+            unsafe { f(cmd, buf, offset, count_buf, count_offset, max_count, stride) };
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn cmd_draw_indexed_indirect_count(&self, cmd: CommandBuffer, buf: Buffer, offset: DeviceSize, count_buf: Buffer, count_offset: DeviceSize, max_count: u32, stride: u32) {
+        if let Some(f) = self.cmd_draw_indexed_indirect_count_khr {
+            // SAFETY: caller verified `VK_KHR_draw_indirect_count` is enabled and both buffers are valid.
+            unsafe { f(cmd, buf, offset, count_buf, count_offset, max_count, stride) };
+        }
     }
     pub unsafe fn cmd_dispatch(&self, cmd: CommandBuffer, x: u32, y: u32, z: u32) {
         // SAFETY: `cmd` has a bound compute pipeline.

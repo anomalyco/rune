@@ -227,6 +227,8 @@ fn texture_external_texture_and_binding_array_limits_enforced() {
         Ok(AllocatedSlots::Buffer { slot: 30, mutable: false }),
     );
     assert!(allocate_entry_slots(&arr_entry, &mut c30).is_err());
+    assert!(validate_bind_group_layout_entries(Features::empty(), &[arr_entry], "no_feat").is_err());
+    assert!(validate_bind_group_layout_entries(Features::TEXTURE_BINDING_ARRAY, &[arr_entry], "with_feat").is_ok());
 
     // Duplicate bindings and excessive group/immediate counts are rejected.
     let dup = [sampler_entry(2, ShaderStages::FRAGMENT), sampler_entry(2, ShaderStages::VERTEX)];

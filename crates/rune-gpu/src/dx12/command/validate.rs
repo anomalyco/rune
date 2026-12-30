@@ -375,13 +375,22 @@ pub(crate) fn validate_indirect_buffer(
     offset: u64,
     stride: u32,
 ) -> Result<(), Dx12Error> {
+    validate_indirect_range(buffer, expected, offset, u64::from(stride))
+}
+
+pub(crate) fn validate_indirect_range(
+    buffer: &crate::dx12::upload::Dx12Buffer,
+    expected: &Arc<crate::dx12::sync::Dx12SyncState>,
+    offset: u64,
+    total_bytes: u64,
+) -> Result<(), Dx12Error> {
     buffer.check_pass_input(expected, types::BufferUsages::INDIRECT, "indirect", "INDIRECT")?;
     if !offset.is_multiple_of(4) {
         return Err(Dx12Error::InvalidArgument(
             "indirect buffer offset must be 4-byte aligned".into(),
         ));
     }
-    if offset.checked_add(u64::from(stride)).is_none_or(|end| end > buffer.size()) {
+    if offset.checked_add(total_bytes).is_none_or(|end| end > buffer.size()) {
         return Err(Dx12Error::InvalidArgument("indirect arguments exceed buffer size".into()));
     }
     Ok(())

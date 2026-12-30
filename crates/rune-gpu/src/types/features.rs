@@ -45,6 +45,9 @@ rune_alloc::bitflags! {
         const TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES = 1 << 38;
         const MULTISAMPLE_ARRAY = 1 << 39;
         const VULKAN_FRAGMENT_DENSITY_MAP = 1 << 40;
+        const TEXTURE_BINDING_ARRAY = 1 << 41;
+        const SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING = 1 << 42;
+        const MULTI_DRAW_INDIRECT_COUNT = 1 << 43;
     }
 }
 

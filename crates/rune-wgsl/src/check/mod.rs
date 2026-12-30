@@ -71,6 +71,7 @@ pub enum Type {
         access: AccessMode,
     },
     TextureExternal,
+    BindingArray { elem: Box<Type>, len: u32 },
     Sampler,
     SamplerComparison,
     Ptr {
@@ -376,6 +377,9 @@ pub fn validate_module(
         };
         if g.space != AddressSpace::Storage && matrix::contains_runtime_sized_array(&ctx.structs, &ty) {
             return Err(WgslError::at(g.span, format!("runtime-sized array in global '{}' is only valid in storage address space", g.name)));
+        }
+        if matches!(ty, Type::BindingArray { .. }) && g.space != AddressSpace::Handle {
+            return Err(WgslError::at(g.span, format!("binding_array in global '{}' is only valid in handle address space", g.name)));
         }
         for attr in ["group", "binding"] {
             if g.attrs.iter().filter(|a| a.name == attr).count() > 1 {
@@ -734,6 +738,7 @@ impl CheckCtx {
                 "texture_storage_2d" | "texture_storage_2d_array" | "texture_storage_3d" => {
                     io::resolve_storage_texture(name, args, span)
                 }
+                "binding_array" => io::resolve_binding_array(self, args, span, depth),
                 "ptr" => matrix::resolve_ptr_type(self, args, span, depth),
                 _ => Err(WgslError::at(span, format!("unknown template type '{name}'"))),
             },

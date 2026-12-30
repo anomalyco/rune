@@ -687,3 +687,62 @@ fn is_valid_storage_format(format: &str) -> bool {
             | "bgra8unorm"
     )
 }
+
+/// Resolves a fixed-size WGSL `binding_array<T, N>` of sampled or depth textures.
+#[inline(never)]
+pub(super) fn resolve_binding_array(
+    ctx: &CheckCtx,
+    args: &[TemplateArg],
+    span: Span,
+    depth: usize,
+) -> Result<(Type, usize), WgslError> {
+    if args.len() != 2 {
+        return Err(WgslError::at(
+            span,
+            format!("binding_array<> expects 2 template arguments (element type and count), got {}", args.len()),
+        ));
+    }
+    let TemplateArg::Type(elem_expr) = &args[0] else {
+        return Err(WgslError::at(span, "binding_array<> requires a texture element type"));
+    };
+    let is_unsupported_ast = match elem_expr {
+        TypeExpr::Template { name, .. } => {
+            matches!(name.as_str(), "texture_multisampled_2d" | "texture_cube_array")
+        }
+        TypeExpr::Named(name) => matches!(
+            name.as_str(),
+            "texture_depth_multisampled_2d" | "texture_depth_2d_array" | "texture_depth_cube" | "texture_depth_cube_array"
+        ),
+    };
+    let (elem, elem_depth) = ctx.resolve_type_at_depth(elem_expr, span, false, depth + 1)?;
+    if is_unsupported_ast
+        || !matches!(
+            elem,
+            Type::Texture2d(_)
+                | Type::Texture2dArray(_)
+                | Type::Texture3d(_)
+                | Type::TextureCube(_)
+                | Type::TextureDepth2d
+        )
+    {
+        return Err(WgslError::at(
+            span,
+            format!("binding_array<> currently supports sampled 2D/2D-array/3D/cube and depth 2D textures, got {elem:?}"),
+        ));
+    }
+    let len = match &args[1] {
+        TemplateArg::Expr(e) => ctx.eval_const(e, None)?.as_u32().filter(|&n| n > 0).ok_or_else(|| {
+            WgslError::at(span, "binding_array length must be a positive integer")
+        })?,
+        TemplateArg::Type(TypeExpr::Named(c)) => ctx
+            .consts
+            .get(c)
+            .and_then(|v| v.as_u32())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                WgslError::at(span, format!("binding_array length const '{c}' must be a positive integer"))
+            })?,
+        _ => return Err(WgslError::at(span, "binding_array length must be a positive integer")),
+    };
+    Ok((Type::BindingArray { elem: Box::new(elem), len }, elem_depth + 1))
+}

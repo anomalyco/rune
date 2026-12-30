@@ -365,6 +365,9 @@ pub(crate) fn resolve_device_features(
     if !enabled_extensions.contains(&vk::EXT_FRAGMENT_DENSITY_MAP_NAME) {
         features.remove(Features::VULKAN_FRAGMENT_DENSITY_MAP);
     }
+    if !enabled_extensions.contains(&vk::KHR_DRAW_INDIRECT_COUNT_NAME) {
+        features.remove(Features::MULTI_DRAW_INDIRECT_COUNT);
+    }
     if !shader_f16_mode.allows_storage() {
         features.remove(Features::SHADER_F16);
     }

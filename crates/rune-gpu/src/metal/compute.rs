@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 #[cfg(debug_assertions)]
 use rune_objc::NSString;
 use rune_objc::Retained;
-use rune_objc::metal::{MTLCommandBuffer, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineState, MTLSize};
+use rune_objc::metal::{MTLCommandBuffer, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineState, MTLResourceUsage, MTLSize};
 use rune_core::sync::Mutex;
 
 
@@ -384,6 +384,9 @@ impl MetalComputePass {
                         if slots.bind_texture(at, addr) {
                             enc.set_texture(Some(texture), at);
                         }
+                    }
+                    for texture in &binds.used_textures {
+                        enc.use_texture_resource(texture, MTLResourceUsage::Read);
                     }
                     for (slot, sampler) in &binds.samplers {
                         let Some(at) = crate::bind_check::checked_sampler_slot(base.samplers, *slot) else {

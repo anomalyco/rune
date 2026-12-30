@@ -21,7 +21,7 @@ use super::objects::{
     MTLCounterSet, MTLFunction, MTLLibrary, MTLRenderPipelineDescriptor, MTLResource, MTLTexture,
     MTLTextureDescriptor, MetalResult, finish_bool_err,
 };
-use super::types::MTLRegion;
+use super::types::{MTLRegion, MTLResourceID};
 
 impl MTLResource {
     /// Returns the resource storage mode.
@@ -79,6 +79,13 @@ impl MTLBuffer {
 }
 
 impl MTLTexture {
+    /// Returns the GPU resource ID for encoding into a Metal 3 argument buffer (`gpuResourceID`).
+    #[inline]
+    pub fn gpu_resource_id(&self) -> MTLResourceID {
+        // SAFETY: `self` is a valid `MTLTexture` on a Metal 3 (macOS 13+ / iOS 16+) device.
+        unsafe { msg_send![self.as_objc_ptr(), gpuResourceID] }
+    }
+
     /// Returns the texture type.
     #[inline]
     pub fn texture_type(&self) -> MTLTextureType {

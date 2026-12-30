@@ -762,6 +762,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Err(WgslError::msg(format!("SPIR-V: cannot access '.{field}' on {:?}", bv.ty)))
             }
             Expr::Index { base, index } => {
+                if let Some(val) = self.try_emit_binding_array_index(base, index)? { return Ok(val); }
                 if let Some(val) = self.try_load_place(expr)? {
                     return Ok(val);
                 }

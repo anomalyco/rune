@@ -22,6 +22,8 @@ pub mod sksl;
 #[cfg(feature = "spv")]
 pub mod spv;
 
+#[cfg(all(test, feature = "hlsl", feature = "msl", feature = "spv"))]
+mod binding_array_tests;
 #[cfg(all(test, feature = "hlsl", feature = "spv"))]
 mod compositor_tests;
 #[cfg(all(test, feature = "hlsl"))]

@@ -260,6 +260,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let si_ty = self.b.intern_type(SpvType::SampledImage(Box::new(img_ty)))?;
         let si = self.b.alloc_id();
         push_inst(&mut self.body, OP_SAMPLED_IMAGE, &[si_ty, si, img.id, smp.id]);
+        self.decorate_sampled_image_if_non_uniform(img_expr, si);
         Ok(si)
     }
 

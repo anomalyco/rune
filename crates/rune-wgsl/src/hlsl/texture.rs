@@ -3,12 +3,91 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use super::HlslWriter;
 use super::builtins::{HlslBuiltinMask, scan_hlsl_builtins};
+use super::helpers::hlsl_scalar;
+use crate::WgslError;
 use crate::ast::{Expr, TypeExpr};
 use crate::check::{Scalar, Type};
+
+/// Formats the HLSL element type of a `binding_array<T, N>` sampled/depth texture global.
+pub(super) fn hlsl_binding_array_elem_type(elem: &Type) -> Option<String> {
+    match elem {
+        Type::Texture2d(s) => Some(format!("Texture2D<{}4>", hlsl_scalar(*s))),
+        Type::Texture3d(s) => Some(format!("Texture3D<{}4>", hlsl_scalar(*s))),
+        Type::Texture2dArray(s) => Some(format!("Texture2DArray<{}4>", hlsl_scalar(*s))),
+        Type::TextureCube(s) => Some(format!("TextureCube<{}4>", hlsl_scalar(*s))),
+        Type::TextureDepth2d => Some("Texture2D<float>".to_owned()),
+        _ => None,
+    }
+}
+
+/// Claims a contiguous `len`-register SRV range `(space, base_reg)` for a `binding_array<T, N>`.
+pub(super) fn claim_binding_array_srv(
+    explicit: Option<(u32, u32)>,
+    len: u32,
+    emitted: &mut HashSet<(u32, u32)>,
+    cursor: &mut Option<(u32, u32)>,
+    occupied: &mut HashSet<(u32, u32)>,
+) -> Result<(u32, u32), WgslError> {
+    let range_free = |sp: u32, base: u32, set: &HashSet<(u32, u32)>| -> bool {
+        let Some(end) = base.checked_add(len) else { return false };
+        if len <= 4096 {
+            (base..end).all(|r| !set.contains(&(sp, r)))
+        } else {
+            set.iter().all(|&(s, r)| s != sp || r < base || r >= end)
+        }
+    };
+    let (sp, base) = if let Some((sp, base)) = explicit
+        && range_free(sp, base, emitted)
+    {
+        (sp, base)
+    } else {
+        let mut cur = cursor.ok_or_else(|| WgslError::msg("HLSL SRV register space exhausted"))?;
+        loop {
+            if let Some(end) = cur.1.checked_add(len) {
+                if range_free(cur.0, cur.1, occupied) {
+                    *cursor = Some((cur.0, end));
+                    break cur;
+                }
+                let next_reg = occupied
+                    .iter()
+                    .filter(|&&(s, r)| s == cur.0 && r >= cur.1 && r < end)
+                    .map(|&(_, r)| r)
+                    .max()
+                    .and_then(|r| r.checked_add(1));
+                match next_reg {
+                    Some(nr) => cur.1 = nr,
+                    None => {
+                        cur = (cur.0.checked_add(1).ok_or_else(|| WgslError::msg("HLSL SRV register space exhausted"))?, 0);
+                    }
+                }
+            } else {
+                cur = (cur.0.checked_add(1).ok_or_else(|| WgslError::msg("HLSL SRV register space exhausted"))?, 0);
+            }
+        }
+    };
+    // Record individual slots for bounded arrays; for huge arrays advance the cursor past `base + len`.
+    let mark = len.min(4096);
+    for i in 0..mark {
+        if let Some(r) = base.checked_add(i) {
+            emitted.insert((sp, r));
+            occupied.insert((sp, r));
+        }
+    }
+    if let Some((csp, creg)) = *cursor
+        && csp == sp
+        && creg >= base
+        && let Some(end) = base.checked_add(len)
+        && creg < end
+    {
+        *cursor = Some((sp, end));
+    }
+    Ok((sp, base))
+}
 
 const TEX_ELEMS: &[&str] = &["float4", "uint4", "int4", "float"];
 
@@ -161,8 +240,41 @@ impl<'a> HlslWriter<'a> {
         matches!(self.hlsl_texture_kind(expr), Some(HlslTexKind::Tex3d))
     }
 
+    pub(super) fn is_binding_array_expr(&self, expr: &Expr) -> bool {
+        let Expr::Ident(name) = expr else { return false };
+        !self.locals.contains_key(name)
+            && self
+                .module
+                .globals()
+                .iter()
+                .any(|g| g.name == *name && matches!(g.ty, Type::BindingArray { .. }))
+    }
+
+    fn binding_array_elem(&self, expr: &Expr) -> Option<&Type> {
+        let Expr::Index { base, .. } = expr else { return None };
+        let Expr::Ident(name) = base.as_ref() else { return None };
+        if self.locals.contains_key(name) {
+            return None;
+        }
+        let g = self.module.globals().iter().find(|g| g.name == *name)?;
+        match &g.ty {
+            Type::BindingArray { elem, .. } => Some(elem.as_ref()),
+            _ => None,
+        }
+    }
+
     fn hlsl_texture_kind(&self, expr: Option<&Expr>) -> Option<HlslTexKind> {
-        let Expr::Ident(name) = expr? else { return None };
+        let expr = expr?;
+        if let Some(elem) = self.binding_array_elem(expr) {
+            return match elem {
+                Type::Texture2d(_) | Type::TextureDepth2d => Some(HlslTexKind::Tex2d),
+                Type::Texture2dArray(_) => Some(HlslTexKind::Tex2dArray),
+                Type::Texture3d(_) => Some(HlslTexKind::Tex3d),
+                Type::TextureCube(_) => Some(HlslTexKind::TexCube),
+                _ => None,
+            };
+        }
+        let Expr::Ident(name) = expr else { return None };
         if let Some(lt) = self.locals.get(name) {
             return hlsl_tex_kind_from_name(lt);
         }
@@ -201,12 +313,17 @@ impl<'a> HlslWriter<'a> {
     }
 
     pub(super) fn hlsl_texture_elem_type(&self, expr: Option<&Expr>) -> Option<&'static str> {
-        let Expr::Ident(name) = expr? else { return None };
-        if let Some(lt) = self.locals.get(name) {
-            return hlsl_elem_from_tex_type_name(lt);
-        }
-        let g = self.module.globals().iter().find(|g| g.name == *name)?;
-        match &g.ty {
+        let expr = expr?;
+        let resolved = if let Some(elem) = self.binding_array_elem(expr) {
+            elem
+        } else {
+            let Expr::Ident(name) = expr else { return None };
+            if let Some(lt) = self.locals.get(name) {
+                return hlsl_elem_from_tex_type_name(lt);
+            }
+            &self.module.globals().iter().find(|g| g.name == *name)?.ty
+        };
+        match resolved {
             Type::Texture2d(s)
             | Type::Texture3d(s)
             | Type::Texture2dArray(s)

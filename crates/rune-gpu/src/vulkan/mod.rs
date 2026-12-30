@@ -22,6 +22,7 @@ pub mod device;
 pub(crate) mod icd_pin;
 #[cfg(all(test, target_os = "linux"))]
 mod icd_pin_tests;
+pub(crate) mod indirect;
 pub mod instance;
 pub mod exports;
 pub(crate) mod external_barrier;

@@ -527,6 +527,8 @@ impl NoopRenderPass<'_> {
     pub fn draw_indexed_indirect(&mut self, _indirect_buffer: &NoopBuffer, _indirect_offset: BufferAddress) {}
     pub fn multi_draw_indirect(&mut self, _indirect_buffer: &NoopBuffer, _indirect_offset: BufferAddress, _count: u32) {}
     pub fn multi_draw_indexed_indirect(&mut self, _indirect_buffer: &NoopBuffer, _indirect_offset: BufferAddress, _count: u32) {}
+    pub fn multi_draw_indirect_count(&mut self, _indirect_buffer: &NoopBuffer, _indirect_offset: BufferAddress, _count_buffer: &NoopBuffer, _count_buffer_offset: BufferAddress, _max_count: u32) {}
+    pub fn multi_draw_indexed_indirect_count(&mut self, _indirect_buffer: &NoopBuffer, _indirect_offset: BufferAddress, _count_buffer: &NoopBuffer, _count_buffer_offset: BufferAddress, _max_count: u32) {}
     pub fn write_timestamp(&mut self, _query_set: &NoopQuerySet, _query_index: u32) {}
     pub fn begin_occlusion_query(&mut self, _query_index: u32) {}
     pub fn end_occlusion_query(&mut self) {}
@@ -553,6 +555,10 @@ impl NoopRenderPassOwned {
     pub fn draw_indexed(&mut self, _indices: Range<u32>, _base_vertex: i32, _instances: Range<u32>) {}
     pub fn draw_indirect(&mut self, _indirect_buffer: &NoopBuffer, _indirect_offset: BufferAddress) {}
     pub fn draw_indexed_indirect(&mut self, _indirect_buffer: &NoopBuffer, _indirect_offset: BufferAddress) {}
+    pub fn multi_draw_indirect(&mut self, _indirect_buffer: &NoopBuffer, _indirect_offset: BufferAddress, _count: u32) {}
+    pub fn multi_draw_indexed_indirect(&mut self, _indirect_buffer: &NoopBuffer, _indirect_offset: BufferAddress, _count: u32) {}
+    pub fn multi_draw_indirect_count(&mut self, _indirect_buffer: &NoopBuffer, _indirect_offset: BufferAddress, _count_buffer: &NoopBuffer, _count_buffer_offset: BufferAddress, _max_count: u32) {}
+    pub fn multi_draw_indexed_indirect_count(&mut self, _indirect_buffer: &NoopBuffer, _indirect_offset: BufferAddress, _count_buffer: &NoopBuffer, _count_buffer_offset: BufferAddress, _max_count: u32) {}
     pub fn write_timestamp(&mut self, _query_set: &NoopQuerySet, _query_index: u32) {}
     pub fn begin_occlusion_query(&mut self, _query_index: u32) {}
     pub fn end_occlusion_query(&mut self) {}

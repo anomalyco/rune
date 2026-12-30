@@ -350,18 +350,36 @@ fn fmt_tex_call(
 }
 
 impl<'a> MslWriter<'a> {
-    fn msl_texture_kind(&self, expr: Option<&Expr>) -> Option<MslTexKind> {
-        let Expr::Ident(name) = expr? else { return None };
-        if let Some(te) = self.local_ast_tys.get(name) {
-            return tex_kind_from_ast(peel_ast_alias(self.module, te));
-        }
-        if let Some(te) =
-            self.module.ast.globals.iter().find(|g| g.name == *name).and_then(|g| g.ty.as_ref())
-        {
-            return tex_kind_from_ast(peel_ast_alias(self.module, te));
+    fn binding_array_elem(&self, expr: &Expr) -> Option<&Type> {
+        let Expr::Index { base, .. } = expr else { return None };
+        let Expr::Ident(name) = base.as_ref() else { return None };
+        if self.locals.contains_key(name) {
+            return None;
         }
         let g = self.module.globals().iter().find(|g| g.name == *name)?;
         match &g.ty {
+            Type::BindingArray { elem, .. } => Some(elem.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn msl_texture_kind(&self, expr: Option<&Expr>) -> Option<MslTexKind> {
+        let expr = expr?;
+        let resolved = if let Some(elem) = self.binding_array_elem(expr) {
+            elem
+        } else {
+            let Expr::Ident(name) = expr else { return None };
+            if let Some(te) = self.local_ast_tys.get(name) {
+                return tex_kind_from_ast(peel_ast_alias(self.module, te));
+            }
+            if let Some(te) =
+                self.module.ast.globals.iter().find(|g| g.name == *name).and_then(|g| g.ty.as_ref())
+            {
+                return tex_kind_from_ast(peel_ast_alias(self.module, te));
+            }
+            &self.module.globals().iter().find(|g| g.name == *name)?.ty
+        };
+        match resolved {
             Type::Texture2d(_) => Some(MslTexKind::Tex2d),
             Type::Texture2dArray(_) => Some(MslTexKind::Tex2dArray),
             Type::Texture3d(_) => Some(MslTexKind::Tex3d),
@@ -411,21 +429,26 @@ impl<'a> MslWriter<'a> {
     }
 
     pub(super) fn texture_read_scalar(&self, expr: Option<&Expr>) -> Option<Scalar> {
-        let Expr::Ident(name) = expr? else { return None };
-        if let Some(te) = self.local_ast_tys.get(name) {
-            let s = msl_texture_type_from_ast(self.module, te)?;
-            return Some(if s.contains("<uint") {
-                Scalar::U32
-            } else if s.contains("<int") {
-                Scalar::I32
-            } else if s.contains("<half") {
-                Scalar::F16
-            } else {
-                Scalar::F32
-            });
-        }
-        let g = self.module.globals().iter().find(|g| g.name == *name)?;
-        Some(match &g.ty {
+        let expr = expr?;
+        let resolved = if let Some(elem) = self.binding_array_elem(expr) {
+            elem
+        } else {
+            let Expr::Ident(name) = expr else { return None };
+            if let Some(te) = self.local_ast_tys.get(name) {
+                let s = msl_texture_type_from_ast(self.module, te)?;
+                return Some(if s.contains("<uint") {
+                    Scalar::U32
+                } else if s.contains("<int") {
+                    Scalar::I32
+                } else if s.contains("<half") {
+                    Scalar::F16
+                } else {
+                    Scalar::F32
+                });
+            }
+            &self.module.globals().iter().find(|g| g.name == *name)?.ty
+        };
+        Some(match resolved {
             Type::Texture2d(s) | Type::Texture3d(s) | Type::Texture2dArray(s) | Type::TextureCube(s) => *s,
             Type::TextureStorage2d { format, .. } => match msl_storage_tex_elem(format) {
                 "uint" => Scalar::U32,

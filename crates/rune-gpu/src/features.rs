@@ -51,7 +51,9 @@ pub(crate) const METAL_FEATURES: crate::types::Features = crate::types::Features
     .union(crate::types::Features::TEXTURE_COMPRESSION_ETC2)
     .union(crate::types::Features::TEXTURE_COMPRESSION_ASTC)
     .union(crate::types::Features::TEXTURE_COMPRESSION_ASTC_HDR)
-    .union(crate::types::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D);
+    .union(crate::types::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D)
+    .union(crate::types::Features::TEXTURE_BINDING_ARRAY)
+    .union(crate::types::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
 
 /// Hardware and compiler capabilities probed from an `MTLDevice`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -229,6 +231,12 @@ pub(crate) const fn supports_timestamp_query_inside_passes(caps: MetalCapabiliti
 
 
 
+/// Whether `caps` supports Tier 2 argument-buffer texture binding arrays encoded via Metal 3
+/// `-[MTLTexture gpuResourceID]` (`TEXTURE_BINDING_ARRAY` and non-uniform indexing).
+pub(crate) const fn supports_texture_binding_array(caps: MetalCapabilities) -> bool {
+    caps.argument_buffers_tier2 && caps.metal3
+}
+
 /// Computes the exact `crate::types::Features` advertised for a Metal adapter with `caps`.
 pub(crate) fn metal_features(caps: MetalCapabilities) -> crate::types::Features {
     let mut features = METAL_FEATURES;
@@ -276,6 +284,12 @@ pub(crate) fn metal_features(caps: MetalCapabilities) -> crate::types::Features 
     features.set(
         crate::types::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D,
         supports_texture_compression_astc_sliced_3d(caps),
+    );
+    let tex_array = supports_texture_binding_array(caps);
+    features.set(crate::types::Features::TEXTURE_BINDING_ARRAY, tex_array);
+    features.set(
+        crate::types::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+        tex_array,
     );
     features
 }

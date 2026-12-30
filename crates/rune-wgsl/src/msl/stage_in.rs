@@ -658,7 +658,7 @@ impl<'a> MslWriter<'a> {
                     other => other,
                 };
                 match base_ty {
-                    Type::Array { elem, .. } => Some(*elem),
+                    Type::Array { elem, .. } | Type::BindingArray { elem, .. } => Some(*elem),
                     Type::Mat(_, r, s) => Some(Type::Vec(r, s)),
                     Type::Vec(_, s) => Some(Type::Scalar(s)),
                     _ => None,

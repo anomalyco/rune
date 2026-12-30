@@ -10,6 +10,7 @@ use super::ast::*;
 use super::check::{Scalar, Type, ValidatedModule, round_up};
 use super::{WgslError, WgslStage};
 
+mod binding_array;
 mod calls;
 mod f16;
 mod fn_emit;
@@ -321,6 +322,7 @@ pub(crate) struct SpvBuilder<'a> {
     pub(crate) glsl_ext_id: u32,
     pub(crate) need_sample_rate_shading: bool,
     pub(crate) need_multi_view: bool,
+    pub(crate) need_sampled_image_non_uniform: bool,
     pub(crate) need_image_query: bool,
     pub(crate) need_derivative_control: bool,
     pub(crate) need_storage_ext_formats: bool,
@@ -355,6 +357,7 @@ impl<'a> SpvBuilder<'a> {
             glsl_ext_id: 1,
             need_sample_rate_shading: false,
             need_multi_view: false,
+            need_sampled_image_non_uniform: false,
             need_image_query: false,
             need_derivative_control: false,
             need_storage_ext_formats: false,
@@ -457,6 +460,7 @@ impl<'a> SpvBuilder<'a> {
                 let (scalar, fmt, _) = storage_format_info(format)?;
                 SpvType::ImageStorage { scalar, fmt, dim: 1, arrayed: false }
             }
+            Type::BindingArray { elem, len } => SpvType::Array { elem: Box::new(self.spv_type_for(elem, false)?), len: Some(*len), stride: None },
             Type::Sampler | Type::SamplerComparison => SpvType::Sampler,
             other => {
                 return Err(WgslError::msg(format!("SPIR-V emitter: unsupported type {other:?}")));
@@ -790,6 +794,7 @@ impl<'a> SpvBuilder<'a> {
         if self.need_storage_write_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]); }
         if self.need_multi_view { push_inst(&mut out, OP_CAPABILITY, &[CAP_MULTI_VIEW]); }
         self.emit_f16_capabilities(&mut out);
+        self.emit_binding_array_caps_and_ext(&mut out);
         // GLSL.std.450 import
         push_inst_str(&mut out, OP_EXT_INST_IMPORT, &[self.glsl_ext_id], "GLSL.std.450", &[]);
         // MemoryModel Logical(0) GLSL450(1)
