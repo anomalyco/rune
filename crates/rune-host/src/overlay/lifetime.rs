@@ -267,6 +267,7 @@ impl OverlayCore {
         match outcome {
             PrepareOutcome::Live(live) => {
                 self.surface.made(live);
+                self.sync_raw_handles();
                 // An earlier attempt's failure no longer holds.
                 crate::sync::lock_unpoisoned(&self.shared.failure).take();
                 // The surface was made before the panel was adopted and placed; its display's
@@ -336,6 +337,7 @@ impl OverlayCore {
         allow(dead_code)
     )]
     #[doc(hidden)] pub fn layer_closed(&mut self, app: &mut dyn OverlayApp, reason: Option<&str>) {
+        self.clear_raw_handles();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             if let Some(blur) = self.surface.live_mut().and_then(|l| l.wayland_backdrop.as_mut()) {
@@ -358,6 +360,7 @@ impl OverlayCore {
         allow(dead_code)
     )]
     #[doc(hidden)] pub fn layer_output_gone(&mut self, app: &mut dyn OverlayApp) {
+        self.clear_raw_handles();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(blur) = self.surface.live_mut().and_then(|l| l.wayland_backdrop.as_mut()) {
             blur.mark_closed();

@@ -1,4 +1,8 @@
 mod controls;
+mod raw;
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub use raw::RawHandleSlot;
 
 use super::*;
 
@@ -43,6 +47,10 @@ use super::*;
     /// Live Wayland `zwlr_layer_surface_v1` popup-parent snapshot for `PopupHost::bind_overlay`.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub wayland_layer_popup: crate::platform::layer_shell::role::LayerPopupSlot,
+    /// Live native `(display, window)` handle snapshot for `with_raw_handle` /
+    /// `with_raw_display_handle`, readable only on the owning UI thread.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[doc(hidden)] pub raw_handles: RawHandleSlot,
     #[doc(hidden)] pub closed: AtomicBool,
 }
 
@@ -107,6 +115,7 @@ impl SharedCore {
     #[doc(hidden)] pub fn finish_close(&self) {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
+            self.raw_handles.clear();
             let pending = self
                 .requests
                 .lock()

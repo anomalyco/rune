@@ -402,6 +402,7 @@ impl OverlayCore {
             match self.attach(app, Backing::Layer(Box::new(layer)), scale.as_f32()) {
                 Some(live) => {
                     self.surface.made(live);
+                    self.sync_raw_handles();
                     crate::sync::lock_unpoisoned(&self.shared.failure).take();
                     self.sync_window_backdrop(app.rt_mut(), false);
                     let showing = self.presence.shown();
