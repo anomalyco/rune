@@ -78,16 +78,17 @@ fn fd_is_dev_null_matches_only_dev_null() {
 }
 
 #[test]
+#[allow(clippy::unnecessary_cast)]
 fn is_same_null_device_handles_cross_mount_and_synthetic_rdev() {
     let mut null_stat = zeroed_stat();
-    null_stat.st_mode = libc::S_IFCHR;
+    null_stat.st_mode = libc::S_IFCHR as _;
     null_stat.st_dev = 10;
     null_stat.st_ino = 3;
     null_stat.st_rdev = 0x0103;
 
     // Different mount (dev/ino), same non-zero char device number.
     let mut cross_mount = zeroed_stat();
-    cross_mount.st_mode = libc::S_IFCHR;
+    cross_mount.st_mode = libc::S_IFCHR as _;
     cross_mount.st_dev = 99;
     cross_mount.st_ino = 42;
     cross_mount.st_rdev = 0x0103;
@@ -100,12 +101,12 @@ fn is_same_null_device_handles_cross_mount_and_synthetic_rdev() {
 
     // Non-character file sharing dev/ino/rdev must never match.
     let mut fifo = null_stat;
-    fifo.st_mode = libc::S_IFIFO;
+    fifo.st_mode = libc::S_IFIFO as _;
     assert!(!is_same_null_device(&fifo, &null_stat));
 
     // Synthetic char devices with st_rdev == 0 match only on identical (st_dev, st_ino).
     let mut synth_null = zeroed_stat();
-    synth_null.st_mode = libc::S_IFCHR;
+    synth_null.st_mode = libc::S_IFCHR as _;
     synth_null.st_dev = 1;
     synth_null.st_ino = 2;
     synth_null.st_rdev = 0;

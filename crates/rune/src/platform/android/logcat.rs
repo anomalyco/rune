@@ -45,8 +45,11 @@ impl RedirectPlan {
 /// opened across separate `devtmpfs` mounts still matches, while synthetic character devices with
 /// `st_rdev == 0` do not falsely collide.
 pub(super) fn is_same_null_device(fd_stat: &libc::stat, null_stat: &libc::stat) -> bool {
-    let fd_is_chr = (fd_stat.st_mode & libc::S_IFMT) == libc::S_IFCHR;
-    let null_is_chr = (null_stat.st_mode & libc::S_IFMT) == libc::S_IFCHR;
+    // 32-bit Android defines `stat::st_mode` as `u32` while `S_IFMT`/`S_IFCHR` are `u16`.
+    #[allow(clippy::unnecessary_cast)]
+    let fd_is_chr = (fd_stat.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFCHR as u32;
+    #[allow(clippy::unnecessary_cast)]
+    let null_is_chr = (null_stat.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFCHR as u32;
     if !fd_is_chr || !null_is_chr {
         return false;
     }
