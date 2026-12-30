@@ -385,22 +385,26 @@ fn vote_axis(
         // One vote each, for the smallest move that explains it: repeated glyphs match other
         // positions too, and staying put (0, 0) beats them.
         let a = effective_instance(new_nodes, i);
-        let mut best: Option<(i32, i32, u32, u32)> = None;
+        let mut best: Option<(i32, i32, u32, Instance)> = None;
         for e in &bucket[..end] {
-            let b = effective_instance(old_nodes, &old[e.1 as usize]);
-            let dx = if axis == Axis::Vertical { 0.0 } else { a.rect[0] - b.rect[0] };
-            let dy = if axis == Axis::Horizontal { 0.0 } else { a.rect[1] - b.rect[1] };
+            let o = &old[e.1 as usize];
+            let sid = o.spatial_id();
+            let off = if sid == 0 { [0.0, 0.0] } else { crate::spatial_node_at(old_nodes, sid).offset };
+            let ox = if off[0] != 0.0 { o.rect[0] + off[0] } else { o.rect[0] };
+            let oy = if off[1] != 0.0 { o.rect[1] + off[1] } else { o.rect[1] };
+            let dx = if axis == Axis::Vertical { 0.0 } else { a.rect[0] - ox };
+            let dy = if axis == Axis::Horizontal { 0.0 } else { a.rect[1] - oy };
             if dx.fract() != 0.0 || dy.fract() != 0.0 || dx.abs() >= max_dx || dy.abs() >= max_dy { continue; }
             let (idx, idy) = (dx as i32, dy as i32);
             let dist = idx.unsigned_abs().saturating_add(idy.unsigned_abs());
             if best.is_some_and(|b| dist >= b.2) { continue; }
+            let b = effective_instance(old_nodes, o);
             if !clip_edges_compatible(a.clip, b.clip, idx, idy) || !moved_by(&a, &b, idx, idy) { continue; }
-            best = Some((idx, idy, dist, e.1));
+            best = Some((idx, idy, dist, b));
             if dist == 0 { break; }
         }
-        let Some((dx, dy, _, m)) = best else { continue };
+        let Some((dx, dy, _, b)) = best else { continue };
         if dx == 0 && dy == 0 { continue; }
-        let b = effective_instance(old_nodes, &old[m as usize]);
         let r = overlap_rect(&a, &b, dx, dy, scene.size);
         if r[2] <= r[0] || r[3] <= r[1] { continue; }
         match scratch.votes.iter_mut().find(|v| v.0 == (dx, dy)) {

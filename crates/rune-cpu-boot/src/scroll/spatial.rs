@@ -72,12 +72,12 @@ pub(super) fn spatial_compatible(
     for _ in 0..4 {
         let na = crate::spatial_node_at(new_nodes, cur);
         let nb = crate::spatial_node_at(old_nodes, cur);
-        if na.opacity.to_bits() != nb.opacity.to_bits() || na.fade != nb.fade {
+        if na.meta != nb.meta || na.opacity.to_bits() != nb.opacity.to_bits() || na.fade != nb.fade {
             return false;
         }
         let same_clip = na.clip.iter().zip(nb.clip.iter()).all(|(a, b)| a.to_bits() == b.to_bits());
         let integral = |c: &[f32; 4]| {
-            c.iter().all(|v| v.is_finite() && v.fract() == 0.0 && v.abs() <= 16_777_216.0)
+            c.iter().all(|v| v.is_finite() && v.fract() == 0.0 && v.abs() <= 8_388_608.0)
         };
         let shifted_clip = integral(&na.clip)
             && integral(&nb.clip)
@@ -96,15 +96,11 @@ pub(super) fn spatial_compatible(
         if !ok {
             return false;
         }
-        let pa = ((na.meta >> 8) & 0xFF) as u16;
-        let pb = ((nb.meta >> 8) & 0xFF) as u16;
-        if pa != pb {
-            return false;
-        }
-        if pa == 0 {
+        let parent = ((na.meta >> 8) & 0xFF) as u16;
+        if parent == 0 {
             break;
         }
-        cur = pa;
+        cur = parent;
     }
     true
 }
