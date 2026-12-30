@@ -89,10 +89,17 @@ thread_local! {
 /// first window's first frame is on its way, at the end of a launch that drew none, and by
 /// whatever needs the menu bar before that (`ensure_default_menu`). True when this call made it.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 #[doc(hidden)] pub fn bar_ready_impl() -> bool {
     let Some(owed) = bar_state(bar_wait::BarWait::end) else { return false };
     winit::platform::macos::install_default_menu();
-    if let Some(opt_in) = owed.standard { standard_macos::install(opt_in); }
+    if let Some(opt_in) = owed.standard {
+        standard_macos::install(opt_in);
+    } else if rune_objc::foundation::NSThread::is_main_thread() {
+        // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
+        let app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
+        default_macos::relabel_objc(&app);
+    }
     true
 }
 
