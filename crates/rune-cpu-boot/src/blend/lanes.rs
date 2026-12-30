@@ -178,8 +178,13 @@ pub(super) mod scalar {
 
     #[inline]
     pub(in super::super) fn over_row(row: &mut [u8], s: &Src) {
+        let [b, g, r, a] = s.bgra;
+        let keep = s.keep;
         for p in row.as_chunks_mut::<4>().0 {
-            over_px(p, s);
+            p[0] = q(b + p[0] as f32 * keep);
+            p[1] = q(g + p[1] as f32 * keep);
+            p[2] = q(r + p[2] as f32 * keep);
+            p[3] = q(a + p[3] as f32 * keep);
         }
     }
 

@@ -162,8 +162,8 @@ fn solid_breaks(s: &Solid, out: &mut Vec<u32>) {
     out.extend([row_from(y0 + s.inset), row_from(y0 + top), row_past(y1 - bottom), row_past(y1 - s.inset)]);
 }
 
-/// Where a clip's whole or row-constant span changes.
-fn clip_breaks(c: &Clip, out: &mut Vec<u32>) {
+/// Where one spatial-free clip's whole or row-constant span changes.
+fn clip_breaks_one(c: &Clip, out: &mut Vec<u32>) {
     let inset = c.inset();
     out.extend([row_from(c.rect[1] + inset[1]), row_past(c.rect[3] - inset[3])]);
     if let Some(radii) = c.radii {
@@ -173,6 +173,82 @@ fn clip_breaks(c: &Clip, out: &mut Vec<u32>) {
             out.extend([row_from(c.rect[1] + 0.5), row_past(c.rect[3] - 0.5)]);
         }
     }
+}
+
+/// Where a clip's whole or row-constant span changes, including its spatial mask chain.
+fn clip_breaks(c: &Clip, out: &mut Vec<u32>) {
+    clip_breaks_one(c, out);
+    if let Some((len, _)) = c.spatial_len_opacity() {
+        for k in 0..len {
+            clip_breaks_one(&c.spatial_factor(k), out);
+        }
+    }
+}
+
+/// Single-segment fast path: the clip (local and all spatial factors) is rounded-free and either
+/// completely whole or row-constant across `r[1]..r[3]`, with any solid's interior whole for
+/// every row or outside them all.
+fn fast_single_segment(r: [u32; 4], solid: Option<Solid>, clip: &Clip) -> Option<Segment> {
+    if clip.has_any_radii() {
+        return None;
+    }
+    let (pa, pb) = (r[1] as f32 + 0.5, (r[3] - 1) as f32 + 0.5);
+    let whole_full = intersect(clip_span(clip, pa), clip_span(clip, pb));
+    let (whole, faded) = if whole_full.0 <= whole_full.1 {
+        (whole_full, false)
+    } else {
+        let row_span = intersect(clip_row_span(clip, pa).0, clip_row_span(clip, pb).0);
+        (row_span, true)
+    };
+    if whole.0 > whole.1 {
+        return None;
+    }
+    let fast_solid = match solid {
+        None => Some((r[2], r[2])),
+        Some(s) if s.radii == [0.0; 4] => {
+            if pa - s.edges[1] >= s.inset && s.edges[3] - pb >= s.inset {
+                Some(centres(intersect((s.edges[0] + s.inset, s.edges[2] - s.inset), whole), r[0], r[2]))
+            } else if pb - s.edges[1] < s.inset || s.edges[3] - pa < s.inset {
+                Some((r[2], r[2]))
+            } else {
+                None
+            }
+        }
+        Some(_) => None,
+    }?;
+    Some(Segment {
+        y1: r[3],
+        solid: fast_solid,
+        whole,
+        vis: Ranges::single(r[0], r[2]),
+        faded,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn single_segment_summary_for_test(
+    r: [u32; 4],
+    solid: Option<Solid>,
+    clip: &Clip,
+) -> Option<(u32, (u32, u32), (f32, f32), bool)> {
+    fast_single_segment(r, solid, clip).map(|s| (s.y1, s.solid, s.whole, s.faded))
+}
+
+#[cfg(test)]
+pub(crate) fn segment_count_for_test(r: [u32; 4], solid: Option<Solid>, clip: &Clip) -> usize {
+    if fast_single_segment(r, solid, clip).is_some() {
+        return 1;
+    }
+    let mut breaks = Vec::new();
+    breaks.extend([r[1], r[3]]);
+    if let Some(s) = &solid {
+        solid_breaks(s, &mut breaks);
+    }
+    clip_breaks(clip, &mut breaks);
+    breaks.retain(|&b| b >= r[1] && b <= r[3]);
+    rune_core::sort::sort_u32(&mut breaks);
+    breaks.dedup();
+    breaks.windows(2).count()
 }
 
 /// Pixel indices `[ia, ib)` whose centres lie in `[a, b]`, within `x0..x1`.
@@ -260,44 +336,15 @@ impl Painter<'_, '_> {
                 }
             }
         }
-        // Fast single-segment path when no later occluder overlaps and a non-rounded clip is
-        // either completely whole or completely inside a vertical fade band across `r[1]..r[3]`.
+        // Fast single-segment path when no later occluder overlaps: a non-rounded clip (local
+        // and every spatial factor) is either completely whole or row-constant across
+        // `r[1]..r[3]`, and a non-rounded solid's interior is whole for every row or outside
+        // them all. Rounded clips still split at their corner bands through `clip_breaks`.
         if active.is_empty()
-            && !clip.has_spatial()
-            && clip.radii.is_none()
-            && clip.rect[2] > clip.rect[0]
-            && clip.rect[3] > clip.rect[1]
+            && let Some(seg) = fast_single_segment(r, solid, clip)
         {
-            let (pa, pb) = (r[1] as f32 + 0.5, (r[3] - 1) as f32 + 0.5);
-            let inset = clip.inset();
-            let is_whole = pa >= clip.rect[1] + inset[1] && pb <= clip.rect[3] - inset[3];
-            let is_faded = pb < clip.rect[1] + inset[1] || pa > clip.rect[3] - inset[3];
-            if is_whole || is_faded {
-                let whole = (clip.rect[0] + inset[0], clip.rect[2] - inset[2]);
-                let fast_solid = match solid {
-                    None => Some((r[2], r[2])),
-                    Some(s) if s.radii == [0.0; 4] => {
-                        if pa - s.edges[1] >= s.inset && s.edges[3] - pb >= s.inset {
-                            Some(centres(intersect((s.edges[0] + s.inset, s.edges[2] - s.inset), whole), r[0], r[2]))
-                        } else if pb - s.edges[1] < s.inset || s.edges[3] - pa < s.inset {
-                            Some((r[2], r[2]))
-                        } else {
-                            None
-                        }
-                    }
-                    Some(_) => None,
-                };
-                if let Some(sol) = fast_solid {
-                    out.push(Segment {
-                        y1: r[3],
-                        solid: sol,
-                        whole,
-                        vis: Ranges::single(r[0], r[2]),
-                        faded: !is_whole,
-                    });
-                    return out;
-                }
-            }
+            out.push(seg);
+            return out;
         }
         let mut breaks = std::mem::take(&mut self.breaks);
         breaks.clear();

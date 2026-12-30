@@ -60,7 +60,6 @@ impl Painter<'_, '_> {
     }
 
     /// Evaluates a non-scope instance carrying a non-zero `SpatialNode` identifier (`sid != 0`).
-    #[cold]
     #[inline(never)]
     pub(super) fn draw_spatial(&mut self, raw: &Instance, kind: Kind, sid: u16, r: [u32; 4]) {
         let sn = self.scene.spatial_node(sid);
@@ -75,7 +74,7 @@ impl Painter<'_, '_> {
             // `shifted` already includes `sn.offset` and `clip` carries the spatial chain, so clear
             // `spatial_id` to let whole-pixel-aligned scrolled images take the 1:1 copy path.
             Kind::Image => self.image(&shifted.with_spatial_id(0), r, &clip),
-            Kind::Rect | Kind::Gradient => self.shaded(&shifted, kind, r, &clip, None),
+            Kind::Rect | Kind::Gradient => self.shaded(&shifted, kind, r, &clip, interior(&shifted)),
             Kind::Shadow => self.shadow(&shifted, r, &clip),
             _ => self.draw_cold(&shifted, kind, sid, r, &clip),
         }
