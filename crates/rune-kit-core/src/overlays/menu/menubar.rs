@@ -7,6 +7,8 @@
 
 #[cfg(test)]
 mod compact_tests;
+#[cfg(test)]
+mod drag_release_tests;
 mod input;
 mod native;
 #[cfg(test)]

@@ -410,8 +410,8 @@ impl El {
     }
     /// A menu button: a mouse's primary button runs [`El::on_press`] as it goes down, and that
     /// press's release runs nothing (the web's Kobalte `Menu.Trigger` opens on `pointerdown`).
-    /// A press that's then cancelled or released elsewhere has already run it. A key, a screen
-    /// reader's Invoke and a finger's tap run it on the click, as without this.
+    /// With [`HasPopup::Menu`](crate::HasPopup::Menu), releasing after dragging onto a leaf menu
+    /// item activates it. Keys, Invoke, and finger taps run on the click, as without this.
     pub fn press_on_down(mut self) -> Self {
         self.handlers.press_on_down = true;
         self

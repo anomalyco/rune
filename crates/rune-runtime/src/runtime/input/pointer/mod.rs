@@ -11,6 +11,7 @@ use super::*;
 #[doc(hidden)] pub mod observe;
 #[doc(hidden)] pub mod press;
 #[doc(hidden)] pub mod pressing;
+#[doc(hidden)] pub mod release;
 #[doc(hidden)] pub mod scroll_drag;
 #[doc(hidden)] pub mod telemetry;
 #[doc(hidden)] pub use telemetry::TelemetryState;
