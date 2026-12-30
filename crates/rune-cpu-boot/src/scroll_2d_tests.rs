@@ -581,6 +581,7 @@ fn glyph_atlas_reset_invalidates_scroll_blit_and_repaints_new_glyph_masks() {
     let prev = Prev {
         bins: old_bins,
         instances: old_insts,
+        spatial_nodes: Vec::new(),
         image_hashes: Vec::new(),
         atlas_resets: 0,
         flags: old_flags,

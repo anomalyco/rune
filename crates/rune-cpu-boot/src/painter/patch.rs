@@ -258,6 +258,11 @@ impl CpuPainter {
             if !is_safe_leaf_kind(old.kind()) || !is_safe_leaf_kind(new.kind()) {
                 return None;
             }
+            // Spatial instances bin at their shifted/clipped bounds (see `damage::hashes`); this
+            // path only computes raw `pixel_bounds`, so defer geometry updates to the full path.
+            if old.spatial_id() != 0 || new.spatial_id() != 0 {
+                return None;
+            }
             // Never bypass `NeedsGpu::OutlineGlyph` when a glyph switches to Slug or an absent page.
             if new.kind() == Some(Kind::Glyph) && scene.glyph_needs_gpu(new) {
                 return None;

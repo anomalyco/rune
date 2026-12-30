@@ -17,11 +17,13 @@ use super::Scene;
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, cut, interior};
 use super::image_stamps::ImageStamps;
 use super::shade::{Clip, has_sides, is_slanted};
-use rune_paint::{INSTANCE_WORDS, Instance, Kind, corner_extent, shader_consts, word};
+use rune_paint::{INSTANCE_WORDS, Instance, Kind, SpatialNode, corner_extent, shader_consts, word};
 
 /// What the last frame drew, kept for the next frame's comparison.
 pub(super) struct Prev {
     pub instances: Vec<Instance>,
+    /// The previous frame's flattened spatial node table.
+    pub spatial_nodes: Vec<SpatialNode>,
     pub bins: Bins,
     /// Sorted `(instance_index, texel_hash)` pairs for `Kind::Image` instances in `instances`,
     /// hashed from the atlas texels sampled on that frame.
