@@ -13,7 +13,7 @@ use rune_toml::Value;
 use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
 use crate::bundle::{BundleArch, BundleArgs, BundleFormat, BundleTargetOs};
-use crate::bundle::workspace::resolve_workspace_member_manifest;
+use crate::bundle::workspace::{default_bundle_out_dir, resolve_workspace_member_manifest};
 use crate::config::{find_manifest, load_crate_meta, parse_toml};
 
 pub const DEFAULT_MIN_MACOS: &str = "13.0";
@@ -177,11 +177,8 @@ impl ResolvedBundleConfig {
 }
 
 /// Resolves effective `rune bundle` configuration using the live process environment.
-pub fn resolve_bundle_config(
-    args: &BundleArgs,
-    cwd: &Path,
-) -> Result<ResolvedBundleConfig, CliError> {
-    resolve_bundle_config_with_env(args, cwd, &BundleEnv::from_env())
+pub fn resolve_bundle_config(args: &BundleArgs, cwd: &Path) -> Result<ResolvedBundleConfig, CliError> {
+    resolve_bundle_config_inner(args, cwd, &BundleEnv::from_env(), true)
 }
 
 /// Resolves effective `rune bundle` configuration with an injected [`BundleEnv`].
@@ -189,6 +186,15 @@ pub fn resolve_bundle_config_with_env(
     args: &BundleArgs,
     cwd: &Path,
     env: &BundleEnv,
+) -> Result<ResolvedBundleConfig, CliError> {
+    resolve_bundle_config_inner(args, cwd, env, false)
+}
+
+fn resolve_bundle_config_inner(
+    args: &BundleArgs,
+    cwd: &Path,
+    env: &BundleEnv,
+    live_target: bool,
 ) -> Result<ResolvedBundleConfig, CliError> {
     let (manifest_path, crate_dir, workspace_root, meta_pkg, meta_ver) =
         load_project_context(args, cwd)?;
@@ -239,16 +245,9 @@ pub fn resolve_bundle_config_with_env(
     };
 
     let target_dir = args.target_dir.as_deref().map(|p| resolve_relative(cwd, p));
-    let out_dir = args
-        .out_dir
-        .as_deref()
-        .map(|p| resolve_relative(cwd, p))
-        .or(merged.out_dir)
+    let out_dir = args.out_dir.as_deref().map(|p| resolve_relative(cwd, p)).or(merged.out_dir)
         .unwrap_or_else(|| {
-            target_dir
-                .clone()
-                .unwrap_or_else(|| workspace_root.join("target"))
-                .join("bundle")
+            default_bundle_out_dir(target_dir.as_deref(), manifest_path.as_deref(), &workspace_root, cwd, live_target)
         });
 
     let name = args.name.clone().or(merged.name).unwrap_or_else(|| package.clone());

@@ -357,10 +357,13 @@ fn resolve_or_build_binary(cfg: &ResolvedBundleConfig) -> Result<PathBuf, CliErr
     let spec = build_cargo_build_command(cfg);
     run_command_spec(&spec, "cargo build")?;
 
-    let target_root = cfg
-        .target_dir
-        .clone()
-        .unwrap_or_else(|| cfg.workspace_root.join("target"));
+    let cwd = env::current_dir().ok();
+    let target_root = crate::bundle::workspace::resolve_cargo_target_dir(
+        cfg.target_dir.as_deref(),
+        cfg.manifest_path.as_deref(),
+        &cfg.workspace_root,
+        cwd.as_deref(),
+    );
     let profile = if cfg.debug { "debug" } else { "release" };
     let exe_name = match cfg.target_os {
         BundleTargetOs::Windows if !cfg.bin.to_ascii_lowercase().ends_with(".exe") => {

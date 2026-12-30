@@ -33,6 +33,8 @@ mod nested_sign_tests;
 #[cfg(test)]
 mod privileged_updater_tests;
 #[cfg(test)]
+mod target_dir_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod windows_tests;
