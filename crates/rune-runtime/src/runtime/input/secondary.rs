@@ -420,7 +420,7 @@ impl RuntimeCore {
         else {
             return false;
         };
-        let now = self.now_clock();
+        let now = self.input_clock();
         let path = self.tree.node(di).path.clone();
         let clicks = if touch {
             self.pointer.clear_press_clicks();

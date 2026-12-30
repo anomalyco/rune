@@ -488,7 +488,7 @@ impl RuntimeCore {
             return true;
         }
         let Some(at) = origin else { return false };
-        let now = self.now_clock();
+        let now = self.input_clock();
         let press_mods = self.pointer.touch.down_mods;
         let down_time = self.pointer.touch.down_time;
         let path = self.tree.node(ai).path.clone();

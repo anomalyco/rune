@@ -99,7 +99,7 @@ impl RuntimeCore {
         let Some(at) = self.text_index_at(i, x, y) else { return };
         let path = self.tree.node(i).path.clone();
         let content = self.content_of(i).to_owned();
-        let now = self.now_clock();
+        let now = self.input_clock();
         let clicks = self.edit.selectable.presses.press(&path, now, (x, y), self.double_click_interval, touch).min(3);
         if !touch
             && clicks == 1
@@ -143,7 +143,7 @@ impl RuntimeCore {
         use super::selectable::{Unit, phase, virtual_selection::EndRef, with_trailing_space};
         let path = self.tree.node(i).path.clone();
         let content = self.content_of(i).to_owned();
-        let now = self.now_clock();
+        let now = self.input_clock();
         let clicks = self.edit.selectable.presses.press(&path, now, (x, y), self.double_click_interval, touch).min(3);
         let i_end = EndRef::Mounted(i);
         let holder = self.selection_holder_end().filter(|&h| h == i_end || self.end_same_group(h, i_end));

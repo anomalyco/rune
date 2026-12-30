@@ -447,7 +447,7 @@ impl RuntimeCore {
         activation: Option<crate::PressActivation>,
     ) -> bool {
         self.host.titlebar.other_press();
-        let now = self.now_clock();
+        let now = self.input_clock();
         let path = self.tree.node(ti).path.clone();
         let clicks = self.pointer.press_click(
             &path,
