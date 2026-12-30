@@ -1,0 +1,1 @@
+- Fix web Mermaid diagrams flickering back to raw source code blocks during container or sidebar resizes by holding the nearest-width settled scene while an off-thread `mermaid.wasm` worker re-layout is pending and coalescing in-flight resize requests per diagram to the latest width.
