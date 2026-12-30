@@ -246,15 +246,17 @@ fn tablet_v2_tool_routes_press_buttons_cursor_and_cleans_up_pad_objects() -> std
     let enter_batch = layer.dispatch().input;
     assert!(
         enter_batch.iter().any(|ev| matches!(ev, Input::Move(x, y) if (*x, *y) == (120.0, 80.0))),
-        "expected Move(120, 80), got {enter_batch:?}"
+        "expected Move(120, 80) in enter batch (len={})",
+        enter_batch.len()
     );
     assert!(
         !enter_batch.iter().any(|ev| matches!(ev, Input::Move(x, y) if (*x, *y) == (0.0, 0.0))),
-        "must not emit synthetic Move(0, 0) before same-frame motion: {enter_batch:?}"
+        "must not emit synthetic Move(0, 0) before same-frame motion"
     );
     assert!(
         enter_batch.iter().any(|ev| matches!(ev, Input::Button(true))),
-        "expected primary press from tip down, got {enter_batch:?}"
+        "expected primary press from tip down (len={})",
+        enter_batch.len()
     );
 
     // 3. Setting the cursor while the pen is in proximity targets the tool's cursor-shape device.
@@ -285,14 +287,14 @@ fn tablet_v2_tool_routes_press_buttons_cursor_and_cleans_up_pad_objects() -> std
 
     host_read_once(&host);
     let rest_batch = layer.dispatch().input;
-    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::Move(x, y) if (*x, *y) == (140.0, 90.0))), "{rest_batch:?}");
-    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::Button(false))), "{rest_batch:?}");
-    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::Secondary(true))), "{rest_batch:?}");
-    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::Secondary(false))), "{rest_batch:?}");
-    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::ExtraButton(PointerButton::Middle, true))), "{rest_batch:?}");
-    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::ExtraButton(PointerButton::Middle, false))), "{rest_batch:?}");
-    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::Leave)), "{rest_batch:?}");
-    assert!(!rest_batch.iter().any(|ev| matches!(ev, Input::Cancel)), "clean release must not cancel: {rest_batch:?}");
+    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::Move(x, y) if (*x, *y) == (140.0, 90.0))), "expected Move(140, 90)");
+    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::Button(false))), "expected tip release");
+    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::Secondary(true))), "expected BTN_STYLUS press");
+    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::Secondary(false))), "expected BTN_STYLUS release");
+    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::ExtraButton(PointerButton::Middle, true))), "expected BTN_STYLUS2 press");
+    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::ExtraButton(PointerButton::Middle, false))), "expected BTN_STYLUS2 release");
+    assert!(rest_batch.iter().any(|ev| matches!(ev, Input::Leave)), "expected Leave on proximity_out");
+    assert!(!rest_batch.iter().any(|ev| matches!(ev, Input::Cancel)), "clean release must not cancel");
 
     foreign_surface.destroy();
     drop(layer);
