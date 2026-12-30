@@ -236,6 +236,23 @@ pub(super) struct GstVideoMeta {
     pub(super) stride: [c_int; 4],
 }
 
+/// Stable GStreamer 1.0 `GstAppSinkCallbacks` C ABI layout (`<gst/app/gstappsink.h>`).
+///
+/// `propose_allocation` occupies the fifth pointer slot (added in GStreamer 1.24, carved out of
+/// `_gst_reserved[GST_PADDING]`, keeping total size fixed at 7 pointers across GStreamer 1.x).
+#[repr(C)]
+pub(super) struct GstAppSinkCallbacks {
+    pub(super) eos: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    pub(super) new_preroll: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) new_sample: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) new_event: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) propose_allocation:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> c_int>,
+    pub(super) gst_reserved: [*mut c_void; 2],
+}
+
+const _: () = assert!(size_of::<GstAppSinkCallbacks>() == 7 * size_of::<*mut c_void>());
+
 /// Resolved runtime function table across GLib, GObject, GStreamer, `gstapp`, and `gstvideo`.
 #[derive(Clone, Copy)]
 pub(crate) struct GstApi {
@@ -399,12 +416,24 @@ pub(crate) struct GstApi {
         Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     pub(super) gst_pad_query_caps:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void>,
+    pub(super) gst_query_parse_allocation:
+        Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut c_int)>,
+    pub(super) gst_query_add_allocation_meta:
+        Option<unsafe extern "C" fn(*mut c_void, usize, *const c_void)>,
 
     // libgstapp-1.0.so.0
     pub(super) gst_app_sink_set_caps: unsafe extern "C" fn(*mut c_void, *const c_void),
     pub(super) gst_app_sink_set_drop: unsafe extern "C" fn(*mut c_void, c_int),
     pub(super) gst_app_sink_set_max_buffers: unsafe extern "C" fn(*mut c_void, c_uint),
     pub(super) gst_app_sink_set_emit_signals: unsafe extern "C" fn(*mut c_void, c_int),
+    pub(super) gst_app_sink_set_callbacks: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *mut GstAppSinkCallbacks,
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+        ),
+    >,
     pub(super) gst_app_sink_try_pull_sample: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
     pub(super) gst_app_sink_try_pull_preroll: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
     pub(super) gst_app_src_set_size: unsafe extern "C" fn(*mut c_void, i64),
@@ -624,11 +653,14 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_pad_is_linked: dlsym_opt(gst, c"gst_pad_is_linked"),
             gst_pad_get_current_caps: dlsym_opt(gst, c"gst_pad_get_current_caps"),
             gst_pad_query_caps: dlsym_opt(gst, c"gst_pad_query_caps"),
+            gst_query_parse_allocation: dlsym_opt(gst, c"gst_query_parse_allocation"),
+            gst_query_add_allocation_meta: dlsym_opt(gst, c"gst_query_add_allocation_meta"),
 
             gst_app_sink_set_caps: dlsym_fn(gstapp, c"gst_app_sink_set_caps")?,
             gst_app_sink_set_drop: dlsym_fn(gstapp, c"gst_app_sink_set_drop")?,
             gst_app_sink_set_max_buffers: dlsym_fn(gstapp, c"gst_app_sink_set_max_buffers")?,
             gst_app_sink_set_emit_signals: dlsym_fn(gstapp, c"gst_app_sink_set_emit_signals")?,
+            gst_app_sink_set_callbacks: dlsym_opt(gstapp, c"gst_app_sink_set_callbacks"),
             gst_app_sink_try_pull_sample: dlsym_fn(gstapp, c"gst_app_sink_try_pull_sample")?,
             gst_app_sink_try_pull_preroll: dlsym_fn(gstapp, c"gst_app_sink_try_pull_preroll")?,
             gst_app_src_set_size: dlsym_fn(gstapp, c"gst_app_src_set_size")?,

@@ -1,6 +1,7 @@
 //! Pure-Rust formatting for GStreamer bus errors and `missing-plugin` element messages.
 
-use super::state::MISSING_GSTREAMER_HINT;
+use super::super::Kind;
+use super::state::{MISSING_GSTREAMER_HINT, is_gst_not_negotiated};
 
 /// Maximum distinct missing-plugin descriptions retained per `GstBusRef`.
 const MAX_MISSING_PLUGINS: usize = 8;
@@ -64,7 +65,29 @@ pub(super) fn format_gst_error_with_missing(
         format!("{base} (missing GStreamer plugin: {names}; {MISSING_GSTREAMER_HINT})")
     } else if is_missing_plugin_text(base) || debug.is_some_and(is_missing_plugin_text) {
         format!("{base} (missing GStreamer codec plugin; {MISSING_GSTREAMER_HINT})")
+    } else if is_gst_not_negotiated(base, debug) && !is_gst_not_negotiated(base, None) {
+        format!("{base} (not-negotiated)")
     } else {
         base.to_owned()
     }
+}
+
+/// Returns `true` when a GStreamer bus error should trigger a single pipeline rebuild with
+/// `memory:DMABuf` disabled (system-memory `appsink` caps only).
+///
+/// Only retries non-live video pipelines that currently advertise dmabuf caps when the error
+/// reports failed caps or allocation negotiation (such as a VA-API decoder rejecting `DMA_DRM`
+/// with `not-negotiated`) rather than a missing plugin.
+pub(super) fn should_retry_without_dmabuf(
+    kind: Kind,
+    dmabuf_disabled: bool,
+    is_live_stream: bool,
+    not_negotiated: bool,
+    message: &str,
+) -> bool {
+    kind == Kind::Video
+        && !dmabuf_disabled
+        && !is_live_stream
+        && not_negotiated
+        && !is_missing_plugin_text(message)
 }

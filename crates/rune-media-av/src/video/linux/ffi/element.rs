@@ -6,7 +6,7 @@ use crate::video::linux::abi::{
     GST_FORMAT_TIME, GST_ITERATOR_DONE, GST_ITERATOR_OK,
     GST_ITERATOR_RESYNC, GST_SEEK_FLAG_ACCURATE, GST_SEEK_FLAG_FLUSH, GST_SEEK_FLAG_KEY_UNIT,
     GST_SEEK_TYPE_NONE, GST_SEEK_TYPE_SET, G_TYPE_BOOLEAN, G_TYPE_DOUBLE, G_TYPE_INT,
-    G_TYPE_STRING, GValue, GstApi, GstState, GstStateChange, has_property,
+    G_TYPE_STRING, GValue, GstApi, GstAppSinkCallbacks, GstState, GstStateChange, has_property,
 };
 use crate::video::linux::lifecycle::MediaStreamSlot;
 use crate::video::linux::state::{
@@ -483,6 +483,39 @@ impl GstElementRef {
         (!ptr.is_null()).then_some(GstSampleRef { api: self.api, ptr })
     }
 
+    /// Installs a `GstAppSinkCallbacks::propose_allocation` hook (GStreamer 1.24+) that advertises
+    /// `GST_VIDEO_META_API_TYPE` for `memory:DMABuf` allocation queries while keeping
+    /// `emit-signals` disabled.
+    ///
+    /// Hardware VA-API decoders (such as `vah264dec`) reject negotiated `DMA_DRM` caps with
+    /// `not-negotiated` unless downstream declares `GstVideoMeta` support. System-memory queries
+    /// are left untouched so CPU-mapped frames keep standard linear layouts.
+    pub(in crate::video::linux) fn appsink_propose_dmabuf_video_meta(&self) -> bool {
+        let Some(set_callbacks) = self.api.gst_app_sink_set_callbacks else {
+            return false;
+        };
+        if self.api.gst_query_parse_allocation.is_none()
+            || self.api.gst_query_add_allocation_meta.is_none()
+            || self.api.gst_video_meta_api_get_type.is_none()
+            || !super::dmabuf::has_signal(self.api, self.ptr, c"propose-allocation")
+        {
+            return false;
+        }
+        let mut callbacks = GstAppSinkCallbacks {
+            eos: None,
+            new_preroll: None,
+            new_sample: None,
+            new_event: None,
+            propose_allocation: Some(on_propose_allocation),
+            gst_reserved: [ptr::null_mut(); 2],
+        };
+        // SAFETY: `self.ptr` is a live `GstAppSink*` in `GST_STATE_NULL` verified to expose
+        // GStreamer 1.24+'s `propose-allocation` signal; `gst_app_sink_set_callbacks` copies
+        // `callbacks` by value and `on_propose_allocation` needs no `user_data` or destroy notify.
+        unsafe { set_callbacks(self.ptr, &mut callbacks, ptr::null_mut(), None) };
+        true
+    }
+
     pub(in crate::video::linux) fn appsink_downgrade_to_system_memory(&self) {
         super::dmabuf::appsink_downgrade_to_system_memory(self.api, self.ptr);
     }
@@ -546,6 +579,55 @@ impl GstElementRef {
     pub(in crate::video::linux) fn connect_source_setup_stream(&self, stream: MediaStreamSlot) {
         super::appsrc::connect_source_setup_stream(self.api, self.ptr, stream);
     }
+}
+
+unsafe extern "C" fn on_propose_allocation(
+    _appsink: *mut c_void,
+    query: *mut c_void,
+    _user_data: *mut c_void,
+) -> c_int {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if query.is_null() {
+            return 0;
+        }
+        let Ok(api) = crate::video::linux::abi::gst_api() else {
+            return 0;
+        };
+        let (Some(parse_alloc), Some(add_meta), Some(video_meta_api)) = (
+            api.gst_query_parse_allocation,
+            api.gst_query_add_allocation_meta,
+            api.gst_video_meta_api_get_type,
+        ) else {
+            return 0;
+        };
+        let mut caps_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: `query` is a live, writable `GST_QUERY_ALLOCATION` from
+        // `GstAppSink::propose_allocation`; `caps_ptr` receives a borrowed `GstCaps*`
+        // (transfer-none) and `need_pool` is optional (`NULL`).
+        unsafe { parse_alloc(query, &mut caps_ptr, ptr::null_mut()) };
+        if caps_ptr.is_null() {
+            return 0;
+        }
+        let caps_const = caps_ptr.cast_const();
+        // SAFETY: `caps_const` is a non-null borrowed `GstCaps*` valid for this callback.
+        if unsafe { (api.gst_caps_get_size)(caps_const) } == 0
+            || !super::caps_has_dmabuf_feature(api, caps_const)
+        {
+            return 0;
+        }
+        // SAFETY: `gst_video_meta_api_get_type` returns `GST_VIDEO_META_API_TYPE` (or 0); when
+        // non-zero, `gst_query_add_allocation_meta` records it on the writable allocation query
+        // with optional `NULL` parameters.
+        unsafe {
+            let meta_type = video_meta_api();
+            if meta_type == 0 {
+                return 0;
+            }
+            add_meta(query, meta_type, ptr::null());
+        }
+        1
+    }))
+    .unwrap_or(0)
 }
 
 struct HeadersSetupCtx {
