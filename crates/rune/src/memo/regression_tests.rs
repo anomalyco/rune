@@ -422,3 +422,171 @@ fn tracked_token_drop_invalidates_region_and_post_drop_record_stays_dirty() {
         region_warnings()
     );
 }
+
+#[test]
+fn virtual_list_plain_memo_row_reads_track_raw_without_invalidating_memo() {
+    use std::cell::Cell;
+    use crate::Selector;
+
+    struct St {
+        raw: [Tracked<u32>; 2],
+        nested_src: Rc<Tracked<Cell<u32>>>,
+        nested_sel: Selector<u32>,
+        direct_nested_tracked: Cell<Option<bool>>,
+        region_nested_tracked: Cell<Option<bool>>,
+    }
+
+    for cached in [false, true] {
+        let nested_src = Rc::new(Tracked::new(Cell::new(10u32)));
+        let sel_src = Rc::clone(&nested_src);
+        let nested_sel = Selector::computed(move || sel_src.get());
+        let state = St {
+            raw: [Tracked::new(1), Tracked::new(2)],
+            nested_src,
+            nested_sel,
+            direct_nested_tracked: Cell::new(None),
+            region_nested_tracked: Cell::new(None),
+        };
+        let guard = scope(MemoCache::default());
+        let build = || {
+            col().virtual_rows(
+                2,
+                20.0,
+                |_: &St, i| i.to_string().into(),
+                |s: &St, i| {
+                    let _ = *s.raw[i];
+                    if i == 0 {
+                        let direct = col().virtual_rows(1, 10.0, |_: &St, _| "d".into(), |_: &St, _| el());
+                        s.direct_nested_tracked.set(direct.cold.virtual_rows.as_ref().map(|r| r.is_tracked()));
+                        let r = region("nested-sel-row", || {
+                            let _ = s.nested_sel.read();
+                            let inner = col().virtual_rows(1, 10.0, |_: &St, _| "r".into(), |_: &St, _| el());
+                            s.region_nested_tracked.set(inner.cold.virtual_rows.as_ref().map(|r| r.is_tracked()));
+                            el()
+                        });
+                        return r;
+                    }
+                    el()
+                },
+            )
+        };
+        let rows = source(if cached { super::cached((9, 10), build) } else { memo("plain-raw", 0, build) });
+        assert!(!rows.is_tracked());
+        // Start with an empty record, then mount rows via `build_row` (like a scroll remount).
+        let ((), row_reads) = rows.record(|| ());
+        rows.build_row(crate::states::StatesRef::one(&state), 0);
+        rows.build_row(crate::states::StatesRef::one(&state), 1);
+        assert_eq!(state.direct_nested_tracked.get(), Some(false));
+        assert_eq!(state.region_nested_tracked.get(), Some(true));
+
+        let cache = guard.finish().0;
+        let entry = cache
+            .entries
+            .values()
+            .chain(cache.digest_entries.values())
+            .find(|e| e.virtual_row == 0 && !e.reads.deferred.is_empty())
+            .unwrap();
+
+        // Evicting row 1 drops its raw read from `row_reads`.
+        rows.retain_rows(|i| i == 0);
+        Tracked::touch(&state.raw[1]);
+        assert!(entry.reads.hold());
+        assert!(row_reads.hold(), "culled row's raw Tracked read must be evicted");
+
+        // Touching live row 0 invalidates `row_reads` while keeping the manual-version memo intact.
+        Tracked::touch(&state.raw[0]);
+        assert!(entry.reads.hold(), "manual-version memo must still ignore raw Tracked reads");
+        assert!(!row_reads.hold(), "mounted row_reads must invalidate on raw Tracked change");
+
+        // Nested region Selector read must still reach `entry.reads` (not stop in the raw sidecar).
+        state.nested_src.set(11);
+        Tracked::touch(&state.nested_src);
+        assert!(!entry.reads.hold(), "nested region Selector read must invalidate enclosing memo");
+    }
+}
+
+#[test]
+fn region_with_plain_memo_virtual_rows_updates_on_tracked_change_and_skips_unrelated() {
+    use std::borrow::Cow;
+    use std::cell::Cell;
+    use crate::{Cx, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, text};
+
+    struct St {
+        unrelated: Tracked<u32>,
+        selected: Tracked<usize>,
+        memo_builds: Rc<Cell<usize>>,
+        row_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &St, _: &mut Cx<St>) -> El {
+        col().w_full().h_full().children([
+            region("hdr", || text(format!("u={}", *s.unrelated)).h(20.0).font(TextStyle::new(12.0, 400.0))),
+            region_with("pane", 1u64, || {
+                let inner = memo_with_hash("surface", 1u64, || {
+                    s.memo_builds.set(s.memo_builds.get() + 1);
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(
+                            col()
+                                .key("rows")
+                                .w_full()
+                                .growth(GrowthSpec::default())
+                                .virtual_fill(crate::VirtualFill::Eager)
+                                .virtual_rows(
+                                    40,
+                                    20.0,
+                                    |_: &St, i| Cow::Owned(format!("r{i}")),
+                                    |s: &St, i| {
+                                        s.row_builds.set(s.row_builds.get() + 1);
+                                        let mark = if *s.selected == i { "*" } else { " " };
+                                        text(format!("{mark}row-{i}")).key(format!("t{i}")).h(20.0)
+                                    },
+                                ),
+                        )
+                });
+                col().w_full().grow(1.0).min_h(0.0).child(inner)
+            }),
+        ])
+    }
+
+    let mut rt = Runtime::new(
+        St {
+            unrelated: Tracked::new(0),
+            selected: Tracked::new(1),
+            memo_builds: Rc::new(Cell::new(0)),
+            row_builds: Rc::new(Cell::new(0)),
+        },
+        view,
+        (300.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    for _ in 0..20 {
+        if !rt.frame(1.0 / 60.0) { break; }
+    }
+    let has = |rt: &Runtime<St>, want: &str| {
+        rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref() == Some(want))
+    };
+    assert!(has(&rt, "*row-1"));
+
+    // Warm the flattened region entry on an unrelated commit (matching `keeps_tests`).
+    rt.update(|s, _| *s.unrelated += 1);
+    rt.frame(1.0 / 60.0);
+
+    rt.state.memo_builds.set(0);
+    rt.state.row_builds.set(0);
+    rt.update(|s, _| *s.unrelated += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.memo_builds.get(), 0);
+    assert_eq!(rt.state.row_builds.get(), 0, "unrelated Tracked write must keep mounted rows");
+
+    rt.update(|s, _| *s.selected = 3);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.memo_builds.get(), 0, "plain memo must stay cached");
+    assert!(rt.state.row_builds.get() > 0, "row Tracked write must rebuild mounted rows");
+    assert!(has(&rt, " row-1"));
+    assert!(has(&rt, "*row-3"));
+}

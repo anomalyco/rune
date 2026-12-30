@@ -231,12 +231,12 @@ impl Seen {
     deps: &[crate::tracked::RecordedDep],
     deferred: &[super::deferred::Deferred],
 ) {
-    let Some(frame) = frames.last_mut() else { return };
+    let (frame_len, Some(frame)) = (frames.len(), frames.last_mut()) else { return };
     if !states.is_empty() {
         frame.states.extend_from_slice(states);
     }
     if !deps.is_empty() {
-        if crate::tracked::is_recording() {
+        if super::deferred::forwards_deps_to_tracked(frame_len) {
             // Append directly into the active `tracked` read frame so nested-region selector
             // reads stay interleaved in exact chronological order with the parent's own reads.
             crate::tracked::record_deps(deps);
