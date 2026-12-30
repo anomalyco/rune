@@ -37,6 +37,12 @@ const CODEC_CANVASES: usize = 2;
 /// Command sent to the `rune-anim` worker.
 pub(crate) enum WorkerCmd {
     Decode { stream: Arc<StreamMotion>, generation: u64 },
+    Readback {
+        stream: Arc<StreamMotion>,
+        generation: u64,
+        index: usize,
+        reply: std::sync::mpsc::SyncSender<Option<(u32, u32, Vec<u8>)>>,
+    },
     Release { id: u64, before_generation: u64 },
 }
 
@@ -46,6 +52,10 @@ pub(crate) trait FrameCursor {
     type RawFrame;
     fn next_raw(&mut self) -> Result<Option<Self::RawFrame>, ImageError>;
     fn finish_raw(&self, stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<[Mip]>, ImageError>;
+    /// Converts a raw frame into straight-alpha RGBA8 in the stream's native colour gamut.
+    fn finish_raw_rgba(&self, _stream: &StreamMotion, _raw: Self::RawFrame) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
     /// Decoded bytes the codec holds between frames, counted against `MAX_DECODER_BYTES`.
     fn retained_bytes(&self) -> usize;
 }
@@ -77,6 +87,10 @@ impl FrameCursor for RealCursor {
     fn finish_raw(&self, stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<[Mip]>, ImageError> {
         let mips = decode_frame_mips(raw, stream.transform.as_ref(), stream.max_px, stream.limits)?;
         Ok(Arc::from(mips))
+    }
+
+    fn finish_raw_rgba(&self, stream: &StreamMotion, raw: Self::RawFrame) -> Option<(u32, u32, Vec<u8>)> {
+        stream.finish_raw_rgba(raw)
     }
 
     fn retained_bytes(&self) -> usize {
@@ -134,10 +148,18 @@ struct ActiveDecoder<C> {
     last_used: u64,
 }
 
+/// Distinguishes live playback decoders from sequential `Image::frame_rgba` readback cursors so
+/// readback never perturbs playback while sharing `MAX_DECODERS`, `MAX_DECODER_BYTES`, and `IDLE_EXIT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DecoderKey {
+    Playback(u64),
+    Readback(u64),
+}
+
 /// Single-threaded command processor owning the `!Send` decoders.
 pub(crate) struct WorkerEngine<S: FrameSource> {
     source: S,
-    decoders: HashMap<u64, ActiveDecoder<S::Cursor>>,
+    decoders: HashMap<DecoderKey, ActiveDecoder<S::Cursor>>,
     /// Sum of `ActiveDecoder::bytes` over `decoders`.
     bytes: usize,
     /// Decode turns that used a decoder so far.
@@ -152,7 +174,13 @@ impl<S: FrameSource> WorkerEngine<S> {
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn has_decoder(&self, id: u64) -> bool {
-        self.decoders.contains_key(&id)
+        self.decoders.contains_key(&DecoderKey::Playback(id))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn has_readback_decoder(&self, id: u64) -> bool {
+        self.decoders.contains_key(&DecoderKey::Readback(id))
     }
 
     /// Open decoders and the decoded bytes they hold, checked against the per-decoder sum.
@@ -163,38 +191,46 @@ impl<S: FrameSource> WorkerEngine<S> {
         (self.decoders.len(), self.bytes)
     }
 
-    fn remove_decoder(&mut self, id: u64) {
-        if let Some(dec) = self.decoders.remove(&id) {
+    fn remove_decoder(&mut self, key: DecoderKey) {
+        if let Some(dec) = self.decoders.remove(&key) {
             self.bytes -= dec.bytes;
         }
     }
 
     fn release_older(&mut self, id: u64, before_generation: u64) {
-        if self.decoders.get(&id).is_some_and(|d| d.generation < before_generation) {
-            self.remove_decoder(id);
+        for key in [DecoderKey::Playback(id), DecoderKey::Readback(id)] {
+            if self.decoders.get(&key).is_some_and(|d| d.generation < before_generation) {
+                self.remove_decoder(key);
+            }
         }
     }
 
-    /// Opens `id`'s decoder (none may be open), first closing the least recently used ones
+    /// Opens `key`'s decoder (none may be open), first closing the least recently used ones
     /// until it fits under `MAX_DECODERS` and `MAX_DECODER_BYTES`.
-    fn insert_decoder(&mut self, id: u64, generation: u64, cursor: S::Cursor) {
-        debug_assert!(!self.decoders.contains_key(&id));
+    fn insert_decoder(&mut self, key: DecoderKey, generation: u64, cursor: S::Cursor) {
+        debug_assert!(!self.decoders.contains_key(&key));
         let bytes = cursor.retained_bytes();
         while self.decoders.len() >= MAX_DECODERS
             || (!self.decoders.is_empty() && self.bytes.saturating_add(bytes) > MAX_DECODER_BYTES)
         {
-            let Some(lru) = self.decoders.iter().min_by_key(|(_, d)| d.last_used).map(|(&id, _)| id) else { break };
+            let Some(lru) = self.decoders.iter().min_by_key(|(_, d)| d.last_used).map(|(&k, _)| k) else { break };
             self.remove_decoder(lru);
         }
         self.uses += 1;
         self.bytes += bytes;
-        self.decoders.insert(id, ActiveDecoder { generation, next_index: 0, cursor, bytes, last_used: self.uses });
+        self.decoders.insert(key, ActiveDecoder { generation, next_index: 0, cursor, bytes, last_used: self.uses });
     }
 
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn decoder_next_index(&self, id: u64) -> Option<usize> {
-        self.decoders.get(&id).map(|d| d.next_index)
+        self.decoders.get(&DecoderKey::Playback(id)).map(|d| d.next_index)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn readback_next_index(&self, id: u64) -> Option<usize> {
+        self.decoders.get(&DecoderKey::Readback(id)).map(|d| d.next_index)
     }
 
     /// Executes one command, calling `has_waiters` to check queue contention and `requeue`
@@ -207,6 +243,10 @@ impl<S: FrameSource> WorkerEngine<S> {
     ) {
         match cmd {
             WorkerCmd::Release { id, before_generation } => self.release_older(id, before_generation),
+            WorkerCmd::Readback { stream, generation, index, reply } => {
+                let res = self.readback_frame(&stream, generation, index);
+                reply.send(res).ok();
+            }
             WorkerCmd::Decode { stream, generation } => {
                 let BeginDecision::Decode { target } = stream.begin(generation) else {
                     return;
@@ -233,6 +273,72 @@ impl<S: FrameSource> WorkerEngine<S> {
         }
     }
 
+    fn ensure_decoder(&mut self, key: DecoderKey, stream: &StreamMotion, generation: u64, target: usize) -> bool {
+        if let Some(dec) = self.decoders.get_mut(&key)
+            && dec.next_index <= target
+        {
+            dec.generation = generation;
+            self.uses += 1;
+            dec.last_used = self.uses;
+            return true;
+        }
+        self.remove_decoder(key);
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.source.open(stream)));
+        let Ok(Ok(cursor)) = opened else {
+            return false;
+        };
+        self.insert_decoder(key, generation, cursor);
+        true
+    }
+
+    fn readback_frame(
+        &mut self,
+        stream: &StreamMotion,
+        generation: u64,
+        target: usize,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let key = DecoderKey::Readback(stream.id);
+        if !self.ensure_decoder(key, stream, generation, target) {
+            return None;
+        }
+        let mut target_raw = None;
+        loop {
+            let dec = self.decoders.get_mut(&key)?;
+            if dec.next_index > target {
+                break;
+            }
+            let current_idx = dec.next_index;
+            let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dec.cursor.next_raw()));
+            match step {
+                Ok(Ok(Some(raw))) => {
+                    dec.next_index += 1;
+                    if current_idx == target {
+                        target_raw = Some(raw);
+                    }
+                }
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                    self.remove_decoder(key);
+                    return None;
+                }
+            }
+        }
+        let raw = target_raw?;
+        let dec = self.decoders.get(&key)?;
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dec.cursor.finish_raw_rgba(stream, raw)));
+        match built {
+            Ok(Some(rgba)) => {
+                if target.saturating_add(1) >= stream.frame_len() {
+                    self.remove_decoder(key);
+                }
+                Some(rgba)
+            }
+            Ok(None) | Err(_) => {
+                self.remove_decoder(key);
+                None
+            }
+        }
+    }
+
     fn decode_turn(
         &mut self,
         stream: &StreamMotion,
@@ -240,28 +346,15 @@ impl<S: FrameSource> WorkerEngine<S> {
         target: usize,
         has_waiters: &impl Fn() -> bool,
     ) -> FinishOutcome {
-        let need_open = match self.decoders.get_mut(&stream.id) {
-            Some(dec) if dec.next_index <= target => {
-                dec.generation = generation;
-                self.uses += 1;
-                dec.last_used = self.uses;
-                false
-            }
-            _ => true,
-        };
-        if need_open {
-            self.remove_decoder(stream.id);
-            let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.source.open(stream)));
-            let Ok(Ok(cursor)) = opened else {
-                return FinishOutcome::Failed { failed_index: 1 };
-            };
-            self.insert_decoder(stream.id, generation, cursor);
+        let key = DecoderKey::Playback(stream.id);
+        if !self.ensure_decoder(key, stream, generation, target) {
+            return FinishOutcome::Failed { failed_index: 1 };
         }
 
         let mut steps = 0usize;
         let mut last_raw: Option<(usize, <S::Cursor as FrameCursor>::RawFrame)> = None;
         loop {
-            let Some(dec) = self.decoders.get_mut(&stream.id) else {
+            let Some(dec) = self.decoders.get_mut(&key) else {
                 return FinishOutcome::Failed { failed_index: target };
             };
             if dec.next_index > target {
@@ -282,7 +375,7 @@ impl<S: FrameSource> WorkerEngine<S> {
                     last_raw = Some((current_idx, raw));
                 }
                 Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
-                    self.remove_decoder(stream.id);
+                    self.remove_decoder(key);
                     return FinishOutcome::Failed { failed_index: current_idx };
                 }
             }
@@ -292,14 +385,14 @@ impl<S: FrameSource> WorkerEngine<S> {
             return FinishOutcome::Failed { failed_index: target };
         };
         let reached_target = index == target;
-        let Some(dec) = self.decoders.get(&stream.id) else {
+        let Some(dec) = self.decoders.get(&key) else {
             return FinishOutcome::Failed { failed_index: index };
         };
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dec.cursor.finish_raw(stream, raw)));
         match built {
             Ok(Ok(mips)) => FinishOutcome::Frame { index, mips, reached_target },
             Ok(Err(_)) | Err(_) => {
-                self.remove_decoder(stream.id);
+                self.remove_decoder(key);
                 FinishOutcome::Failed { failed_index: index }
             }
         }
@@ -329,24 +422,47 @@ pub(super) fn test_running_queue(cmds: Vec<WorkerCmd>) -> Mutex<QueueState> {
     Mutex::new(QueueState { cmds: cmds.into(), running: true })
 }
 
+rune_core::tls::thread_local! {
+    static IN_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn has_queued_decode(cmds: &VecDeque<WorkerCmd>) -> bool {
-    cmds.iter().any(|c| matches!(c, WorkerCmd::Decode { .. }))
+    cmds.iter().any(|c| matches!(c, WorkerCmd::Decode { .. } | WorkerCmd::Readback { .. }))
 }
 
 /// Enqueues a decode turn for `stream` at `generation`, lazily spawning `rune-anim` if idle.
 pub(super) fn enqueue(stream: Arc<StreamMotion>, generation: u64) {
-    enqueue_with(stream, generation, || {
+    enqueue_cmd(WorkerCmd::Decode { stream, generation }, || {
         std::thread::Builder::new().name("rune-anim".into()).spawn(worker_loop)
     });
 }
 
-fn enqueue_with(
+/// Decodes frame `index` using `stream`'s bounded sequential readback cursor on `rune-anim`.
+///
+/// Returns `Err(())` when invoked re-entrantly on the `rune-anim` thread or when the worker cannot
+/// be spawned/drops the reply channel, so the caller can fall back to a local one-shot decode.
+#[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))]
+pub(super) fn readback(
     stream: Arc<StreamMotion>,
     generation: u64,
+    index: usize,
+) -> Result<Option<(u32, u32, Vec<u8>)>, ()> {
+    if IN_WORKER.with(std::cell::Cell::get) {
+        return Err(());
+    }
+    let (reply, rx) = std::sync::mpsc::sync_channel(1);
+    enqueue_cmd(WorkerCmd::Readback { stream, generation, index, reply }, || {
+        std::thread::Builder::new().name("rune-anim".into()).spawn(worker_loop)
+    });
+    rx.recv().map_err(|_| ())
+}
+
+fn enqueue_cmd(
+    cmd: WorkerCmd,
     spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<()>>,
 ) {
     let mut q = WORKER.0.lock().unwrap_or_else(|e| e.into_inner());
-    q.cmds.push_back(WorkerCmd::Decode { stream, generation });
+    q.cmds.push_back(cmd);
     if q.running {
         WORKER.1.notify_one();
         return;
@@ -390,6 +506,7 @@ struct AnimWorkerGuard<'a> {
 
 impl Drop for AnimWorkerGuard<'_> {
     fn drop(&mut self) {
+        IN_WORKER.with(|flag| flag.set(false));
         if !self.active {
             return;
         }
@@ -412,6 +529,7 @@ impl Drop for AnimWorkerGuard<'_> {
 }
 
 fn worker_loop() {
+    IN_WORKER.with(|flag| flag.set(true));
     let mut guard = AnimWorkerGuard { queue: &WORKER.0, active: true };
     let mut engine = WorkerEngine::new(RealFrameSource);
     loop {

@@ -452,6 +452,9 @@ impl std::ops::Deref for EncodedBytes {
     }
 }
 
+pub(crate) type AnimatedRgbaDecodeFn =
+    fn(crate::AnimatedRgba, ImageLimits, &dyn Fn() -> bool) -> Option<Result<Decoded, ImageError>>;
+
 pub(crate) enum Input {
     Encoded(Arc<[u8]>),
     EncodedLimited(Arc<[u8]>, Box<ImageLimits>),
@@ -459,6 +462,7 @@ pub(crate) enum Input {
     EncodedScaledLimited(Arc<[u8]>, u32, Box<ImageLimits>),
     EncodedResized(Box<(Arc<[u8]>, ResizeTarget, ImageLimits)>),
     Rgba(u32, u32, Arc<[u8]>),
+    AnimatedRgba(Box<(crate::AnimatedRgba, ImageLimits, AnimatedRgbaDecodeFn)>),
     Blocks(Box<crate::Blocks>),
     Icon(
         #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
@@ -546,6 +550,10 @@ impl Input {
                 decode_alive(EncodedBytes::Shared(bytes), Some(target), limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from))
             }
             Input::Rgba(w, h, bytes) => mip_chain_with_options_alive(w, h, &bytes, None, ColorGamut::Srgb, true, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::AnimatedRgba(job) => {
+                let (anim, limits, run) = *job;
+                run(anim, limits, alive).map(|r| r.map_err(DecodeFailure::from))
+            }
             Input::Blocks(blocks) => Some(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()).map_err(DecodeFailure::from)),
             Input::Svg(bytes, px) => svg_fonts::mip_chain_alive(&bytes, px, ImageLimits::new(), fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::SvgLimited(svg) => {
@@ -584,6 +592,10 @@ impl Input {
                 decode_alive(EncodedBytes::Shared(bytes), Some(target), limits, fonts, alive).map(wrap)
             }
             Input::Rgba(w, h, bytes) => mip_chain_with_options_alive(w, h, &bytes, None, ColorGamut::Srgb, true, alive).map(wrap),
+            Input::AnimatedRgba(job) => {
+                let (anim, limits, run) = *job;
+                run(anim, limits, alive).map(wrap)
+            }
             Input::Blocks(blocks) => Some(wrap(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()))),
             Input::Svg(bytes, px) => svg_fonts::mip_chain_alive(&bytes, px, ImageLimits::new(), fonts, alive).map(wrap),
             Input::SvgLimited(svg) => {

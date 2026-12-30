@@ -33,8 +33,12 @@ pub(crate) fn runtime_disabled_error() -> ImageError {
     ImageError(RUNTIME_DISABLED_MSG.into())
 }
 
+#[path = "animated/rgba.rs"]
+mod animated_rgba;
+
 pub(crate) mod animated {
     use std::sync::Arc;
+    pub use super::animated_rgba::AnimatedRgba;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     const MIN_RATE: f32 = 0.01;
@@ -518,6 +522,22 @@ pub(crate) mod readback {
         pub gamut: ColorGamut,
     }
 
+    #[derive(Debug)]
+    pub struct FrameRgbaIter {
+        _not_send: std::marker::PhantomData<*const ()>,
+    }
+
+    impl Iterator for FrameRgbaIter {
+        type Item = FrameRgba;
+
+        #[inline]
+        fn next(&mut self) -> Option<Self::Item> {
+            None
+        }
+    }
+
+    impl std::iter::FusedIterator for FrameRgbaIter {}
+
     #[doc(hidden)]
     pub enum CopyPixels<'a> {
         Straight {
@@ -535,6 +555,7 @@ pub(crate) mod readback {
 
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<animated::AnimatedRgba>();
     assert_send_sync::<animated::AnimationControl>();
     assert_send_sync::<atlas::BlockUpload>();
     assert_send_sync::<atlas::DirtyAtlasRect>();

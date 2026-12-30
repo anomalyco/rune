@@ -612,62 +612,77 @@ impl StreamMotion {
         self.dispatch(effects);
     }
 
+    /// Total scanned frame count (including frame 0).
+    #[inline]
+    pub(super) fn frame_len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Converts one decoded raw frame into straight-alpha RGBA8 in the native gamut, applying any
+    /// retained ICC transform, optional downsampling, and zeroing RGB on `alpha == 0`.
+    #[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))]
+    pub(super) fn finish_raw_rgba(&self, mut frame: super::RawAnimFrame) -> Option<(u32, u32, Vec<u8>)> {
+        if let Some(transform) = &self.transform {
+            transform.apply_rgba(&mut frame.rgba);
+        }
+        let max_source_side = if self.max_px.is_some() { self.limits.max_source_side() } else { self.limits.max_side() };
+        let (w, h, mut raw) = crate::mips::maybe_downsample_rgba_with_max_source(
+            frame.width, frame.height, frame.rgba, self.max_px, max_source_side,
+        ).ok()?;
+        for p in raw.as_chunks_mut::<4>().0 {
+            if p[3] == 0 { *p = [0; 4]; }
+        }
+        Some((w, h, raw))
+    }
+
+    /// Opens a caller-owned sequential cursor positioned at frame 1 without touching `SlotState`.
+    pub(crate) fn open_rgba_cursor(self: &Arc<Self>) -> Option<StreamRgbaCursor> {
+        #[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))]
+        {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (mut frames, _) = super::open_frames(
+                    self.kind, Arc::clone(&self.bytes), self.limits, self.max_px.is_some(),
+                ).ok()?;
+                frames.next()?.ok()?;
+                Some(StreamRgbaCursor { stream: Arc::clone(self), frames })
+            })).ok().flatten()
+        }
+        #[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))))]
+        { None }
+    }
+
     /// Extracts straight-alpha RGBA8 in the native gamut for frame `index > 0`.
     ///
-    /// Fast-paths from `shown`/`next` when held; otherwise decodes synchronously using an
-    /// isolated local decoder without mutating or perturbing live `SlotState`.
-    pub(crate) fn decode_frame_rgba(&self, index: usize) -> Option<(u32, u32, Vec<u8>)> {
+    /// Fast-paths from `shown`/`next` when held; otherwise routes through a bounded, isolated
+    /// sequential readback cursor on `rune-anim` (falling back to a local one-shot decoder if the
+    /// worker cannot run) without mutating or perturbing live `SlotState`.
+    pub(crate) fn decode_frame_rgba(self: &Arc<Self>, index: usize) -> Option<(u32, u32, Vec<u8>)> {
         if index == 0 || index >= self.ends.len() {
             return None;
         }
-        let cached = self.slot.lock().unwrap_or_else(|e| e.into_inner()).state.cached_frame(index);
+        let (cached, generation) = {
+            let locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            (locked.state.cached_frame(index), locked.state.generation())
+        };
         if let Some(mips) = cached {
             let mip = mips.first()?;
             return Some((mip.width, mip.height, crate::mips::straight_rgba_native(&mip.pixels)));
         }
         #[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))]
         {
+            if let Ok(res) = worker::readback(Arc::clone(self), generation, index) {
+                return res;
+            }
+            let mut cursor = self.open_rgba_cursor()?;
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let (mut frames, _) = super::open_frames(
-                    self.kind,
-                    Arc::clone(&self.bytes),
-                    self.limits,
-                    self.max_px.is_some(),
-                )
-                .ok()?;
-                for _ in 0..index {
-                    frames.next()?.ok()?;
-                }
-                let mut frame = frames.next()?.ok()?;
-                if let Some(transform) = &self.transform {
-                    transform.apply_rgba(&mut frame.rgba);
-                }
-                let (w, h) = (frame.width, frame.height);
-                let max_source_side = if self.max_px.is_some() {
-                    self.limits.max_source_side()
-                } else {
-                    self.limits.max_side()
-                };
-                let (w, h, mut raw) = crate::mips::maybe_downsample_rgba_with_max_source(
-                    w,
-                    h,
-                    frame.rgba,
-                    self.max_px,
-                    max_source_side,
-                )
-                .ok()?;
-                for p in raw.as_chunks_mut::<4>().0 {
-                    if p[3] == 0 {
-                        *p = [0; 4];
-                    }
-                }
-                Some((w, h, raw))
-            }))
-            .ok()
-            .flatten()
+                for _ in 1..index { cursor.frames.next()?.ok()?; }
+                let frame = cursor.frames.next()?.ok()?;
+                self.finish_raw_rgba(frame)
+            })).ok().flatten()
         }
         #[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))))]
         {
+            let _ = generation;
             None
         }
     }
@@ -714,6 +729,34 @@ impl StreamMotion {
         let fx = locked.state.step(event);
         self.valid_frames.store(locked.state.valid_frames(), Ordering::Release);
         fx
+    }
+}
+
+/// Caller-owned sequential decoder cursor for [`crate::FrameRgbaIter`], releasing codec canvas
+/// buffers deterministically on drop without touching `SlotState` or `rune-anim`.
+#[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))]
+pub(crate) struct StreamRgbaCursor {
+    stream: Arc<StreamMotion>,
+    frames: super::CodecFrames,
+}
+
+#[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows))))]
+impl StreamRgbaCursor {
+    pub(crate) fn next_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let frame = self.frames.next()?.ok()?;
+            self.stream.finish_raw_rgba(frame)
+        })).ok().flatten()
+    }
+}
+
+#[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))))]
+pub(crate) enum StreamRgbaCursor {}
+
+#[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))))]
+impl StreamRgbaCursor {
+    pub(crate) fn next_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        match *self {}
     }
 }
 

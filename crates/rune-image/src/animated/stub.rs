@@ -5,6 +5,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+#[cfg(not(any(feature = "animated", test)))]
+#[path = "rgba.rs"]
+mod rgba;
+#[cfg(not(any(feature = "animated", test)))]
+pub use rgba::AnimatedRgba;
+#[cfg(not(any(feature = "animated", test)))]
+pub(crate) use rgba::{decode_animated_rgba_alive, keyed_id as animated_rgba_keyed_id};
+#[cfg(not(any(feature = "animated", test)))]
+pub(crate) enum StreamRgbaCursor {}
+
 const MIN_RATE: f32 = 0.01;
 const MAX_RATE: f32 = 64.0;
 
@@ -410,6 +420,15 @@ mod disabled {
             &self,
             _first: &MipChain,
             _index: usize,
+        ) -> Option<(u32, u32, Vec<u8>)> {
+            match *self {}
+        }
+
+        #[inline]
+        pub(crate) fn next_frame_rgba(
+            &self,
+            _index: usize,
+            _cursor: &mut Option<crate::animated::StreamRgbaCursor>,
         ) -> Option<(u32, u32, Vec<u8>)> {
             match *self {}
         }
