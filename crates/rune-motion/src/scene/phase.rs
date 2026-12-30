@@ -295,16 +295,18 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
             let mut at0 = fx_of(&ins);
             if p > 0.001 || p_fx > 0.001 {
                 let cur = lerp_fx_split(&old0, &old1, p, p_fx);
+                // Solve relative to `FX_ID` (as `Event::Exit` does) so the `1e-3` floor leaves
+                // lanes already resting at identity (such as scale, draw, and opacity) unchanged.
                 if p > 0.001 {
                     let q = (1.0 - p).max(1e-3);
                     for k in SPATIAL_LANES {
-                        at0[k] = (cur[k] - FX_ID[k] * p) / q;
+                        at0[k] = FX_ID[k] + (cur[k] - FX_ID[k]) / q;
                     }
                 }
                 if p_fx > 0.001 {
                     let q_fx = (1.0 - p_fx).max(1e-3);
                     for k in EFFECTS_LANES {
-                        at0[k] = (cur[k] - FX_ID[k] * p_fx) / q_fx;
+                        at0[k] = FX_ID[k] + (cur[k] - FX_ID[k]) / q_fx;
                     }
                     at0[9] = 0.0;
                     at0[10] = 1.0;
