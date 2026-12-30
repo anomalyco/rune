@@ -8,6 +8,7 @@ use crate::el::{El, PointerEvent, Tx, handlers::zst_cache::CachedHandler};
 use crate::states::{StatesRef, downcast, downcast_ref};
 
 mod offer;
+#[cfg(test)] mod tests;
 pub use offer::*;
 
 /// The icon shown beside a native drop description label (Windows `DROPIMAGETYPE`).
@@ -330,6 +331,16 @@ impl DropSpec {
     /// Whether this element accepts external MIME-offer drops ([`El::on_drop_offer`]).
     #[doc(hidden)] pub fn takes_offer_drop(&self) -> bool {
         self.on_drop_offer.is_some()
+    }
+    /// Whether this element accepts at least one file in `paths`, without cloning. Mirrors
+    /// [`Self::split`] and short-circuits on the first match (or in O(1) when empty, not a drop
+    /// target, rejected by [`El::accepts_drag`], or when [`El::accepts_files`] is unset).
+    #[doc(hidden)] pub fn accepts_any(&self, states: Option<StatesRef<'_>>, paths: &[std::path::PathBuf]) -> bool {
+        if paths.is_empty() || !self.takes_drop() { return false; }
+        if let (Some(f), Some(states)) = (&self.accepts_drag, states) && !f(states, paths) {
+            return false;
+        }
+        self.accepts.as_ref().is_none_or(|f| paths.iter().any(|p| f(p)))
     }
     /// The files of `paths` this element takes, when it's a drop target, and the rest. When
     /// `states` is `Some`, evaluates [`El::accepts_drag`] over the full drag slice first; if it

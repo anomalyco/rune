@@ -132,7 +132,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn text_target_in_chain(&self, chain: &[usize]) -> Option<Target> {
         chain.iter().copied().find_map(|i| {
             let drop = self.tree.node(i).handlers.drop.as_ref()?;
-            drop.takes_text_drop().then_some(Target { i, files: Vec::new(), rejected: Vec::new(), opaque: true })
+            drop.takes_text_drop().then_some(Target::opaque(i))
         })
     }
 
