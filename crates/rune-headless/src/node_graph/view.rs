@@ -13,6 +13,7 @@ use super::edges::{
     EDGE_LABEL_MIN_SCALE, EdgeLabelCtx, default_headless_edge_label, push_edge_overlays,
 };
 use super::geometry::{ancestor_depth, rects_intersect};
+use super::labels::{NodeGraphLabel, NodeGraphLabelsFn, resolve_node_graph_label};
 use super::look::{NodeGraphLook, PortRenderCtx, PortShape, PortStyle};
 use super::machine::{NodeGraphEvent, NodeGraphPhase};
 use super::navigation::{ArrowKeys, KeyTarget};
@@ -54,6 +55,7 @@ pub struct ErasedNodeGraph {
     lens: Lens<NodeGraphState>,
     key: String,
     label: Option<String>,
+    labels: Option<NodeGraphLabelsFn>,
     grid: GridStyle,
     look: NodeGraphLook,
     port_shape: PortShape,
@@ -82,6 +84,7 @@ pub struct ErasedNodeGraph {
 pub(super) struct SharedCtx {
     pub graph_key: String,
     pub lens: Lens<NodeGraphState>,
+    pub labels: Option<NodeGraphLabelsFn>,
     pub wheel_mode: Option<WheelMode>,
     pub validator: Option<NodeGraphConnectionValidator>,
     pub reparent_validator: Option<NodeGraphReparentValidator>,
@@ -94,6 +97,10 @@ pub(super) struct SharedCtx {
 }
 
 impl SharedCtx {
+    pub(super) fn label_text(&self, label: NodeGraphLabel<'_>) -> String {
+        resolve_node_graph_label(self.labels.as_ref(), label)
+    }
+
     pub(super) fn validate_extra(&self, state: StateRef<'_>, req: &ConnectionRequest) -> bool {
         self.validator.as_ref().is_none_or(|f| f(state, req))
     }
@@ -130,6 +137,7 @@ impl ErasedNodeGraph {
             lens,
             key: "node-graph".into(),
             label: None,
+            labels: None,
             grid: GridStyle::default(),
             look: NodeGraphLook::default(),
             port_shape: PortShape::Circle,
@@ -165,6 +173,19 @@ impl ErasedNodeGraph {
     /// Accessible name for the node graph canvas region.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = crate::nonblank(label);
+        self
+    }
+
+    /// Overrides built-in accessible labels, descriptions, role descriptions, and live-region
+    /// announcements (`None` or blank strings fall back to English defaults).
+    pub fn labels(mut self, f: impl Fn(NodeGraphLabel<'_>) -> Option<String> + 'static) -> Self {
+        self.labels = Some(Rc::new(f));
+        self
+    }
+
+    /// Installs a pre-wrapped optional label-override closure.
+    pub fn labels_rc(mut self, labels: Option<NodeGraphLabelsFn>) -> Self {
+        self.labels = labels;
         self
     }
 
@@ -476,6 +497,7 @@ impl ErasedNodeGraph {
         let shared = Rc::new(SharedCtx {
             graph_key: self.key.clone(),
             lens: self.lens,
+            labels: self.labels,
             wheel_mode: self.wheel_mode,
             validator: self.validator,
             reparent_validator: self.reparent_validator,
@@ -642,17 +664,17 @@ impl ErasedNodeGraph {
 
         el().key(self.key.clone())
             .role("group")
-            .role_description("node graph")
-            .label(self.label.unwrap_or_else(|| "Node graph".into()))
-            .description(format!(
-                "{} nodes, {} edges. Drag to pan, Shift+drag to box select, {}, Delete to remove selection.",
-                state.nodes().len(),
-                state.edges().len(),
-                match effective_wheel_mode {
-                    WheelMode::Pan => "Ctrl/Cmd+scroll to zoom",
-                    WheelMode::Zoom => "Scroll to zoom, Shift/Ctrl/Cmd+scroll to pan",
-                }
-            ))
+            .role_description(shared.label_text(NodeGraphLabel::CanvasRoleDescription))
+            .label(
+                self.label
+                    .unwrap_or_else(|| shared.label_text(NodeGraphLabel::CanvasLabel)),
+            )
+            .description(shared.label_text(NodeGraphLabel::CanvasDescription {
+                nodes: state.nodes().len(),
+                edges: state.edges().len(),
+                wheel_mode: effective_wheel_mode,
+                read_only: self.read_only,
+            }))
             .multiselectable(true)
             .w_full()
             .grow(1.0)

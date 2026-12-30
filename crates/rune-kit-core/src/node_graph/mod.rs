@@ -22,14 +22,15 @@ pub use rune_headless::node_graph::{
     EdgeMarker, EdgeMarkerKind, EdgeMarkers, EdgeRouter, EdgeRouting, EdgeStroke, EdgeStyle,
     GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle, GroupLayout,
     GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraphChange, NodeGraphEffect, NodeGraphEvent,
-    NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase, NodeGraphState, NodeMove, NodeRenderCtx,
-    PortDirection, PortEndpoint, PortRenderCtx, PortShape, PortSide, PortSpec, PortStyle, PortTone,
-    ViewportSnapshot, connection_count, cubic_bezier_controls, decode_node_graph_key,
-    decode_node_graph_key_with, distance_to_edge, distance_to_path, distance_to_segment,
-    edge_el_key, edge_label_el_key, edge_midpoint, edge_path, eval_cubic, has_cycle, node_el_key,
-    normalize_rect, path_midpoint, port_el_key, port_local_anchor, rects_intersect, snap_point,
-    snap_point_xy, step_edge_points, step_phase, validate_connection,
-    validate_connection_with_self_loops, would_create_cycle,
+    NodeGraphKeyAction, NodeGraphLabel, NodeGraphLabelsFn, NodeGraphLook, NodeGraphPhase,
+    NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,
+    PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot, connection_count,
+    cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with,
+    default_node_graph_label, distance_to_edge, distance_to_path, distance_to_segment, edge_el_key,
+    edge_label_el_key, edge_midpoint, edge_path, eval_cubic, has_cycle, node_el_key,
+    normalize_rect, path_midpoint, port_el_key, port_local_anchor, rects_intersect,
+    resolve_node_graph_label, snap_point, snap_point_xy, step_edge_points, step_phase,
+    validate_connection, validate_connection_with_self_loops, would_create_cycle,
 };
 pub use view::NodeGraph;
 

@@ -551,3 +551,77 @@ fn kit_reexports_and_struct_literal_locks() {
     assert!(graph.edge_routing().is_multigraph());
     assert!(!graph.default_edge_markers().is_empty());
 }
+
+#[test]
+fn themed_node_graph_forwards_labels_labels_rc_and_read_only_a11y() {
+    use std::rc::Rc;
+
+    use crate::{NodeGraphLabel, NodeGraphLabelsFn};
+
+    struct App {
+        graph: NodeGraphState,
+        read_only: bool,
+        use_rc: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let kit = Kit::neutral(true);
+        let mut ng = NodeGraph::new(|a: &mut App| &mut a.graph)
+            .key("kit-lbl")
+            .read_only(s.read_only)
+            .focusable_edges(true);
+        if s.use_rc {
+            let f: NodeGraphLabelsFn = Rc::new(|l| match l {
+                NodeGraphLabel::CanvasLabel => Some("RC:Graph".into()),
+                NodeGraphLabel::PortLabel { label, .. } => Some(format!("RC:{label}")),
+                _ => None,
+            });
+            ng = ng.labels_rc(Some(f));
+        } else {
+            ng = ng.labels(|l| match l {
+                NodeGraphLabel::CanvasLabel => Some("DE:Graph".into()),
+                NodeGraphLabel::EdgeLabel { from, to } => Some(format!("DE:{from}->{to}")),
+                _ => None,
+            });
+        }
+        el().w_full().h_full().child(ng.build(&s.graph, [700.0, 400.0], &kit))
+    }
+
+    let mut graph = NodeGraphState::new();
+    graph.add_node(
+        GraphNode::new("a", "Start", [-160.0, -40.0])
+            .size(160.0, 80.0)
+            .port(PortSpec::output("out", "Out")),
+    );
+    graph.add_node(
+        GraphNode::new("b", "End", [120.0, -40.0])
+            .size(160.0, 80.0)
+            .port(PortSpec::input("in", "In")),
+    );
+    graph.add_edge(GraphEdge::new(
+        "e1",
+        PortEndpoint::new("a", "out"),
+        PortEndpoint::new("b", "in"),
+    ));
+
+    let mut rt = Runtime::new(
+        App { graph, read_only: true, use_rc: false },
+        view,
+        (700.0, 400.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    assert_eq!(find_a11y(&tree, "kit-lbl").unwrap()["name"], "DE:Graph");
+    assert_eq!(find_a11y(&tree, &edge_el_key("kit-lbl", &"e1".into())).unwrap()["name"], "DE:Start->End");
+    let canvas_desc = find_a11y(&tree, "kit-lbl").unwrap()["description"].as_str().unwrap();
+    assert!(!canvas_desc.contains("Delete"), "read-only default fallback omits Delete: {canvas_desc}");
+
+    rt.update(|s, _| s.use_rc = true);
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    assert_eq!(find_a11y(&tree, "kit-lbl").unwrap()["name"], "RC:Graph");
+    assert_eq!(
+        find_a11y(&tree, &port_el_key("kit-lbl", &"a".into(), &"out".into())).unwrap()["name"],
+        "RC:Out"
+    );
+}

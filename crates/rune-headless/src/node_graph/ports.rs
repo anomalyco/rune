@@ -9,9 +9,10 @@ use rune::{
 };
 
 use super::geometry::port_local_anchor_for_size;
+use super::labels::NodeGraphLabel;
 use super::look::{NodeGraphLook, PortRenderCtx, PortShape, PortStyle};
 use super::machine::{NodeGraphEvent, NodeGraphPhase};
-use super::navigation::{ArrowKeys, KeyTarget};
+use super::navigation::KeyTarget;
 use super::state::NodeGraphState;
 use super::types::{
     GraphNode, GraphNodeId, GraphPortId, NodeGraphChange, NodeRenderCtx, PortDirection,
@@ -265,20 +266,21 @@ pub(super) fn build_node_el(
         Cursor::Move
     };
 
-    let nav_hint = match shared.arrow_keys {
-        ArrowKeys::Nudge => "Use arrow keys to move, brackets to switch nodes.",
-        ArrowKeys::Focus => "Use arrow keys or brackets to switch nodes, Alt+arrow keys to move.",
-    };
     let mut wrapper = el()
         .key(node_el_key(&shared.graph_key, &node_id))
         .role("group")
-        .role_description(if is_group { "node group" } else { "graph node" })
+        .role_description(shared.label_text(if is_group {
+            NodeGraphLabel::GroupRoleDescription
+        } else {
+            NodeGraphLabel::NodeRoleDescription
+        }))
         .label(node.title.clone())
-        .description(format!(
-            "{} ports{}. {nav_hint}",
-            node.ports.len(),
-            if selected { ", selected" } else { "" }
-        ))
+        .description(shared.label_text(NodeGraphLabel::NodeDescription {
+            ports: node.ports.len(),
+            selected,
+            arrow_keys: shared.arrow_keys,
+            read_only: shared.read_only,
+        }))
         .position_in_set(index + 1, total_nodes.max(1))
         .absolute(world_pos[0], world_pos[1])
         .size(w, h)
@@ -488,24 +490,12 @@ fn build_port_el(
         hit_size,
     };
 
-    let dir_name = match port.direction {
-        PortDirection::Input => "input",
-        PortDirection::Output => "output",
-    };
-    let hint = if is_kbd_target {
-        ". Press Enter or Space to complete connection."
-    } else {
-        ". Drag or press Enter to connect."
-    };
-    let type_len = port.data_type.as_deref().map_or(0, |t| 7 + t.len());
-    let mut description = String::with_capacity(8 + node.title.len() + type_len + hint.len());
-    description.push_str("On node ");
-    description.push_str(&node.title);
-    if let Some(t) = port.data_type.as_deref() {
-        description.push_str(", type ");
-        description.push_str(t);
-    }
-    description.push_str(hint);
+    let description = shared.label_text(NodeGraphLabel::PortDescription {
+        node_title: &node.title,
+        data_type: port.data_type.as_deref(),
+        keyboard_target: is_kbd_target,
+        read_only: shared.read_only,
+    });
 
     let drag_ctx = shared.clone();
     let drag_ep = endpoint.clone();
@@ -517,8 +507,11 @@ fn build_port_el(
 
     el().key(port_el_key(&shared.graph_key, &node.id, &port.id))
         .role("button")
-        .role_description("connection port")
-        .label([port.label.as_str(), " ", dir_name, " port"].concat())
+        .role_description(shared.label_text(NodeGraphLabel::PortRoleDescription))
+        .label(shared.label_text(NodeGraphLabel::PortLabel {
+            label: &port.label,
+            direction: port.direction,
+        }))
         .description(description)
         .absolute(anchor[0] - hit_size * 0.5, anchor[1] - hit_size * 0.5)
         .size(hit_size, hit_size)
@@ -628,7 +621,7 @@ fn handle_port_drag(
                 graph.step_interaction(NodeGraphEvent::PortDragUp, tx, false, |_| allowed)
             };
             if changes.iter().any(|c| matches!(c, NodeGraphChange::Connect { .. })) {
-                tx.announce("Connected ports", LiveRegion::Polite);
+                tx.announce(ctx.label_text(NodeGraphLabel::AnnounceConnectedPorts), LiveRegion::Polite);
             }
             ctx.emit(s, changes, tx);
         }
@@ -660,16 +653,17 @@ fn handle_port_keyboard_connect(
                 |_| true,
             );
             tx.announce(
-                format!(
-                    "Started connection from {port_label}. Focus a target port and press Enter, or Escape to cancel."
-                ),
+                ctx.label_text(NodeGraphLabel::AnnounceConnectionStarted { port_label }),
                 LiveRegion::Polite,
             );
         }
         Some(from) if &from == ep => {
             let graph = (ctx.lens)(s.reborrow());
             graph.cancel_interaction(tx);
-            tx.announce("Cancelled connection", LiveRegion::Polite);
+            tx.announce(
+                ctx.label_text(NodeGraphLabel::AnnounceConnectionCancelled),
+                LiveRegion::Polite,
+            );
         }
         Some(from) => {
             let validation = {
@@ -685,12 +679,21 @@ fn handle_port_keyboard_connect(
                     };
                     if let Some(edge) = connected {
                         tx.instant();
-                        tx.announce("Connected ports", LiveRegion::Polite);
+                        tx.announce(
+                            ctx.label_text(NodeGraphLabel::AnnounceConnectedPorts),
+                            LiveRegion::Polite,
+                        );
                         ctx.emit(s, vec![NodeGraphChange::Connect { edge }], tx);
                     }
                 }
-                Ok(_) => tx.announce("Connection rejected", LiveRegion::Polite),
-                Err(err) => tx.announce(format!("Cannot connect: {err}"), LiveRegion::Polite),
+                Ok(_) => tx.announce(
+                    ctx.label_text(NodeGraphLabel::AnnounceConnectionRejected),
+                    LiveRegion::Polite,
+                ),
+                Err(err) => tx.announce(
+                    ctx.label_text(NodeGraphLabel::AnnounceConnectionError { error: &err }),
+                    LiveRegion::Polite,
+                ),
             }
         }
     }
