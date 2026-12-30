@@ -17,6 +17,7 @@ fn start_v3(state: &mut State, drag_id: AppDragId) -> (String, Vec<Effect>) {
             origin_token: 100,
             serial: 7,
             manager_version: 3,
+            external_actions: None,
         },
     );
     (mime, effects)
@@ -80,6 +81,7 @@ fn start_is_idempotent_for_same_id_and_replaces_prior_session() {
                 origin_token: 100,
                 serial: 8,
                 manager_version: 3,
+                external_actions: None,
             },
         )
         .is_empty()
@@ -112,6 +114,7 @@ fn start_is_idempotent_for_same_id_and_replaces_prior_session() {
             origin_token: 100,
             serial: 11,
             manager_version: 2,
+            external_actions: None,
         },
     );
     assert_eq!(
@@ -309,6 +312,7 @@ fn v2_drop_destroys_source_immediately_and_never_sends_set_actions_or_finish() {
             origin_token: 100,
             serial: 3,
             manager_version: 2,
+            external_actions: None,
         },
     );
     let enter = step_vec(
@@ -700,4 +704,124 @@ fn state_tracks_active_origin_and_hovering_surface_across_lifecycle() {
     let _ = step_vec(&mut state, Event::SourceCancelled { drag_id: d2 });
     assert!(!state.owns_active_origin(10));
     assert!(!state.is_hovering_surface(10));
+}
+
+#[test]
+fn dual_drag_resolves_source_actions_and_external_drop_outcomes() {
+    use crate::DragOutcome;
+    use crate::platform::wayland::drag_source::mime::DND_ACTION_ASK;
+
+    assert_eq!(resolve_source_actions(None), APP_DRAG_ACTIONS);
+    assert_eq!(resolve_source_actions(Some(DND_ACTION_COPY)), DND_ACTION_COPY);
+    assert_eq!(resolve_source_actions(Some(DND_ACTION_MOVE)), DND_ACTION_MOVE);
+    assert_eq!(
+        resolve_source_actions(Some(DND_ACTION_COPY | DND_ACTION_ASK)),
+        DND_ACTION_COPY | DND_ACTION_ASK
+    );
+    assert_eq!(resolve_source_actions(Some(DND_ACTION_ASK)), DND_ACTION_ASK | DND_ACTION_COPY);
+    assert_eq!(resolve_source_actions(Some(DND_ACTION_NONE)), DND_ACTION_COPY);
+
+    let start_dual = |state: &mut State, drag_id: AppDragId, ext: u32| -> Vec<Effect> {
+        step_vec(
+            state,
+            Event::Start {
+                drag_id,
+                mime: private_mime(42, 0xfeed, drag_id),
+                seat: 1,
+                origin_surface: 10,
+                origin_token: 100,
+                serial: 7,
+                manager_version: 3,
+                external_actions: Some(ext),
+            },
+        )
+    };
+
+    // Copy-only dual drag never advertises Move to external apps and prefers Copy on Rune windows.
+    let mut state = State::Idle;
+    let d1 = alloc_drag_id();
+    let started = start_dual(&mut state, d1, DND_ACTION_COPY);
+    assert!(matches!(
+        started.first(),
+        Some(Effect::StartDrag { actions_mask: Some(DND_ACTION_COPY), .. })
+    ));
+    let enter = step_vec(
+        &mut state,
+        Event::OfferEnter {
+            seat: 1,
+            offer: 60,
+            version: 3,
+            serial: 8,
+            surface: 20,
+            target: Some(200),
+            x: 5.0,
+            y: 5.0,
+            selected_action: SelectedAction::Copy,
+        },
+    );
+    assert!(enter.contains(&Effect::SetActions {
+        offer: 60,
+        actions: APP_DRAG_ACTIONS,
+        preferred: DND_ACTION_COPY,
+    }));
+
+    // Dropping on a Rune window transitions to Dropped, so SourceFinished emits no ExternalDrop.
+    let _ = step_vec(&mut state, Event::OfferDrop { seat: 1 });
+    assert_eq!(
+        step_vec(&mut state, Event::SourceFinished { drag_id: d1 }),
+        vec![Effect::DestroySource(d1), Effect::Flush]
+    );
+
+    // External drop while Active reports the compositor-selected action as ExternalDrop.
+    let d2 = alloc_drag_id();
+    let stale = alloc_drag_id();
+    let _ = start_dual(&mut state, d2, DND_ACTION_COPY | DND_ACTION_MOVE);
+    let _ = step_vec(&mut state, Event::SourceAction { drag_id: stale, mask: DND_ACTION_COPY });
+    let _ = step_vec(&mut state, Event::SourceAction { drag_id: d2, mask: DND_ACTION_MOVE });
+    let _ = step_vec(&mut state, Event::ExternalWriteFailed { drag_id: stale });
+    assert_eq!(
+        step_vec(&mut state, Event::SourceFinished { drag_id: d2 }),
+        vec![
+            Effect::DestroySource(d2),
+            Effect::EnqueueStep {
+                surface: 10,
+                token: 100,
+                step: AppDragStep::ExternalDrop { drag_id: d2, outcome: DragOutcome::Moved },
+            },
+            Effect::Flush,
+        ]
+    );
+
+    // Missing SourceAction falls back conservatively (Copied for Copy|Move, MovedInferred for Move).
+    let d3 = alloc_drag_id();
+    let _ = start_dual(&mut state, d3, DND_ACTION_COPY | DND_ACTION_MOVE);
+    assert!(step_vec(&mut state, Event::SourceFinished { drag_id: d3 }).contains(
+        &Effect::EnqueueStep {
+            surface: 10,
+            token: 100,
+            step: AppDragStep::ExternalDrop { drag_id: d3, outcome: DragOutcome::Copied },
+        }
+    ));
+    let d4 = alloc_drag_id();
+    let _ = start_dual(&mut state, d4, DND_ACTION_MOVE);
+    assert!(step_vec(&mut state, Event::SourceFinished { drag_id: d4 }).contains(
+        &Effect::EnqueueStep {
+            surface: 10,
+            token: 100,
+            step: AppDragStep::ExternalDrop { drag_id: d4, outcome: DragOutcome::MovedInferred },
+        }
+    ));
+
+    // A failed external pipe write downgrades the completed drop to Cancelled.
+    let d5 = alloc_drag_id();
+    let _ = start_dual(&mut state, d5, DND_ACTION_COPY | DND_ACTION_MOVE);
+    let _ = step_vec(&mut state, Event::SourceAction { drag_id: d5, mask: DND_ACTION_MOVE });
+    let _ = step_vec(&mut state, Event::ExternalWriteFailed { drag_id: d5 });
+    assert!(step_vec(&mut state, Event::SourceFinished { drag_id: d5 }).contains(
+        &Effect::EnqueueStep {
+            surface: 10,
+            token: 100,
+            step: AppDragStep::ExternalDrop { drag_id: d5, outcome: DragOutcome::Cancelled },
+        }
+    ));
 }

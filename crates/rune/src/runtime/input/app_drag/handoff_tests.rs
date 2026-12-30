@@ -810,3 +810,65 @@ fn hovered_hover_gone_and_app_drag_actions_share_node_path() {
         [PayloadDragOutcome::Dropped, PayloadDragOutcome::Escaped]
     );
 }
+
+#[test]
+fn peek_app_drag_out_item_keeps_in_app_drag_alive_and_external_drop_delivers_outcomes() {
+    let _g = Guard::acquire();
+    let mut rt = Runtime::new(DualApp::dual(), dual_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Idle returns None without calling drag_out.
+    assert!(rt.peek_app_drag_out_item().is_none());
+    assert_eq!(rt.state.drag_out_calls.get(), 0);
+
+    // Active dual drag peeks the item without ending the drag or queuing drag_out_request.
+    rt.pointer_down(25.0, 25.0);
+    rt.pointer_move(120.0, 30.0);
+    let peeked = rt.peek_app_drag_out_item().expect("dual drag_out item");
+    assert_eq!(peeked.promises().len(), 1);
+    assert_eq!(rt.state.drag_out_calls.get(), 1);
+    assert!(rt.is_app_dragging());
+    assert!(rt.take_drag_out().is_none());
+
+    // Subsequent in-app drop still succeeds cleanly without firing on_drag_end.
+    rt.pointer_up(120.0, 30.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.drops, [7]);
+    assert_eq!(rt.state.payload_ends, [PayloadDragOutcome::Dropped]);
+    assert!(rt.state.drag_out_ends.is_empty());
+
+    // Declining drag_out or disabled os_drag returns None.
+    rt.state.offer_drag_out = false;
+    rt.pointer_down(25.0, 25.0);
+    rt.pointer_move(60.0, 25.0);
+    assert!(rt.peek_app_drag_out_item().is_none());
+    rt.state.offer_drag_out = true;
+    rt.set_os_drag(false);
+    assert!(rt.peek_app_drag_out_item().is_none());
+    rt.set_os_drag(true);
+
+    // External drop concludes with HandedOff + on_drag_end(Copied) and is idempotent.
+    rt.state.log.clear();
+    assert!(rt.core_mut().finish_app_drag_external_drop(DragOutcome::Copied));
+    assert!(!rt.core_mut().finish_app_drag_external_drop(DragOutcome::Moved));
+    assert!(!rt.is_app_dragging());
+    assert!(rt.take_drag_out().is_none());
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        rt.state.payload_ends,
+        [PayloadDragOutcome::Dropped, PayloadDragOutcome::HandedOff]
+    );
+    assert_eq!(rt.state.drag_out_ends, [DragOutcome::Copied]);
+    assert!(!rt.state.log.iter().any(|entry| entry == "os-start"));
+
+    // Unmounting the source mid-drag still delivers on_drag_end via HandoffFallbacks.
+    rt.pointer_down(25.0, 25.0);
+    rt.pointer_move(60.0, 25.0);
+    rt.frame(3.0 / 60.0);
+    rt.state.mount_source = false;
+    rt.frame(4.0 / 60.0);
+    assert!(rt.peek_app_drag_out_item().is_some());
+    assert!(rt.core_mut().finish_app_drag_external_drop(DragOutcome::Moved));
+    rt.frame(5.0 / 60.0);
+    assert_eq!(rt.state.drag_out_ends, [DragOutcome::Copied, DragOutcome::Moved]);
+}

@@ -1,16 +1,22 @@
 //! Wayland wire driver bridging `rune::app_drag` across windows over the display's shared
 //! `wl_data_device` using a private, process-scoped `wl_data_source` MIME offer.
 //!
-//! Zero pipe I/O and zero background worker threads are used: incoming offers matching this
-//! controller's active private MIME are accepted directly without `wl_data_offer.receive`, and
-//! any unexpected external `wl_data_source.send` immediately closes the pipe descriptor with EOF.
+//! Rune-to-Rune drags use zero pipe I/O: incoming offers matching this controller's active private
+//! MIME are accepted directly without `wl_data_offer.receive`. When the source element also carries
+//! `El::drag_out`, its external MIME offers are advertised alongside the private token on the same
+//! `wl_data_source` so drops onto external apps work both side-by-side and across `Alt+Tab`;
+//! matching `wl_data_source.send` requests stream lazily off-thread, while private or unmatched
+//! MIME requests immediately close the pipe descriptor with 0-byte EOF.
+
+use std::os::fd::OwnedFd;
+use std::sync::mpsc;
 
 use rune_core::fx::FxHashMap;
 use rune_wayland::backend::ObjectId;
 use rune_wayland::protocol::wl_data_device_manager::DndAction;
 use rune_wayland::protocol::wl_data_source::{self, WlDataSource};
 use rune_wayland::protocol::wl_surface::WlSurface;
-use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use super::super::app_drag::{
     self, AppDragStep, AppDragStepMap, Effect as AdEffect, Event as AdEvent, State as AdState,
@@ -20,21 +26,52 @@ use super::super::machine::{Event, OfferId, OfferInfo, SelectedAction, SurfaceId
 use super::super::watch::{wayland_ids, wayland_surface_id};
 use super::{CONTROLLERS, Controller, QueueState};
 use rune_el::app_drag::AppDragId;
+use crate::platform::wayland::drag_source::machine::MAX_CONCURRENT_WRITERS;
+use crate::platform::wayland::drag_source::mime::OfferedMime;
+use crate::platform::wayland::pipe_write::unix::ActiveWriter;
 use crate::platform::wayland::serial;
 
 /// User-data tag distinguishing a private `app_drag` `wl_data_source` from `drag_out` and
 /// clipboard data sources on the same `QueueState`.
 #[doc(hidden)] pub struct AppDragSource(AppDragId);
 
+/// Dual `El::drag_out` MIME offers advertised alongside a private `app_drag` token.
+#[doc(hidden)] pub struct ExternalAppDrag {
+    #[doc(hidden)] pub offers: Vec<OfferedMime>,
+    #[doc(hidden)] pub actions_mask: u32,
+}
+
+struct LiveExternalOffers {
+    offers: Vec<OfferedMime>,
+    writers: Vec<ActiveWriter>,
+}
+
 /// Per-display Wayland `app_drag` bridge state embedded inside `QueueState`.
-#[derive(Default)]
 #[doc(hidden)] pub struct AppDragWire {
     #[doc(hidden)] pub state: AdState,
     #[doc(hidden)] pub sources: FxHashMap<AppDragId, WlDataSource>,
+    external: FxHashMap<AppDragId, LiveExternalOffers>,
+    writer_done_tx: mpsc::Sender<(AppDragId, bool)>,
+    writer_done_rx: mpsc::Receiver<(AppDragId, bool)>,
     #[doc(hidden)] pub steps: AppDragStepMap,
     /// Most recent `AppDragId` for which `start_drag` was attempted on this display so a cancelled
     /// or serial-less drag never retries on subsequent turns.
     last_attempted: Option<AppDragId>,
+}
+
+impl Default for AppDragWire {
+    fn default() -> Self {
+        let (writer_done_tx, writer_done_rx) = mpsc::channel();
+        Self {
+            state: AdState::default(),
+            sources: FxHashMap::default(),
+            external: FxHashMap::default(),
+            writer_done_tx,
+            writer_done_rx,
+            steps: AppDragStepMap::default(),
+            last_attempted: None,
+        }
+    }
 }
 
 impl AppDragWire {
@@ -62,21 +99,54 @@ impl AppDragWire {
     /// after the foreign `wl_display` connection has failed or closed (#3776).
     #[doc(hidden)] pub fn abandon_dead_display(&mut self) {
         self.state = AdState::Idle;
+        for (_, mut ext) in self.external.drain() {
+            ActiveWriter::cancel_and_join_all(&mut ext.writers);
+        }
         for (_, source) in self.sources.drain() {
             std::mem::forget(source);
         }
     }
 }
 
-/// Starts a private in-process Wayland `wl_data_source` drag for `drag_id` from `window` if not
-/// already attempted for this `drag_id`. Silently falls back to same-window winit pointer events
-/// when off Wayland, no controller/seat is bound, an OS `drag_out` is active, or no press/touch
-/// serial was captured for `window`'s surface.
-#[doc(hidden)] pub fn begin_app_drag(window: &winit::window::Window, drag_id: AppDragId) {
+/// Whether [`begin_app_drag`] is ready to start a fresh `wl_data_device.start_drag` for `drag_id`
+/// on `window`, letting the caller evaluate a dual `El::drag_out` closure at most once per drag
+/// without holding the per-display controller `RefCell` borrow across user code.
+#[doc(hidden)] pub fn can_begin_app_drag(window: &winit::window::Window, drag_id: AppDragId) -> bool {
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else {
+        return false;
+    };
+    let Some(captured) = serial::wire::latest_press(display_ptr, surface_id) else {
+        return false;
+    };
+    CONTROLLERS
+        .try_with(|map| {
+            let map = map.borrow();
+            let Some(c) = map.get(&display_ptr).filter(|c| !c.is_dead()) else {
+                return false;
+            };
+            c.state.app_drag.last_attempted != Some(drag_id)
+                && c.state.windows.token(surface_id).is_some()
+                && !c.state.drag_source.is_active()
+                && c.state.manager.is_some()
+                && c.state.seats.contains_key(&captured.seat)
+        })
+        .unwrap_or(false)
+}
+
+/// Starts a Wayland `wl_data_source` drag for `drag_id` from `window` if not already attempted for
+/// this `drag_id`, optionally advertising dual `El::drag_out` MIME offers alongside the private
+/// in-process token. Silently falls back to same-window winit pointer events when off Wayland, no
+/// controller/seat is bound, an OS `drag_out` is active, or no press/touch serial was captured for
+/// `window`'s surface.
+#[doc(hidden)] pub fn begin_app_drag(
+    window: &winit::window::Window,
+    drag_id: AppDragId,
+    external: Option<ExternalAppDrag>,
+) {
     let Some((display_ptr, surface_id, surface_obj_id)) = wayland_surface_id(window) else {
         return;
     };
-    let _started = begin_app_drag_inner(display_ptr, surface_id, surface_obj_id, drag_id);
+    let _started = begin_app_drag_inner(display_ptr, surface_id, surface_obj_id, drag_id, external);
 }
 
 fn begin_app_drag_inner(
@@ -84,13 +154,14 @@ fn begin_app_drag_inner(
     surface_id: SurfaceId,
     surface_obj_id: ObjectId,
     drag_id: AppDragId,
+    external: Option<ExternalAppDrag>,
 ) -> bool {
     CONTROLLERS.with(|map| {
         let mut map = map.borrow_mut();
         let Some(controller) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else {
             return false;
         };
-        controller.begin_app_drag(display_ptr, surface_id, surface_obj_id, drag_id)
+        controller.begin_app_drag(display_ptr, surface_id, surface_obj_id, drag_id, external)
     })
 }
 
@@ -189,6 +260,7 @@ impl Controller {
         surface_id: SurfaceId,
         surface_obj_id: ObjectId,
         drag_id: AppDragId,
+        external: Option<ExternalAppDrag>,
     ) -> bool {
         if self.state.app_drag.last_attempted == Some(drag_id) {
             return false;
@@ -212,6 +284,8 @@ impl Controller {
         if !self.state.seats.contains_key(&captured.seat) {
             return false;
         }
+        let mut external = external.filter(|ext| !ext.offers.is_empty());
+        let external_actions = external.as_ref().map(|ext| ext.actions_mask);
         let qh = self.queue.handle();
         let mime = next_private_mime(drag_id);
         let effects = app_drag::step(
@@ -224,6 +298,7 @@ impl Controller {
                 origin_token,
                 serial: captured.serial,
                 manager_version,
+                external_actions,
             },
         );
         for effect in effects {
@@ -235,12 +310,25 @@ impl Controller {
                         continue;
                     };
                     let source = manager.create_data_source(&qh, AppDragSource(drag_id));
-                    source.offer(mime);
+                    source.offer(mime.clone());
+                    if let Some(ext) = external.as_ref() {
+                        for offer in &ext.offers {
+                            if offer.mime != mime {
+                                source.offer(offer.mime.clone());
+                            }
+                        }
+                    }
                     if let Some(mask) = actions_mask {
                         source.set_actions(DndAction::from_bits_truncate(mask));
                     }
                     seat_dev.device.start_drag(Some(&source), &origin_wl_surface, None, serial);
                     self.state.app_drag.sources.insert(drag_id, source);
+                    if let Some(ext) = external.take() {
+                        self.state.app_drag.external.insert(
+                            drag_id,
+                            LiveExternalOffers { offers: ext.offers, writers: Vec::new() },
+                        );
+                    }
                 }
                 other => self.state.apply_app_drag_effect(other),
             }
@@ -357,9 +445,72 @@ impl QueueState {
 
     #[doc(hidden)] pub fn on_app_drag_shutdown(&mut self) {
         self.step_app_drag(AdEvent::Shutdown);
+        for (_, mut ext) in self.app_drag.external.drain() {
+            ActiveWriter::cancel_and_join_all(&mut ext.writers);
+        }
         for (_, source) in self.app_drag.sources.drain() {
             source.destroy();
             self.needs_flush = true;
+        }
+    }
+
+    /// Reaps finished background pipe-writer threads serving dual `drag_out` MIME offers and
+    /// records any producer/I/O failure before `wl_data_source.dnd_finished` resolves.
+    #[doc(hidden)] pub fn pump_app_drag_writers(&mut self) {
+        for _ in 0..64 {
+            let Ok((drag_id, failed)) = self.app_drag.writer_done_rx.try_recv() else {
+                break;
+            };
+            if let Some(ext) = self.app_drag.external.get_mut(&drag_id) {
+                ActiveWriter::reap_done(&mut ext.writers);
+            }
+            if failed {
+                self.step_app_drag(AdEvent::ExternalWriteFailed { drag_id });
+            }
+        }
+    }
+
+    fn send_app_drag_external(&mut self, drag_id: AppDragId, mime_type: &str, fd: OwnedFd) {
+        // Private MIME payload stays in-process; close private, stale, or unmatched pipes with EOF.
+        if !matches!(
+            &self.app_drag.state,
+            AdState::Active(s) if s.drag_id == drag_id && s.mime != mime_type
+        ) {
+            drop(fd);
+            return;
+        }
+        let Some(ext) = self.app_drag.external.get_mut(&drag_id) else {
+            drop(fd);
+            return;
+        };
+        ActiveWriter::reap_done(&mut ext.writers);
+        if ext.writers.len() >= MAX_CONCURRENT_WRITERS {
+            drop(fd);
+            return;
+        }
+        let Some(payload) = ext
+            .offers
+            .iter()
+            .find(|o| o.mime == mime_type)
+            .map(OfferedMime::to_payload)
+        else {
+            drop(fd);
+            return;
+        };
+        let done_tx = self.app_drag.writer_done_tx.clone();
+        let wake_pool = self.wakers.clone();
+        if let Some(writer) = payload.spawn_writer(
+            "rune-wayland-app-drag-write",
+            fd,
+            move |failed| {
+                done_tx.send((drag_id, failed)).ok();
+            },
+            move || wake_pool.wake(),
+        ) {
+            ext.writers.push(writer);
+        } else {
+            self.app_drag.writer_done_tx.send((drag_id, true)).ok();
+            self.wakers.wake();
         }
     }
 
@@ -399,6 +550,9 @@ impl QueueState {
                 self.destroy_offer(offer);
             }
             AdEffect::DestroySource(drag_id) => {
+                if let Some(mut ext) = self.app_drag.external.remove(&drag_id) {
+                    ActiveWriter::cancel_and_join_all(&mut ext.writers);
+                }
                 if let Some(source) = self.app_drag.sources.remove(&drag_id) {
                     source.destroy();
                     self.needs_flush = true;
@@ -429,12 +583,22 @@ impl Dispatch<WlDataSource, AppDragSource> for QueueState {
             return;
         }
         match event {
-            // Private MIME payload stays in-process; close any external pipe with 0-byte EOF.
-            wl_data_source::Event::Send { fd, .. } => drop(fd),
+            wl_data_source::Event::Action { dnd_action } => {
+                let mask = match dnd_action {
+                    WEnum::Value(a) => a.bits(),
+                    WEnum::Unknown(v) => v,
+                };
+                state.step_app_drag(AdEvent::SourceAction { drag_id: tag.0, mask });
+            }
+            wl_data_source::Event::Send { mime_type, fd } => {
+                state.send_app_drag_external(tag.0, &mime_type, fd);
+            }
             wl_data_source::Event::DndFinished => {
+                state.pump_app_drag_writers();
                 state.step_app_drag(AdEvent::SourceFinished { drag_id: tag.0 });
             }
             wl_data_source::Event::Cancelled => {
+                state.pump_app_drag_writers();
                 state.step_app_drag(AdEvent::SourceCancelled { drag_id: tag.0 });
             }
             _ => {}
@@ -469,7 +633,7 @@ impl Dispatch<WlDataSource, AppDragSource> for QueueState {
     surface_obj_id: ObjectId,
     drag_id: AppDragId,
 ) -> bool {
-    begin_app_drag_inner(display_ptr, surface_id, surface_obj_id, drag_id)
+    begin_app_drag_inner(display_ptr, surface_id, surface_obj_id, drag_id, None)
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

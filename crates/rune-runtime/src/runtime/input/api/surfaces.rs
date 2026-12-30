@@ -58,6 +58,8 @@ impl<S: 'static> Runtime<S> {
         core pub fn app_drag_hovered(&self) -> Option<String>;
         /// Logical rect `[x, y, w, h]` of the in-app drag preview drawn on the last frame, if any.
         core pub fn app_drag_preview_rect(&self) -> Option<[f32; 4]>;
+        #[cfg(any(test, feature = "test-helpers"))]
+        split #[doc(hidden)] pub fn peek_app_drag_out_item(&self) -> Option<crate::DragItem>;
         core_mut #[doc(hidden)] pub fn take_drag_out(&mut self) -> Option<crate::drag_out::DragOutStart>;
         core #[doc(hidden)] pub fn drag_end_sink(&self) -> crate::drag_out::DragEnds;
         core #[doc(hidden)] pub fn drag_ends_pending(&self) -> bool;

@@ -225,6 +225,14 @@ impl Host {
                             queued = true;
                         }
                     }
+                    AppDragStep::ExternalDrop { drag_id, outcome }
+                        if crate::app_drag::is_global_id(drag_id) =>
+                    {
+                        self.control_click = false;
+                        if self.app.rt_mut().finish_app_drag_external_drop(outcome) {
+                            queued = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -235,7 +243,29 @@ impl Host {
             crate::platform::wayland::drop::sync_app_drag(&l.window, active_id);
             if self.life.shown() && owns_active && let Some(drag_id) = active_id {
                 crate::platform::wayland::serial::wire::drain_window(&l.window);
-                crate::platform::wayland::drop::begin_app_drag(&l.window, drag_id);
+                let external =
+                    if crate::platform::wayland::drop::can_begin_app_drag(&l.window, drag_id) {
+                        self.app.peek_app_drag_out_item().and_then(|item| {
+                            let offers =
+                                crate::platform::wayland::drag_source::mime::offers_from_item(
+                                    &item,
+                                );
+                            if offers.is_empty() {
+                                return None;
+                            }
+                            let actions_mask =
+                                crate::platform::wayland::drag_source::mime::dnd_action_mask(
+                                    item.operations(),
+                                );
+                            Some(crate::platform::wayland::drop::ExternalAppDrag {
+                                offers,
+                                actions_mask,
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                crate::platform::wayland::drop::begin_app_drag(&l.window, drag_id, external);
             }
         }
         queued

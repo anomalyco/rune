@@ -77,6 +77,7 @@ fn dead_controller_with_pending_app_drag_end_or_file_step_still_reports_pending_
         origin_token: token,
         serial: 7,
         manager_version: 3,
+        external_actions: None,
     });
     assert!(ctrl.state.app_drag.is_active());
 
