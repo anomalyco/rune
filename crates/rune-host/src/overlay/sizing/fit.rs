@@ -19,9 +19,15 @@ impl crate::overlay::OverlayCore {
     ) -> (Option<(f32, f32)>, f32) {
         #[cfg(target_os = "macos")]
         {
-            let scale = self
-                .live_window()
-                .map(|w| crate::window::backing_scale(w))
+            let target_scale = (!self.presence.shown() && self.position_owner.is_managed())
+                .then(|| {
+                    let prev = self.panel.as_ref().and_then(|p| p.pinned_or_panel_screen());
+                    crate::platform::macos::geometry::overlay_screen_scale_on(&self.options, prev)
+                })
+                .flatten();
+            let scale = target_scale
+                .or(self.pending_scale)
+                .or_else(|| self.live_window().map(|w| crate::window::backing_scale(w)))
                 .or_else(|| {
                     crate::overlay::placement::monitor(event_loop, &self.options.display)
                         .map(|m| m.scale_factor() as f32)
@@ -42,15 +48,24 @@ impl crate::overlay::OverlayCore {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let prefer_target = !self.presence.shown() && self.position_owner.is_managed();
             let monitor = self
                 .pinned_monitor
                 .as_ref()
                 .and_then(|p| event_loop.available_monitors().find(|m| crate::overlay::options::same_monitor(m, p)))
-                .or_else(|| self.live_window().and_then(|w| w.current_monitor()))
+                .or_else(|| {
+                    if prefer_target {
+                        crate::overlay::placement::monitor(event_loop, &self.options.display)
+                    } else {
+                        self.live_window().and_then(|w| w.current_monitor())
+                    }
+                })
                 .or_else(|| crate::overlay::placement::monitor(event_loop, &self.options.display));
-            let scale = self
-                .live_window()
-                .map(|w| crate::window::backing_scale(w))
+            let scale = prefer_target
+                .then(|| monitor.as_ref().map(|m| m.scale_factor() as f32))
+                .flatten()
+                .or(self.pending_scale)
+                .or_else(|| self.live_window().map(|w| crate::window::backing_scale(w)))
                 .or_else(|| self.live_scale())
                 .or_else(|| monitor.as_ref().map(|m| m.scale_factor() as f32))
                 .unwrap_or(1.0);
@@ -110,7 +125,7 @@ impl crate::overlay::OverlayCore {
                 if area.is_some() { self.last_work_area = area; }
                 (self.last_work_area, scale)
             }
-            None => (self.last_work_area, self.live_scale().unwrap_or_else(|| app.rt().window_scale())),
+            None => (self.last_work_area, self.effective_scale(app.rt())),
         };
         #[cfg(target_os = "windows")]
         let cpu_failed = self.cpu_layered_failed;

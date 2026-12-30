@@ -103,15 +103,16 @@ impl OverlayCore {
         }
         self.last_pointer = None;
         self.refresh_preferences_for_show(app.rt_mut());
+        let size = self.at.size;
         if !self.presence.fading() { self.fit_for_show_in(app, Some(event_loop)); }
         #[cfg(target_os = "windows")]
         if self.wayland_surface != crate::WaylandSurface::SessionLock && self.uses_cpu_layered(app) && self.show_cpu(app, event_loop, fade) { return; }
         // Shown again mid fade-out: the window is still up with current pixels, and its motion
         // carries on rather than settling.
         let fading = self.presence.fading();
-        let size = self.at.size;
         self.resolve_size(event_loop);
         let was_live = self.surface.live().is_some();
+        let was_parked = self.surface.parked().is_some();
         let was_pending = self.has_pending_layer();
         if !was_live && !was_pending {
             self.prepare(app, event_loop, true);
@@ -121,6 +122,7 @@ impl OverlayCore {
             if was_pending && size != self.at.size {
                 self.resize_pending_layer();
             }
+            self.pending_scale = None;
             self.resume_live(app);
             if !fading { self.settle_before_reveal(app.rt_mut()); }
             let effects = self.presence.step(presence::Event::Show, self.release);
@@ -137,14 +139,16 @@ impl OverlayCore {
         }
         if self.surface.live().is_none() { return; }
         self.resume_live(app);
-        if size != self.at.size { self.resized(app, event_loop); }
+        let prev_origin = self.origin;
+        if (was_live || was_parked) && size != self.at.size { self.resized(app, event_loop); }
         if self.surface.live().is_none() { return; }
         if !fading { self.settle_before_reveal(app.rt_mut()); }
         if let Some(Backing::Window(window)) = self.surface.live().map(|l| &l.backing) {
             let window = window.clone();
             if self.position_owner.is_managed() { self.place_window(app.rt_mut(), event_loop, &window); }
             else { self.sync_origin(app.rt_mut(), &window); }
-            if let Some(gpu) = self.gpu.clone() { self.rescale(app, &gpu, crate::window::backing_scale(&window)); }
+            let scale = self.take_show_scale(crate::window::backing_scale(&window), self.origin != prev_origin);
+            if let Some(gpu) = self.gpu.clone() { self.rescale(app, &gpu, scale); }
             if self.surface.live().is_none() { return; }
             #[cfg(target_os = "macos")]
             if self.restore_hidden_drawable_internal() {
@@ -171,6 +175,7 @@ impl OverlayCore {
                 surface.show();
             }
         }
+        self.pending_scale = None;
         let effects = self.presence.step(presence::Event::Show, self.release);
         self.carry_out(app, effects);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

@@ -263,11 +263,13 @@ impl OverlayCore {
         }
         let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) else { return true };
         self.resume_live(app);
+        let prev_origin = self.origin;
         if prev_size != self.at.size { self.resized(app, event_loop); }
         if !fading { self.settle_before_reveal(app.rt_mut()); }
         if self.position_owner.is_managed() { self.place_window(app.rt_mut(), event_loop, &window); }
         else { self.sync_origin(app.rt_mut(), &window); }
-        self.rescale_cpu(app, crate::window::backing_scale(&window));
+        let scale = self.take_show_scale(crate::window::backing_scale(&window), self.origin != prev_origin);
+        self.rescale_cpu(app, scale);
         if let Some(cpu) = self.cpu.as_mut() { cpu.engine.invalidate_full(); }
         let now = crate::time::now();
         let (animating, _dt) = frame::step(app, &mut self.clock, now, false);
@@ -367,7 +369,14 @@ impl OverlayCore {
     #[doc(hidden)] pub fn rescale_cpu(&mut self, app: &mut dyn OverlayApp, scale: f32) {
         let Some(cpu) = self.cpu.as_mut() else { return };
         let next_size = layered::bounded_layered_size(self.at.size, scale);
-        if (cpu.scale - scale).abs() < f32::EPSILON && cpu.size == next_size { return; }
+        if (cpu.scale - scale).abs() < f32::EPSILON && cpu.size == next_size {
+            if (app.rt().window_scale() - scale).abs() > f32::EPSILON {
+                app.rt_mut().set_viewport(self.at.size, scale);
+                self.publish_screen_transform(app.rt());
+                self.dirty = true;
+            }
+            return;
+        }
         (cpu.scale, cpu.size) = (scale, next_size);
         cpu.engine.invalidate_full();
         app.rt_mut().set_viewport(self.at.size, scale);

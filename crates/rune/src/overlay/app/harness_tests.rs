@@ -220,6 +220,7 @@ impl<T: 'static> Overlay<T> {
         fn refresh_for_reveal_at(now: Instant);
         fn resume_live();
         fn fit_for_show();
+        fn apply_scale_factor_changed(scale: f32, work_area: Option<(f32, f32)>);
         fn hidden_input();
         fn dispatch_immediate_keyboard() -> bool;
         fn dispatch_immediate_pointer() -> bool;

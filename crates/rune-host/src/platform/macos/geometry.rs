@@ -488,6 +488,13 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>, prefer_previou
     Some((frame.size.width as f32, frame.size.height as f32))
 }
 
+#[doc(hidden)] pub fn overlay_screen_scale_on(options: &OverlayOptions, previous: Option<u32>) -> Option<f32> {
+    let prefer_previous = !options.follow_pointer
+        && options.placement.is_some_and(|p| p.pointer_offset().is_some());
+    let scale = target_screen(options, previous, prefer_previous)?.backing_scale_factor() as f32;
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
 #[doc(hidden)] pub fn overlay_rect_on(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>) -> Option<NSRect> {
     overlay_rect_on_sized(at, options, previous, crate::ContentSizing::Fixed, crate::PointerEdgePolicy::Clamp).map(|(r, _)| r)
 }

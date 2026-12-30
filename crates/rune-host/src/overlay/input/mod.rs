@@ -230,7 +230,7 @@ impl OverlayCore {
                 self.canvas_size.1
             },
         );
-        let scale = self.live_scale().unwrap_or_else(|| rt.window_scale());
+        let scale = self.effective_scale(rt);
         let resolved = super::sizing::resolve_content_size(
             effective,
             self.options.placement,
