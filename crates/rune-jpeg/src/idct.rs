@@ -60,6 +60,185 @@ pub(crate) fn idct_dc_only(dc: i16, q0: u16, out: &mut [u8], stride: usize) {
     }
 }
 
+/// Writes an `n×n` (`n` in `1..=8`) DC-only block into `out` with row stride `stride` (`>= n`).
+#[inline]
+pub(crate) fn idct_dc_only_n(dc: i16, q0: u16, out: &mut [u8], stride: usize, n: usize) {
+    let val = clamp_u8(descale(i32::from(dc) * i32::from(q0), 3) + 128);
+    for r in 0..n {
+        let base = r * stride;
+        out[base..base + n].fill(val);
+    }
+}
+
+/// Writes a 1×1 (`1/8` scale) DC-only sample (exact 8×8 block average) into `out[0]`.
+#[inline]
+pub(crate) fn idct_1x1(dc: i16, q0: u16, out: &mut [u8]) {
+    out[0] = clamp_u8(descale(i32::from(dc) * i32::from(q0), 3) + 128);
+}
+
+// Q13 (`2^13 = 8192`) multipliers for exact 4-sample box-averaged 1D 8->2 IDCT:
+// `sqrt(2) / 4 * sum_{n=0..4} cos((2n + 1) * k * pi / 16)` for `k in {1, 3, 5, 7}`.
+// Even AC terms `k in {2, 4, 6}` vanish identically.
+const RED2_C1: i32 = 7_423; // +0.906127446
+const RED2_C3: i32 = -2_607; // -0.318189645
+const RED2_C5: i32 = 1_742; // +0.212607524
+const RED2_C7: i32 = -1_477; // -0.180239956
+
+// Q13 (`2^13 = 8192`) multipliers for exact 2-sample box-averaged 1D 8->4 IDCT:
+// `sqrt(2) / 2 * (cos((4m + 1) * k * pi / 16) + cos((4m + 3) * k * pi / 16))`.
+// Term `k = 4` vanishes identically.
+const RED4_E2: i32 = 7_568; // +0.923879533
+const RED4_E6: i32 = -3_135; // -0.382683432
+const RED4_O1_0: i32 = 10_498; // +1.281457724
+const RED4_O1_1: i32 = 4_348; // +0.530797169
+const RED4_O3_0: i32 = 3_686; // +0.449988112
+const RED4_O3_1: i32 = -8_900; // -1.086367402
+const RED4_O5_0: i32 = -2_463; // -0.300672443
+const RED4_O5_1: i32 = 5_946; // +0.725887491
+const RED4_O7_0: i32 = -2_088; // -0.254897790
+const RED4_O7_1: i32 = -865; // -0.105582121
+
+#[inline]
+fn dequant_clamp(coeff: i16, q: u16) -> i32 {
+    (i32::from(coeff) * i32::from(q)).clamp(-2_048, 2_048)
+}
+
+#[inline]
+fn idct_2_1d(d0: i32, d1: i32, d3: i32, d5: i32, d7: i32) -> [i32; 2] {
+    let even = d0.wrapping_shl(CONST_BITS);
+    let odd = d1
+        .wrapping_mul(RED2_C1)
+        .wrapping_add(d3.wrapping_mul(RED2_C3))
+        .wrapping_add(d5.wrapping_mul(RED2_C5))
+        .wrapping_add(d7.wrapping_mul(RED2_C7));
+    [even.wrapping_add(odd), even.wrapping_sub(odd)]
+}
+
+#[inline]
+fn idct_4_1d(d0: i32, d1: i32, d2: i32, d3: i32, d5: i32, d6: i32, d7: i32) -> [i32; 4] {
+    let tmp0 = d0.wrapping_shl(CONST_BITS);
+    let tmp2 = d2.wrapping_mul(RED4_E2).wrapping_add(d6.wrapping_mul(RED4_E6));
+    let e0 = tmp0.wrapping_add(tmp2);
+    let e1 = tmp0.wrapping_sub(tmp2);
+    let o0 = d1
+        .wrapping_mul(RED4_O1_0)
+        .wrapping_add(d3.wrapping_mul(RED4_O3_0))
+        .wrapping_add(d5.wrapping_mul(RED4_O5_0))
+        .wrapping_add(d7.wrapping_mul(RED4_O7_0));
+    let o1 = d1
+        .wrapping_mul(RED4_O1_1)
+        .wrapping_add(d3.wrapping_mul(RED4_O3_1))
+        .wrapping_add(d5.wrapping_mul(RED4_O5_1))
+        .wrapping_add(d7.wrapping_mul(RED4_O7_1));
+    [e0.wrapping_add(o0), e1.wrapping_add(o1), e1.wrapping_sub(o1), e0.wrapping_sub(o0)]
+}
+
+/// Dequantizes a natural-order 8×8 coefficient block and computes its exact 4×4 box-averaged
+/// 2×2 (`1/4` scale) inverse DCT into `out` with row stride `stride` (`>= 2`).
+pub(crate) fn idct_2x2(coeffs: &[i16; 64], quant: &[u16; 64], out: &mut [u8], stride: usize) {
+    // Only columns and rows `{0, 1, 3, 5, 7}` contribute to the 4-sample box averages.
+    static COLS: [usize; 5] = [0, 1, 3, 5, 7];
+    let mut ws = [[0i32; 5]; 2];
+    for (ci, &c) in COLS.iter().enumerate() {
+        let d0 = dequant_clamp(coeffs[c], quant[c]);
+        let (r1, r3, r5, r7) = (coeffs[8 + c], coeffs[24 + c], coeffs[40 + c], coeffs[56 + c]);
+        if (r1 | r3 | r5 | r7) == 0 {
+            let dc_val = d0 << PASS1_BITS;
+            ws[0][ci] = dc_val;
+            ws[1][ci] = dc_val;
+            continue;
+        }
+        let col = idct_2_1d(
+            d0,
+            dequant_clamp(r1, quant[8 + c]),
+            dequant_clamp(r3, quant[24 + c]),
+            dequant_clamp(r5, quant[40 + c]),
+            dequant_clamp(r7, quant[56 + c]),
+        );
+        ws[0][ci] = descale(col[0], PASS1_SHIFT).clamp(-16_384, 16_384);
+        ws[1][ci] = descale(col[1], PASS1_SHIFT).clamp(-16_384, 16_384);
+    }
+    for (r, w) in ws.iter().enumerate() {
+        let base = r * stride;
+        if (w[1] | w[2] | w[3] | w[4]) == 0 {
+            let dc_val = clamp_u8(descale(w[0], PASS1_BITS + 3) + 128);
+            out[base] = dc_val;
+            out[base + 1] = dc_val;
+            continue;
+        }
+        let row = idct_2_1d(w[0], w[1], w[2], w[3], w[4]);
+        out[base] = clamp_u8(descale(row[0], PASS2_SHIFT) + 128);
+        out[base + 1] = clamp_u8(descale(row[1], PASS2_SHIFT) + 128);
+    }
+}
+
+/// Dequantizes a natural-order 8×8 coefficient block and computes its exact 2×2 box-averaged
+/// 4×4 (`1/2` scale) inverse DCT into `out` with row stride `stride` (`>= 4`).
+pub(crate) fn idct_4x4(coeffs: &[i16; 64], quant: &[u16; 64], out: &mut [u8], stride: usize) {
+    // Row 4 and column 4 cancel identically in every 2-sample box average.
+    static COLS: [usize; 7] = [0, 1, 2, 3, 5, 6, 7];
+    let mut ws = [[0i32; 7]; 4];
+    for (ci, &c) in COLS.iter().enumerate() {
+        let d0 = dequant_clamp(coeffs[c], quant[c]);
+        let (r1, r2, r3) = (coeffs[8 + c], coeffs[16 + c], coeffs[24 + c]);
+        let (r5, r6, r7) = (coeffs[40 + c], coeffs[48 + c], coeffs[56 + c]);
+        if (r1 | r2 | r3 | r5 | r6 | r7) == 0 {
+            let dc_val = d0 << PASS1_BITS;
+            for row in &mut ws {
+                row[ci] = dc_val;
+            }
+            continue;
+        }
+        let col = idct_4_1d(
+            d0,
+            dequant_clamp(r1, quant[8 + c]),
+            dequant_clamp(r2, quant[16 + c]),
+            dequant_clamp(r3, quant[24 + c]),
+            dequant_clamp(r5, quant[40 + c]),
+            dequant_clamp(r6, quant[48 + c]),
+            dequant_clamp(r7, quant[56 + c]),
+        );
+        for r in 0..4 {
+            ws[r][ci] = descale(col[r], PASS1_SHIFT).clamp(-16_384, 16_384);
+        }
+    }
+    for (r, w) in ws.iter().enumerate() {
+        let base = r * stride;
+        if (w[1] | w[2] | w[3] | w[4] | w[5] | w[6]) == 0 {
+            let dc_val = clamp_u8(descale(w[0], PASS1_BITS + 3) + 128);
+            out[base..base + 4].fill(dc_val);
+            continue;
+        }
+        let row = idct_4_1d(w[0], w[1], w[2], w[3], w[4], w[5], w[6]);
+        for c in 0..4 {
+            out[base + c] = clamp_u8(descale(row[c], PASS2_SHIFT) + 128);
+        }
+    }
+}
+
+/// Inverse-transforms a buffered natural-order 8×8 coefficient block at `scale`.
+#[inline]
+pub(crate) fn idct_block_scaled(
+    block: &[i16; 64],
+    quant: &[u16; 64],
+    out: &mut [u8],
+    stride: usize,
+    scale: crate::scale::IdctScale,
+) {
+    match scale {
+        crate::scale::IdctScale::Full => {
+            if block[1..].iter().all(|&v| v == 0) {
+                idct_dc_only(block[0], quant[0], out, stride);
+            } else {
+                idct_8x8(block, quant, out, stride);
+            }
+        }
+        crate::scale::IdctScale::Half => idct_4x4(block, quant, out, stride),
+        crate::scale::IdctScale::Quarter => idct_2x2(block, quant, out, stride),
+        crate::scale::IdctScale::Eighth => idct_1x1(block[0], quant[0], out),
+    }
+}
+
 /// Dequantizes a natural-order 8×8 coefficient block by `quant` (also in natural order), runs the
 /// separable 13-bit fixed-point Loeffler/LLM IDCT in libjpeg's column-then-row order, adds `+128`,
 /// clamps to `0..=255`, and writes the 8×8 result into `out` with row stride `stride` (`>= 8`).

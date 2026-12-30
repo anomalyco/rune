@@ -10,8 +10,9 @@ use crate::color::{
     sample_general_row, upsample_row_integer, vertical_pair_integer,
 };
 use crate::error::{DecodeLimits, JpegError, try_alloc_vec, try_alloc_zeroed};
-use crate::idct::{idct_8x8, idct_dc_only};
+use crate::idct::{idct_8x8, idct_block_scaled, idct_dc_only};
 use crate::info::{ColorSpace, FrameHeader, MAX_COMPONENTS};
+use crate::scale::IdctScale;
 
 /// Sequential row-by-row output sink (`y = 0, 1, ..., height - 1`).
 pub(crate) enum RowSink<'a> {
@@ -96,35 +97,37 @@ pub(crate) struct StripBuffers {
 }
 
 impl StripBuffers {
-    fn total_bytes(frame: &FrameHeader) -> Option<u64> {
+    fn total_bytes(frame: &FrameHeader, block_size: usize) -> Option<u64> {
+        let bs = block_size as u64;
         let mut total = 0u64;
         for i in 0..frame.num_components {
             let c = frame.components[i];
-            let stride = (frame.mcus_x as u64).checked_mul(u64::from(c.h_samp) * 8)?;
-            let height = u64::from(c.v_samp) * 8;
+            let stride = (frame.mcus_x as u64).checked_mul(u64::from(c.h_samp) * bs)?;
+            let height = u64::from(c.v_samp) * bs;
             total = total.checked_add(stride.checked_mul(height)?)?;
         }
         Some(total)
     }
 
-    fn total_stride_bytes(frame: &FrameHeader) -> Option<u64> {
+    fn total_stride_bytes(frame: &FrameHeader, block_size: usize) -> Option<u64> {
+        let bs = block_size as u64;
         let mut total = 0u64;
         for i in 0..frame.num_components {
             let c = frame.components[i];
-            let stride = (frame.mcus_x as u64).checked_mul(u64::from(c.h_samp) * 8)?;
+            let stride = (frame.mcus_x as u64).checked_mul(u64::from(c.h_samp) * bs)?;
             total = total.checked_add(stride)?;
         }
         Some(total)
     }
 
-    fn alloc(frame: &FrameHeader, max_bytes: usize) -> Result<Self, JpegError> {
+    fn alloc(frame: &FrameHeader, block_size: usize, max_bytes: usize) -> Result<Self, JpegError> {
         let mut planes = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut strides = [0usize; MAX_COMPONENTS];
         let mut heights = [0usize; MAX_COMPONENTS];
         for i in 0..frame.num_components {
             let c = frame.components[i];
-            let stride = frame.mcus_x * usize::from(c.h_samp) * 8;
-            let height = usize::from(c.v_samp) * 8;
+            let stride = frame.mcus_x * usize::from(c.h_samp) * block_size;
+            let height = usize::from(c.v_samp) * block_size;
             planes[i] = try_alloc_zeroed(stride * height, max_bytes)?;
             strides[i] = stride;
             heights[i] = height;
@@ -139,17 +142,19 @@ impl StripBuffers {
     }
 }
 
-/// Validates the rolling strip-pool byte budget for `frame` and `filter` against `limits`.
+/// Validates the rolling strip-pool byte budget for `frame`, `block_size`, and `filter` against
+/// `limits`.
 pub(crate) fn check_strip_pool_bytes(
     frame: &FrameHeader,
+    block_size: usize,
     filter: UpsampleFilter,
     limits: DecodeLimits,
 ) -> Result<(), JpegError> {
     let oom = || JpegError::MemoryLimitExceeded { needed: None, max: limits.max_bytes };
-    let strip_bytes = StripBuffers::total_bytes(frame).ok_or_else(oom)?;
+    let strip_bytes = StripBuffers::total_bytes(frame, block_size).ok_or_else(oom)?;
     let need_neighbor = filter == UpsampleFilter::Triangle && frame.max_v > 1;
     let prev_bytes = if need_neighbor {
-        StripBuffers::total_stride_bytes(frame).ok_or_else(oom)?
+        StripBuffers::total_stride_bytes(frame, block_size).ok_or_else(oom)?
     } else {
         0
     };
@@ -174,8 +179,10 @@ pub(crate) fn check_strip_pool_bytes(
 /// Drives MCU-row rendering through a 1-strip or rolling 2-strip pool (preserving the previous
 /// strip's final row and peeking at the next strip's first row so triangle upsampling has zero
 /// seams across MCU-row boundaries).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_rolling_strips<F>(
     frame: &FrameHeader,
+    block_size: usize,
     color_space: ColorSpace,
     format: OutputFormat,
     filter: UpsampleFilter,
@@ -193,11 +200,11 @@ where
     } else {
         fused_ycbcr_config(frame, color_space, format, filter)
     };
-    check_strip_pool_bytes(frame, filter, limits)?;
+    check_strip_pool_bytes(frame, block_size, filter, limits)?;
 
-    let mut cur = StripBuffers::alloc(frame, limits.max_bytes)?;
+    let mut cur = StripBuffers::alloc(frame, block_size, limits.max_bytes)?;
     let mut next = if need_neighbor && frame.mcus_y > 1 {
-        Some(StripBuffers::alloc(frame, limits.max_bytes)?)
+        Some(StripBuffers::alloc(frame, block_size, limits.max_bytes)?)
     } else {
         None
     };
@@ -227,6 +234,7 @@ where
         }
         emit_mcu_row(
             frame,
+            block_size,
             color_space,
             format,
             filter,
@@ -336,8 +344,10 @@ fn emit_mcu_row_fused(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_mcu_row(
     frame: &FrameHeader,
+    block_size: usize,
     color_space: ColorSpace,
     format: OutputFormat,
     filter: UpsampleFilter,
@@ -352,7 +362,7 @@ fn emit_mcu_row(
 ) -> Result<(), JpegError> {
     let w = frame.width as usize;
     let h = frame.height as usize;
-    let mcu_h = frame.max_v * 8;
+    let mcu_h = frame.max_v * block_size;
     let y0 = my * mcu_h;
     let y1 = (y0 + mcu_h).min(h);
     let bpp = format.channels(color_space);
@@ -422,8 +432,10 @@ pub(crate) fn idct_mcu_row_from_coeffs(
     coeffs: &[Vec<i16>; MAX_COMPONENTS],
     quants: &[[u16; 64]; MAX_COMPONENTS],
     my: usize,
+    scale: IdctScale,
     strip: &mut StripBuffers,
 ) {
+    let bs = scale.block_size();
     for i in 0..frame.num_components {
         let c = frame.components[i];
         let h = usize::from(c.h_samp);
@@ -437,8 +449,8 @@ pub(crate) fn idct_mcu_row_from_coeffs(
             for bx in 0..(frame.mcus_x * h) {
                 let off = (by * pbx + bx) * 64;
                 if let Ok(block) = <&[i16; 64]>::try_from(&cbuf[off..off + 64]) {
-                    let dst_slice = &mut strip.planes[i][(vy * 8) * stride + bx * 8..];
-                    idct_block(block, q, dst_slice, stride);
+                    let dst_slice = &mut strip.planes[i][(vy * bs) * stride + bx * bs..];
+                    idct_block_scaled(block, q, dst_slice, stride, scale);
                 }
             }
         }

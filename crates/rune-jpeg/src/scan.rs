@@ -114,6 +114,49 @@ pub(crate) fn decode_block_sequential(
     Ok(false)
 }
 
+/// Decodes the DC coefficient of one sequential (`SOF0`/`SOF1`) 8×8 block and skips its AC
+/// coefficients while still validating run lengths and consuming their payload bits, avoiding the
+/// 128-byte block clear, zigzag scatter, and sign extension for `1/8` DC-only decodes.
+#[inline]
+pub(crate) fn decode_block_sequential_dc_only(
+    br: &mut BitReader<'_>,
+    dc_huff: &HuffmanTable,
+    ac_huff: &HuffmanTable,
+    dc_pred: &mut i32,
+) -> Result<i16, JpegError> {
+    let s = dc_huff.decode(br)?;
+    if s > 15 {
+        return Err(JpegError::InvalidHuffmanCode);
+    }
+    let diff = br.receive_extend(u32::from(s))?;
+    *dc_pred = dc_pred.wrapping_add(diff);
+
+    let mut k = 1usize;
+    while k < 64 {
+        let rs = ac_huff.decode(br)?;
+        let r = rs >> 4;
+        let s = rs & 0x0F;
+        if s == 0 {
+            if r == 15 {
+                if k + 16 > 63 {
+                    return Err(JpegError::InvalidScanData);
+                }
+                k += 16;
+            } else {
+                break;
+            }
+        } else {
+            k += usize::from(r);
+            if k >= 64 {
+                return Err(JpegError::InvalidScanData);
+            }
+            br.read_bits(u32::from(s))?;
+            k += 1;
+        }
+    }
+    Ok(*dc_pred as i16)
+}
+
 #[derive(Clone, Copy)]
 enum SingleScanMode<'a> {
     Seq(&'a HuffmanTable, &'a HuffmanTable),

@@ -466,11 +466,29 @@ fn streamed_jpeg_downscale_parity_unscaled_and_mid_row_cancellation() {
     let lim = ImageLimits::new();
     let jlim = rune_jpeg::DecodeLimits::default();
 
-    // Non-dyadic odd downscale (37x23 -> 11x7) matches full decode + RowDownsampler and area filter.
+    let jopts = rune_jpeg::DecodeOptions::new(jlim);
+    // Sub-2x downscale (37x23 -> 25x16) stays at 1/1 IDCT and matches full decode + RowDownsampler.
     let ref_rgb = rune_jpeg::decode_rgb8(&jpg, jlim).expect("ref rgb8").pixels;
-    let expected_scaled = downsample_rgb_via_rows(w, h, &ref_rgb, 11, 7);
-    let (_, _, expected_area) = mips::downsample_rgb_to_rgba(w, h, &ref_rgb, 11, 7).expect("area");
-    assert_eq!(expected_scaled, expected_area);
+    let expected_sub2 = downsample_rgb_via_rows(w, h, &ref_rgb, 25, 16);
+    let (_, _, expected_area_sub2) =
+        mips::downsample_rgb_to_rgba(w, h, &ref_rgb, 25, 16).expect("area");
+    assert_eq!(expected_sub2, expected_area_sub2);
+    let got_sub2 = crate::decode::jpeg::decode_jpeg_alive(
+        &jpg,
+        lim,
+        Some(mips::ResizeTarget::max_square(25)),
+        &|| true,
+    )
+    .expect("alive")
+    .expect("sub-2x scaled decode");
+    assert_eq!((got_sub2.width, got_sub2.height), (25, 16));
+    assert_eq!(got_sub2.rgba, expected_sub2);
+
+    // Non-dyadic odd >= 2x downscale (37x23 -> 11x7) uses 1/2 IDCT (19x12) + RowDownsampler.
+    let half = rune_jpeg::decode_rgb8_scaled(&jpg, jopts, rune_jpeg::IdctScale::Half)
+        .expect("half rgb8");
+    assert_eq!((half.info.width, half.info.height), (19, 12));
+    let expected_scaled = downsample_rgb_via_rows(19, 12, &half.pixels, 11, 7);
     let target = mips::ResizeTarget::max_square(11);
     let got = crate::decode::jpeg::decode_jpeg_alive(&jpg, lim, Some(target), &|| true)
         .expect("alive")
@@ -501,7 +519,8 @@ fn streamed_jpeg_downscale_parity_unscaled_and_mid_row_cancellation() {
     assert_eq!((full.width, full.height), (w, h));
     assert_eq!(full.rgba, ref_rgba);
 
-    // Mid-decode cancellation inside the 64-row streaming callback (checks: entry, pre-decode, row 0, row 64).
+    // Mid-decode cancellation inside the 64-row streaming callback (13x192 -> 1/2 IDCT 7x96;
+    // checks: entry, pre-decode, row 0, row 64).
     let tall = crate::test_fixtures::encode_jpeg_rgb(13, 192, &gradient_rgb(13, 192), 85, None);
     let checks = AtomicUsize::new(0);
     let cancelled = crate::decode::jpeg::decode_jpeg_alive(
@@ -520,14 +539,17 @@ fn streamed_jpeg_downscale_matches_full_icc_conversion_and_preserves_display_p3(
     let (w, h) = (37u32, 23u32);
     let src = gradient_rgb(w, h);
     let lim = ImageLimits::new();
-    let jlim = rune_jpeg::DecodeLimits::default();
+    let jopts = rune_jpeg::DecodeOptions::new(rune_jpeg::DecodeLimits::default());
     let target = mips::ResizeTarget::max_square(11);
 
     let adobe = crate::test_fixtures::icc_adobe_rgb();
     let adobe_jpg = crate::test_fixtures::encode_jpeg_rgb(w, h, &src, 92, Some(&adobe));
-    let mut ref_adobe = rune_jpeg::decode_rgb8(&adobe_jpg, jlim).expect("ref adobe").pixels;
-    let ref_gamut = crate::icc::apply_rgb(Some(&adobe), None, &mut ref_adobe);
-    let expected_adobe = downsample_rgb_via_rows(w, h, &ref_adobe, 11, 7);
+    let mut ref_adobe =
+        rune_jpeg::decode_rgb8_scaled(&adobe_jpg, jopts, rune_jpeg::IdctScale::Half)
+            .expect("ref adobe");
+    let ref_gamut = crate::icc::apply_rgb(Some(&adobe), None, &mut ref_adobe.pixels);
+    let expected_adobe =
+        downsample_rgb_via_rows(ref_adobe.info.width, ref_adobe.info.height, &ref_adobe.pixels, 11, 7);
     let got_adobe = crate::decode::jpeg::decode_jpeg_alive(&adobe_jpg, lim, Some(target), &|| true)
         .expect("alive")
         .expect("adobe scaled");
@@ -537,8 +559,10 @@ fn streamed_jpeg_downscale_matches_full_icc_conversion_and_preserves_display_p3(
 
     let p3 = crate::test_fixtures::icc_display_p3();
     let p3_jpg = crate::test_fixtures::encode_jpeg_rgb(w, h, &src, 92, Some(&p3));
-    let ref_p3 = rune_jpeg::decode_rgb8(&p3_jpg, jlim).expect("ref p3").pixels;
-    let expected_p3 = downsample_rgb_via_rows(w, h, &ref_p3, 11, 7);
+    let ref_p3 = rune_jpeg::decode_rgb8_scaled(&p3_jpg, jopts, rune_jpeg::IdctScale::Half)
+        .expect("ref p3");
+    let expected_p3 =
+        downsample_rgb_via_rows(ref_p3.info.width, ref_p3.info.height, &ref_p3.pixels, 11, 7);
     let got_p3 = crate::decode::jpeg::decode_jpeg_alive(&p3_jpg, lim, Some(target), &|| true)
         .expect("alive")
         .expect("p3 scaled");
@@ -551,6 +575,7 @@ fn streamed_jpeg_downscale_matches_full_icc_conversion_and_preserves_display_p3(
 fn streamed_jpeg_downscale_dyadic_and_extreme_ratio_parity() {
     let lim = ImageLimits::new();
     let jlim = rune_jpeg::DecodeLimits::default();
+    let jopts = rune_jpeg::DecodeOptions::new(jlim);
 
     for (w, h, dst) in [(2u32, 2u32, 1u32), (4, 4, 1), (32, 32, 16), (256, 256, 1)] {
         let jpg = crate::test_fixtures::encode_jpeg_rgb(w, h, &gradient_rgb(w, h), 92, None);
@@ -558,16 +583,40 @@ fn streamed_jpeg_downscale_dyadic_and_extreme_ratio_parity() {
         let expected_row = downsample_rgb_via_rows(w, h, &ref_rgb, dst, dst);
         let (_, _, expected_area) =
             mips::downsample_rgb_to_rgba(w, h, &ref_rgb, dst, dst).expect("area");
+        let row_diff = expected_row
+            .iter()
+            .zip(&expected_area)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(row_diff <= 1, "{w}x{h}->{dst}x{dst}: RowDownsampler max LSB diff {row_diff} > 1");
+
+        let scale = rune_jpeg::IdctScale::for_target(w, h, dst, dst);
+        let scaled_ref = rune_jpeg::decode_rgb8_scaled(&jpg, jopts, scale).expect("scaled ref");
+        let expected_got = if (scaled_ref.info.width, scaled_ref.info.height) == (dst, dst) {
+            scaled_ref
+                .pixels
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect()
+        } else {
+            downsample_rgb_via_rows(
+                scaled_ref.info.width,
+                scaled_ref.info.height,
+                &scaled_ref.pixels,
+                dst,
+                dst,
+            )
+        };
         let target = mips::ResizeTarget::max_square(dst);
         let got = crate::decode::jpeg::decode_jpeg_alive(&jpg, lim, Some(target), &|| true)
             .expect("alive")
             .expect("dyadic decode");
         assert_eq!((got.width, got.height), (dst, dst));
-        assert_eq!(got.rgba, expected_row, "{w}x{h}->{dst}x{dst} must match RowDownsampler");
+        assert_eq!(got.rgba, expected_got, "{w}x{h}->{dst}x{dst} must match scaled IDCT + sink");
         assert!(got.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
-        let max_diff =
-            got.rgba.iter().zip(&expected_area).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-        assert!(max_diff <= 1, "{w}x{h}->{dst}x{dst}: max LSB diff {max_diff} > 1");
     }
 
     // Pin accepted ±1 LSB dyadic rounding delta (2D linear halving vs separable H+V).
@@ -610,6 +659,67 @@ fn streamed_jpeg_downscale_dyadic_and_extreme_ratio_parity() {
     assert_eq!((wide_got.width, wide_got.height), (1, 1));
     assert_eq!(wide_got.rgba, wide_row);
     assert!(wide_got.rgba.iter().zip(&wide_f64).all(|(a, b)| a.abs_diff(*b) <= 1));
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn streamed_jpeg_reduced_idct_accuracy_and_exif_orientation() {
+    let lim = ImageLimits::new();
+    let jlim = rune_jpeg::DecodeLimits::default();
+    for (w, h) in [(128u32, 96u32), (131, 99)] {
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (30 + (x * 180) / w) as u8;
+                let g = (40 + (y * 170) / h) as u8;
+                let b = (200 - ((x + y) * 140) / (w + h)) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let jpg = crate::test_fixtures::encode_jpeg_rgb(w, h, &rgb, 92, None);
+        let full_rgb = rune_jpeg::decode_rgb8(&jpg, jlim).expect("full rgb").pixels;
+
+        for max_px in [64u32, 32, 16] {
+            let target = mips::ResizeTarget::max_square(max_px);
+            let (tw, th) = target.dimensions(w, h);
+            let ref_rgba = downsample_rgb_via_rows(w, h, &full_rgb, tw, th);
+            let got = crate::decode::jpeg::decode_jpeg_alive(&jpg, lim, Some(target), &|| true)
+                .expect("alive")
+                .expect("reduced decode");
+            assert_eq!((got.width, got.height), (tw, th));
+            let max_err =
+                got.rgba.iter().zip(&ref_rgba).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(max_err <= 8, "{w}x{h}->{tw}x{th}: max_err={max_err}");
+        }
+
+        // EXIF Rotate90 (6) and Rotate270 (8) with non-square target and preserved intrinsic size.
+        for (tag, orient) in [
+            (6u16, crate::decode::orient::Orientation::Rotate90),
+            (8u16, crate::decode::orient::Orientation::Rotate270),
+        ] {
+            let rot_jpg = inject_jpeg_exif_orientation(&jpg, tag);
+            let target = mips::ResizeTarget {
+                width: 12,
+                height: 16,
+                fit: crate::place::SurfaceFit::Fit,
+                preserve_intrinsic: true,
+            };
+            let sensor = target.for_sensor_orientation(true);
+            let (stw, sth) = sensor.dimensions(w, h);
+            let got = crate::decode::jpeg::decode_jpeg_alive(&rot_jpg, lim, Some(target), &|| true)
+                .expect("alive")
+                .expect("rotated reduced decode");
+            assert_eq!((got.width, got.height), (sth, stw));
+            assert_eq!(got.intrinsic, Some([h as f32, w as f32]));
+
+            let ref_sensor = downsample_rgb_via_rows(w, h, &full_rgb, stw, sth);
+            let (_, _, ref_rot) =
+                scaled::apply_orientation_rgba(stw, sth, ref_sensor, orient).expect("rotate ref");
+            let max_err =
+                got.rgba.iter().zip(&ref_rot).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(max_err <= 8, "{w}x{h} tag={tag}: max_err={max_err}");
+        }
+    }
 }
 
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]

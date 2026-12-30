@@ -283,14 +283,14 @@ fn rolling_strips_fused_matches_callback_across_mcu_boundaries() {
                         fill_deterministic_strip(my, &frame, s, seed);
                         Ok(())
                     };
-                    run_rolling_strips(&frame, cs, format, filter, lim, RowSink::Callback(&mut cb), fill)
+                    run_rolling_strips(&frame, 8, cs, format, filter, lim, RowSink::Callback(&mut cb), fill)
                         .expect("callback strip render");
                     let mut got_s = vec![0x5Au8; total];
-                    run_rolling_strips(&frame, cs, format, filter, lim, RowSink::Slice(&mut got_s), fill)
+                    run_rolling_strips(&frame, 8, cs, format, filter, lim, RowSink::Slice(&mut got_s), fill)
                         .expect("slice strip render");
                     assert_eq!(got_s, ref_cb, "slice ci={ci} {w}x{h} {filter:?} {format:?}");
                     let mut got_a = Vec::with_capacity(total);
-                    run_rolling_strips(&frame, cs, format, filter, lim, RowSink::Append(&mut got_a), fill)
+                    run_rolling_strips(&frame, 8, cs, format, filter, lim, RowSink::Append(&mut got_a), fill)
                         .expect("append strip render");
                     assert_eq!(got_a, ref_cb, "append ci={ci} {w}x{h} {filter:?} {format:?}");
                 }
