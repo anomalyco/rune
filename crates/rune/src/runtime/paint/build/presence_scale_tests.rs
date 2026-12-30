@@ -430,3 +430,51 @@ fn exiting_screen_text_descendant_past_present_len_blocks_gpu_presence_scale() {
         "exiting screen_text descendant must block GPU presence-scale hoisting",
     );
 }
+
+#[test]
+fn default_fade_revived_right_after_exit_starts_never_scales_or_emits_affine_layer() {
+    fn view(second: &bool, _: &mut Cx<bool>) -> El {
+        let key = if *second { "page-b" } else { "page-a" };
+        col().size(320.0, 240.0).child(
+            col()
+                .key(key)
+                .size(200.0, 100.0)
+                .child(text(key).font(TextStyle::new(14.0, 400.0)).color(Color::WHITE))
+                .child(text("second child").font(TextStyle::new(12.0, 400.0)).color(Color::WHITE)),
+        )
+    }
+
+    for spatial in [false, true] {
+        let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(spatial);
+        for exit_dt in [0.0_f64, 0.0005, 0.001, 0.002] {
+            let mut rt = Runtime::new(false, view, (320.0, 240.0), Env::new(true, 1.0));
+            rt.set_system_reduced_motion(false);
+            rt.set_paint_keep_strict(true);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+
+            rt.update(|second, _| *second = true);
+            rt.frame(exit_dt);
+
+            rt.update(|second, _| *second = false);
+            for (step, dt) in std::iter::repeat_n(0.001_f64, 10)
+                .chain(std::iter::repeat_n(1.0 / 60.0, 10))
+                .enumerate()
+            {
+                rt.frame(dt);
+                let tag = format!("spatial={spatial} exit_dt={exit_dt} step={step}");
+                assert_eq!(rt.paint_keep_mismatches(), 0, "{tag}: strict PaintKeep mismatch");
+                let page_a = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some("page-a") && !e.exiting)
+                    .expect("revived page-a");
+                assert_eq!(page_a.scale, 1.0, "{tag}: plain fade must never scale");
+                assert!(
+                    rt.instances.iter().all(|q| !q.is_affine_layer()),
+                    "{tag}: plain fade must not emit an affine layer",
+                );
+            }
+        }
+    }
+}

@@ -281,9 +281,10 @@ impl Dev {
             // Keep the current look at p, land exactly on identity at 1.
             let cur = lerp(&self.fx_a, &self.fx_b, p);
             let q = (1.0 - p).max(1e-3);
-            // differs from dev: dev solved only lanes 0..8, so the drawn-shape lane jumped.
+            // differs from dev: dev solved only lanes 0..8, and used `(cur - id * p) / q`, which
+            // pulled unit-identity lanes (opacity, scale, draw) toward 0 once `q` hit its floor.
             for k in 0..9 {
-                self.fx_a[k] = (cur[k] - IDENTITY[k] * p) / q;
+                self.fx_a[k] = IDENTITY[k] + (cur[k] - IDENTITY[k]) / q;
             }
         }
         self.fx_b = IDENTITY;

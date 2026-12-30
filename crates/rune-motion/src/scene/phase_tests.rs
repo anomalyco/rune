@@ -291,3 +291,94 @@ fn velocity_scale_preserves_symmetric_and_bounds_asymmetric_pairs() {
     ortho_at1[5] = -19.0;
     assert_eq!(spatial_velocity_scale(&ins, &FX_ID, &ortho_rem, &ortho_at1, true), 0.0);
 }
+
+#[test]
+fn revive_near_exit_start_keeps_identity_lanes_and_velocity() {
+    let fade = Transition::default();
+    let ins = fade.insertion.kit_rules(false);
+    let rem = fade.removal.kit_rules(true);
+    for p in [0.999_f32, 0.9995, 0.9999, 1.0, 1.01] {
+        let (mut state, mut generation) = (Presence::LANDED, 0);
+        step(
+            &mut state,
+            &mut generation,
+            Event::Exit { p: 1.0, p_fx: 1.0, rem, exit: Anim::INSTANT, fx_exit: None },
+        );
+        let acts = step(
+            &mut state,
+            &mut generation,
+            Event::Revive { p, p_fx: p, ins, entrance: Anim::INSTANT, fx_entrance: None },
+        );
+        let (at0, at1) = state.pair();
+        assert_eq!(*at1, FX_ID, "p={p}: at1 must remain identity");
+        for k in SPATIAL_LANES {
+            assert_eq!(at0[k], FX_ID[k], "p={p}: spatial lane {k} drifted from identity");
+        }
+        let vel_scale = acts.into_iter().find_map(|a| match a {
+            Act::RunScaled { vel_scale, .. } => Some(vel_scale),
+            _ => None,
+        });
+        if p <= 1.0 {
+            assert_eq!(vel_scale, Some(1.0), "p={p}: plain fade must keep inherited velocity");
+        }
+    }
+
+    // Split effects curve where opacity is still resting at 1.0 near the start of exit.
+    let slide = Transition::move_edge(Edge::Leading).fade_last(0.01);
+    let (mut state, mut generation) = (Presence::LANDED, 0);
+    step(
+        &mut state,
+        &mut generation,
+        Event::Exit {
+            p: 1.0,
+            p_fx: 1.0,
+            rem: slide.removal.kit_rules(true),
+            exit: Anim::INSTANT,
+            fx_exit: Some(Anim::INSTANT),
+        },
+    );
+    step(
+        &mut state,
+        &mut generation,
+        Event::Revive {
+            p: 0.9995,
+            p_fx: 0.9995,
+            ins: slide.insertion.kit_rules(false),
+            entrance: Anim::INSTANT,
+            fx_entrance: Some(Anim::INSTANT),
+        },
+    );
+    let at0 = state.pair().0;
+    assert_eq!(at0[0], 1.0, "opaque exit revived near start must not invent a fade");
+    assert_eq!(at0[1], 1.0, "non-scaling exit revived near start must keep unit scale");
+    assert_eq!(at0[8], 1.0, "non-drawing exit revived near start must keep unit draw");
+
+    // Scaling exit revived inside the `1e-3` floor stays bounded between its endpoint and 1.0.
+    let scaled = Transition::scale(0.9);
+    let (mut state, mut generation) = (Presence::LANDED, 0);
+    step(
+        &mut state,
+        &mut generation,
+        Event::Exit {
+            p: 1.0,
+            p_fx: 1.0,
+            rem: scaled.removal.kit_rules(true),
+            exit: Anim::INSTANT,
+            fx_exit: None,
+        },
+    );
+    step(
+        &mut state,
+        &mut generation,
+        Event::Revive {
+            p: 0.9995,
+            p_fx: 0.9995,
+            ins: scaled.insertion.kit_rules(false),
+            entrance: Anim::INSTANT,
+            fx_entrance: None,
+        },
+    );
+    let scale_at0 = state.pair().0[1];
+    assert!((0.9..=1.0).contains(&scale_at0), "expected bounded scale, got {scale_at0}");
+    assert!((scale_at0 - 0.95).abs() < 1e-4, "expected ~0.95, got {scale_at0}");
+}
