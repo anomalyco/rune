@@ -148,7 +148,7 @@ impl<S: 'static> Canvas<S> {
             Body::El(e) => e,
             Body::Scaled(f) => f(scale),
         };
-        let content = content.absolute(x, y).size(cw, ch).origin(0.0, 0.0).scale(scale).live_offset(zoom.pan_live_binding());
+        let content = content.absolute(x, y).unmirrored().size(cw, ch).origin(0.0, 0.0).scale(scale).live_offset(zoom.pan_live_binding());
         let cursor = match (zoom.panning(), zoom.overflows()) {
             (true, _) => Cursor::Grabbing,
             (false, true) => Cursor::Grab,

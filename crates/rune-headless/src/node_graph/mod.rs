@@ -129,6 +129,8 @@ mod look_tests;
 #[cfg(test)]
 mod multigraph_tests;
 #[cfg(test)]
+mod rtl_tests;
+#[cfg(test)]
 mod style_tests;
 #[cfg(test)]
 mod sync_fast_tests;
