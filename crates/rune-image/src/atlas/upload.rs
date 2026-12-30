@@ -43,7 +43,7 @@ impl CpuRelease {
     }
 }
 
-enum LiveSlotResult {
+pub(super) enum LiveSlotResult {
     None,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     StreamFallbackFrame(usize),
@@ -647,7 +647,7 @@ impl ImageAtlas {
     /// set, and reports the actual frame so the caller keeps `slot.frame` accurate. For
     /// `with_gpu_only(true)` stills, reports whether CPU pixels were uploaded (and may now be
     /// released) or were already released (and must trigger an async re-decode).
-    fn read_live_slot(
+    pub(super) fn read_live_slot(
         slot: &Slot,
         level: usize,
         #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_variables))]

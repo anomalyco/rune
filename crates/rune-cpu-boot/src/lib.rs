@@ -72,6 +72,8 @@ mod spatial_scroll_tests;
 #[cfg(test)]
 mod spatial_span_tests;
 #[cfg(test)]
+mod subtree_tests;
+#[cfg(test)]
 mod tests;
 
 pub use drift::{Drift, Pixels, drift, drift_wanted, last_drift};
@@ -244,13 +246,6 @@ impl<'a> Scene<'a> {
     /// `size` (device pixels) target cleared to `clear` (`Runtime::clear_color`), blending in
     /// sRGB encoding as windows do by default.
     pub fn new(instances: &'a [Instance], atlas: &'a Atlas, images: &'a ImageAtlas, size: (u32, u32), clear: [f32; 4]) -> Self {
-        let glyph_pages = (0..atlas.page_count()).map(|p| {
-            match atlas.page_data(p) {
-                Some(data) if !data.is_empty() => std::borrow::Cow::Borrowed(data),
-                _ if atlas.has_sparse_masks(p) => std::borrow::Cow::Owned(atlas.read_page_alpha(p)),
-                _ => std::borrow::Cow::Borrowed(&[][..]),
-            }
-        }).collect();
         let images = images.pages.iter().enumerate().map(|(index, p)| {
             if !p.data().is_empty() {
                 Image {
@@ -271,6 +266,17 @@ impl<'a> Scene<'a> {
                     page_id: p.page_id(),
                     content_gen: p.content_gen(),
                 }
+            }
+        }).collect();
+        Self::from_image_pages(instances, atlas, images, size, clear)
+    }
+
+    fn from_image_pages(instances: &'a [Instance], atlas: &'a Atlas, images: SmallPages<Image<'a>, 4>, size: (u32, u32), clear: [f32; 4]) -> Self {
+        let glyph_pages = (0..atlas.page_count()).map(|p| {
+            match atlas.page_data(p) {
+                Some(data) if !data.is_empty() => std::borrow::Cow::Borrowed(data),
+                _ if atlas.has_sparse_masks(p) => std::borrow::Cow::Owned(atlas.read_page_alpha(p)),
+                _ => std::borrow::Cow::Borrowed(&[][..]),
             }
         }).collect();
         Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, effect_backdrops: &[], root_instances: instances, root_index_offset: 0, origin: [0.0; 2], in_layer: false, effects_unchanged: false, cpu_effects: false, degraded: false, dither: true, spatial_nodes: &[SpatialNode::IDENTITY], sw_fx: software_fx::SoftwareFx::default() }

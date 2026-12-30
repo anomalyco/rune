@@ -13,6 +13,7 @@ use crate::slots::{Slot, SlotExposure, Slots};
 mod allocate;
 mod blocks;
 mod budget;
+mod capture;
 mod dirty;
 mod hold;
 mod index;
