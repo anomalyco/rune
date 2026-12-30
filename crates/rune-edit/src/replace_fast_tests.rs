@@ -350,3 +350,175 @@ fn single_line_plain_paste_joins_lines_with_space_and_keeps_secure_stripping() {
         assert_eq!(secure.text, want, "secure paste for {input:?}");
     }
 }
+
+#[test]
+fn plain_field_edits_clear_pristine() {
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::default() };
+
+    // Typing and undo/redo.
+    let mut typed = TextEdit::new("abc");
+    assert!(typed.is_pristine());
+    typed.key(&key(Key::Text("x".into())), None);
+    assert_eq!(typed.text, "abcx");
+    assert!(!typed.is_pristine());
+    typed.undo();
+    assert_eq!(typed.text, "abc");
+    assert!(!typed.is_pristine());
+    typed.redo();
+    assert_eq!(typed.text, "abcx");
+    assert!(!typed.is_pristine());
+    typed.replace_text("abc");
+    assert!(typed.is_pristine(), "replace_text re-arms pristine");
+
+    // Typing into an initially empty plain field must not make it pristine.
+    let mut empty = TextEdit::new("");
+    assert!(!empty.is_pristine());
+    empty.key(&key(Key::Text("a".into())), None);
+    assert_eq!(empty.text, "a");
+    assert!(!empty.is_pristine());
+
+    // Paste and insert.
+    let mut pasted = TextEdit::new("abc");
+    pasted.paste("x");
+    assert_eq!(pasted.text, "abcx");
+    assert!(!pasted.is_pristine());
+
+    let mut inserted = TextEdit::new("abc");
+    inserted.insert("x");
+    assert_eq!(inserted.text, "abcx");
+    assert!(!inserted.is_pristine());
+
+    // IME preedit leaves pristine intact; commit clears it.
+    let mut ime = TextEdit::new("abc");
+    ime.ime(&Ime::Preedit("x".into(), None, Vec::new()));
+    assert!(ime.is_pristine());
+    ime.ime(&Ime::Commit("x".into()));
+    assert_eq!(ime.text, "abcx");
+    assert!(!ime.is_pristine());
+
+    // Backspace and Delete (no-op at boundaries stays pristine; real delete clears it).
+    let mut bs = TextEdit::new("abc");
+    bs.set_caret(0);
+    bs.key(&key(Key::Backspace), None);
+    assert_eq!(bs.text, "abc");
+    assert!(bs.is_pristine());
+    bs.set_caret(3);
+    bs.key(&key(Key::Backspace), None);
+    assert_eq!(bs.text, "ab");
+    assert!(!bs.is_pristine());
+
+    let mut del = TextEdit::new("abc");
+    del.set_caret(3);
+    del.key(&key(Key::Delete), None);
+    assert_eq!(del.text, "abc");
+    assert!(del.is_pristine());
+    del.set_caret(0);
+    del.key(&key(Key::Delete), None);
+    assert_eq!(del.text, "bc");
+    assert!(!del.is_pristine());
+
+    // Cut of a selection.
+    let mut cut = TextEdit::new("abc");
+    cut.set_selection(1, 2);
+    let out = cut.key(
+        &KeyEvent { key: Key::Text("x".into()), mods: Mods { cmd: true, ..Mods::default() } },
+        None,
+    );
+    assert_eq!(out.copy.as_deref(), Some("b"));
+    assert_eq!(cut.text, "ac");
+    assert!(!cut.is_pristine());
+
+    // Multi-line Enter and amend_text preservation.
+    let mut nl = TextEdit::new("abc").with_return_inserts_newline(true);
+    nl.set_single_line(false);
+    nl.key(&key(Key::Enter), None);
+    assert_eq!(nl.text, "abc\n");
+    assert!(!nl.is_pristine());
+    nl.amend_text("abc\nd");
+    assert!(!nl.is_pristine());
+
+    let mut amended = TextEdit::new("abc");
+    amended.amend_text("abcd");
+    assert!(amended.is_pristine());
+}
+
+#[test]
+fn edited_plain_field_becoming_secure_preserves_text() {
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::default() };
+
+    // Multi-line plain field edited before becoming secure keeps typed text on insert and delete.
+    let mut multi = TextEdit::new("abc");
+    multi.set_single_line(false);
+    multi.paste("x");
+    multi.set_secure(true);
+    assert!(multi.is_secure() && multi.is_masked());
+    assert!(!multi.has_history());
+    assert!(!multi.is_pristine());
+    multi.paste("y");
+    assert_eq!(multi.text, "abcxy");
+    multi.key(&key(Key::Backspace), None);
+    assert_eq!(multi.text, "abcx");
+    multi.undo();
+    assert_eq!(multi.text, "abcx");
+    assert!(!multi.has_history());
+
+    // App reset via replace_text re-arms pristine replacement on hidden multi-line secure fields.
+    multi.replace_text("saved");
+    assert!(multi.is_pristine());
+    multi.paste("fresh");
+    assert_eq!(multi.text, "fresh");
+    assert!(!multi.is_pristine());
+
+    // Initially empty multi-line field typed into before becoming secure also keeps its text.
+    let mut from_empty = TextEdit::new("");
+    from_empty.set_single_line(false);
+    from_empty.key(&key(Key::Text("a".into())), None);
+    from_empty.set_secure(true);
+    from_empty.key(&key(Key::Text("b".into())), None);
+    assert_eq!(from_empty.text, "ab");
+
+    // Unedited multi-line field becoming secure stays pristine and replaces on first edit.
+    let mut untouched = TextEdit::new("abc");
+    untouched.set_single_line(false);
+    untouched.set_secure(true);
+    assert!(untouched.is_pristine());
+    untouched.paste("y");
+    assert_eq!(untouched.text, "y");
+    assert!(!untouched.is_pristine());
+
+    // Single-line plain field edited before becoming secure keeps its text and clears history.
+    let mut single = TextEdit::new("abc");
+    single.set_single_line(true);
+    single.key(&key(Key::Text("x".into())), None);
+    single.set_secure(true);
+    assert!(single.is_secure() && single.is_masked());
+    assert!(!single.has_history());
+    assert!(!single.is_pristine());
+    single.paste("y");
+    assert_eq!(single.text, "abcxy");
+    single.key(&key(Key::Backspace), None);
+    assert_eq!(single.text, "abcx");
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn undo_and_redo_of_restored_history_clear_pristine() {
+    let mut src = TextEdit::new("abc");
+    src.paste("x");
+    let saved_undo = src.history_json(8, 1 << 20).expect("history json");
+
+    let mut reloaded = TextEdit::new("abcx");
+    assert!(reloaded.restore_history_json(&saved_undo));
+    assert!(reloaded.is_pristine());
+    reloaded.undo();
+    assert_eq!(reloaded.text, "abc");
+    assert!(!reloaded.is_pristine());
+
+    let saved_redo = reloaded.history_json(8, 1 << 20).expect("redo history json");
+    let mut reloaded_redo = TextEdit::new("abc");
+    assert!(reloaded_redo.restore_history_json(&saved_redo));
+    assert!(reloaded_redo.is_pristine());
+    reloaded_redo.redo();
+    assert_eq!(reloaded_redo.text, "abcx");
+    assert!(!reloaded_redo.is_pristine());
+}

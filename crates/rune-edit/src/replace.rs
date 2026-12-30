@@ -308,6 +308,7 @@ impl TextEdit {
                 self.blocks.invalidate_cache();
             }
             self.splice_text((a, b), s);
+            self.mark_edited();
             return;
         }
         let removed_lines = count_newlines(&self.text.as_bytes()[a..b]);
