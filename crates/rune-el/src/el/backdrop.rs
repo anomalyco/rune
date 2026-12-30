@@ -10,6 +10,12 @@ use crate::color_matrix::ColorMatrix;
 /// fill tint, border, and children composite on top. Requires `sigma > 0.0`: a `sigma <= 0.0`
 /// blur is a no-op and discards any attached colour-matrix filters.
 ///
+/// For refractive Liquid Glass optics (edge bevel refraction, chromatic dispersion, and specular
+/// rim highlights) over in-window content, use `rune_fx::Fx::lens` (`LensParams`) with
+/// [`El::effect_backdrop`](El::effect_backdrop). To compile both plain and filtered
+/// `BackdropBlur` pipelines off-thread ahead of first use on native, pass
+/// `PrewarmEffects::BACKDROP_BLUR` to `App::prewarm_effects` or `WindowSpec::prewarm_effects`.
+///
 /// Implements `From<f32>` so plain `el().backdrop_blur(12.0)` stays unchanged and defaults to
 /// [`ColorMatrix::IDENTITY`] with zero extra GPU or CPU overhead:
 ///

@@ -52,6 +52,18 @@ pub(crate) fn build_backdrop_blur_impl(
     .ok()
     .flatten()?;
     if !cancelled() && let Some(blit) = blit { blit.publish(device); }
+    // Warm non-identity ColorMatrix filter composites in their own error scope so a filter
+    // failure never discards the plain backdrop-blur pipelines or poisons DevicePipelineCache.
+    if !cancelled()
+        && let Ok(filter) = checked_build(device, || {
+            backdrop_blur::filter::WarmedBackdropFilter::build_uncached(
+                device, bind_layout, uber_key, format, layer_format, cancelled,
+            )
+        })
+        && !cancelled()
+    {
+        filter.publish(device);
+    }
     Some(blur)
 }
 

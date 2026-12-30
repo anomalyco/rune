@@ -38,7 +38,8 @@ impl PrewarmEffects {
     pub const PLUS_LIGHTER: Self = Self(1 << 1);
     /// Gaussian layer blur (`El::blur`).
     pub const LAYER_BLUR: Self = Self(1 << 2);
-    /// Backdrop blur (`El::backdrop_blur`).
+    /// Backdrop blur (`El::backdrop_blur`), including non-identity `ColorMatrix` filter composite
+    /// pipelines on native.
     pub const BACKDROP_BLUR: Self = Self(1 << 3);
     /// Opt-in affine/perspective layer transform composite pipelines (precompiled DXBC on Windows).
     pub const AFFINE: Self = Self(1 << 4);
