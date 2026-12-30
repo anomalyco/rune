@@ -417,3 +417,116 @@ fn backdrop_filter_pipelines_cache_in_device_cache_and_survive_idle_shader_drop(
         );
     });
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prewarm_backdrop_blur_warms_filter_pipelines_without_allocating_filter_state() {
+    use bytemuck::Zeroable;
+
+    use crate::render::{
+        Instance, KIND_BACKDROP_BLUR, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, PrewarmEffects,
+    };
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
+    let cache = crate::render::pipelines::cache::for_device(&gpu.device)
+        .expect("headless GPU must register DevicePipelineCache");
+    let precompiled = crate::render::pipelines::cache::pass_precompiled();
+    let layer_fmt = renderer.layer_format();
+    let target = Offscreen::new(&gpu.device, 64, 48);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+
+    let rect = |bounds, fill| Instance {
+        rect: bounds,
+        fill,
+        clip: NO_CLIP,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        ..Instance::zeroed()
+    };
+    let draw = |renderer: &mut Renderer, atlas: &mut crate::text::Atlas, instances: &[Instance]| {
+        renderer.prepare(&gpu.device, &gpu.queue, atlas, instances, (target.width, target.height));
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0; 4]);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        target.read(&gpu.device)
+    };
+
+    // Frame 1: plain rect, then warm BACKDROP_BLUR off-thread.
+    let _ = draw(&mut renderer, &mut atlas, &[rect([0.0, 0.0, 64.0, 48.0], [1.0, 0.0, 0.0, 1.0])]);
+    #[cfg(target_os = "windows")]
+    let (fallbacks, _tap) = {
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&seen);
+        let guard = crate::tap_diagnostics(move |diag| {
+            if diag.code() == crate::DiagnosticCode::ShaderPrecompiledFallback
+                && diag.message().contains("backdrop blur filter composite")
+            {
+                sink.lock().unwrap().push(diag.message().to_owned());
+            }
+        });
+        (seen, guard)
+    };
+    renderer.warm_effects(&gpu.device);
+    renderer.wait_effect_warm();
+    renderer.wait_pinned();
+
+    #[cfg(target_os = "windows")]
+    if gpu.backend() == rune_gpu::Backend::Dx12 {
+        let list = fallbacks.lock().unwrap();
+        assert!(list.is_empty(), "BACKDROP_BLUR filter prewarm fell back from DXBC: {:?}", *list);
+    }
+
+    // Both surface and layer-format filtered composite pipelines are cached with no retained
+    // ShaderModules, and no BackdropBlur / BackdropFilterGpu GPU buffers are allocated yet.
+    assert!(renderer.backdrop_blur_fx().is_none());
+    let base = cache
+        .get_backdrop_filter_base(renderer.uber_key, precompiled)
+        .expect("BACKDROP_BLUR prewarm must cache BackdropFilterGpu base layouts");
+    assert!(base.shaders.is_none(), "prewarmed BackdropFilterGpu must drop temporary shader modules");
+    assert!(
+        cache.get_backdrop_filter_pipeline(renderer.uber_key, OFFSCREEN_FORMAT, precompiled).is_some(),
+        "BACKDROP_BLUR prewarm must cache surface-format filter composite pipelines",
+    );
+    assert!(
+        cache.get_backdrop_filter_pipeline(renderer.uber_key, layer_fmt, precompiled).is_some(),
+        "BACKDROP_BLUR prewarm must cache layer-format filter composite pipelines",
+    );
+
+    // First filtered BackdropBlur frame reuses the prewarmed pipelines with zero new compiles and
+    // zero ShaderModule recreation.
+    #[cfg(feature = "test-gpu-counters")]
+    let before = gpu.device.get_internal_counters().hal.render_pipelines.read();
+    let filtered = [
+        rect([0.0, 0.0, 64.0, 48.0], [1.0, 0.0, 0.0, 1.0]),
+        Instance {
+            rect: [0.0, 0.0, 64.0, 48.0],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            clip: NO_CLIP,
+            params: [8.0, KIND_BACKDROP_BLUR, BACKDROP_FILTER_PARAM, 1.0],
+            ..Instance::zeroed()
+        },
+    ];
+    renderer.set_backdrop_filters(&[BackdropFilterDraw::new(1, ColorMatrix::saturate(0.0))]);
+    let pixels = draw(&mut renderer, &mut atlas, &filtered);
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(
+        gpu.device.get_internal_counters().hal.render_pipelines.read() - before,
+        0,
+        "first filtered backdrop blur frame must reuse prewarmed pipelines",
+    );
+    let filter_gpu = renderer
+        .backdrop_blur_fx()
+        .and_then(|b| b.filter.as_ref())
+        .expect("filtered frame must instantiate BackdropFilterGpu");
+    assert!(filter_gpu.shaders.is_none(), "cache hit must not recreate filter ShaderModules");
+    let mid = ((24 * 64 + 32) * 4) as usize;
+    let (c0, c1, c2) = (pixels[mid], pixels[mid + 1], pixels[mid + 2]);
+    assert!(
+        c0 > 20 && (c0 as i16 - c1 as i16).abs() <= 2 && (c1 as i16 - c2 as i16).abs() <= 2,
+        "expected desaturated pixel, got {:?}",
+        &pixels[mid..mid + 4],
+    );
+}
