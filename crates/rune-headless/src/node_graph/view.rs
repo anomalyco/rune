@@ -64,6 +64,7 @@ pub struct ErasedNodeGraph {
     padding: f32,
     overscan: f32,
     read_only: bool,
+    show_ports: bool,
     show_edge_labels: bool,
     follow_focus: bool,
     arrow_keys: ArrowKeys,
@@ -93,6 +94,7 @@ pub(super) struct SharedCtx {
     pub on_change: Option<NodeGraphChangeHandler>,
     pub on_node_activate: Option<NodeGraphNodeActivateHandler>,
     pub read_only: bool,
+    pub show_ports: bool,
     pub follow_focus: bool,
     pub arrow_keys: ArrowKeys,
     pub nudge_step: f32,
@@ -148,6 +150,7 @@ impl ErasedNodeGraph {
             padding: 32.0,
             overscan: 120.0,
             read_only: false,
+            show_ports: true,
             show_edge_labels: true,
             follow_focus: true,
             arrow_keys: ArrowKeys::Nudge,
@@ -288,6 +291,9 @@ impl ErasedNodeGraph {
         self.read_only = read_only;
         self
     }
+
+    /// Shows or hides port handles (default `true`); when `false`, edge markers trim at radius `0.0`.
+    pub fn show_ports(mut self, show: bool) -> Self { self.show_ports = show; self }
 
     /// Controls whether midpoint edge label pills are displayed (default `true`).
     pub fn show_edge_labels(mut self, show: bool) -> Self {
@@ -499,6 +505,7 @@ impl ErasedNodeGraph {
         let (scale, [ox, oy]) =
             state.measure_viewport(viewport, self.padding, self.min_scale, self.max_scale);
         state.set_cached_port_style_for(self.port_style_for.clone());
+        state.set_cached_show_ports(self.show_ports);
         state.prepare_build(look, self.grid, self.overscan);
 
         let effective_wheel_mode = self.wheel_mode.unwrap_or_else(|| state.wheel_mode());
@@ -515,6 +522,7 @@ impl ErasedNodeGraph {
             on_change: self.on_change,
             on_node_activate: self.on_node_activate,
             read_only: self.read_only,
+            show_ports: self.show_ports,
             follow_focus: self.follow_focus,
             arrow_keys: self.arrow_keys,
             nudge_step: self.nudge_step,
@@ -535,7 +543,7 @@ impl ErasedNodeGraph {
             let selected = state.is_node_selected(&node.id);
             let dragging = state.is_node_actively_dragged(&node.id);
             let drop_target = state.phase().drop_target() == Some(&node.id);
-            let cull_rect = if node.ports.is_empty() {
+            let cull_rect = if !self.show_ports || node.ports.is_empty() {
                 eff_rect
             } else {
                 let pad = if has_per_port_styles {

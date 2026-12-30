@@ -616,3 +616,39 @@ fn kit_node_graph_forwards_labels_and_labels_rc() {
     rt.frame(1.0 / 60.0);
     assert_eq!(find_a11y(&rt.accessibility_json(), "kit-lbl").unwrap()["name"], "Graphe RC");
 }
+
+#[test]
+fn kit_node_graph_forwards_show_ports() {
+    struct App {
+        graph: NodeGraphState,
+        kit: Kit,
+        show_ports: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let g = NodeGraph::new(|a: &mut App| &mut a.graph)
+            .key("kit-sp")
+            .show_ports(s.show_ports)
+            .build(&s.graph, [400.0, 300.0], &s.kit);
+        col().size(400.0, 300.0).child(g)
+    }
+
+    let mut graph = NodeGraphState::new();
+    graph.add_node(
+        GraphNode::new("a", "Alpha", [-80.0, -40.0])
+            .port(PortSpec::output("out", "Out")),
+    );
+    let mut rt = Runtime::new(
+        App { graph, kit: Kit::neutral(true), show_ports: false },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let out_key = port_el_key("kit-sp", &"a".into(), &"out".into());
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some(out_key.as_str())));
+
+    rt.update(|s, _| s.show_ports = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some(out_key.as_str())));
+}

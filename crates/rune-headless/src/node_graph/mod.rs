@@ -134,6 +134,8 @@ mod look_tests;
 #[cfg(test)]
 mod multigraph_tests;
 #[cfg(test)]
+mod ports_tests;
+#[cfg(test)]
 mod rtl_tests;
 #[cfg(test)]
 mod style_tests;

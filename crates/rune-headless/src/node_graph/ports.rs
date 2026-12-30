@@ -219,23 +219,25 @@ pub(super) fn build_node_el(
         drop_target,
     );
 
-    let mut children = Vec::with_capacity(node.ports.len() + 1);
+    let mut children = Vec::with_capacity(if shared.show_ports { node.ports.len() + 1 } else { 1 });
     children.push(body.size(w, h));
-    for port in &node.ports {
-        if let Some(anchor) = port_local_anchor_for_size(node, eff_size, &port.id) {
-            children.push(build_port_el(
-                state,
-                node,
-                port,
-                anchor,
-                selected,
-                scale,
-                default_port_shape,
-                port_style_for,
-                port_renderer,
-                shared,
-                look,
-            ));
+    if shared.show_ports {
+        for port in &node.ports {
+            if let Some(anchor) = port_local_anchor_for_size(node, eff_size, &port.id) {
+                children.push(build_port_el(
+                    state,
+                    node,
+                    port,
+                    anchor,
+                    selected,
+                    scale,
+                    default_port_shape,
+                    port_style_for,
+                    port_renderer,
+                    shared,
+                    look,
+                ));
+            }
         }
     }
 
@@ -554,6 +556,19 @@ fn build_port_el(
         hit_size,
     };
 
+    let visual = port_renderer(port, port_ctx).inert().a11y_hidden();
+    let base = el()
+        .key(port_el_key(&shared.graph_key, &node.id, &port.id))
+        .absolute(anchor[0] - hit_size * 0.5, anchor[1] - hit_size * 0.5)
+        .unmirrored()
+        .size(hit_size, hit_size)
+        .center()
+        .radius(hit_size * 0.5)
+        .child(visual);
+    if shared.read_only {
+        return base.inert().a11y_hidden();
+    }
+
     let accessible_label = shared.label_text(NodeGraphLabel::Port {
         label: &port.label,
         direction: port.direction,
@@ -562,7 +577,7 @@ fn build_port_el(
         node: &node.title,
         data_type: port.data_type.as_deref(),
         keyboard_target: is_kbd_target,
-        read_only: shared.read_only,
+        read_only: false,
     });
 
     let drag_ctx = shared.clone();
@@ -571,20 +586,12 @@ fn build_port_el(
     let key_ep = endpoint;
     let port_label = port.label.clone();
 
-    let visual = port_renderer(port, port_ctx).inert().a11y_hidden();
-
-    el().key(port_el_key(&shared.graph_key, &node.id, &port.id))
-        .role("button")
+    base.role("button")
         .role_description(shared.label_text(NodeGraphLabel::PortRole))
         .label(accessible_label)
         .description(description)
-        .absolute(anchor[0] - hit_size * 0.5, anchor[1] - hit_size * 0.5)
-        .unmirrored()
-        .size(hit_size, hit_size)
-        .center()
-        .radius(hit_size * 0.5)
         .focusable(true)
-        .cursor(if shared.read_only { Cursor::Default } else { Cursor::Crosshair })
+        .cursor(Cursor::Crosshair)
         .on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
             handle_port_drag(&drag_ctx, &drag_ep, hit_size, &mut s, d, tx);
         }))
@@ -593,15 +600,11 @@ fn build_port_el(
             let activate = no_mods
                 && (matches!(ev.key, Key::Enter) || matches!(&ev.key, Key::Text(t) if t == " "));
             if activate {
-                if !key_ctx.read_only {
-                    handle_port_keyboard_connect(&key_ctx, &key_ep, &port_label, &mut s, tx);
-                    return true;
-                }
-                return false;
+                handle_port_keyboard_connect(&key_ctx, &key_ep, &port_label, &mut s, tx);
+                return true;
             }
             key_ctx.handle_key(&mut s, KeyTarget::Port(&key_ep.node), ev, tx)
         }))
-        .child(visual)
         .focus_ring(look.focus_ring_width, 1.0, look.focus_ring)
 }
 
