@@ -1,0 +1,1 @@
+- Filesystem watch (`rune-fs-watch`): scope Linux `inotify` watch-coverage reconciliation on `watch`/`unwatch` to the affected root (or its subtree when recursive) and resolve coverage by walking path ancestors instead of scanning every watched alias against every registered root, avoiding cubic scaling when adding or removing many separate roots (#13688).
