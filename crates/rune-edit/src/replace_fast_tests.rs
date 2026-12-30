@@ -350,3 +350,107 @@ fn single_line_plain_paste_joins_lines_with_space_and_keeps_secure_stripping() {
         assert_eq!(secure.text, want, "secure paste for {input:?}");
     }
 }
+
+#[test]
+fn plain_field_edits_clear_pristine_and_preserve_defaults() {
+    let key = |k| KeyEvent { key: k, mods: Mods::default() };
+
+    // Defaults: non-empty new field is pristine, empty is not; navigation preserves pristine.
+    let mut nav = TextEdit::new("abc");
+    assert!(nav.is_pristine());
+    assert!(!TextEdit::new("").is_pristine());
+    for k in [Key::Left, Key::Right, Key::Home, Key::End] {
+        nav.key(&key(k), None);
+    }
+    assert!(nav.is_pristine(), "navigation must keep pristine");
+
+    // 1. Typing, backspace, delete, paste, IME commit, newline, and drag edits all clear pristine.
+    let mut typed = TextEdit::new("abc");
+    typed.key(&key(Key::Text("x".into())), None);
+    assert_eq!(typed.text, "abcx");
+    assert!(!typed.is_pristine(), "typing must clear pristine");
+
+    let mut backspaced = TextEdit::new("abc");
+    backspaced.key(&key(Key::Backspace), None);
+    assert_eq!(backspaced.text, "ab");
+    assert!(!backspaced.is_pristine(), "backspace must clear pristine");
+
+    let mut deleted = TextEdit::new("abc");
+    deleted.set_caret(0);
+    deleted.key(&key(Key::Delete), None);
+    assert_eq!(deleted.text, "bc");
+    assert!(!deleted.is_pristine(), "delete must clear pristine");
+
+    let mut pasted = TextEdit::new("abc");
+    pasted.paste("x");
+    assert_eq!(pasted.text, "abcx");
+    assert!(!pasted.is_pristine(), "paste must clear pristine");
+
+    let mut ime_committed = TextEdit::new("abc");
+    ime_committed.ime(&Ime::Commit("x".into()));
+    assert_eq!(ime_committed.text, "abcx");
+    assert!(!ime_committed.is_pristine(), "IME commit must clear pristine");
+
+    let mut newline = TextEdit::new("abc").with_return_inserts_newline(true);
+    newline.set_single_line(false);
+    newline.key(&key(Key::Enter), None);
+    assert_eq!(newline.text, "abc\n");
+    assert!(!newline.is_pristine(), "newline insertion must clear pristine");
+
+    let mut dragged = TextEdit::new("abc");
+    assert!(dragged.insert_text_at(3, "x"));
+    assert_eq!(dragged.text, "abcx");
+    assert!(!dragged.is_pristine(), "drag insert must clear pristine");
+
+    let mut drag_cut = TextEdit::new("abc");
+    drag_cut.set_selection(1, 2);
+    assert!(drag_cut.delete_drag_source((1, 2)));
+    assert_eq!(drag_cut.text, "ac");
+    assert!(!drag_cut.is_pristine(), "drag source delete must clear pristine");
+
+    // 2. Undo/redo after restoring saved history onto a pristine field clears pristine.
+    let mut source = TextEdit::new("abc");
+    source.paste("d");
+    let saved = source.history_json(8, 4096).expect("history json");
+    let mut restored = TextEdit::new("abcd");
+    assert!(restored.restore_history_json(&saved));
+    assert!(restored.is_pristine(), "restoring history alone keeps pristine");
+    restored.undo();
+    assert_eq!(restored.text, "abc");
+    assert!(!restored.is_pristine(), "undo must clear pristine");
+
+    // 3. Plain multi-line field edited then switched to secure keeps the typed text.
+    let mut plain_to_secure = TextEdit::new("abc");
+    plain_to_secure.set_single_line(false);
+    plain_to_secure.paste("x");
+    assert!(!plain_to_secure.is_pristine());
+    plain_to_secure.set_secure(true);
+    plain_to_secure.paste("y");
+    assert_eq!(plain_to_secure.text, "abcxy");
+    plain_to_secure.key(&key(Key::Backspace), None);
+    assert_eq!(plain_to_secure.text, "abcx");
+
+    // 4. Unedited plain multi-line field switched to secure stays pristine and replaces whole on first edit.
+    let mut unedited_to_secure = TextEdit::new("abc");
+    unedited_to_secure.set_single_line(false);
+    unedited_to_secure.set_secure(true);
+    assert!(unedited_to_secure.is_pristine());
+    unedited_to_secure.paste("y");
+    assert_eq!(unedited_to_secure.text, "y");
+    assert!(!unedited_to_secure.is_pristine());
+
+    // 5. replace_text re-arms pristine; amend_text and rejected budget edits preserve it.
+    pasted.replace_text("abcx");
+    assert!(pasted.is_pristine(), "replace_text re-arms pristine");
+    pasted.amend_text("ABCX");
+    assert!(pasted.is_pristine(), "amend_text preserves pristine when pristine");
+    pasted.paste("!");
+    assert!(!pasted.is_pristine());
+    pasted.amend_text("abcx!");
+    assert!(!pasted.is_pristine(), "amend_text preserves edited state when edited");
+
+    let mut capped = TextEdit::new("ab").with_input_budget(InputBudget::chars(2));
+    capped.paste("z");
+    assert_eq!(capped.text, "ab");
+    assert!(capped.is_pristine(), "budget-rejected edit keeps pristine");
+}

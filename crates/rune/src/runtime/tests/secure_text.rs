@@ -958,3 +958,35 @@ fn secure_focus_sync_wipes_old_text_on_growth_shrink_and_clear() {
     rt.set_focus(Some(plain_path.to_string()), true);
     assert_eq!(text_of(&rt, "plain").as_ptr(), old_ptr, "plain field should keep reusing its buffer");
 }
+
+#[test]
+fn plain_input_without_on_change_clears_pristine_before_becoming_secure() {
+    use crate::{text_input, Key, KeyEvent, Mods, TextEdit, TextStyle};
+
+    struct App { field: TextEdit, secure: bool }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let input = text_input(&s.field, TextStyle::new(14.0, 400.0))
+            .label("Field")
+            .key("f")
+            .w(200.0)
+            .on_edit(|s: &mut App| &mut s.field);
+        col().size(240.0, 120.0).child(if s.secure { input.secure() } else { input })
+    }
+
+    let mut rt = Runtime::new(App { field: TextEdit::new("abc"), secure: false }, view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.state.field.is_pristine());
+
+    rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.field.text, "abcx");
+    assert!(!rt.state.field.is_pristine());
+
+    rt.update(|s, _| s.secure = true);
+    rt.frame(0.0);
+    rt.paste("y");
+    rt.frame(0.0);
+    assert_eq!(rt.state.field.text, "abcxy");
+}

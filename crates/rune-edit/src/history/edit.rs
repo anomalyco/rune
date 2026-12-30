@@ -129,6 +129,7 @@ impl TextEdit {
         self.typing = Typing::Inherited;
         self.cancel_composition();
         self.sync_invariants();
+        self.mark_edited();
     }
 
     pub(crate) fn record_change_with_shifts(&mut self, before: Option<Snapshot>, kind: EditKind, shifts: &[TransformShift]) {

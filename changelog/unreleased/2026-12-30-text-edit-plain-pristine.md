@@ -1,0 +1,1 @@
+- Clear `TextEdit::is_pristine` on the plain-text fast path of `apply_text_and_attr_replace` and on undo/redo restores, so plain-field typing, deletions, pastes, IME commits, drags, and history restores mark the field edited even without an `on_input_change` handler and a plain multi-line field that later becomes `secure` keeps its typed text (#13621).
