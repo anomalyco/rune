@@ -353,6 +353,19 @@ pub fn resolve_existing_helper_binary(
     })
 }
 
+/// Returns the expected Cargo output path for the built privileged updater helper executable.
+pub(crate) fn planned_helper_binary_path(
+    cfg: &ResolvedBundleConfig,
+    helper: &PrivilegedUpdaterConfig,
+) -> PathBuf {
+    let mut candidate = cfg.effective_target_dir();
+    if let Some(triple) = &cfg.target_triple {
+        candidate = candidate.join(triple);
+    }
+    let profile = if cfg.debug { "debug" } else { "release" };
+    candidate.join(profile).join(&helper.bin)
+}
+
 /// Resolves or builds the privileged updater helper binary for a macOS `rune bundle` run.
 pub fn resolve_or_build_helper_binary(
     cfg: &ResolvedBundleConfig,
@@ -367,15 +380,7 @@ pub fn resolve_or_build_helper_binary(
     let spec = build_helper_cargo_build_command(cfg, helper);
     run_command_spec(&spec, "cargo build (privileged updater helper)")?;
 
-    let mut candidate = cfg
-        .target_dir
-        .clone()
-        .unwrap_or_else(|| cfg.workspace_root.join("target"));
-    if let Some(triple) = &cfg.target_triple {
-        candidate = candidate.join(triple);
-    }
-    let profile = if cfg.debug { "debug" } else { "release" };
-    candidate = candidate.join(profile).join(&helper.bin);
+    let candidate = planned_helper_binary_path(cfg, helper);
     ensure_regular_non_symlink(&candidate, "built privileged updater helper binary").map(Some)
 }
 

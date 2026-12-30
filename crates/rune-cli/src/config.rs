@@ -1,14 +1,18 @@
 //! Manifest discovery and `rune.toml` / `[package.metadata.rune.dev]` configuration loading.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
+use rune_json::Node;
 use rune_toml::{DocumentMut, Value};
 
 use crate::CliError;
 use crate::args::{DevArgs, DevMode, error_fmt};
+use crate::json::parse_doc_slice;
 
 pub const DEFAULT_PORT: u16 = 18745;
 
@@ -467,6 +471,73 @@ pub(crate) fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
         }
     }
     path
+}
+
+/// Runs `cargo metadata --format-version 1 --manifest-path <manifest_path>` (adding `--no-deps`
+/// when `no_deps` is true and running in `cwd` when supplied) and returns its raw JSON stdout.
+pub(crate) fn run_cargo_metadata_json(
+    cargo: &OsStr,
+    manifest_path: &Path,
+    no_deps: bool,
+    cwd: Option<&Path>,
+) -> Result<Vec<u8>, CliError> {
+    let mut cmd = Command::new(cargo);
+    cmd.args(["metadata", "--format-version", "1", "--manifest-path"])
+        .arg(manifest_path)
+        .stdin(Stdio::null());
+    if no_deps {
+        cmd.arg("--no-deps");
+    }
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+
+    let output = cmd.output().map_err(|err| {
+        error_fmt(format_args!(
+            "failed to run `cargo metadata` for {}: {err}",
+            manifest_path.display()
+        ))
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .find(|line| line.starts_with("error"))
+            .or_else(|| stderr.lines().rfind(|line| !line.trim().is_empty()))
+            .unwrap_or("unknown cargo metadata failure")
+            .trim();
+        return Err(error_fmt(format_args!("cargo metadata failed: {detail}")));
+    }
+
+    Ok(output.stdout)
+}
+
+/// Extracts `target_directory` from a parsed `cargo metadata --format-version 1` root object.
+pub(crate) fn extract_cargo_target_directory(root: Node<'_>) -> Result<PathBuf, CliError> {
+    root.get("target_directory")
+        .and_then(Node::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| strip_windows_verbatim(PathBuf::from(s)))
+        .ok_or_else(|| CliError::new("cargo metadata output is missing `target_directory`"))
+}
+
+/// Parses `target_directory` from raw `cargo metadata --format-version 1` JSON bytes.
+pub(crate) fn parse_cargo_target_directory(stdout: &[u8]) -> Result<PathBuf, CliError> {
+    let doc = parse_doc_slice(stdout)
+        .map_err(|err| error_fmt(format_args!("cargo metadata returned invalid JSON: {err}")))?;
+    extract_cargo_target_directory(doc.root())
+}
+
+/// Queries `cargo metadata --format-version 1 --no-deps` from `cwd` to obtain Cargo's effective
+/// `target_directory`.
+pub(crate) fn query_cargo_target_directory(
+    cargo: &OsStr,
+    manifest_path: &Path,
+    cwd: &Path,
+) -> Result<PathBuf, CliError> {
+    let stdout = run_cargo_metadata_json(cargo, manifest_path, true, Some(cwd))?;
+    parse_cargo_target_directory(&stdout)
 }
 
 #[cfg(test)]

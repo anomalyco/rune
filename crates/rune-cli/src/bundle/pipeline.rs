@@ -343,6 +343,22 @@ fn build_dry_run_receipt(
     })
 }
 
+/// Returns the expected Cargo output path for the built main executable.
+pub(crate) fn planned_built_binary_path(cfg: &ResolvedBundleConfig) -> PathBuf {
+    let profile = if cfg.debug { "debug" } else { "release" };
+    let exe_name = match cfg.target_os {
+        BundleTargetOs::Windows if !cfg.bin.to_ascii_lowercase().ends_with(".exe") => {
+            format!("{}.exe", cfg.bin)
+        }
+        _ => cfg.bin.clone(),
+    };
+    let mut candidate = cfg.effective_target_dir();
+    if let Some(triple) = &cfg.target_triple {
+        candidate = candidate.join(triple);
+    }
+    candidate.join(profile).join(exe_name)
+}
+
 fn resolve_or_build_binary(cfg: &ResolvedBundleConfig) -> Result<PathBuf, CliError> {
     if let Some(bin_path) = &cfg.bin_path {
         if !bin_path.is_file() {
@@ -357,22 +373,7 @@ fn resolve_or_build_binary(cfg: &ResolvedBundleConfig) -> Result<PathBuf, CliErr
     let spec = build_cargo_build_command(cfg);
     run_command_spec(&spec, "cargo build")?;
 
-    let target_root = cfg
-        .target_dir
-        .clone()
-        .unwrap_or_else(|| cfg.workspace_root.join("target"));
-    let profile = if cfg.debug { "debug" } else { "release" };
-    let exe_name = match cfg.target_os {
-        BundleTargetOs::Windows if !cfg.bin.to_ascii_lowercase().ends_with(".exe") => {
-            format!("{}.exe", cfg.bin)
-        }
-        _ => cfg.bin.clone(),
-    };
-    let mut candidate = target_root;
-    if let Some(triple) = &cfg.target_triple {
-        candidate = candidate.join(triple);
-    }
-    candidate = candidate.join(profile).join(&exe_name);
+    let candidate = planned_built_binary_path(cfg);
     if !candidate.is_file() {
         return Err(error_fmt(format_args!(
             "built binary not found at {} (pass `--bin-path` if using a custom target layout)",

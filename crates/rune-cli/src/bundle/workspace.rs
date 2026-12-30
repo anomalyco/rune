@@ -1,4 +1,5 @@
-//! Virtual Cargo workspace member discovery and `-p <package>` resolution for `rune bundle`.
+//! Virtual Cargo workspace member discovery, `-p <package>` resolution, and Cargo target-directory
+//! detection for `rune bundle`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,8 +8,15 @@ use rune_toml::{DocumentMut, Value};
 
 use crate::CliError;
 use crate::args::error_fmt;
-use crate::bundle::config::{expect_string_array, load_rune_toml_bundle};
-use crate::config::{find_workspace_root, parse_toml};
+use crate::bundle::BundleArgs;
+use crate::bundle::config::{
+    env_path, expect_string_array, load_rune_toml_bundle, resolve_relative,
+};
+use crate::cargo_program;
+use crate::config::{
+    find_manifest, find_workspace_root, load_crate_meta, parse_toml, query_cargo_target_directory,
+    strip_windows_verbatim,
+};
 
 /// Resolves the target member crate's `Cargo.toml` when `manifest_path` points to a virtual
 /// workspace (`[workspace]` without `[package]`) or when `-p <package>` targets a sibling member.
@@ -190,4 +198,91 @@ fn expand_ws_member_dirs(root: &Path, pattern: &str) -> Vec<PathBuf> {
     rune_core::sort::small_sort_unstable_by(&mut dirs, |a, b| a < b);
     dirs.dedup();
     dirs
+}
+
+/// Discovers the bundle target manifest, crate dir, workspace root, package name, and version.
+pub(crate) fn load_project_context(
+    args: &BundleArgs,
+    cwd: &Path,
+) -> Result<(Option<PathBuf>, PathBuf, PathBuf, Option<String>, Option<String>), CliError> {
+    let manifest_opt = match find_manifest(args.manifest_path.as_deref(), cwd) {
+        Ok(path) => Some(path),
+        Err(_) if args.manifest_path.is_none() && args.bin_path.is_some() => None,
+        Err(err) => return Err(err),
+    };
+    let Some(initial_manifest) = manifest_opt else {
+        return Ok((None, cwd.to_path_buf(), cwd.to_path_buf(), None, None));
+    };
+
+    let allow_standalone = args.bin_path.is_some() && args.manifest_path.is_none();
+    let Some(member_manifest) = resolve_workspace_member_manifest(
+        &initial_manifest,
+        args.package.as_deref(),
+        allow_standalone,
+    )?
+    else {
+        let dir = initial_manifest.parent().unwrap_or(cwd).to_path_buf();
+        return Ok((None, dir.clone(), dir, None, None));
+    };
+
+    let meta = load_crate_meta(&member_manifest)?;
+    Ok((
+        Some(meta.manifest_path),
+        meta.crate_dir,
+        meta.workspace_root,
+        Some(meta.package_name),
+        meta.package_version,
+    ))
+}
+
+/// Resolves `CARGO_TARGET_DIR` (or `CARGO_BUILD_TARGET_DIR`) relative to `cwd`.
+pub(crate) fn env_cargo_target_dir(cwd: &Path) -> Option<PathBuf> {
+    env_path("CARGO_TARGET_DIR")
+        .or_else(|| env_path("CARGO_BUILD_TARGET_DIR"))
+        .map(|p| strip_windows_verbatim(resolve_relative(cwd, &p)))
+}
+
+/// Resolves Cargo's effective target directory for `manifest_path` from `cwd`, falling back to
+/// `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR` if `cargo metadata` cannot run.
+pub(crate) fn detect_cargo_target_dir(manifest_path: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
+    let manifest = manifest_path?;
+    if let Ok(dir) = query_cargo_target_directory(&cargo_program(), manifest, cwd) {
+        return Some(dir);
+    }
+    env_cargo_target_dir(cwd)
+}
+
+/// Resolves `target_dir` and `out_dir` once during bundle configuration.
+///
+/// Precedence for `target_dir`:
+/// - explicit `--target-dir` (does not invoke `resolve_cargo_target`),
+/// - Cargo's resolved `target_directory` when it differs from `<workspace_root>/target`,
+/// - `None` when Cargo uses `<workspace_root>/target` (or when both `--bin-path` and an explicit
+///   `out_dir` are supplied so Cargo's target directory is unused).
+pub(crate) fn resolve_target_and_out_dir(
+    args: &BundleArgs,
+    config_out_dir: Option<PathBuf>,
+    manifest_path: Option<&Path>,
+    cwd: &Path,
+    workspace_root: &Path,
+    resolve_cargo_target: impl FnOnce(Option<&Path>, &Path) -> Option<PathBuf>,
+) -> (Option<PathBuf>, PathBuf) {
+    let explicit_out_dir = args
+        .out_dir
+        .as_deref()
+        .map(|p| resolve_relative(cwd, p))
+        .or(config_out_dir);
+    let default_target = workspace_root.join("target");
+    let target_dir = match args.target_dir.as_deref() {
+        Some(p) => Some(resolve_relative(cwd, p)),
+        None if args.bin_path.is_some() && explicit_out_dir.is_some() => None,
+        None => resolve_cargo_target(manifest_path, cwd).filter(|dir| dir != &default_target),
+    };
+    let out_dir = explicit_out_dir.unwrap_or_else(|| {
+        target_dir
+            .clone()
+            .unwrap_or(default_target)
+            .join("bundle")
+    });
+    (target_dir, out_dir)
 }

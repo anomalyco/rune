@@ -13,8 +13,10 @@ use rune_toml::Value;
 use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
 use crate::bundle::{BundleArch, BundleArgs, BundleFormat, BundleTargetOs};
-use crate::bundle::workspace::resolve_workspace_member_manifest;
-use crate::config::{find_manifest, load_crate_meta, parse_toml};
+use crate::bundle::workspace::{
+    detect_cargo_target_dir, load_project_context, resolve_target_and_out_dir,
+};
+use crate::config::parse_toml;
 
 pub const DEFAULT_MIN_MACOS: &str = "13.0";
 pub const DEFAULT_PUBLISHER: &str = "CN=Rune";
@@ -174,6 +176,13 @@ impl ResolvedBundleConfig {
             None => format!("{}-{}", self.target_os.as_str(), self.arch.as_str()),
         }
     }
+
+    /// Effective Cargo target root used to locate built binaries and default `out_dir`.
+    pub fn effective_target_dir(&self) -> PathBuf {
+        self.target_dir
+            .clone()
+            .unwrap_or_else(|| self.workspace_root.join("target"))
+    }
 }
 
 /// Resolves effective `rune bundle` configuration using the live process environment.
@@ -181,7 +190,12 @@ pub fn resolve_bundle_config(
     args: &BundleArgs,
     cwd: &Path,
 ) -> Result<ResolvedBundleConfig, CliError> {
-    resolve_bundle_config_with_env(args, cwd, &BundleEnv::from_env())
+    resolve_bundle_config_with_target_resolver(
+        args,
+        cwd,
+        &BundleEnv::from_env(),
+        detect_cargo_target_dir,
+    )
 }
 
 /// Resolves effective `rune bundle` configuration with an injected [`BundleEnv`].
@@ -189,6 +203,15 @@ pub fn resolve_bundle_config_with_env(
     args: &BundleArgs,
     cwd: &Path,
     env: &BundleEnv,
+) -> Result<ResolvedBundleConfig, CliError> {
+    resolve_bundle_config_with_target_resolver(args, cwd, env, |_, _| None)
+}
+
+pub(crate) fn resolve_bundle_config_with_target_resolver(
+    args: &BundleArgs,
+    cwd: &Path,
+    env: &BundleEnv,
+    resolve_cargo_target: impl FnOnce(Option<&Path>, &Path) -> Option<PathBuf>,
 ) -> Result<ResolvedBundleConfig, CliError> {
     let (manifest_path, crate_dir, workspace_root, meta_pkg, meta_ver) =
         load_project_context(args, cwd)?;
@@ -238,18 +261,14 @@ pub fn resolve_bundle_config_with_env(
         None => (BundleTargetOs::current()?, BundleArch::current()?),
     };
 
-    let target_dir = args.target_dir.as_deref().map(|p| resolve_relative(cwd, p));
-    let out_dir = args
-        .out_dir
-        .as_deref()
-        .map(|p| resolve_relative(cwd, p))
-        .or(merged.out_dir)
-        .unwrap_or_else(|| {
-            target_dir
-                .clone()
-                .unwrap_or_else(|| workspace_root.join("target"))
-                .join("bundle")
-        });
+    let (target_dir, out_dir) = resolve_target_and_out_dir(
+        args,
+        merged.out_dir,
+        manifest_path.as_deref(),
+        cwd,
+        &workspace_root,
+        resolve_cargo_target,
+    );
 
     let name = args.name.clone().or(merged.name).unwrap_or_else(|| package.clone());
     let app_id = args.id.clone().or(merged.id).unwrap_or_else(|| default_bundle_id(&package));
@@ -356,37 +375,6 @@ pub fn resolve_bundle_config_with_env(
 
     validate_resolved_config(&resolved)?;
     Ok(resolved)
-}
-
-fn load_project_context(
-    args: &BundleArgs,
-    cwd: &Path,
-) -> Result<(Option<PathBuf>, PathBuf, PathBuf, Option<String>, Option<String>), CliError> {
-    let manifest_opt = match find_manifest(args.manifest_path.as_deref(), cwd) {
-        Ok(path) => Some(path),
-        Err(_) if args.manifest_path.is_none() && args.bin_path.is_some() => None,
-        Err(err) => return Err(err),
-    };
-    let Some(initial_manifest) = manifest_opt else {
-        return Ok((None, cwd.to_path_buf(), cwd.to_path_buf(), None, None));
-    };
-
-    let allow_standalone = args.bin_path.is_some() && args.manifest_path.is_none();
-    let Some(member_manifest) =
-        resolve_workspace_member_manifest(&initial_manifest, args.package.as_deref(), allow_standalone)?
-    else {
-        let dir = initial_manifest.parent().unwrap_or(cwd).to_path_buf();
-        return Ok((None, dir.clone(), dir, None, None));
-    };
-
-    let meta = load_crate_meta(&member_manifest)?;
-    Ok((
-        Some(meta.manifest_path),
-        meta.crate_dir,
-        meta.workspace_root,
-        Some(meta.package_name),
-        meta.package_version,
-    ))
 }
 
 fn validate_resolved_config(cfg: &ResolvedBundleConfig) -> Result<(), CliError> {

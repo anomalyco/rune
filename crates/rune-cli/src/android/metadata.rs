@@ -3,13 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use rune_json::{ArrayIter, Node};
 
 use crate::CliError;
 use crate::args::error_fmt;
-use crate::config::strip_windows_verbatim;
+use crate::config::{
+    extract_cargo_target_directory, run_cargo_metadata_json, strip_windows_verbatim,
+};
 use crate::json::parse_doc_slice;
 
 /// Relative path inside the `rune` crate pointing at its `dev.rune.*` Kotlin host sources.
@@ -35,33 +36,8 @@ pub fn query_cargo_metadata(
     package: &str,
     resolve_rune_kotlin: bool,
 ) -> Result<CargoAndroidInfo, CliError> {
-    let mut cmd = Command::new(cargo);
-    cmd.args(["metadata", "--format-version", "1", "--manifest-path"])
-        .arg(manifest_path)
-        .stdin(Stdio::null());
-    if !resolve_rune_kotlin {
-        cmd.arg("--no-deps");
-    }
-
-    let output = cmd.output().map_err(|err| {
-        error_fmt(format_args!(
-            "failed to run `cargo metadata` for {}: {err}",
-            manifest_path.display()
-        ))
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr
-            .lines()
-            .find(|line| line.starts_with("error"))
-            .or_else(|| stderr.lines().rfind(|line| !line.trim().is_empty()))
-            .unwrap_or("unknown cargo metadata failure")
-            .trim();
-        return Err(error_fmt(format_args!("cargo metadata failed: {detail}")));
-    }
-
-    parse_cargo_metadata(&output.stdout, package, resolve_rune_kotlin)
+    let stdout = run_cargo_metadata_json(cargo, manifest_path, !resolve_rune_kotlin, None)?;
+    parse_cargo_metadata(&stdout, package, resolve_rune_kotlin)
 }
 
 /// Pure JSON parser for `cargo metadata --format-version 1` output.
@@ -74,11 +50,7 @@ pub fn parse_cargo_metadata(
         .map_err(|err| error_fmt(format_args!("cargo metadata returned invalid JSON: {err}")))?;
     let value = doc.root();
 
-    let target_directory = value
-        .get("target_directory")
-        .and_then(Node::as_str)
-        .map(|s| strip_windows_verbatim(PathBuf::from(s)))
-        .ok_or_else(|| CliError::new("cargo metadata output is missing `target_directory`"))?;
+    let target_directory = extract_cargo_target_directory(value)?;
 
     let packages = value
         .get("packages")
