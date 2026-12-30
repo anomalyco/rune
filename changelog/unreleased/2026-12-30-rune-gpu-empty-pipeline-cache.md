@@ -1,0 +1,1 @@
+- Add safe `Device::create_empty_pipeline_cache(label)` across all `rune-gpu` backends (Metal, Vulkan, DX12, WebGPU, and Noop) so `#![forbid(unsafe_code)]` callers can create an empty `PipelineCache` without `unsafe`; reloading persisted cache bytes remains on `unsafe fn Device::create_pipeline_cache` (#13638).

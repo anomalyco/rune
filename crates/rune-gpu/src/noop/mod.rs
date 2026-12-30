@@ -447,6 +447,12 @@ impl NoopDevice {
         NoopComputePipeline::new(&self.inner)
     }
 
+    /// Creates a no-op empty pipeline cache matching the native signature.
+    #[must_use]
+    pub fn create_empty_pipeline_cache(&self, _label: Label<'_>) -> NoopPipelineCache {
+        NoopPipelineCache
+    }
+
     #[must_use]
     pub fn create_pipeline_cache(&self, _desc: &PipelineCacheDescriptor<'_>) -> NoopPipelineCache {
         NoopPipelineCache

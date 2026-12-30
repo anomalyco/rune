@@ -658,6 +658,17 @@ impl Device {
         }
     }
 
+    /// Creates an empty `ID3D12PipelineLibrary`-backed pipeline cache with no initial bytes.
+    ///
+    /// Safe for `#![forbid(unsafe_code)]` callers because no caller-supplied bytes reach D3D12's
+    /// pipeline library parser. Reloading persisted bytes remains on
+    /// [`Self::create_pipeline_cache`].
+    #[must_use]
+    pub fn create_empty_pipeline_cache(&self, label: Label<'_>) -> PipelineCache {
+        let (cache, _rejected) = self.0.create_pipeline_cache(label, None);
+        PipelineCache { raw: cache.is_valid().then(|| Arc::new(cache)) }
+    }
+
     /// Creates an `ID3D12PipelineLibrary`-backed pipeline cache.
     ///
     /// Invalid, mismatched, or corrupted `desc.data` is rejected via the `RUNEDXC1` header before
