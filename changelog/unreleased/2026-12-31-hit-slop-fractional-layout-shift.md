@@ -1,0 +1,1 @@
+- Preserve `El::hit_slop` on kept subtrees at non-power-of-two scales (and fractional zoom) when `PaintKeep` recomputes hit bounds after a layout shift or fractional scroll shift (#13716).

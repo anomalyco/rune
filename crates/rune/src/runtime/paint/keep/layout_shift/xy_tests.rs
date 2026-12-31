@@ -775,3 +775,154 @@ fn fractional_nonpow2_shift_fails_closed_and_offscreen_contained_skips() {
         assert_contain_parity(&rts, &format!("offscreen-contained-reveal scale={scale}"));
     }
 }
+
+#[test]
+fn hit_slop_preserved_across_layout_shift_and_scroll_at_fractional_scales() {
+    #[derive(Clone)]
+    struct SlopState {
+        above: f32,
+        in_scroll: bool,
+        presses: u32,
+        clipped_presses: u32,
+    }
+
+    fn slop_view(s: &SlopState, _: &mut Cx<SlopState>) -> El {
+        let content = col()
+            .w_full()
+            .child(el().w_full().h(s.above))
+            .child(
+                row()
+                    .key("row")
+                    .padding(12.0)
+                    .gap(16.0)
+                    .fill(rgb(0.14, 0.16, 0.20))
+                    .child(
+                        el().key("btn")
+                            .size(20.0, 20.0)
+                            .fill(rgb(0.22, 0.46, 0.86))
+                            .hit_slop_edges(4.0, 6.0, 5.0, 3.0)
+                            .on_press(|st: &mut SlopState| st.presses += 1),
+                    )
+                    .child(
+                        col()
+                            .padding(4.0)
+                            .clip_soft(0.0)
+                            .child(
+                                el().key("clipped-btn")
+                                    .size(20.0, 20.0)
+                                    .fill(rgb(0.30, 0.56, 0.42))
+                                    .hit_slop(8.0)
+                                    .on_press(|st: &mut SlopState| st.clipped_presses += 1),
+                            ),
+                    )
+                    .child(
+                        el().key("zero-btn")
+                            .size(20.0, 20.0)
+                            .fill(rgb(0.40, 0.40, 0.45))
+                            .hit_slop(4.0)
+                            .hit_slop(0.0)
+                            .on_press(|_: &mut SlopState| {}),
+                    ),
+            );
+        if s.in_scroll {
+            col().w_full().h_full().child(
+                col()
+                    .key("vp")
+                    .size(300.0, 240.0)
+                    .scroll(ScrollSpec::default())
+                    .child(content.child(el().w_full().h(400.0))),
+            )
+        } else {
+            content.h_full()
+        }
+    }
+
+    fn press_at(rt: &mut Runtime<SlopState>, x: f32, y: f32) {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn elem_rect(rt: &Runtime<SlopState>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+            .rect
+    }
+
+    for spatial in [false, true] {
+        let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(spatial);
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            for in_scroll in [false, true] {
+                let label = format!("hit-slop spatial={spatial} scale={scale} scroll={in_scroll}");
+                let init = SlopState { above: 40.0, in_scroll, presses: 0, clipped_presses: 0 };
+                let mut rts = make_triple(init, slop_view, (300.0, 300.0), scale, false);
+                let before = rts[1].paint.keep.or_init().stats.shifted_hits;
+                for r in &mut rts {
+                    r.update(|st, tx| {
+                        tx.instant();
+                        st.above = 48.0;
+                    });
+                }
+                step_triple(&mut rts, 1.0 / 60.0);
+                assert_xy_parity(&rts, &format!("{label} shift"));
+                assert!(
+                    rts[1].paint.keep.or_init().stats.shifted_hits > before,
+                    "{label}: expected PaintKeep layout_shift reuse"
+                );
+
+                // Verify presses inside all four asymmetric slop edges and rejection outside,
+                // starting on the kept copy immediately after the layout shift.
+                let [x, y, w, h] = elem_rect(&rts[1], "btn");
+                let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+                for (px, py, expect) in [
+                    (cx, y - 3.0, 1),
+                    (x + w + 5.0, cy, 2),
+                    (cx, y + h + 4.0, 3),
+                    (x - 2.0, cy, 4),
+                    (x - 5.0, cy, 4),
+                ] {
+                    press_at(&mut rts[1], px, py);
+                    assert_eq!(rts[1].state.presses, expect, "{label}: press at ({px}, {py})");
+                }
+
+                // Parent clip (4 pt padding) must still clip the 8 pt slop on `clipped-btn`.
+                let [bx, by, bw, _] = elem_rect(&rts[1], "clipped-btn");
+                press_at(&mut rts[1], bx + bw * 0.5, by - 6.0);
+                assert_eq!(rts[1].state.clipped_presses, 0, "{label}: clipped slop must not hit");
+                press_at(&mut rts[1], bx + bw * 0.5, by - 2.0);
+                assert_eq!(rts[1].state.clipped_presses, 1, "{label}: unclipped slop must hit");
+
+                if in_scroll {
+                    let init_s = SlopState { above: 40.0, in_scroll: true, presses: 0, clipped_presses: 0 };
+                    let mut srts = make_triple(init_s, slop_view, (300.0, 300.0), scale, false);
+                    for (step, sy) in [8.0_f32, 13.0, 19.0].into_iter().enumerate() {
+                        for r in &mut srts {
+                            r.update(|_, tx| {
+                                tx.instant();
+                                tx.scroll_to_instant("vp", 0.0, sy);
+                            });
+                        }
+                        step_triple(&mut srts, 1.0 / 60.0);
+                        assert_eq!(
+                            srts[0].paint_keep_mismatches(),
+                            0,
+                            "{label} scroll-step={step}: strict mismatch"
+                        );
+                        let [sx, sy0, sw, _] = elem_rect(&srts[1], "btn");
+                        let prev = srts[1].state.presses;
+                        press_at(&mut srts[1], sx + sw * 0.5, sy0 - 3.0);
+                        assert_eq!(
+                            srts[1].state.presses,
+                            prev + 1,
+                            "{label} scroll-step={step}: top hit_slop lost after scroll"
+                        );
+                        srts[0].state.presses = srts[1].state.presses;
+                        srts[2].state.presses = srts[1].state.presses;
+                    }
+                }
+            }
+        }
+    }
+}

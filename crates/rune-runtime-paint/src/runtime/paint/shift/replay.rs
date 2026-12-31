@@ -612,7 +612,12 @@ fn remap_kept_inh_cold_with_parent(
             };
             (y0, y1) = (y0.max(gr[1]), y1.min(gr[3]));
         }
-        if for_hit { (y0, y1) = ((y0 * s) / s, (y1 * s) / s); }
+        if for_hit {
+            (y0, y1) = ((y0 * s) / s, (y1 * s) / s);
+            if let Some(slop) = n.handlers.get().and_then(|h| h.rare_get()).map(|r| r.hit_slop).filter(|&e| e != [0.0; 4]) {
+                (y0, y1) = (y0 - slop[0], y1 + slop[2]);
+            }
+        }
         if let Some(p) = n.parent() {
             let c = if idx == i || (multi_sib && Some(p) == root_parent) { plan.outer_clip } else { paint.inh_clip_of(&paint.inh_scratch[p]) };
             (y0, y1) = (y0.max(c[1] / s), y1.min(c[3] / s));
