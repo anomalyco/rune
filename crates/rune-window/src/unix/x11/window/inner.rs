@@ -1,6 +1,6 @@
 //! X11 window handle (`X11Window`, `X11WindowState`) and [`PlatformWindow`] implementation.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -16,8 +16,9 @@ use crate::event_loop::OsError;
 use crate::icon::Icon;
 use crate::unix::poll_loop::WakePipe;
 use crate::platform::x11::{
-    X11MapOrVisibleAction, X11NetWmStateAtoms, X11NetWmStateTransport,
-    build_initial_net_wm_state_atoms, step_x11_mapped_or_visible, sync_unmapped_net_wm_state_atoms,
+    X11CapturedSerial, X11MapOrVisibleAction, X11NetWmStateAtoms, X11NetWmStateTransport,
+    X11PressKind, build_initial_net_wm_state_atoms, pack_x11_press_serial,
+    step_x11_mapped_or_visible, sync_unmapped_net_wm_state_atoms, unpack_x11_press_serial,
     x11_net_wm_state_transport,
 };
 use crate::window::{
@@ -92,6 +93,7 @@ pub(crate) struct X11WindowInner {
     pub(crate) dnd_feedback: crate::platform::x11::X11DndFeedbackState,
     pub(crate) dnd_hover_root: AtomicU64,
     pub(crate) dnd_drop_root: AtomicU64,
+    pub(crate) latest_press: AtomicU64,
     pub(crate) dnd_offer_reading: AtomicBool, pub(crate) dnd_offer: Mutex<crate::platform::x11::X11DndOfferChannel>,
     pub(crate) sync_counter: Mutex<Option<SyncCounter>>,
     pub(crate) ime_tx: Sender<ImeRequest>,
@@ -299,6 +301,7 @@ impl X11WindowInner {
             dnd_feedback: crate::platform::x11::X11DndFeedbackState::default(),
             dnd_hover_root: AtomicU64::new(0),
             dnd_drop_root: AtomicU64::new(0),
+            latest_press: AtomicU64::new(0),
             dnd_offer_reading: AtomicBool::new(false), dnd_offer: Mutex::default(),
             sync_counter: Mutex::new(sync_counter),
             ime_tx,
@@ -696,6 +699,26 @@ impl X11WindowInner {
 
     pub(crate) fn on_mapped_or_visible(&self) {
         self.finish_mapped_or_visible(Self::apply_mapped_or_visible_state(&self.state));
+    }
+
+    pub(crate) fn record_press_serial(&self, kind: X11PressKind) -> u32 {
+        static NEXT_X11_PRESS_SERIAL: AtomicU32 = AtomicU32::new(1);
+        let serial = loop {
+            let s = NEXT_X11_PRESS_SERIAL.fetch_add(1, Ordering::Relaxed);
+            if s != 0 {
+                break s;
+            }
+        };
+        self.latest_press.store(pack_x11_press_serial(serial, kind), Ordering::Release);
+        serial
+    }
+
+    pub(crate) fn clear_press_serial(&self) {
+        self.latest_press.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn latest_press_serial(&self) -> Option<X11CapturedSerial> {
+        unpack_x11_press_serial(self.latest_press.load(Ordering::Acquire))
     }
 }
 

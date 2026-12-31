@@ -39,6 +39,21 @@ pub type XVisualID = u32;
 /// X11 window XID.
 pub type XWindow = u32;
 
+/// Kind of user press/down input event captured on an X11 window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum X11PressKind {
+    Pointer,
+    Touch,
+    Keyboard,
+}
+
+/// Press/down input serial captured synchronously by `rune-window`'s primary X11 event loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct X11CapturedSerial {
+    pub serial: u32,
+    pub kind: X11PressKind,
+}
+
 /// Connection-bound handle to the exact `XConnection` that created a window.
 ///
 /// Holding this handle guarantees follow-up X11 requests (appmenu properties, overlay input SHAPE
@@ -245,6 +260,9 @@ pub trait WindowExtX11 {
     fn cancel_x11_dnd_offer_read(&self);
     /// Finishes (with `Some(action)`) or rejects (`None`) the open XDND MIME-offer drop.
     fn finish_x11_dnd_offer(&self, action: Option<X11DndAction>);
+    /// Returns the latest press/down serial (pointer button press, touch begin, or fresh key press)
+    /// captured synchronously on this X11 window, or `None` if none is active.
+    fn x11_latest_press_serial(&self) -> Option<X11CapturedSerial>;
 }
 
 impl WindowExtX11 for Window {
@@ -366,6 +384,9 @@ impl WindowExtX11 for Window {
     }
     fn finish_x11_dnd_offer(&self, action: Option<X11DndAction>) {
         if_x11!(if let Some(w) = as_x11_window(self) { w.inner.finish_dnd_offer(action); }, else { let _ = action; })
+    }
+    fn x11_latest_press_serial(&self) -> Option<X11CapturedSerial> {
+        if_x11!(as_x11_window(self).and_then(|w| w.inner.latest_press_serial()), else None)
     }
 }
 
@@ -632,14 +653,46 @@ mod protocol_state {
         }
         out
     }
+
+    /// Packs a non-zero X11 press serial and [`super::X11PressKind`] into an atomic `u64` slot
+    /// (`0` represents no active press serial).
+    #[inline]
+    pub(crate) const fn pack_x11_press_serial(serial: u32, kind: super::X11PressKind) -> u64 {
+        if serial == 0 {
+            return 0;
+        }
+        let tag: u64 = match kind {
+            super::X11PressKind::Pointer => 1,
+            super::X11PressKind::Touch => 2,
+            super::X11PressKind::Keyboard => 3,
+        };
+        ((serial as u64) << 8) | tag
+    }
+
+    /// Unpacks a packed X11 press serial stored by [`pack_x11_press_serial`].
+    #[inline]
+    pub(crate) const fn unpack_x11_press_serial(packed: u64) -> Option<super::X11CapturedSerial> {
+        let kind = match packed & 0xFF {
+            1 => super::X11PressKind::Pointer,
+            2 => super::X11PressKind::Touch,
+            3 => super::X11PressKind::Keyboard,
+            _ => return None,
+        };
+        let serial = (packed >> 8) as u32;
+        if serial == 0 {
+            return None;
+        }
+        Some(super::X11CapturedSerial { serial, kind })
+    }
 }
 
 #[allow(unused_imports)]
 pub(crate) use self::protocol_state::{
     X11_SEND_EVENT_MASK, X11ConfigureOutcome, X11MapOrVisibleAction, X11NetWmStateAtoms,
     X11NetWmStateTransport, X11Visibility, build_initial_net_wm_state_atoms,
-    evaluate_x11_configure_notify, should_defer_x11_fullscreen, step_x11_mapped_or_visible,
-    sync_unmapped_net_wm_state_atoms, x11_net_wm_state_transport,
+    evaluate_x11_configure_notify, pack_x11_press_serial, should_defer_x11_fullscreen,
+    step_x11_mapped_or_visible, sync_unmapped_net_wm_state_atoms, unpack_x11_press_serial,
+    x11_net_wm_state_transport,
 };
 
 #[cfg(test)]

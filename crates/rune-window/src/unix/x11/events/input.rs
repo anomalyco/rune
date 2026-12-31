@@ -13,6 +13,7 @@ use crate::event::{
     WindowEvent,
 };
 use crate::keyboard::ModifiersState;
+use crate::platform::x11::X11PressKind;
 use crate::unix::EventSink;
 use crate::unix::xkb::KeyboardContext;
 
@@ -44,6 +45,7 @@ impl X11EventProcessor {
         if ev.detail != 0 && !self.composing_windows.contains(&ev.event) {
             let time_ms = ev.time;
             let sink = &mut self.events_sink;
+            let win_ref = windows.get(&ev.event).and_then(Weak::upgrade);
             emit_xkb_key_event_with_state(
                 &mut self.xkb,
                 &mut self.pressed_keys,
@@ -52,7 +54,14 @@ impl X11EventProcessor {
                 u32::from(ev.detail),
                 pressed,
                 u16::from(ev.state),
-                |wid, event| sink.push_window_event(stamp_key_time(event, time_ms), wid),
+                |wid, event| {
+                    if is_fresh_key_press_event(&event)
+                        && let Some(ref win) = win_ref
+                    {
+                        win.record_press_serial(X11PressKind::Keyboard);
+                    }
+                    sink.push_window_event(stamp_key_time(event, time_ms), wid);
+                },
             );
         }
     }
@@ -70,6 +79,11 @@ impl X11EventProcessor {
             return;
         }
         if let Some(button) = x11_button_to_mouse(ev.detail) {
+            if pressed
+                && let Some(win) = windows.get(&ev.event).and_then(Weak::upgrade)
+            {
+                win.record_press_serial(X11PressKind::Pointer);
+            }
             self.events_sink.push_window_event(
                 WindowEvent::MouseInput {
                     device_id: DeviceId(u64::from(ev.deviceid)),
@@ -197,6 +211,7 @@ impl X11EventProcessor {
         if let Some(prev_win) = handoff.prev_win {
             if let Some(prev) = windows.get(&prev_win).and_then(Weak::upgrade) {
                 prev.state.lock().unwrap().has_focus = false;
+                prev.clear_press_serial();
             }
         }
         if let Some(xim) = self.xim.as_mut() {
@@ -231,6 +246,7 @@ impl X11EventProcessor {
         ) {
             if let Some(win) = windows.get(&ev.event).and_then(Weak::upgrade) {
                 win.state.lock().unwrap().has_focus = false;
+                win.clear_press_serial();
             }
         }
     }
@@ -244,6 +260,11 @@ impl X11EventProcessor {
         self.xconn.set_timestamp(ev.time);
         if !windows.contains_key(&ev.event) {
             return;
+        }
+        if phase == TouchPhase::Started
+            && let Some(win) = windows.get(&ev.event).and_then(Weak::upgrade)
+        {
+            win.record_press_serial(X11PressKind::Touch);
         }
         self.events_sink.push_window_event(
             WindowEvent::Touch(Touch {
@@ -294,6 +315,17 @@ fn build_xkb_key_event_inner(
         is_synthetic: false,
         time: None,
     })
+}
+
+/// Returns `true` when `event` is a fresh (non-repeat) key press eligible to record a parent
+/// grab serial on X11.
+#[inline]
+pub(super) fn is_fresh_key_press_event(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::KeyboardInput { event: ke, .. }
+            if ke.state == ElementState::Pressed && !ke.repeat
+    )
 }
 
 /// Attaches a non-zero X11 server timestamp (in 32-bit wrapping milliseconds) to a

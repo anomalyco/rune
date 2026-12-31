@@ -22,8 +22,8 @@ use super::geometry::{
     resolve_x11_popup_geometry_with_shadow,
 };
 use super::machine::{
-    X11GrabEffect, X11GrabEvent, X11GrabState, X11HitWindow, X11PopupEffect, X11PopupEvent,
-    X11PopupState, step_grab, step_lifecycle,
+    X11GrabEffect, X11GrabEvent, X11GrabState, X11HitWindow, X11InputSerials, X11PopupEffect,
+    X11PopupEvent, X11PopupState, step_grab, step_lifecycle,
 };
 use super::surface::{X11PopupSurface, has_live_gpu, live_max_texture_dim};
 use super::window::X11PopupConnection;
@@ -72,10 +72,21 @@ impl X11PopupEntry {
     parent_waker: Option<Waker>,
     custom_waker: Option<Rc<dyn Fn()>>,
     next_configure_serial: u32,
-    next_input_serial: u32,
-    last_input_serial: Option<(u32, u32, PopupInputKind)>,
+    pub(super) serials: X11InputSerials,
     pending: VecDeque<BackendEvent>,
     #[doc(hidden)] pub display_dead: bool,
+}
+
+fn parent_window_press_serial(parent: &WindowHandle) -> Option<(u32, PopupInputKind)> {
+    use winit::platform::x11::{WindowExtX11, X11PressKind};
+    let window = parent.native_window()?;
+    let cap = window.x11_latest_press_serial()?;
+    let kind = match cap.kind {
+        X11PressKind::Pointer => PopupInputKind::Pointer,
+        X11PressKind::Touch => PopupInputKind::Touch,
+        X11PressKind::Keyboard => PopupInputKind::Keyboard,
+    };
+    Some((cap.serial, kind))
 }
 
 impl X11PopupBackend {
@@ -92,8 +103,7 @@ impl X11PopupBackend {
             parent_waker: None,
             custom_waker: None,
             next_configure_serial: 1,
-            next_input_serial: 1,
-            last_input_serial: None,
+            serials: X11InputSerials::new(),
             pending: VecDeque::new(),
             display_dead: false,
         }
@@ -106,10 +116,7 @@ impl X11PopupBackend {
     }
 
     #[doc(hidden)] pub fn alloc_input_serial(&mut self, kind: PopupInputKind) -> u32 {
-        let s = self.next_input_serial;
-        self.next_input_serial = s.wrapping_add(1).max(1);
-        self.last_input_serial = Some((1, s, kind));
-        s
+        self.serials.alloc(kind)
     }
 
     #[doc(hidden)] pub fn push_event(&mut self, event: BackendEvent) {
@@ -402,6 +409,7 @@ impl PopupBackend for X11PopupBackend {
             return;
         };
         self.parent_xid = Some(xid);
+        self.serials.reset_for_parent(parent_window_press_serial(parent));
         if self.ensure_connection(screen).is_ok()
             && let Some(conn) = self.conn.as_mut()
         {
@@ -416,7 +424,7 @@ impl PopupBackend for X11PopupBackend {
         }
         self.parent_xid = None;
         self.last_parent_origin = None;
-        self.last_input_serial = None;
+        self.serials.clear_active();
     }
 
     fn set_waker(&mut self, parent: Option<&WindowHandle>, waker: Option<Rc<dyn Fn()>>) {
@@ -428,14 +436,15 @@ impl PopupBackend for X11PopupBackend {
         &self,
         _parent: Option<&WindowHandle>,
     ) -> Option<(u32, u32, PopupInputKind)> {
-        self.last_input_serial
+        self.serials.peek()
     }
 
     fn latest_input_serial(
         &mut self,
-        _parent: Option<&WindowHandle>,
+        parent: Option<&WindowHandle>,
     ) -> Option<(u32, u32, PopupInputKind)> {
-        self.last_input_serial
+        self.serials
+            .latest_with_parent(parent.and_then(parent_window_press_serial))
     }
 
     #[allow(unsafe_code)]

@@ -27,8 +27,8 @@ use crate::window::WindowId;
 
 use super::input::{
     FocusHandoff, apply_focus_in, apply_focus_out, clear_destroyed_window_focus,
-    decode_xi_raw_valuators, decode_xi_scroll_valuators, push_xkb_key_event_with_state,
-    sync_active_window_modifiers, xi_valuator_index,
+    decode_xi_raw_valuators, decode_xi_scroll_valuators, is_fresh_key_press_event,
+    push_xkb_key_event_with_state, sync_active_window_modifiers, xi_valuator_index,
 };
 use super::{
     PendingDndRequest, dispatch_xim_replayed_key, is_keyboard_mapping_notify,
@@ -927,4 +927,39 @@ fn translate_ime_event_keeps_next_preedit_after_commit_without_restart() {
     assert!(translate_ime_event(&mut composing, WIN, ImeEvent::Update("다".into(), 3), false, true).is_none());
     assert!(translate_ime_event(&mut composing, WIN, ImeEvent::Update("다".into(), 3), true, false).is_none());
     assert!(!composing.contains(&WIN));
+}
+
+#[test]
+fn fresh_key_press_serial_filter_accepts_initial_press_and_rejects_repeats_releases_and_mods() {
+    const KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes { minimum = 8; maximum = 255; <AC01> = 38; };
+        xkb_types { type "TWO_LEVEL" { modifiers = Shift; map[Shift] = Level2; }; };
+        xkb_compatibility { interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods); }; };
+        xkb_symbols { key <AC01> { type="TWO_LEVEL", [ a, A ] }; };
+    };"#;
+    if XkbContext::new().is_none() {
+        return;
+    }
+    let mut xkb = KeyboardContext::from_in_memory(KEYMAP, "", "en_US.UTF-8")
+        .expect("compile in-memory keymap");
+    let mut pressed = FxHashSet::default();
+    let composing = FxHashSet::default();
+    let mut evs = Vec::new();
+    const WIN: u32 = 0x55;
+    const KC_A: u32 = 38;
+    const SHIFT: u16 = 0x01;
+
+    // Fresh press (with bracketing ModifiersChanged) records only the KeyboardInput press.
+    dispatch_xim_replayed_key(
+        &mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_A, true, SHIFT,
+        |_, ev| evs.push(ev),
+    );
+    assert_eq!(evs.iter().filter(|ev| is_fresh_key_press_event(ev)).count(), 1);
+    assert!(evs.iter().any(|ev| matches!(ev, WindowEvent::ModifiersChanged(_)) && !is_fresh_key_press_event(ev)));
+
+    // Repeat press and release must not count as fresh press serials.
+    evs.clear();
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_A, true, 0, |_, ev| evs.push(ev));
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_A, false, 0, |_, ev| evs.push(ev));
+    assert!(evs.iter().all(|ev| !is_fresh_key_press_event(ev)));
 }

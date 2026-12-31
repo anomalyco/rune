@@ -20,7 +20,8 @@ use crate::event::{
 };
 use crate::keyboard::scancode;
 use crate::platform::x11::{
-    X11_SEND_EVENT_MASK, X11ConfigureOutcome, X11MapOrVisibleAction, evaluate_x11_configure_notify,
+    X11_SEND_EVENT_MASK, X11ConfigureOutcome, X11MapOrVisibleAction, X11PressKind,
+    evaluate_x11_configure_notify,
 };
 use crate::window::WindowId;
 use crate::unix::EventSink;
@@ -177,14 +178,25 @@ impl X11EventProcessor {
                     let is_allowed = self.xim.as_ref().is_some_and(|xim| xim.is_ime_allowed(win));
                     self.composing_windows.remove(&win);
                     if is_current && is_focused && is_allowed && windows.contains_key(&win) {
+                        if let Some(w) = windows.get(&win).and_then(Weak::upgrade) {
+                            w.record_press_serial(X11PressKind::Keyboard);
+                        }
                         emit(make_window_id(win), WindowEvent::Ime(Ime::Commit(text)));
                     }
                 }
                 XimDrainedEvent::ReplayedKey { window, keycode, pressed, state, time } => {
+                    let win_ref = windows.get(&window).and_then(Weak::upgrade);
                     dispatch_xim_replayed_key(
                         &mut self.xkb, &mut self.pressed_keys, &self.composing_windows,
                         self.active_window, windows.contains_key(&window), window, keycode,
-                        pressed, state, |wid, ev| emit(wid, input::stamp_key_time(ev, time)),
+                        pressed, state, |wid, ev| {
+                            if input::is_fresh_key_press_event(&ev)
+                                && let Some(ref w) = win_ref
+                            {
+                                w.record_press_serial(X11PressKind::Keyboard);
+                            }
+                            emit(wid, input::stamp_key_time(ev, time));
+                        },
                     );
                 }
             }
@@ -228,6 +240,9 @@ impl X11EventProcessor {
                 }
             }
             XrbEvent::DestroyNotify(ev) => {
+                if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
+                    win.clear_press_serial();
+                }
                 self.on_window_destroyed(ev.window);
                 self.ime_generations.remove(&ev.window);
                 self.on_dnd_window_destroyed(ev.window, windows);

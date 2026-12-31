@@ -46,6 +46,7 @@ impl X11PopupBackend {
             XEvent::UnmapNotify(u) => {
                 if self.parent_xid == Some(u.window) && !self.popups.is_empty() {
                     self.release_all_input();
+                    self.serials.clear_active();
                     self.push_event(BackendEvent::ParentMinimized);
                 }
             }
@@ -53,6 +54,7 @@ impl X11PopupBackend {
             XEvent::DestroyNotify(d) => {
                 if self.parent_xid == Some(d.window) {
                     self.release_all_input();
+                    self.serials.clear_active();
                     self.push_event(BackendEvent::ParentClosed);
                 } else if let Some(&id) = self.window_to_id.get(&d.window) {
                     self.teardown_popup(id, true);
@@ -68,6 +70,7 @@ impl X11PopupBackend {
                     && should_dismiss_on_x11_focus_out(mode, detail)
                 {
                     self.release_all_input();
+                    self.serials.clear_active();
                     self.push_event(BackendEvent::ParentDeactivated);
                 }
             }

@@ -935,3 +935,50 @@ fn x11_capture_preserves_across_reposition_and_clears_on_close_and_release_all()
     let _ = step_grab(&mut grab, X11GrabEvent::Acquire { id: root, window: 1 });
     assert_eq!(grab.held_mod_sides_mut().copied(), Some(0));
 }
+
+#[test]
+fn x11_input_serials_capture_first_parent_press_and_block_pre_bind_or_pre_close_resurrection() {
+    use crate::popup::PopupInputKind;
+
+    let mut serials = X11InputSerials::new();
+    assert_eq!(serials.peek(), None);
+    assert_eq!(serials.latest_with_parent(None), None);
+
+    // Pre-bind baseline on a newly attached parent must not satisfy a grab before a fresh press.
+    serials.reset_for_parent(Some((10, PopupInputKind::Pointer)));
+    assert_eq!(serials.peek(), None);
+    assert_eq!(serials.latest_with_parent(Some((10, PopupInputKind::Pointer))), None);
+
+    // First parent pointer/keyboard/touch press after bind yields a fresh seat-1 grab serial.
+    assert_eq!(
+        serials.latest_with_parent(Some((11, PopupInputKind::Pointer))),
+        Some((1, 1, PopupInputKind::Pointer))
+    );
+    assert_eq!(
+        serials.latest_with_parent(Some((11, PopupInputKind::Pointer))),
+        Some((1, 1, PopupInputKind::Pointer))
+    );
+
+    // Popup press advances ahead of the unchanged parent press so nested submenus grab cleanly.
+    assert_eq!(serials.alloc(PopupInputKind::Keyboard), 2);
+    assert_eq!(
+        serials.latest_with_parent(Some((11, PopupInputKind::Pointer))),
+        Some((1, 2, PopupInputKind::Keyboard))
+    );
+
+    // Parent deactivation/close clears active serial and refuses to resurrect pre-close parent press.
+    serials.clear_active();
+    assert_eq!(serials.peek(), None);
+    assert_eq!(serials.latest_with_parent(Some((11, PopupInputKind::Pointer))), None);
+    assert_eq!(serials.latest_with_parent(None), None);
+
+    // A genuinely new post-close/refocus parent press (touch or keyboard) produces a fresh serial.
+    assert_eq!(
+        serials.latest_with_parent(Some((12, PopupInputKind::Touch))),
+        Some((1, 3, PopupInputKind::Touch))
+    );
+    assert_eq!(
+        serials.latest_with_parent(Some((13, PopupInputKind::Keyboard))),
+        Some((1, 4, PopupInputKind::Keyboard))
+    );
+}

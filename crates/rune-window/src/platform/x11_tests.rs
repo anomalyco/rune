@@ -2,10 +2,11 @@ use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::window::{Fullscreen, WindowLevel};
 
 use super::{
-    X11_SEND_EVENT_MASK, X11ConfigureOutcome, X11MapOrVisibleAction, X11NetWmStateAtoms,
-    X11NetWmStateTransport, X11Visibility, build_initial_net_wm_state_atoms,
-    evaluate_x11_configure_notify, should_defer_x11_fullscreen, step_x11_mapped_or_visible,
-    sync_unmapped_net_wm_state_atoms, x11_net_wm_state_transport,
+    X11_SEND_EVENT_MASK, X11CapturedSerial, X11ConfigureOutcome, X11MapOrVisibleAction,
+    X11NetWmStateAtoms, X11NetWmStateTransport, X11PressKind, X11Visibility,
+    build_initial_net_wm_state_atoms, evaluate_x11_configure_notify, pack_x11_press_serial,
+    should_defer_x11_fullscreen, step_x11_mapped_or_visible, sync_unmapped_net_wm_state_atoms,
+    unpack_x11_press_serial, x11_net_wm_state_transport,
 };
 
 const CONFIGURE_NOTIFY_CODE: u8 = 22;
@@ -279,4 +280,26 @@ fn unmapped_net_wm_state_sync_preserves_modal_and_skip_taskbar_and_selects_trans
         x11_net_wm_state_transport(X11Visibility::Yes),
         X11NetWmStateTransport::ClientMessage
     );
+}
+
+#[test]
+fn x11_press_serial_packing_round_trips_all_kinds_and_rejects_zero_or_invalid_tags() {
+    assert_eq!(unpack_x11_press_serial(0), None);
+    assert_eq!(pack_x11_press_serial(0, X11PressKind::Pointer), 0);
+    assert_eq!(unpack_x11_press_serial(1), None);
+    assert_eq!(unpack_x11_press_serial((7u64 << 8) | 0), None);
+    assert_eq!(unpack_x11_press_serial((7u64 << 8) | 4), None);
+
+    for (serial, kind) in [
+        (1, X11PressKind::Pointer),
+        (42, X11PressKind::Touch),
+        (u32::MAX, X11PressKind::Keyboard),
+    ] {
+        let packed = pack_x11_press_serial(serial, kind);
+        assert_ne!(packed, 0);
+        assert_eq!(
+            unpack_x11_press_serial(packed),
+            Some(X11CapturedSerial { serial, kind }),
+        );
+    }
 }
