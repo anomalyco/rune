@@ -1,0 +1,1 @@
+- Back the offscreen input texture of an empty `El::shader` with a 1×1 stand-in when the shader cannot read `t_src`, halving layer target memory for standalone shaders on every platform and element size while keeping full-size inputs whenever the element draws content or the shader references its input.
