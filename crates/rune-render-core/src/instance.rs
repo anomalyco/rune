@@ -336,6 +336,7 @@ pub fn end_layer_generic<S>(
     }
     let primitives = instances.len() - start - 1;
     let videos = surfaces.len() - surface_start;
+    let empty = primitives == 0 && videos == 0;
     let scope = instances[start];
     let unmasked = if primitives == 1 {
         instances[start + 1].clip == NO_CLIP && instances[start + 1].fade == [0; 4]
@@ -355,17 +356,20 @@ pub fn end_layer_generic<S>(
         )
         && scope.fill[3] != 1.0;
     // A layer's `radii` hold its hole (`El::cutout_circle`), which only its composite can cut.
+    // An empty scope has no child to receive its clip or fade, so rounded clips (`fade[3] != 0`)
+    // fold away too when blend/isolation (`params[0]`), blur (`params[2]`), and cache/shader or
+    // side-table effects (`params[3]`) are absent.
     if !faded_effect
         && primitives + videos <= 1
-        && (primitives + videos == 0 || (scope.border[1] == 0.0 && scope.radii == [0.0; 4]))
+        && (empty || (scope.border[1] == 0.0 && scope.radii == [0.0; 4]))
         && scope.params[0] == 0.0
         && scope.params[2] == 0.0
         && (scope.params[3] == 0.0
-            || (primitives + videos == 0
+            || (empty
                 && (scope.is_affine_layer()
                     || scope.is_perspective_layer()
                     || scope.layer_fade_stops().is_some())))
-        && (transfer_clip || (scope.clip == NO_CLIP && scope.fade == [0; 4]))
+        && (empty || transfer_clip || (scope.clip == NO_CLIP && scope.fade == [0; 4]))
     {
         let opacity = if scope.fill[3].is_finite() && scope.fill[3] > 0.0 {
             scope.fill[3].min(1.0)

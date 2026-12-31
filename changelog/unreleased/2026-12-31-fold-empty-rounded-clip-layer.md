@@ -1,0 +1,1 @@
+- Render: fold empty `SourceOver` layer scopes under rounded clips in `end_layer_generic` instead of retaining clip-sized offscreen targets, while keeping empty scopes with blend modes, isolation, blur, shaders, cache markers, or side-table effects and non-empty rounded-clip scopes intact (#13841).

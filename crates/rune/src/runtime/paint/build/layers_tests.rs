@@ -783,3 +783,27 @@ fn bordered_rounded_card_with_covering_child_clip_corners_skips_layer() {
     });
     assert!(layer_count(&rt_bordered_child) >= 1, "bordered child must stay isolated so grandchild clip uses child's own mask");
 }
+
+#[test]
+fn empty_raised_elements_under_rounded_clip_emit_no_layers() {
+    fn empty_view(_: &(), _: &mut Cx<()>) -> El {
+        let handles = (0..4).map(|_| {
+            row().size(80.0, 28.0).child(el().absolute(0.0, 0.0).size(8.0, 28.0).raise())
+        });
+        col().size(400.0, 300.0).clip_rounded(16.0).fill(Color::BLACK).child(
+            col().size(360.0, 260.0).clip_rounded(8.0).child(row().children(handles)),
+        )
+    }
+    let mut rt = Runtime::new((), empty_view, (400.0, 300.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert_eq!(layer_count(&rt), 0, "empty raised handles under rounded clips must fold away");
+
+    fn filled_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(400.0, 300.0).clip_rounded(16.0).fill(Color::BLACK).child(
+            el().absolute(0.0, 0.0).size(8.0, 28.0).fill(Color::WHITE).raise(),
+        )
+    }
+    let mut rt_filled = Runtime::new((), filled_view, (400.0, 300.0), Env::new(true, 2.0));
+    rt_filled.frame(0.0);
+    assert!(layer_count(&rt_filled) >= 1, "drawn raised element keeps its rounded-clip scope");
+}
