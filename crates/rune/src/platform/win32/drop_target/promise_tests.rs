@@ -908,3 +908,6 @@ fn mixed_hdrop_and_promise_drag_preserves_existing_path_and_materializes_promise
     cleanup_staging_dir_of(&dropped[1]);
     drop(guard);
 }
+
+#[path = "promise_storage_tests.rs"]
+mod storage_tests;

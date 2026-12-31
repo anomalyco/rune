@@ -2,7 +2,7 @@
 
 use super::ole::{
     IDataObject, IDataObjectVtbl, IEnumFORMATETC, IEnumFORMATETCVtbl, ISequentialStream,
-    ISequentialStreamVtbl, IStream, IStreamVtbl,
+    ISequentialStreamVtbl, IStorage, IStorageVtbl, IStream, IStreamVtbl,
 };
 use super::types::{BStr, PropVariant, SafeArray, Variant};
 use super::winrt::{
@@ -434,6 +434,7 @@ fn ole_vtable_slot_counts_and_iids() {
     assert_eq!(size_of::<IEnumFORMATETCVtbl>(), 7 * size_of::<usize>());
     assert_eq!(size_of::<ISequentialStreamVtbl>(), 5 * size_of::<usize>());
     assert_eq!(size_of::<IStreamVtbl>(), 14 * size_of::<usize>());
+    assert_eq!(size_of::<IStorageVtbl>(), 18 * size_of::<usize>());
     assert_eq!(
         IEnumFORMATETC::IID,
         Guid::from_u128(0x00000103_0000_0000_c000_000000000046)
@@ -445,6 +446,10 @@ fn ole_vtable_slot_counts_and_iids() {
     assert_eq!(
         IStream::IID,
         Guid::from_u128(0x0000000c_0000_0000_c000_000000000046)
+    );
+    assert_eq!(
+        IStorage::IID,
+        Guid::from_u128(0x0000000b_0000_0000_c000_000000000046)
     );
 }
 
