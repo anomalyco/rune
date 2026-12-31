@@ -220,6 +220,7 @@ fn virtual_rows_window_moves_copy_surviving_rows_and_match_fresh_across_scales()
 
 #[test]
 fn virtual_rows_rebased_past_threshold_copies_surviving_rows_across_window_moves() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const ROW_H: f32 = 64.0;
     const VIEW_H: f32 = 512.0;
     const ROWS: usize = 4_000; // 256,000 pt > VIRTUAL_REBASE_THRESHOLD (131,072 pt)
