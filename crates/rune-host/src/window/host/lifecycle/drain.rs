@@ -116,7 +116,13 @@ impl Host {
             quiet = !frame;
             self.clipboard.flush_core(self.app.rt_mut());
         }
-        if !quiet || !requests.only_updates() { self.revoke_stall_present(); } else { self.drain_stall_present_records(); }
+        let keep_stall = crate::window::host::draw::stall_step::drain_keeps_stall_present(
+            poll_only,
+            self.app.has_compositor(),
+            self.app.rt().has_pending_frame_captures(),
+            self.app.rt().has_pending_after_presented(),
+        );
+        if !keep_stall { self.revoke_stall_present(); } else { self.drain_stall_present_records(); }
         if let Some(after) = requests.quit {
             self.quit_from(event_loop, after);
             return;
@@ -282,8 +288,16 @@ impl Host {
             || (!stale_before && self.app.rt().needs_commit())
             || self.app.rt().has_pending_frame_captures()
             || self.app.rt().has_pending_after_presented();
-        if changed {
+        let keep_stall = crate::window::host::draw::stall_step::drain_keeps_stall_present(
+            true,
+            self.app.has_compositor(),
+            self.app.rt().has_pending_frame_captures(),
+            self.app.rt().has_pending_after_presented(),
+        );
+        if !keep_stall {
             self.revoke_stall_present();
+        } else if changed {
+            self.drain_stall_present_records();
         }
         self.shell(event_loop);
         let answered = !changed

@@ -106,6 +106,7 @@ impl Host {
         stepped: bool,
         log_missed: bool,
     ) {
+        self.revoke_stall_present();
         if self.poll_device_for_terminal_loss() {
             return;
         }

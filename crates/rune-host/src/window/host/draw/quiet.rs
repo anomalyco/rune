@@ -154,8 +154,6 @@ impl WindowFrame<'_> {
             .as_mut()
             .and_then(|l| l.timer_frame.take_quiet_origin());
         #[cfg(target_os = "macos")]
-        let _ = native_blocking;
-        #[cfg(target_os = "macos")]
         let quiet_native_blocking = self.host.win.as_ref().is_some_and(|l| self.macos_quiet_native_blocking(l));
         #[cfg(not(target_os = "macos"))]
         let quiet_native_blocking = native_blocking;
@@ -217,6 +215,11 @@ impl WindowFrame<'_> {
                 false
             }
         };
+        #[cfg(target_os = "macos")]
+        let stall_active = {
+            if live_resize { self.host.revoke_stall_present(); }
+            self.host.stall_present_active()
+        };
         let Some(l) = self.host.win.as_mut() else {
             return Gate::Skip;
         };
@@ -228,7 +231,7 @@ impl WindowFrame<'_> {
                 else if self.host.app.rt().virtual_fill_sole_pending() { QuietTick::SoleVirtualFill }
                 else { QuietTick::Active };
             #[cfg(target_os = "macos")]
-            if !self.state.live_resize { l.set_live_resize(false); }
+            if !self.state.live_resize && !stall_active { l.set_live_resize(false); }
             l.backoff_step(BackoffEvent::Lapsed);
             #[cfg(target_os = "macos")]
             Self::apply_macos_native_paint_flags(self.state.hidden, tracing, l, self.host.app.rt_mut());
@@ -273,6 +276,10 @@ impl WindowFrame<'_> {
             }
             #[cfg(target_os = "windows")]
             l.start_deferred_compositor_frame(crate::time::now());
+            #[cfg(target_os = "macos")]
+            if stall_active && self.can_prestep_for_stall(window_frame_pending, frame_moving, native_blocking) {
+                return Gate::PreStepped(self.run_prestep_for_stall(tracing));
+            }
             Gate::Draw
         }
     }
@@ -381,14 +388,17 @@ impl WindowFrame<'_> {
         self.state.profile.take_loop_check(self.host.app.rt_mut());
         self.host.ensure_edr_observer();
         let _ = self.host.poll_gpu_loss();
-        self.state.quiet_step = Some(now.elapsed());
-        StepInfo {
+        let info = StepInfo {
             runtime_animating: animating,
             animating,
             dt,
             update_ms: 0.0,
             presents_at: self.state.target,
-        }
+        };
+        #[cfg(target_os = "macos")]
+        let info = { let mut info = info; self.finish_stall_guarded_step(&mut info); info };
+        self.state.quiet_step = Some(now.elapsed());
+        info
     }
 
     #[doc(hidden)] pub fn check_unchanged(&self, info: &StepInfo) -> bool {

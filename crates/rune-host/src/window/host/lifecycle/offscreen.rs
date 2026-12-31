@@ -24,6 +24,9 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) -> Option<crate::compose::OffscreenUpdate> {
+        if self.app.has_compositor() {
+            self.revoke_stall_present();
+        }
         let gpu = self.gpu.as_mut().map(|(gpu, renderer)| (&**gpu, renderer));
         let result = offscreen_work(&mut *self.app, &mut self.clipboard, gpu)?;
         if result.used_window_renderer && let Some(w) = &mut self.win {

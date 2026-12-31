@@ -551,11 +551,11 @@ impl Host {
     /// window, a device and a surface. False when there is nothing to draw with this frame.
     #[doc(hidden)] pub fn replace_lost_surface(&mut self) -> bool {
         if let Some(mode) = self.minimized_gpu.released_mode() {
-            return self.restore_minimized_gpu(mode);
+            self.revoke_stall_present(); return self.restore_minimized_gpu(mode);
         }
         #[cfg(target_os = "macos")]
         if self.hidden_surface.is_detached() {
-            match self.restore_hidden_surface_for_frame() {
+            self.revoke_stall_present(); match self.restore_hidden_surface_for_frame() {
                 super::super::hidden_surface::RestoreOutcome::Restored => return true,
                 super::super::hidden_surface::RestoreOutcome::Deferred => return false,
                 super::super::hidden_surface::RestoreOutcome::FallbackToRecovery => {}
@@ -582,7 +582,7 @@ impl Host {
                 return false;
             }
             crate::window::host::gpu_loss::LostSurfaceAction::RecreateSurfaceSameDevice
-            | crate::window::host::gpu_loss::LostSurfaceAction::Recover => {}
+            | crate::window::host::gpu_loss::LostSurfaceAction::Recover => self.revoke_stall_present(),
         }
         let (minimized, inner_size) = match self.win.as_ref() {
             Some(w) => {

@@ -40,6 +40,7 @@ use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 #[doc(hidden)] pub mod reacquire;
 #[doc(hidden)] pub mod settle;
 #[doc(hidden)] pub mod settle_pace;
+pub(crate) mod stall_step;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[doc(hidden)] pub use quiet::loop_step;
 #[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
@@ -92,7 +93,7 @@ impl Host {
     }
 
     fn draw_inner(&mut self, resizing: bool, from_display_tick: bool) {
-        self.revoke_stall_present();
+        if resizing { self.revoke_stall_present(); }
         self.reset_frame_hold();
         if self.poll_gpu_loss() {
             return;
@@ -124,11 +125,13 @@ impl Host {
         // when AppKit already reports the window visible and unminimized (mirroring Windows' `look`).
         #[cfg(target_os = "macos")]
         if self.life.covered_by(crate::window::state::Cover::System) && !self.life.finished() {
+            self.revoke_stall_present();
             let _ = self.recover_stale_macos_system_cover();
         }
         // macOS: a window opened on the CPU renderer (no Metal device or `CpuFirst::Only`).
         #[cfg(target_os = "macos")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) {
+            self.revoke_stall_present();
             self.draw_cpu(resizing);
             self.sync_macos_launch_activity();
             return;
@@ -394,6 +397,7 @@ impl WindowFrame<'_> {
     }
 
     fn reblend_surface_inner(&mut self, after_step: Option<&mut crate::frame::host_step::StepInfo>) -> bool {
+        self.host.revoke_stall_present();
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut())
         else {
             return false;

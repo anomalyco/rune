@@ -33,6 +33,9 @@ impl<'a> DrawGuard<'a> {
 
 impl Drop for DrawGuard<'_> {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.host.revoke_stall_present();
+        }
         self.host.in_draw = false;
     }
 }
@@ -214,6 +217,10 @@ impl FrameHost for WindowFrame<'_> {
             }
             matches!(comp_gate, Some(crate::window::win32::compositor_pace::CompositorGateOutcome::Admitted { urgent: true }))
         };
+        #[cfg(target_os = "macos")]
+        if hidden || self.host.win.as_ref().is_some_and(|l| l.native.prime.presumes_at(gate_now)) {
+            self.host.revoke_stall_present();
+        }
         let Some(l) = self.host.win.as_mut() else {
             return Gate::Skip;
         };
@@ -455,6 +462,7 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn before_acquire(&mut self) {
+        self.host.revoke_stall_present();
         // The frame moves before the drawable is acquired, so it has the new size; never while
         // the user holds the window's edge in a live resize.
         if !self.state.hidden && !self.state.live_resize {
@@ -521,6 +529,7 @@ impl FrameHost for WindowFrame<'_> {
     fn on_quiet_will_draw(&mut self) { self.prepare_quiet_draw(); }
 
     fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
+        self.host.revoke_stall_present();
         #[cfg(target_os = "windows")]
         if let Some(l) = self.host.win.as_mut() {
             l.wait_present_worker();

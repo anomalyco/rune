@@ -173,7 +173,11 @@ impl Host {
             let host = &mut self.app.rt_mut().host;
             (host.window_transparent_request.take(), host.window_backdrop_request.take())
         };
-        match plan_tx_appearance(transparent, backdrop) {
+        let plan = plan_tx_appearance(transparent, backdrop);
+        if !matches!(plan, TxAppearancePlan::None) {
+            self.revoke_stall_present();
+        }
+        match plan {
             TxAppearancePlan::None => {}
             TxAppearancePlan::TransparentOnly(on) => self.set_window_transparent(event_loop, on),
             TxAppearancePlan::BackdropOnly(b) => self.set_window_backdrop(event_loop, b),

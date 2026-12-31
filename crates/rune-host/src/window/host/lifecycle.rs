@@ -466,12 +466,12 @@ impl Host {
                 w.apply_cursor_core(rt, focused);
             }
         }
-        if self.app.rt_mut().take_toggle_maximized() && let Some(w) = self.shown_win() {
+        if self.app.rt_mut().take_toggle_maximized() && let Some(w) = { self.revoke_stall_present(); self.shown_win() } {
             w.toggle_maximized();
             #[cfg(target_os = "windows")] { crate::platform::win32::apply_window_styles(&w.window, &self.windows_window); self.reapply_win32_opacity(); }
             self.placement_watch.mark_dirty();
         }
-        if let Some(req) = self.app.rt_mut().take_full_screen_request() && let Some(w) = self.shown_win() {
+        if let Some(req) = self.app.rt_mut().take_full_screen_request() && let Some(w) = { self.revoke_stall_present(); self.shown_win() } {
             match req {
                 crate::el::FullScreenRequest::Toggle => w.toggle_full_screen(),
                 crate::el::FullScreenRequest::Set(on) => w.set_full_screen(on),

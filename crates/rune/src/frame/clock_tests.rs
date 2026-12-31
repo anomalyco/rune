@@ -436,3 +436,96 @@ fn animated_image_playback_tracks_wall_clock_with_and_without_high_rate_hover() 
     assert_eq!(rt_60.state.hovered, 2);
     assert!((rt_60.t - 0.3).abs() < 1e-3, "60 Hz hover GIF t={}", rt_60.t);
 }
+
+#[test]
+fn resample_after_stall_catches_up_running_motion_without_rebuilding_or_jumping_new_tracks() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        a: f32,
+        b: f32,
+        polls: u32,
+        builds: Rc<Cell<u32>>,
+    }
+
+    fn counted_view(s: &State, _: &mut Cx<State>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        crate::col().children([
+            crate::el().key("a").size(s.a, 8.0),
+            crate::el().key("b").size(s.b, 8.0),
+        ])
+    }
+
+    let make = || {
+        let builds = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            State { a: 12.0, b: 12.0, polls: 0, builds: Rc::clone(&builds) },
+            counted_view,
+            (400.0, 50.0),
+            Env::default(),
+        );
+        rt.poll = Some(|s, _, _| { s.polls += 1; false });
+        (rt, builds)
+    };
+    let w = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap().0[2];
+
+    let start = crate::time::now();
+    let stall = Duration::from_millis(150);
+    let step_at = start + 3 * FRAME;
+    let resample_at = step_at + stall;
+
+    // Reference: unbroken cadence for `a` up to `resample_at`.
+    let (mut ref_rt, _) = make();
+    let mut ref_clock = FrameClock::new(start);
+    ref_clock.advance(&mut ref_rt, start, false);
+    ref_rt.update(|s, _| s.a = 212.0);
+    ref_clock.advance(&mut ref_rt, start + FRAME, false);
+    ref_clock.advance(&mut ref_rt, start + 2 * FRAME, false);
+    ref_clock.advance(&mut ref_rt, step_at, false);
+    ref_clock.advance(&mut ref_rt, resample_at, false);
+    let expected_a = w(&ref_rt, "a");
+
+    // Stalled frame: `a` is already moving; `b` starts on the frame at `step_at` that blocks for
+    // 150 ms while the off-thread stall worker keeps presenting.
+    let (mut rt, builds) = make();
+    let mut clock = FrameClock::new(start);
+    assert!(clock.resample_after_stall(&mut rt, start + FRAME).is_none(), "idle clock is a no-op");
+    clock.advance(&mut rt, start, false);
+    rt.update(|s, _| s.a = 212.0);
+    clock.advance(&mut rt, start + FRAME, false);
+    clock.advance(&mut rt, start + 2 * FRAME, false);
+    rt.update(|s, _| s.b = 212.0);
+    clock.advance(&mut rt, step_at, false);
+
+    let a_before = w(&rt, "a");
+    let b_before = w(&rt, "b");
+    let builds_before = builds.get();
+    let polls_before = rt.state.polls;
+
+    assert!(clock.resample_after_stall(&mut rt, step_at).is_none(), "at <= last is a no-op");
+    let (animating, extra_dt) = clock
+        .resample_after_stall(&mut rt, resample_at)
+        .expect("resample advances stepped frame");
+    assert!(animating);
+    assert!((extra_dt - stall.as_secs_f64()).abs() < 1e-9);
+    assert_eq!(clock.last(), resample_at);
+    assert_eq!(builds.get(), builds_before, "resample must not re-run view()");
+    assert_eq!(rt.state.polls, polls_before, "resample must not re-run poll()");
+
+    let a_after = w(&rt, "a");
+    let b_after = w(&rt, "b");
+    assert!(a_after > a_before + 10.0, "running track must advance: {a_before} -> {a_after}");
+    assert!(
+        (a_after - expected_a).abs() < 0.05,
+        "running track {a_after} should match unbroken cadence {expected_a}",
+    );
+    assert!(
+        (b_after - b_before).abs() < 0.05,
+        "newly started track must hold its first pose: {b_before} -> {b_after}",
+    );
+
+    // Once presented, resample is a no-op until the next frame steps.
+    clock.presented(&mut rt, resample_at);
+    assert!(clock.resample_after_stall(&mut rt, resample_at + FRAME).is_none());
+}
