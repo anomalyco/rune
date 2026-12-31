@@ -411,6 +411,7 @@ fn run_worker(
                     | BusEvent::Buffering { .. }
                     | BusEvent::DurationChanged
                     | BusEvent::StreamCollection { .. }
+                    | BusEvent::ImageOrientation(_)
                     | BusEvent::Other => {}
                 }
             }

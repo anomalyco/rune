@@ -437,6 +437,7 @@ struct WorkerState {
     // Worker -> UI telemetry
     ready: bool,
     meta: Option<Meta>,
+    orient: crate::native_surface::Orient,
     error: Option<String>,
     eos: bool,
     local_file: bool,
@@ -497,6 +498,7 @@ impl WorkerChannel {
                 last_pulled_at: rune_core::time::now(),
                 ready: false,
                 meta: None,
+                orient: crate::native_surface::Orient::UP,
                 error: None,
                 eos: false,
                 local_file,

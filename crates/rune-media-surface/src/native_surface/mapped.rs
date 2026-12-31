@@ -3,7 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::types::{ByteFrame, ColorInfo, Format, Frame, Orient, Source, checked_strided_plane_len};
+use super::types::{
+    ByteFrame, ColorInfo, Format, Frame, Orient, Source, checked_strided_plane_len,
+    validate_orient,
+};
 use super::{NativeSurface, gpu_frame};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -164,6 +167,18 @@ impl NativeSurface {
     /// buffers, retaining its [`MappedBytes`] backing until the frame is replaced, cleared, or its
     /// last internal/caller handle drops.
     pub fn push_mapped_bytes(&self, frame: MappedByteFrame, frame_id: u64) -> Result<(), String> {
+        self.push_mapped_bytes_oriented(frame, frame_id, Orient::UP)
+    }
+
+    /// Like [`Self::push_mapped_bytes`], turning or flipping the frame with `orient` while
+    /// sampling. Placement uses `orient.upright([frame.width, frame.height])`; see [`Orient`].
+    pub fn push_mapped_bytes_oriented(
+        &self,
+        frame: MappedByteFrame,
+        frame_id: u64,
+        orient: Orient,
+    ) -> Result<(), String> {
+        validate_orient(orient)?;
         let backing_len = frame.backing.as_bytes().len();
         validate_mapped_planes(frame.width, frame.height, frame.format, frame.planes, backing_len)?;
         let size = [frame.width, frame.height];
@@ -176,7 +191,7 @@ impl NativeSurface {
             format,
             color,
             None,
-            Orient::UP,
+            orient,
             crate::frame::FrameStorageKind::Cpu,
         );
         published.meta.memory = crate::frame::FrameMemory::cpu(backing_len as u64);

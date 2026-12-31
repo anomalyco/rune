@@ -8,7 +8,7 @@
 //! [`PooledByteFrame`] and `Frame`'s [`PlaneRecycler`] hook once the last consumer drops.
 
 use crate::lock::lock;
-#[cfg(any(target_os = "android", all(target_os = "windows", feature = "windows-media"), test))]
+#[cfg(any(target_os = "android", target_os = "linux", all(target_os = "windows", feature = "windows-media"), test))]
 use crate::native_surface::Orient;
 use crate::native_surface::{ByteFrame, Format, NativeSurface, PlaneRecycler};
 #[cfg(any(target_os = "android", all(target_os = "windows", feature = "windows-media"), test))]
@@ -369,7 +369,7 @@ impl PooledByteFrame {
     /// stride so plane buffers still recycle on drop. Rotated biplanar frames fall back to
     /// [`NativeSurface::push_bytes_oriented`] because `NativeSurface` has no oriented biplanar
     /// recycler entrypoint.
-    #[cfg(any(target_os = "android", all(target_os = "windows", feature = "windows-media"), test))]
+    #[cfg(any(target_os = "android", target_os = "linux", all(target_os = "windows", feature = "windows-media"), test))]
     pub(crate) fn push_oriented_to(
         mut self,
         surface: &NativeSurface,

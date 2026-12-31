@@ -23,7 +23,7 @@ pub(crate) use element::GstElementRef;
 use super::abi::{
     GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_BUFFERING,
     GST_MESSAGE_DURATION_CHANGED,
-    GST_MESSAGE_ELEMENT, GST_MESSAGE_EOS, GST_MESSAGE_ERROR, GstApi,
+    GST_MESSAGE_ELEMENT, GST_MESSAGE_EOS, GST_MESSAGE_ERROR, GST_MESSAGE_TAG, GstApi,
     GstBuffer, GstMapInfo, GstMessage, take_gerror,
 };
 use super::caps::{
@@ -35,7 +35,7 @@ use super::lifecycle::DmabufLifecycle;
 use crate::frame::plane_pool::{PlaneBufferPool, PooledByteFrame};
 use super::diagnostics::{format_gst_error_with_missing, record_missing_plugin};
 use super::state::{DecodedFrame, gst_ns_to_secs, is_gst_not_negotiated};
-use crate::native_surface::{ByteFrame, MappedByteFrame, MappedBytes};
+use crate::native_surface::{ByteFrame, MappedByteFrame, MappedBytes, Orient};
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
@@ -50,6 +50,7 @@ pub(crate) enum BusEvent {
     Buffering { percent: i32 },
     DurationChanged,
     StreamCollection { has_audio: bool, streams: GstStreamInfo },
+    ImageOrientation(Orient),
     Other,
 }
 
@@ -123,6 +124,7 @@ impl GstBusRef {
                 }
             }
             GST_MESSAGE_DURATION_CHANGED => BusEvent::DurationChanged,
+            GST_MESSAGE_TAG => self.parse_tag_orientation(msg),
             GST_MESSAGE_ERROR => {
                 let mut gerr: *mut GError = ptr::null_mut();
                 let mut debug: *mut c_char = ptr::null_mut();
@@ -156,6 +158,23 @@ impl GstBusRef {
             }
             other => self.parse_extended(msg, other),
         }
+    }
+
+    fn parse_tag_orientation(&self, msg: *mut c_void) -> BusEvent {
+        let Some(parse_tag) = self.api.gst_message_parse_tag else {
+            return BusEvent::Other;
+        };
+        let mut tags: *mut c_void = ptr::null_mut();
+        // SAFETY: `msg` is a `GST_MESSAGE_TAG` message; `tags` is transfer-full (or NULL).
+        unsafe { parse_tag(msg, &mut tags) };
+        if tags.is_null() {
+            return BusEvent::Other;
+        }
+        // SAFETY: `tags` is a live, non-null `GstTagList*`.
+        let orient = unsafe { audio_tracks::tag_list_image_orientation(self.api, tags) };
+        // SAFETY: `tags` is an owned `GstTagList*` (`GstMiniObject` subclass).
+        unsafe { (self.api.gst_mini_object_unref)(tags) };
+        orient.map_or(BusEvent::Other, BusEvent::ImageOrientation)
     }
 
     fn note_missing_plugin(&self, msg: *mut c_void) {

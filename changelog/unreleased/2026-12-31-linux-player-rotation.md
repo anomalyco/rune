@@ -1,0 +1,1 @@
+- Fix Linux `Player` ignoring a video clip's `image-orientation` rotation and flip tag by reading it from GStreamer tag messages and stream collections, reporting upright `natural_size` dimensions, and applying `Orient` while sampling across windowed (including zero-copy dmabuf and mapped-buffer) and headless playback without requiring `videoflip` (#13859).
