@@ -700,7 +700,7 @@ impl RuntimeCore {
             self.interaction_built();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.commit.commits != commits0 && app.has_shared_popup_sync() { self.sync_shared_popups_after_commit_cold(app); }
+        if app.has_shared_popup_sync() && (self.commit.commits != commits0 || self.shared_popup_needs_post_frame_sync()) { self.sync_shared_popups_after_commit_cold(app); }
         self.fulfill_headless_subtree_captures();
         if !end_of_frame.is_empty() {
             self.deliver_end_of_frame_requests_cold(end_of_frame);

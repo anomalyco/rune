@@ -182,7 +182,7 @@ use crate::states::{States, StatesRef};
     fn has_on_popup_menu(&self) -> bool;
     fn on_popup_menu(&mut self, req: crate::PopupMenuRequest, tx: &mut Tx);
     #[cfg(not(target_arch = "wasm32"))] fn has_shared_popup_sync(&self) -> bool { false }
-    #[cfg(not(target_arch = "wasm32"))] fn sync_shared_popups(&mut self, _parent_commit_gen: u64, _tx: &mut Tx) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))] fn shared_popup_op(&mut self, _op: super::api::shared_popup::SharedPopupOp, _tx: &mut Tx) -> super::api::shared_popup::SharedPopupOutcome { Default::default() }
     #[cfg(feature = "hot")]
     fn has_hot_setup(&self) -> bool;
     #[cfg(feature = "hot")]
@@ -651,9 +651,9 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     #[cfg(not(target_arch = "wasm32"))]
     fn has_shared_popup_sync(&self) -> bool { self.hooks.shared_popup_sync.is_some() }
     #[cfg(not(target_arch = "wasm32"))]
-    fn sync_shared_popups(&mut self, parent_commit_gen: u64, tx: &mut Tx) -> bool {
-        let Some(f) = self.hooks.shared_popup_sync.clone() else { return false };
-        f(self.state, parent_commit_gen, tx)
+    fn shared_popup_op(&mut self, op: super::api::shared_popup::SharedPopupOp, tx: &mut Tx) -> super::api::shared_popup::SharedPopupOutcome {
+        let Some(f) = self.hooks.shared_popup_sync.clone() else { return Default::default() };
+        f(self.state, op, tx)
     }
 
     #[cfg(feature = "hot")]

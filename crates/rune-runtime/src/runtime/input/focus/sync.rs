@@ -220,6 +220,7 @@ impl RuntimeCore {
                 &self.tree, &new_inputs, &self.commit.virtual_inputs,
             );
         }
+        let asked_for_shared = self.capture_shared_focus_ask(asked.as_ref());
         let (restore, restore_suppressed, entered, asked, return_suppressed, virtual_picked) = {
             let old_view = self.tree.old_tree_view(&old_scratch, undo);
             let old_geom = self.tree.prev_geom(&self.commit.layout);
@@ -238,6 +239,7 @@ impl RuntimeCore {
                 .and_then(|pending| self.resolve_pending_virtual_focus(new_geom, pending));
             (restore, restore_suppressed, entered, asked, return_suppressed, virtual_picked)
         };
+        self.finish_shared_focus_ask(asked_for_shared, asked.is_some() || return_suppressed);
         if virtual_picked.is_some() { self.kbd.pending_virtual_focus = None; }
         let drop_return = (restore.is_none() && restore_suppressed) || (asked.is_none() && return_suppressed);
         let keep_focus = !blurred && !drop_return;
@@ -552,7 +554,7 @@ impl RuntimeCore {
     /// Resolves programmatic `Tx::focus`: first shown element with `key`, or its first focusable
     /// child, else a shown text's `Link` with that id.
     #[cold] #[inline(never)]
-    pub(super) fn resolve_asked_focus(
+    pub(crate) fn resolve_asked_focus(
         &self, new_geom: types::NodeGeom<'_>,
         req: (Option<String>, String, bool, crate::el::FocusAsk), return_suppressed: &mut bool,
     ) -> Option<(String, Option<usize>, bool, crate::el::FocusAsk)> {

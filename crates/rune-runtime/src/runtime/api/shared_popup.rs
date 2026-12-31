@@ -1,0 +1,548 @@
+//! Unified focus, keyboard, text, and IME bridge between a parent window's [`RuntimeCore`] and
+//! shared-state popups registered via `App::popup_host`.
+//!
+//! All state and routing are compiled out on `wasm32`, where native `PopupHost` surfaces are
+//! unavailable.
+
+#[cfg(not(target_arch = "wasm32"))]
+mod imp {
+    use crate::runtime::driver::AppDriver;
+    use crate::runtime::input::action::{Action, PasteTarget};
+    use crate::runtime::input::focus_machine::FocusRequest;
+    use crate::runtime::RuntimeCore;
+    use crate::{
+        ClipboardContent, Ime, ImePurpose, KeyEvent, KeyModifierState, Modifier, OptionAsAlt,
+        PhysicalInput, Tx,
+    };
+
+    /// An explicit `Tx::focus*` request that did not match any focusable element in the surface
+    /// where it was issued, forwarded to peer surfaces in the same shared-popup focus group.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[doc(hidden)]
+    pub struct UnresolvedFocus {
+        pub scope: Option<String>,
+        pub key: String,
+        pub ring: bool,
+        pub ask: crate::el::FocusAsk,
+    }
+
+    impl UnresolvedFocus {
+        pub(crate) fn into_request(self) -> FocusRequest {
+            FocusRequest::Focus(self.scope, self.key, self.ring, self.ask)
+        }
+    }
+
+    /// Snapshot of the focused shared popup's IME state, translated into parent-window points.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    #[doc(hidden)]
+    pub struct SharedPopupIme {
+        pub area: Option<[f32; 4]>,
+        pub composing: bool,
+        pub secure: bool,
+        pub purpose: ImePurpose,
+        pub option_as_alt: OptionAsAlt,
+        pub text: Option<crate::edit::ImeText>,
+        pub reset: bool,
+    }
+
+    /// A key event received on a grabbing shared popup while logical focus lives in the parent
+    /// window, forwarded back to the parent window's [`RuntimeCore`].
+    #[derive(Clone, Debug)]
+    #[doc(hidden)]
+    pub struct ForwardedParentKey {
+        pub physical: Option<PhysicalInput>,
+        pub logical: Option<KeyEvent>,
+        pub logical_modifier: Option<Modifier>,
+        pub modifier_state: KeyModifierState,
+        pub pressed: bool,
+        pub repeat: bool,
+    }
+
+    /// Input forwarded from a parent window (holding OS keyboard focus) to its logically focused
+    /// shared popup (for example a non-grabbing popup whose text field was clicked).
+    #[derive(Clone, Debug)]
+    #[doc(hidden)]
+    pub enum SharedPopupInput {
+        Key {
+            ev: KeyEvent,
+            repeat: bool,
+            ime_commit: bool,
+            modifier_state: KeyModifierState,
+        },
+        KeyUp {
+            ev: KeyEvent,
+            modifier_state: KeyModifierState,
+        },
+        Physical {
+            event: PhysicalInput,
+            key: Option<KeyEvent>,
+            base: Option<char>,
+            logical_modifier: Option<Modifier>,
+            commands: crate::edit::KeyCommands,
+            dead_preedit: Option<Box<Ime>>,
+            modifier_state: KeyModifierState,
+        },
+        Ime(Ime),
+        FinishIme {
+            reset_ime: bool,
+        },
+        EditCommands(crate::edit::KeyCommands),
+        Paste(ClipboardContent),
+    }
+
+    /// Parameters for a periodic or post-commit shared-popup synchronization pass.
+    #[derive(Clone, Debug, Default)]
+    #[doc(hidden)]
+    pub struct SharedPopupSyncReq {
+        pub parent_commit_gen: u64,
+        pub parent_claimed_focus: bool,
+        pub parent_window_focused: bool,
+        pub parent_unresolved_focus: Option<UnresolvedFocus>,
+    }
+
+    /// Operation invoked on an app-owned `PopupHost` through `SharedPopupSync<S>`.
+    #[derive(Clone, Debug)]
+    #[doc(hidden)]
+    pub enum SharedPopupOp {
+        Sync(SharedPopupSyncReq),
+        ForwardInput(SharedPopupInput),
+        BlurAll,
+    }
+
+    /// Result of executing a [`SharedPopupOp`].
+    #[derive(Clone, Debug, Default)]
+    #[doc(hidden)]
+    pub struct SharedPopupOutcome {
+        /// True when a popup handler mutated `S` or needs the parent window to commit/redraw.
+        pub mutated: bool,
+        /// For [`SharedPopupOp::ForwardInput`], true when a focused shared popup accepted the event.
+        pub handled: bool,
+        /// True when a shared popup currently owns the unified logical focus.
+        pub popup_focused: bool,
+        /// True when a shared popup newly claimed focus and the parent window should blur itself.
+        pub blur_parent: bool,
+        /// True when `parent_unresolved_focus` matched and focused an element in a shared popup.
+        pub resolved_parent_focus: bool,
+        /// An unresolved `Tx::focus*` issued inside a shared popup that should be tried on the
+        /// parent window.
+        pub focus_to_parent: Option<UnresolvedFocus>,
+        /// Keys received on a grabbing shared popup while the parent window owns logical focus.
+        pub keys_to_parent: Vec<ForwardedParentKey>,
+        /// IME snapshot of the currently focused shared popup, when `popup_focused` is true.
+        pub ime: Option<SharedPopupIme>,
+    }
+
+    /// Cold per-`RuntimeCore` focus-group coordination state, allocated only for parent windows
+    /// with `App::popup_host` and for shared popups' own `RuntimeCore`s.
+    #[derive(Clone, Debug, Default)]
+    #[doc(hidden)]
+    pub struct SharedPopupFocus {
+        pub popup_focused: bool,
+        pub suppress_unresolved: bool,
+        pub last_seen_focus_gen: u64,
+        pub unresolved_focus: Option<UnresolvedFocus>,
+        pub ime: SharedPopupIme,
+    }
+
+    impl RuntimeCore {
+        /// Enables shared-popup focus tracking on this `RuntimeCore`.
+        #[doc(hidden)]
+        pub fn enable_shared_popup_focus(&mut self) {
+            if self.kbd.shared_popup.is_none() {
+                self.kbd.shared_popup = Some(Box::new(SharedPopupFocus {
+                    last_seen_focus_gen: self.kbd.focus_gen,
+                    ..Default::default()
+                }));
+            }
+        }
+
+        /// Returns `true` when a shared popup owns logical focus and the parent window has not
+        /// locally moved focus onto one of its own elements since the last sync.
+        #[inline]
+        pub(crate) fn shared_popup_owns_focus(&self) -> bool {
+            let Some(sp) = self.kbd.shared_popup.as_deref() else {
+                return false;
+            };
+            sp.popup_focused && !(self.kbd.has_focus() && self.kbd.focus_gen != sp.last_seen_focus_gen)
+        }
+
+        #[inline]
+        pub(crate) fn shared_popup_needs_post_frame_sync(&self) -> bool {
+            let Some(sp) = self.kbd.shared_popup.as_deref() else {
+                return false;
+            };
+            sp.unresolved_focus.is_some()
+                || (self.kbd.has_focus() && self.kbd.focus_gen != sp.last_seen_focus_gen)
+        }
+
+        #[inline]
+        pub(crate) fn capture_shared_focus_ask(
+            &self,
+            asked: Option<&(Option<String>, String, bool, crate::el::FocusAsk)>,
+        ) -> Option<UnresolvedFocus> {
+            self.kbd.shared_popup.as_ref()?;
+            let (scope, key, ring, ask) = asked?;
+            Some(UnresolvedFocus {
+                scope: scope.clone(),
+                key: key.clone(),
+                ring: *ring,
+                ask: *ask,
+            })
+        }
+
+        #[inline]
+        pub(crate) fn finish_shared_focus_ask(
+            &mut self,
+            asked: Option<UnresolvedFocus>,
+            resolved_or_suppressed: bool,
+        ) {
+            let Some(req) = asked else {
+                return;
+            };
+            let Some(sp) = self.kbd.shared_popup.as_deref_mut() else {
+                return;
+            };
+            let suppressed = std::mem::take(&mut sp.suppress_unresolved);
+            if resolved_or_suppressed || suppressed {
+                sp.unresolved_focus = None;
+            } else {
+                sp.unresolved_focus = Some(req);
+            }
+        }
+
+        /// Takes any unresolved `Tx::focus*` recorded during the last focus sync.
+        #[doc(hidden)]
+        pub fn take_unresolved_shared_focus(&mut self) -> Option<UnresolvedFocus> {
+            self.kbd.shared_popup.as_deref_mut()?.unresolved_focus.take()
+        }
+
+        /// Returns `true` if `req` matches a currently shown, focusable element in this tree.
+        #[doc(hidden)]
+        pub fn can_resolve_shared_focus(&self, req: &UnresolvedFocus) -> bool {
+            let geom = self.tree.geom(&self.commit.layout);
+            let mut suppressed = false;
+            self.resolve_asked_focus(
+                geom,
+                (req.scope.clone(), req.key.clone(), req.ring, req.ask),
+                &mut suppressed,
+            )
+            .is_some()
+        }
+
+        /// Queues a forwarded focus request on this `RuntimeCore` without bouncing it back to peer
+        /// surfaces if it fails to resolve.
+        #[doc(hidden)]
+        pub fn queue_shared_focus_request(&mut self, req: UnresolvedFocus) {
+            if let Some(sp) = self.kbd.shared_popup.as_deref_mut() {
+                sp.suppress_unresolved = true;
+                sp.unresolved_focus = None;
+            }
+            self.kbd.focus_request = Some(req.into_request());
+            self.commit.dirty = true;
+        }
+
+        /// Queues a forwarded logical key event preserving `repeat` and `ime_commit`.
+        #[doc(hidden)]
+        pub fn queue_shared_key(&mut self, ev: KeyEvent, repeat: bool, ime_commit: bool) {
+            if ime_commit {
+                self.frame.queue.push(Action::Key {
+                    ev,
+                    repeat,
+                    stage: false,
+                    ime_commit: true,
+                });
+            } else if repeat {
+                self.repeat_key(ev);
+            } else {
+                self.key(ev);
+            }
+        }
+
+        /// Queues `FinishIme { reset_ime: false }` on a shared popup's `RuntimeCore`.
+        #[doc(hidden)]
+        pub fn queue_shared_finish_ime(&mut self, reset_ime: bool) {
+            if reset_ime {
+                self.finish_composition();
+            } else {
+                self.frame.queue.push(Action::FinishIme { reset_ime: false });
+            }
+        }
+
+        #[inline]
+        pub(crate) fn shared_popup_ime_area(&self) -> Option<Option<[f32; 4]>> {
+            self.shared_popup_owns_focus().then(|| {
+                let sp = self.kbd.shared_popup.as_deref()?;
+                (!sp.ime.secure).then_some(sp.ime.area).flatten()
+            })
+        }
+
+        #[inline]
+        pub(crate) fn shared_popup_ime_composing(&self) -> bool {
+            self.shared_popup_owns_focus()
+                && self.kbd.shared_popup.as_deref().is_some_and(|sp| sp.ime.composing)
+        }
+
+        #[inline]
+        pub(crate) fn shared_popup_ime_secure(&self) -> bool {
+            self.shared_popup_owns_focus()
+                && self.kbd.shared_popup.as_deref().is_some_and(|sp| sp.ime.secure)
+        }
+
+        #[inline]
+        pub(crate) fn shared_popup_ime_purpose(&self) -> Option<ImePurpose> {
+            if !self.shared_popup_owns_focus() {
+                return None;
+            }
+            let sp = self.kbd.shared_popup.as_deref()?;
+            Some(if sp.ime.secure { ImePurpose::Normal } else { sp.ime.purpose })
+        }
+
+        #[inline]
+        pub(crate) fn shared_popup_ime_option_as_alt(&self) -> Option<OptionAsAlt> {
+            if !self.shared_popup_owns_focus() {
+                return None;
+            }
+            let sp = self.kbd.shared_popup.as_deref()?;
+            Some(if sp.ime.secure { OptionAsAlt::None } else { sp.ime.option_as_alt })
+        }
+
+        #[inline]
+        pub(crate) fn shared_popup_ime_text(&self) -> Option<Option<crate::edit::ImeText>> {
+            if !self.shared_popup_owns_focus() {
+                return None;
+            }
+            let sp = self.kbd.shared_popup.as_deref()?;
+            Some(if sp.ime.secure { None } else { sp.ime.text.clone() })
+        }
+
+        /// Runs one synchronization pass with the attached shared-state `PopupHost`.
+        pub(crate) fn run_shared_popup_sync(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+            if !app.has_shared_popup_sync() {
+                return false;
+            }
+            self.enable_shared_popup_focus();
+            let (parent_claimed_focus, parent_unresolved_focus) = {
+                let focus_gen = self.kbd.focus_gen;
+                let has_focus = self.kbd.has_focus();
+                let sp = self.kbd.shared_popup.get_or_insert_with(Default::default);
+                let claimed = has_focus && focus_gen != sp.last_seen_focus_gen;
+                sp.last_seen_focus_gen = focus_gen;
+                (claimed, sp.unresolved_focus.take())
+            };
+            let req = SharedPopupSyncReq {
+                parent_commit_gen: self.commit.commit_gen(),
+                parent_claimed_focus,
+                parent_window_focused: self.host.window_focused != Some(false),
+                parent_unresolved_focus,
+            };
+            let outcome = app.shared_popup_op(SharedPopupOp::Sync(req), tx);
+            self.apply_shared_popup_outcome(app, outcome, tx)
+        }
+
+        fn apply_shared_popup_outcome(
+            &mut self,
+            app: &mut dyn AppDriver,
+            outcome: SharedPopupOutcome,
+            tx: &mut Tx,
+        ) -> bool {
+            let mut changed = outcome.mutated;
+            if outcome.resolved_parent_focus {
+                self.kbd.focus_owed = None;
+            }
+            let mut popup_focused = outcome.popup_focused;
+            let mut blur_parent = outcome.blur_parent;
+            let mut ime = outcome.ime;
+
+            if let Some(req) = outcome.focus_to_parent {
+                if self.can_resolve_shared_focus(&req) {
+                    self.queue_shared_focus_request(req);
+                    popup_focused = false;
+                    blur_parent = false;
+                    ime = None;
+                    let _ = app.shared_popup_op(SharedPopupOp::BlurAll, tx);
+                    changed = true;
+                } else if outcome.mutated {
+                    // The popup handler mutated `S`, so the target element may appear on the
+                    // parent's upcoming commit. Queue without bouncing back if it stays absent.
+                    self.queue_shared_focus_request(req);
+                    changed = true;
+                }
+            }
+
+            if blur_parent && self.kbd.has_focus() {
+                changed |= self.set_focus(app, None, false);
+            }
+
+            if let Some(sp) = self.kbd.shared_popup.as_deref_mut() {
+                let prev_focused = sp.popup_focused;
+                sp.popup_focused = popup_focused;
+                sp.last_seen_focus_gen = self.kbd.focus_gen;
+                if popup_focused {
+                    let mut next_ime = ime.unwrap_or_default();
+                    if std::mem::take(&mut next_ime.reset) {
+                        self.edit.ime_reset = true;
+                    }
+                    sp.ime = next_ime;
+                } else {
+                    if prev_focused && sp.ime.composing {
+                        self.edit.ime_reset = true;
+                    }
+                    sp.ime = SharedPopupIme::default();
+                }
+            }
+
+            if !outcome.keys_to_parent.is_empty() {
+                for key in outcome.keys_to_parent {
+                    self.set_key_modifier_state(key.modifier_state);
+                    if let Some(phys) = key.physical {
+                        let _ = self.physical_then_with_modifier(
+                            app,
+                            phys,
+                            key.logical,
+                            None,
+                            None,
+                            key.logical_modifier,
+                        );
+                    } else if let Some(ev) = key.logical {
+                        match (key.pressed, key.repeat) {
+                            (true, true) => self.repeat_key(ev),
+                            (true, false) => self.key(ev),
+                            (false, _) => {
+                                let _ = self.key_up(app, ev);
+                            }
+                        }
+                    }
+                }
+                changed = true;
+            }
+
+            changed
+        }
+
+        /// Attempts to forward a keyboard, text, IME, or paste [`Action`] to the currently focused
+        /// shared popup. Returns `Ok(ran)` when forwarded, or `Err(action)` to run normally on the
+        /// parent window.
+        #[cold]
+        #[inline(never)]
+        pub(crate) fn try_forward_action_to_shared_popup(
+            &mut self,
+            app: &mut dyn AppDriver,
+            action: Action,
+            one: &mut Tx,
+        ) -> Result<bool, Action> {
+            let modifier_state = self.kbd.key_modifier_state;
+            let (input, is_physical, is_key_press) = match &action {
+                Action::Key { ev, repeat, stage: false, ime_commit } => (
+                    SharedPopupInput::Key {
+                        ev: ev.clone(),
+                        repeat: *repeat,
+                        ime_commit: *ime_commit,
+                        modifier_state,
+                    },
+                    false,
+                    true,
+                ),
+                Action::KeyUp(ev) => (
+                    SharedPopupInput::KeyUp {
+                        ev: ev.clone(),
+                        modifier_state,
+                    },
+                    false,
+                    false,
+                ),
+                Action::Physical(event, fallback, logical_modifier)
+                    if !matches!(event, PhysicalInput::FocusLost) =>
+                {
+                    let (key, base, commands, dead_preedit) = match fallback {
+                        Some(fb) => (
+                            fb.key.clone(),
+                            fb.base,
+                            fb.commands.clone(),
+                            fb.dead_preedit.clone(),
+                        ),
+                        None => (None, None, Default::default(), None),
+                    };
+                    let is_press = matches!(event, PhysicalInput::Key { pressed: true, .. });
+                    (
+                        SharedPopupInput::Physical {
+                            event: event.clone(),
+                            key,
+                            base,
+                            logical_modifier: *logical_modifier,
+                            commands,
+                            dead_preedit,
+                            modifier_state,
+                        },
+                        true,
+                        is_press,
+                    )
+                }
+                Action::Ime(ev) => (SharedPopupInput::Ime(ev.clone()), false, false),
+                Action::FinishIme { reset_ime } => {
+                    (SharedPopupInput::FinishIme { reset_ime: *reset_ime }, false, false)
+                }
+                Action::EditCommands(cmds) => {
+                    (SharedPopupInput::EditCommands(cmds.clone()), false, true)
+                }
+                Action::Paste(content, PasteTarget::Any) => {
+                    (SharedPopupInput::Paste(content.clone()), false, false)
+                }
+                _ => return Err(action),
+            };
+
+            let outcome = app.shared_popup_op(SharedPopupOp::ForwardInput(input), one);
+            let handled = outcome.handled;
+            let changed = self.apply_shared_popup_outcome(app, outcome, one);
+            if !handled {
+                return Err(action);
+            }
+            if is_physical {
+                self.kbd.tick_pending_disarms();
+            }
+            if is_key_press {
+                self.kbd.note_key_consumed(true);
+            }
+            Ok(changed)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use imp::*;
+
+#[cfg(target_arch = "wasm32")]
+impl crate::runtime::RuntimeCore {
+    #[inline(always)]
+    pub(crate) fn capture_shared_focus_ask(
+        &self,
+        _asked: Option<&(Option<String>, String, bool, crate::el::FocusAsk)>,
+    ) -> Option<()> {
+        None
+    }
+    #[inline(always)]
+    pub(crate) fn finish_shared_focus_ask(&mut self, _asked: Option<()>, _resolved: bool) {}
+    #[inline(always)]
+    pub(crate) fn shared_popup_ime_area(&self) -> Option<Option<[f32; 4]>> {
+        None
+    }
+    #[inline(always)]
+    pub(crate) fn shared_popup_ime_composing(&self) -> bool {
+        false
+    }
+    #[inline(always)]
+    pub(crate) fn shared_popup_ime_secure(&self) -> bool {
+        false
+    }
+    #[inline(always)]
+    pub(crate) fn shared_popup_ime_purpose(&self) -> Option<crate::ImePurpose> {
+        None
+    }
+    #[inline(always)]
+    pub(crate) fn shared_popup_ime_option_as_alt(&self) -> Option<crate::OptionAsAlt> {
+        None
+    }
+    #[inline(always)]
+    pub(crate) fn shared_popup_ime_text(&self) -> Option<Option<crate::edit::ImeText>> {
+        None
+    }
+}

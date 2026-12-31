@@ -448,7 +448,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn focused_ime_is_secure(&self) -> bool {
         self.focused_input().is_some_and(|i| i.edit.is_secure() || i.secure)
             || self.focused_index().is_some_and(|idx| self.tree.node_is_secure(idx))
-            || self.virtual_focus_is_secure()
+            || self.virtual_focus_is_secure() || self.shared_popup_ime_secure()
     }
 
     /// The active input method's cursor or preedit area in view points (`[x, y, width, height]`),
@@ -464,6 +464,7 @@ impl RuntimeCore {
     /// (`[x, y, width, height]`), converted via [`RuntimeCore::to_window`].
     #[inline]
     #[doc(hidden)] pub fn window_ime_area(&self) -> Option<[f32; 4]> {
+        if let Some(area) = self.shared_popup_ime_area() { return area; }
         self.ime_area().map(|a| self.to_window(a))
     }
 
@@ -471,6 +472,7 @@ impl RuntimeCore {
     /// (`OptionAsAlt::None` when none is active or focused IME is secure).
     #[inline]
     #[doc(hidden)] pub fn ime_option_as_alt(&self) -> crate::OptionAsAlt {
+        if let Some(v) = self.shared_popup_ime_option_as_alt() { return v; }
         if self.focused_ime_is_secure() {
             return crate::OptionAsAlt::None;
         }
@@ -482,6 +484,7 @@ impl RuntimeCore {
     /// focused IME is secure).
     #[inline]
     #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose {
+        if let Some(v) = self.shared_popup_ime_purpose() { return v; }
         if self.focused_ime_is_secure() {
             return crate::ImePurpose::Normal;
         }
@@ -490,6 +493,7 @@ impl RuntimeCore {
 
     /// The focused field's text around its selection, for the platform's input method.
     #[doc(hidden)] pub fn ime_text(&self) -> Option<crate::edit::ImeText> {
+        if let Some(v) = self.shared_popup_ime_text() { return v; }
         if self.focused_ime_is_secure() {
             return None;
         }

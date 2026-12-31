@@ -40,6 +40,15 @@ impl RuntimeCore {
         ) {
             self.kbd.pending_nav_key = false;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let action = if self.shared_popup_owns_focus() && app.has_shared_popup_sync() {
+            match self.try_forward_action_to_shared_popup(app, action, one) {
+                Ok(ran) => return ran,
+                Err(action) => action,
+            }
+        } else {
+            action
+        };
         match action {
             Action::WindowFocus(focused) => {
                 let mut cues_changed = false;

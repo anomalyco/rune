@@ -17,6 +17,8 @@ use super::content::PopupContent;
 use super::{PendingFrameWait, PopupHost};
 
 mod dispatch;
+#[cfg(not(target_arch = "wasm32"))]
+mod focus;
 mod runtime;
 use dispatch::{dispatch_shared_event, prepare_and_present_shared};
 
@@ -33,6 +35,8 @@ pub(super) struct SharedHostState {
     pub(super) last_parent_commit_gen: Option<u64>,
     pub(super) deferred_events: VecDeque<BackendEvent>,
     pub(super) syncing: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) focus: focus::SharedFocusState,
 }
 
 impl SharedHostState {
@@ -46,6 +50,8 @@ impl SharedHostState {
     pub(super) fn drop_events_for(&mut self, target: PopupId) {
         self.deferred_events
             .retain(|ev| shared_event_target(ev) != Some(target));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.focus.on_popup_destroyed(target);
     }
 
     pub(super) fn bump_revision(&mut self) -> u64 {
@@ -115,6 +121,14 @@ impl PopupHost {
         if !is_shared {
             return Some(ev);
         }
+        if let BackendEvent::KeyboardFocus { id, focused } = ev {
+            // Keep `owns_keyboard_focus()` accurate before the next `&mut S` sync turn (for example
+            // when `handle_parent_focus_changed(false)` drains queued backend events).
+            let _ = self.step_state_only(
+                id,
+                super::super::machine::PopupEvent::KeyboardFocusChanged { focused },
+            );
+        }
         self.shared
             .get_or_insert_with(Default::default)
             .push_event(ev);
@@ -146,7 +160,14 @@ impl PopupHost {
         let outcome = self.open(spec);
         if let PopupOutcome::Native(handle) = outcome {
             let id = handle.id();
-            let rev = self.shared.get_or_insert_with(Default::default).revision;
+            let rev = {
+                let shared = self.shared.get_or_insert_with(Default::default);
+                #[cfg(not(target_arch = "wasm32"))]
+                if handle.grab_attached() {
+                    shared.focus.on_grabbing_popup_opened();
+                }
+                shared.revision
+            };
             let dark = self.system_dark;
             let srgb = self.srgb_blend;
             let default_scale = self.scale_factor;
@@ -340,5 +361,15 @@ impl rune_host::app::SharedPopupHost for PopupHost {
         let mutated = Self::sync_shared_inner(state, host, Some(parent_commit_gen));
         let _ = host(state).schedule_retry_wake(tx);
         mutated
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shared_popup_op_for<S: 'static>(
+        state: &mut S,
+        host: fn(&mut S) -> &mut Self,
+        op: crate::runtime::api::shared_popup::SharedPopupOp,
+        tx: &mut Tx,
+    ) -> crate::runtime::api::shared_popup::SharedPopupOutcome {
+        focus::run_shared_popup_op(state, host, op, tx)
     }
 }
