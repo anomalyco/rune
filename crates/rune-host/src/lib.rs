@@ -80,6 +80,8 @@ pub mod render;
 pub mod text;
 #[doc(hidden)]
 pub mod watchdog;
+#[cfg(not(target_arch = "wasm32"))]
+mod watchdog_stack;
 #[doc(hidden)]
 pub mod web_image;
 pub mod window;
@@ -214,7 +216,7 @@ pub(crate) use app::{
     IslandMemorySharing, MAX_CRASH_REPORTS, MAX_SAVED_STATE_BYTES,
     QuitKeyEvent, QuitKeyResponse, QuitResponse, RELAUNCH_DROPS, RemoteNotificationCompletion, RemoteNotificationFetchResult,
     RuntimeMemory, SavedState, SavedStateRuntime, ServiceInput, SharedIslandMemory,
-    SurfaceConfigSummary, WebIsland, capture_color_info, extra_args, frame_sink_fn, is_headless,
+    StallReport, SurfaceConfigSummary, WebIsland, capture_color_info, extra_args, frame_sink_fn, is_headless,
     run, run_windows, run_windows_with, run_windows_with_args, run_windows_with_cpu_first,
     run_with, set_app_id, take_crash_reports, take_crash_reports_in, try_run_windows_with,
     try_run_windows_with_args,

@@ -65,6 +65,7 @@ pub use app_args::{
     RELAUNCH_DROPS, extra_args, is_headless, set_app_id, set_extra_args, without_relaunch_drops,
 };
 pub use chrome_spec::Chrome;
+pub use observability::StallReport;
 pub use crash::{
     CrashFrame, CrashKind, CrashReport, MAX_CRASH_REPORTS, take_crash_reports,
     take_crash_reports_in,
@@ -248,6 +249,9 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub observability: crate::frame::stage::WindowObservability,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[doc(hidden)] pub stall_watchdog: Option<std::time::Duration>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub on_stall: Option<crate::watchdog::OnStall>,
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub ambient_period: Option<std::time::Duration>,
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
@@ -431,6 +435,8 @@ impl<S: 'static> App<S> {
             on_frame_drawn: None,
             observability: crate::frame::stage::WindowObservability::default(),
             stall_watchdog: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            on_stall: None,
             ambient_period: None,
             unfocused_period: None,
             layout_seed: None,

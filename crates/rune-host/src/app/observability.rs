@@ -227,6 +227,39 @@ impl<S: 'static> App<S> {
         self.stall_watchdog = (!threshold.is_zero()).then_some(threshold);
         self
     }
+
+    /// Opts into sampling the UI thread's call stack when [`Self::stall_watchdog`] reports a
+    /// stall, delivering a [`StallReport`](crate::StallReport) from the watchdog thread while the
+    /// UI thread is still blocked.
+    ///
+    /// Has no effect unless [`Self::stall_watchdog`] is also set to a positive duration. When
+    /// omitted, the watchdog never suspends the UI thread and emits
+    /// [`DiagnosticCode::UiStalled`](crate::DiagnosticCode::UiStalled) unchanged.
+    ///
+    /// On macOS (`aarch64`, `x86_64`) and Windows (`x86_64`), the watchdog briefly suspends the UI
+    /// thread without allocating or taking locks, confirms the same turn is still active, captures
+    /// the stack (up to 64 [`CrashFrame`](crate::CrashFrame)s, innermost first), resumes the UI
+    /// thread, and only then resolves loaded modules (including libraries loaded after launch) and
+    /// unwinds on Windows. On other targets (including Linux, Windows `aarch64`, iOS, Android, and
+    /// `wasm32`), no thread is suspended; desktop Linux still receives `StallReport` with an empty
+    /// `frames` list, while `wasm32`, iOS, and Android are no-ops.
+    ///
+    /// `f` runs on the `"rune-stall-watchdog"` thread right after `UiStalled` is emitted, outside
+    /// Rune's internal locks and inside [`std::panic::catch_unwind`]. Like
+    /// [`on_diagnostic`](crate::on_diagnostic), keep it non-blocking and do not acquire locks the
+    /// UI thread may hold.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn on_stall(mut self, f: impl Fn(&crate::StallReport) + Send + Sync + 'static) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.on_stall = Some(std::sync::Arc::new(f));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = f;
+        }
+        self
+    }
 }
 
 impl<S: 'static> crate::WindowSpec<S> {
@@ -235,5 +268,70 @@ impl<S: 'static> crate::WindowSpec<S> {
     pub fn on_window_pointer(mut self, f: impl FnMut(&crate::WindowPointerEvent) + 'static) -> Self {
         self.app = self.app.on_window_pointer(f);
         self
+    }
+}
+
+/// A UI-thread stall report delivered to [`App::on_stall`] from the watchdog thread while the UI
+/// thread is still blocked.
+///
+/// Reuses [`CrashFrame`] (module basename, platform build ID, and offset from the module's load
+/// base) so apps can symbolicate stall stacks with the same pipeline as [`CrashReport`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StallReport {
+    /// Stable lowercase phase label (`"view"`, `"poll"`, `"handler"`, `"update"`, `"layout"`,
+    /// `"paint"`, `"present"`, or `"turn"`), matching
+    /// [`DiagnosticCode::UiStalled`](crate::DiagnosticCode::UiStalled).
+    pub phase: &'static str,
+    /// Active window key, when the stalled turn is scoped to a window.
+    pub window: Option<String>,
+    /// Elapsed duration of the stalled turn when detected.
+    pub elapsed: std::time::Duration,
+    /// Configured [`App::stall_watchdog`] threshold.
+    pub threshold: std::time::Duration,
+    /// The stalled UI thread's [`ThreadId`](std::thread::ThreadId).
+    pub thread_id: std::thread::ThreadId,
+    /// Sampled UI-thread stack frames, innermost first (up to 64).
+    ///
+    /// Empty if the turn finished before the thread could be sampled, sampling failed, or the
+    /// current target does not support cross-thread stack sampling (currently supported on macOS
+    /// `aarch64`/`x86_64` and Windows `x86_64`).
+    pub frames: Vec<CrashFrame>,
+}
+
+impl StallReport {
+    /// Formats a concise, human-readable multi-line summary for logs or diagnostics.
+    #[must_use]
+    pub fn details(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let elapsed_ms = self.elapsed.as_millis();
+        let threshold_ms = self.threshold.as_millis();
+        match self.window.as_deref() {
+            Some(win) => {
+                writeln!(
+                    out,
+                    "stall: thread {:?} phase {} (window {win:?}) for {elapsed_ms} ms (threshold {threshold_ms} ms)",
+                    self.thread_id, self.phase
+                )
+                .ok();
+            }
+            None => {
+                writeln!(
+                    out,
+                    "stall: thread {:?} phase {} for {elapsed_ms} ms (threshold {threshold_ms} ms)",
+                    self.thread_id, self.phase
+                )
+                .ok();
+            }
+        }
+        for (idx, frame) in self.frames.iter().enumerate() {
+            let module = if frame.module.is_empty() { "<unknown>" } else { frame.module.as_str() };
+            match &frame.build_id {
+                Some(id) => writeln!(out, "  #{idx:<2} {module} + 0x{:x} ({id})", frame.offset).ok(),
+                None => writeln!(out, "  #{idx:<2} {module} + 0x{:x}", frame.offset).ok(),
+            };
+        }
+        out
     }
 }

@@ -536,3 +536,230 @@ fn stale_phase_and_window_guards_do_not_overwrite_next_turn_in_same_generation()
     assert_eq!(rt_watchdog::unpack(rt_watchdog::read_packed_acquire()).1, UiPhase::Idle);
     drop(wd);
 }
+
+#[test]
+fn on_stall_unset_never_creates_sampler_or_samples() {
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    let (diags, _guard) = collect_runtime_diagnostics();
+    let spec = AppSpec::new("watchdog", (320.0, 240.0), || (), |_, _| el());
+    let app = App::new(spec);
+    assert!(app.on_stall.is_none());
+    let app = app.on_stall(|_| {});
+    assert!(app.on_stall.is_some());
+
+    let wd = StallWatchdog::start(Duration::from_millis(15)).expect("watchdog starts");
+    assert!(!wd.has_sampler());
+    let turn = enter_window("main");
+    let phase = rt_watchdog::enter_phase(UiPhase::Update);
+    assert!(
+        wait_for_len(&diags, 1, Duration::from_secs(2)),
+        "expected UiStalled without on_stall"
+    );
+    assert_eq!(wd.sample_attempts(), 0);
+    drop(phase);
+    drop(turn);
+    assert!(wait_for_len(&diags, 2, Duration::from_secs(2)));
+    drop(wd);
+}
+
+#[inline(never)]
+fn stall_test_rebuild_index(done: &std::sync::atomic::AtomicBool, limit: Duration) -> u64 {
+    let start = rune_core::time::now();
+    let mut spins = 0u64;
+    while !done.load(std::sync::atomic::Ordering::Acquire) && start.elapsed() < limit {
+        spins = spins.wrapping_add(1);
+        std::hint::spin_loop();
+    }
+    std::hint::black_box(spins)
+}
+
+#[inline(never)]
+fn stall_test_read_settings(mutex: &std::sync::Mutex<u32>) -> u32 {
+    let guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let val = *guard;
+    drop(guard);
+    std::hint::black_box(val)
+}
+
+#[test]
+fn on_stall_captures_busy_stack_before_freeze_ends() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    let (diags, _guard) = collect_runtime_diagnostics();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let reports_sink = Arc::clone(&reports);
+    let done_sink = Arc::clone(&done);
+    let hook: super::OnStall = Arc::new(move |report| {
+        reports_sink.lock().push(report.clone());
+        done_sink.store(true, Ordering::Release);
+    });
+
+    let threshold = Duration::from_millis(30);
+    let wd = StallWatchdog::start_with_hook(threshold, Some(hook)).expect("watchdog starts");
+    let turn = enter_window("main");
+    let phase = rt_watchdog::enter_phase(UiPhase::Update);
+    let _spins = stall_test_rebuild_index(&done, Duration::from_secs(5));
+    let arrived_during_stall = done.load(Ordering::Acquire);
+    drop(phase);
+    drop(turn);
+
+    assert!(arrived_during_stall, "expected on_stall before busy freeze ended");
+    assert!(wait_for_len(&diags, 2, Duration::from_secs(2)));
+    let captured = reports.lock().clone();
+    assert_eq!(captured.len(), 1);
+    let report = &captured[0];
+    assert_eq!(report.phase, "update");
+    assert_eq!(report.window.as_deref(), Some("main"));
+    assert!(report.elapsed >= threshold);
+    assert_eq!(report.threshold, threshold);
+    assert_eq!(report.thread_id, std::thread::current().id());
+    let details = report.details();
+    assert!(details.contains("phase update"), "details: {details}");
+    assert!(details.contains("window \"main\""), "details: {details}");
+
+    #[cfg(any(
+        all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
+        all(target_os = "windows", target_arch = "x86_64"),
+    ))]
+    {
+        assert!(!report.frames.is_empty(), "expected sampled frames: {details}");
+        let target = stall_test_rebuild_index as *const () as usize;
+        assert!(
+            report
+                .frames
+                .iter()
+                .any(|f| crate::watchdog_stack::frame_matches_fn(f, target)),
+            "expected stall_test_rebuild_index in sampled frames:\n{details}"
+        );
+        assert!(details.contains("#0 "), "details: {details}");
+    }
+    drop(wd);
+}
+
+#[test]
+fn on_stall_captures_lock_wait_stack_before_freeze_ends() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    let (diags, _guard) = collect_runtime_diagnostics();
+    let settings = Arc::new(std::sync::Mutex::new(42u32));
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_holder = Arc::clone(&release);
+    let settings_holder = Arc::clone(&settings);
+    let holder = std::thread::spawn(move || {
+        let _guard = settings_holder.lock().unwrap_or_else(|e| e.into_inner());
+        held_tx.send(()).ok();
+        let (lock, cv) = &*release_holder;
+        let start = rune_core::time::now();
+        let mut ready = lock.lock();
+        while !*ready {
+            let Some(rem) = Duration::from_secs(5).checked_sub(start.elapsed()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (g, _) = cv.wait_timeout(ready, rem);
+            ready = g;
+        }
+    });
+    held_rx.recv_timeout(Duration::from_secs(2)).expect("holder acquired mutex");
+
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let fired = Arc::new(AtomicBool::new(false));
+    let reports_sink = Arc::clone(&reports);
+    let fired_sink = Arc::clone(&fired);
+    let release_sink = Arc::clone(&release);
+    let hook: super::OnStall = Arc::new(move |report| {
+        reports_sink.lock().push(report.clone());
+        fired_sink.store(true, Ordering::Release);
+        let (lock, cv) = &*release_sink;
+        *lock.lock() = true;
+        cv.notify_all();
+    });
+
+    let threshold = Duration::from_millis(40);
+    let wd = StallWatchdog::start_with_hook(threshold, Some(hook)).expect("watchdog starts");
+    let turn = enter_window("main");
+    let phase = rt_watchdog::enter_phase(UiPhase::Update);
+    let val = stall_test_read_settings(&settings);
+    assert_eq!(val, 42);
+    let arrived_during_stall = fired.load(Ordering::Acquire);
+    drop(phase);
+    drop(turn);
+    holder.join().expect("holder joins");
+
+    assert!(arrived_during_stall, "expected on_stall before mutex was released");
+    assert!(wait_for_len(&diags, 2, Duration::from_secs(2)));
+    let captured = reports.lock().clone();
+    assert_eq!(captured.len(), 1);
+    let report = &captured[0];
+    assert_eq!(report.phase, "update");
+
+    #[cfg(any(
+        all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
+        all(target_os = "windows", target_arch = "x86_64"),
+    ))]
+    {
+        let details = report.details();
+        let target = stall_test_read_settings as *const () as usize;
+        assert!(
+            report
+                .frames
+                .iter()
+                .any(|f| crate::watchdog_stack::frame_matches_fn(f, target)),
+            "expected stall_test_read_settings in sampled frames:\n{details}"
+        );
+    }
+    drop(wd);
+}
+
+#[test]
+fn on_stall_panic_is_swallowed_and_resumed_still_emits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    let (diags, _guard) = collect_runtime_diagnostics();
+    let called = Arc::new(AtomicBool::new(false));
+    let called_sink = Arc::clone(&called);
+    let hook: super::OnStall = Arc::new(move |_| {
+        called_sink.store(true, Ordering::Release);
+        panic!("intentional on_stall panic");
+    });
+
+    let wd = StallWatchdog::start_with_hook(Duration::from_millis(15), Some(hook))
+        .expect("watchdog starts");
+    let turn = enter_window("main");
+    let start = rune_core::time::now();
+    while !called.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(called.load(Ordering::Acquire), "expected on_stall to run");
+    drop(turn);
+    assert!(
+        wait_for_len(&diags, 2, Duration::from_secs(2)),
+        "expected UiStalled and UiResumed after on_stall panic"
+    );
+    let list = diags.0.lock();
+    assert_eq!(list[0].code(), DiagnosticCode::UiStalled);
+    assert_eq!(list[1].code(), DiagnosticCode::UiResumed);
+    drop(list);
+    drop(wd);
+}
+
+#[test]
+fn sample_target_skips_self_and_stale_turn() {
+    let Some(target) = crate::watchdog_stack::SampleTarget::current() else {
+        return;
+    };
+    assert!(target.sample_frames(|| true).is_empty(), "must never suspend calling thread");
+    let target = Arc::new(target);
+    let other = Arc::clone(&target);
+    let frames = std::thread::spawn(move || other.sample_frames(|| false))
+        .join()
+        .expect("sampler thread joins");
+    assert!(frames.is_empty(), "must return empty when still() is false");
+}
