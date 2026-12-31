@@ -317,6 +317,12 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
     ) -> Option<crate::a11y_host::Adapter> {
         None
     }
+    /// True when the platform compositor owns explicit grab dismissal (Wayland `xdg_popup.grab`
+    /// delivers `xdg_popup.popup_done` on deactivation, while parent `wl_keyboard.leave` can
+    /// arrive before the popup's own `wl_keyboard.enter`).
+    fn compositor_owns_grab_deactivation(&self) -> bool {
+        false
+    }
     fn destroy(&mut self, id: PopupId);
     fn drain_events(&mut self) -> Vec<BackendEvent>;
     fn shutdown(&mut self);

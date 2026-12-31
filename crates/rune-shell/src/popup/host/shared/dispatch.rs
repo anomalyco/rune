@@ -455,7 +455,6 @@ pub(super) fn dispatch_shared_event<S: 'static>(
                 if !h.entries.contains_key(&id) {
                     return false;
                 }
-                h.step_popup_at(id, PopupEvent::KeyboardFocusChanged { focused }, now);
                 h.push_notification(PopupNotification::KeyboardFocusChanged { id, focused });
                 mapped_surface_geom(h, id)
             };

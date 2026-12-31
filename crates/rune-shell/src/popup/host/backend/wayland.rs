@@ -356,6 +356,10 @@ impl PopupBackend for WaylandBackend {
         crate::a11y_host::Adapter::windowless(wake)
     }
 
+    fn compositor_owns_grab_deactivation(&self) -> bool {
+        true
+    }
+
     fn destroy(&mut self, id: PopupId) {
         if let Some(ptr) = self.display_ptr {
             crate::popup::wayland::wire::destroy_popup(ptr, self.key(id));

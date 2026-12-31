@@ -7,8 +7,8 @@ use std::rc::Rc;
 use crate::{App, AppSpec, Color, Cx, El, Env, Key, KeyEvent, Mods, Tx, el, text};
 
 use super::super::{
-    PopupDismissReason, PopupHost, PopupId, PopupNotification, PopupOutcome, PopupPlacement,
-    PopupSpec,
+    PopupAnchorRect, PopupDismissReason, PopupGrabPolicy, PopupHost, PopupId, PopupInputKind,
+    PopupNotification, PopupOutcome, PopupPlacement, PopupSpec,
 };
 
 const BG: Color = Color { r: 0.1, g: 0.1, b: 0.2, a: 1.0 };
@@ -231,4 +231,218 @@ fn shared_popup_handler_can_open_submenu_dismiss_self_and_reenter_poll_safely() 
         PopupNotification::Dismissed { id, reason: PopupDismissReason::Programmatic } if *id == sub
     )));
     assert_eq!(s.host.live_ids(), vec![root.id()]);
+}
+
+#[test]
+fn shared_popup_parent_focus_loss_respects_deferred_keyboard_focus() {
+    struct State {
+        host: PopupHost,
+    }
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().fill(GREEN)
+    }
+
+    // Grabbing shared popup: SimulatedBackend queues Configured + KeyboardFocus(true).
+    // Calling handle_parent_focus_changed(false) BEFORE poll_shared drains those events into
+    // SharedHostState::deferred_events; PopupHost must still see owns_keyboard_focus() == true
+    // and keep the popup open instead of dismissing it with ParentDeactivated (#13825).
+    let mut s = State {
+        host: PopupHost::simulated((400.0, 300.0)),
+    };
+    let grabbed = s
+        .host
+        .open_shared(
+            &PopupSpec::new(PopupPlacement::at_point(20.0, 40.0, (160.0, 80.0)))
+                .grab(PopupGrabPolicy::PreferGrab),
+            popup_view,
+        )
+        .into_handle()
+        .expect("grabbed shared popup");
+    assert!(grabbed.grab_attached());
+
+    s.host.handle_parent_focus_changed(false);
+    assert!(
+        s.host.owns_keyboard_focus(),
+        "deferred KeyboardFocus(true) for a shared popup must update owns_keyboard_focus()"
+    );
+    assert!(
+        s.host.state(grabbed.id()).is_some(),
+        "grabbing shared popup must not dismiss with ParentDeactivated when focus moves to it"
+    );
+
+    let (notes, _) = PopupHost::poll_shared(&mut s, |s| &mut s.host);
+    assert!(
+        !notes.iter().any(|n| matches!(
+            n,
+            PopupNotification::Dismissed {
+                reason: PopupDismissReason::ParentDeactivated,
+                ..
+            }
+        )),
+        "must not emit ParentDeactivated: {notes:?}"
+    );
+    assert!(notes.iter().any(|n| matches!(
+        n,
+        PopupNotification::KeyboardFocusChanged { id, focused: true } if *id == grabbed.id()
+    )));
+    assert!(notes.iter().any(|n| matches!(
+        n,
+        PopupNotification::Placed { id, .. } if *id == grabbed.id()
+    )));
+    assert!(s.host.state(grabbed.id()).is_some_and(|st| st.is_mapped()));
+
+    // Non-grabbing shared popup without keyboard focus still dismisses on parent blur.
+    let mut plain_state = State {
+        host: PopupHost::simulated((400.0, 300.0)),
+    };
+    let plain = plain_state
+        .host
+        .open_shared(
+            &PopupSpec::new(PopupPlacement::at_point(20.0, 40.0, (160.0, 80.0)))
+                .grab(PopupGrabPolicy::None),
+            popup_view,
+        )
+        .into_handle()
+        .expect("plain shared popup");
+    assert!(!plain.grab_attached());
+    plain_state.host.handle_parent_focus_changed(false);
+    assert!(!plain_state.host.owns_keyboard_focus());
+    assert!(plain_state.host.state(plain.id()).is_none());
+    let (plain_notes, _) = PopupHost::poll_shared(&mut plain_state, |s| &mut s.host);
+    assert!(plain_notes.iter().any(|n| matches!(
+        n,
+        PopupNotification::Dismissed {
+            id,
+            reason: PopupDismissReason::ParentDeactivated
+        } if *id == plain.id()
+    )));
+}
+
+#[test]
+fn wayland_compositor_grab_survives_parent_focus_loss_before_popup_enter() {
+    use super::super::host::BackendEvent;
+    use super::mock_backend_tests::{host_with_mock, sample_placement};
+
+    struct State {
+        host: PopupHost,
+    }
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().fill(GREEN)
+    }
+
+    // 1. Wayland-style backend: wl_keyboard.leave(parent) arrives while the grabbing popup is
+    //    still PendingConfigure and before wl_keyboard.enter(popup) has arrived (#13825).
+    let (mut host, shared) = host_with_mock();
+    shared.borrow_mut().compositor_owns_grab_deactivation = true;
+    let serial = host.record_input_serial(1, 42, PopupInputKind::Pointer);
+    let mut s = State { host };
+
+    let grabbed = s
+        .host
+        .open_shared(
+            &PopupSpec::new(sample_placement())
+                .grab(PopupGrabPolicy::PreferGrab)
+                .trigger_serial(serial),
+            popup_view,
+        )
+        .into_handle()
+        .expect("grabbed shared popup");
+    assert!(grabbed.grab_attached());
+
+    // Parent loses focus before any BackendEvent::KeyboardFocus reaches the popup host.
+    s.host.handle_parent_focus_changed(false);
+    assert!(
+        s.host.state(grabbed.id()).is_some(),
+        "Wayland grabbing popup must stay open when parent loses focus before popup enter"
+    );
+
+    // Compositor subsequently delivers configure + keyboard focus; popup maps cleanly.
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::Configured {
+            id: grabbed.id(),
+            serial: 7,
+            rect: PopupAnchorRect::new(40.0, 100.0, 180.0, 120.0),
+        });
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::KeyboardFocus {
+            id: grabbed.id(),
+            focused: true,
+        });
+    let (notes, _) = PopupHost::poll_shared(&mut s, |s| &mut s.host);
+    assert!(s.host.owns_keyboard_focus());
+    assert!(notes.iter().any(|n| matches!(
+        n,
+        PopupNotification::Placed { id, .. } if *id == grabbed.id()
+    )));
+
+    // Genuine compositor dismissal still arrives via xdg_popup.popup_done.
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PopupDone { id: grabbed.id() });
+    let (notes, _) = PopupHost::poll_shared(&mut s, |s| &mut s.host);
+    assert!(notes.iter().any(|n| matches!(
+        n,
+        PopupNotification::Dismissed {
+            id,
+            reason: PopupDismissReason::CompositorDone
+        } if *id == grabbed.id()
+    )));
+    assert!(!s.host.has_live_popups());
+
+    // 2. Non-grabbing popup on Wayland still dismisses on parent blur when unfocused.
+    let plain = s
+        .host
+        .open(&PopupSpec::new(sample_placement()).grab(PopupGrabPolicy::None))
+        .into_handle()
+        .expect("plain popup");
+    s.host.handle_parent_focus_changed(false);
+    assert!(s.host.state(plain.id()).is_none());
+    let notes = s.host.take_notifications();
+    assert!(notes.iter().any(|n| matches!(
+        n,
+        PopupNotification::Dismissed {
+            id,
+            reason: PopupDismissReason::ParentDeactivated
+        } if *id == plain.id()
+    )));
+
+    // 3. Default non-Wayland backend (compositor_owns_grab_deactivation = false) keeps dismissing
+    //    unfocused popups on handle_parent_focus_changed(false).
+    let (mut non_wl_host, non_wl_shared) = host_with_mock();
+    assert!(!non_wl_shared.borrow().compositor_owns_grab_deactivation);
+    let s2 = non_wl_host.record_input_serial(1, 99, PopupInputKind::Pointer);
+    let non_wl_popup = non_wl_host
+        .open(
+            &PopupSpec::new(sample_placement())
+                .grab(PopupGrabPolicy::PreferGrab)
+                .trigger_serial(s2),
+        )
+        .into_handle()
+        .expect("non-wayland grabbed popup");
+    non_wl_host.handle_parent_focus_changed(false);
+    assert!(non_wl_host.state(non_wl_popup.id()).is_none());
+
+    // 4. Native Unix backend capability defaults: Wayland delegates grab deactivation to the
+    //    compositor; X11 does not.
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    {
+        use super::super::host::PopupBackend;
+        use super::super::host::backend::WaylandBackend;
+        assert!(WaylandBackend::new(1).compositor_owns_grab_deactivation());
+        #[cfg(feature = "x11")]
+        {
+            use super::super::x11::X11PopupBackend;
+            assert!(!X11PopupBackend::new(1).compositor_owns_grab_deactivation());
+        }
+    }
 }

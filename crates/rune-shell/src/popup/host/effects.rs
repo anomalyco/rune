@@ -449,6 +449,14 @@ impl PopupHost {
         true
     }
 
+    fn has_open_grabbing_popup(&self) -> bool {
+        self.order.iter().any(|id| {
+            self.entries
+                .get(id)
+                .is_some_and(|e| e.state.is_open() && e.state.grab_attached())
+        })
+    }
+
     /// Notifies the host that its parent window gained or lost OS focus.
     pub fn handle_parent_focus_changed(&mut self, focused: bool) {
         if focused {
@@ -458,6 +466,11 @@ impl PopupHost {
         let now = self.clock.now();
         let _ = self.drain_backend_events(now);
         if self.owns_keyboard_focus() {
+            return;
+        }
+        if self.backend.as_ref().compositor_owns_grab_deactivation()
+            && self.has_open_grabbing_popup()
+        {
             return;
         }
         self.serials.invalidate_all();

@@ -211,6 +211,10 @@ impl PopupBackend for UnixDesktopBackend {
         crate::a11y_host::Adapter::windowless(wake)
     }
 
+    fn compositor_owns_grab_deactivation(&self) -> bool {
+        self.active.as_ref().compositor_owns_grab_deactivation()
+    }
+
     fn destroy(&mut self, id: PopupId) {
         self.active.as_mut().destroy(id);
     }

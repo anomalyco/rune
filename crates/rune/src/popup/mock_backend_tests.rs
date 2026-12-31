@@ -61,6 +61,7 @@ pub(super) enum MockOp {
 pub(super) struct MockShared {
     pub(super) supported: bool,
     pub(super) supports_transparency: bool,
+    pub(super) compositor_owns_grab_deactivation: bool,
     pub(super) effective_insets: FxHashMap<PopupId, f32>,
     pub(super) needs_runtime: bool,
     pub(super) ops: Vec<MockOp>,
@@ -303,6 +304,9 @@ impl PopupBackend for MockBackend {
             .get(&id)
             .copied()
             .unwrap_or(0.0)
+    }
+    fn compositor_owns_grab_deactivation(&self) -> bool {
+        self.shared.borrow().compositor_owns_grab_deactivation
     }
     fn destroy(&mut self, id: PopupId) {
         let mut s = self.shared.borrow_mut();

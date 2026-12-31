@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use crate::runtime::shared_state::catch_unwind_erased;
 use crate::{Cx, El, Tx};
 
-use super::super::machine::PopupState;
+use super::super::machine::{PopupEvent, PopupState};
 use super::super::types::{PopupAnchorRect, PopupId, PopupNotification, PopupOutcome, PopupSpec};
 use super::backend::BackendEvent;
 use super::content::PopupContent;
@@ -114,6 +114,9 @@ impl PopupHost {
             .is_some_and(PopupContent::is_shared);
         if !is_shared {
             return Some(ev);
+        }
+        if let BackendEvent::KeyboardFocus { id, focused } = ev {
+            let _ = self.step_state_only(id, PopupEvent::KeyboardFocusChanged { focused });
         }
         self.shared
             .get_or_insert_with(Default::default)
