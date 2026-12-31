@@ -39,7 +39,10 @@ fn carry_out(panel: &Retained<NSPanel>, presence: &Rc<Cell<Presence>>, effects: 
             },
             Effect::OrderOut => panel.order_out(None),
             Effect::SetAlpha(alpha) => panel.set_alpha_value(alpha),
-            Effect::IgnoreMouse => panel.set_ignores_mouse_events(true),
+            Effect::IgnoreMouse => {
+                let _ = rune_transfer::drag_out::macos::hold_mouse_passthrough(panel, true);
+                panel.set_ignores_mouse_events(true);
+            }
             Effect::DrawOccluded(on) => presence.set(presence.get().with_draws_occluded(on)),
             Effect::Fade { alpha, over } => fade(panel, presence, alpha, over),
             Effect::ResignKey => panel.resign_key_window(),

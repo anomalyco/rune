@@ -1,0 +1,1 @@
+- Keep a macOS non-activating panel's app in the background during slow outgoing `drag_out` drags (excluding `DragItem::within_app`) by temporarily setting `ignoresMouseEvents` on the source panel for the drag session and restoring its latest desired hit-test state when the session ends (#13855).
