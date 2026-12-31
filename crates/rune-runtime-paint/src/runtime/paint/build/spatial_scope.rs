@@ -339,6 +339,11 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         true
     }
 
+    #[inline]
+    fn snapshot_spatial_rigid_scopes(&mut self, s: f32) {
+        rigid::snapshot_rigid_scopes(self, s);
+    }
+
     fn finish_spatial_frame(&mut self, s: f32, vp: [f32; 4], build_changed: bool) {
         self.paint.spatial.frame_enabled = false;
         self.paint.spatial.active_stack.clear(); self.paint.spatial.pretagged = (0, 0..0);
@@ -351,7 +356,6 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             return;
         }
         self.paint.spatial.flatten(s);
-        rigid::snapshot_rigid_scopes(self, s);
         if crate::runtime::paint::keep::chunks::CHUNKS_ENABLED {
             crate::runtime::paint::keep::chunks::rebuild_spatial_draw_chunks(self);
             let inst_stamp = self.instances_digest_key();
@@ -708,6 +712,7 @@ fn non_spatial_scroll_mix(scrolls: &HashMap<NodeId, ScrollState>, entries: &[Spa
     fn tag_spatial_node_instances(&mut self, i: usize, first_instance: usize, blocked: bool);
     fn try_open_scroll_spatial_scope(&mut self, a: SpatialScrollArgs<'_>) -> bool;
     fn abort_spatial_pass_for_retry(&mut self, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>) -> bool;
+    fn snapshot_spatial_rigid_scopes(&mut self, s: f32);
     fn finish_spatial_frame(&mut self, s: f32, vp: [f32; 4], build_changed: bool);
     fn try_spatial_pure_scroll(&mut self, s: f32) -> bool;
     fn finish_spatial_pure_scroll_interaction(&mut self, hit_changed: bool) -> bool;

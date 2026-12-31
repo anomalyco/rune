@@ -38,6 +38,7 @@ pub trait PaintBuildSpatialScopeCoreExt {
     fn tag_spatial_node_instances(&mut self, i: usize, first_instance: usize, blocked: bool);
     fn try_open_scroll_spatial_scope(&mut self, a: SpatialScrollArgs<'_>) -> bool;
     fn abort_spatial_pass_for_retry(&mut self, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>) -> bool;
+    fn snapshot_spatial_rigid_scopes(&mut self, s: f32);
     fn finish_spatial_frame(&mut self, s: f32, vp: [f32; 4], build_changed: bool);
     fn try_spatial_pure_scroll(&mut self, s: f32) -> bool;
     fn finish_spatial_pure_scroll_interaction(&mut self, hit_changed: bool) -> bool;
@@ -53,6 +54,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
     #[inline(always)] fn tag_spatial_node_instances(&mut self, _i: usize, _first_instance: usize, _blocked: bool) {}
     #[inline(always)] fn try_open_scroll_spatial_scope(&mut self, _a: SpatialScrollArgs<'_>) -> bool { false }
     #[inline(always)] fn abort_spatial_pass_for_retry(&mut self, _layers: &mut Vec<(usize, usize, usize)>, _active_cache: &mut Option<ActiveCache>) -> bool { false }
+    #[inline(always)] fn snapshot_spatial_rigid_scopes(&mut self, _s: f32) {}
     #[inline(always)] fn finish_spatial_frame(&mut self, _s: f32, _vp: [f32; 4], _build_changed: bool) {}
     #[inline(always)] fn try_spatial_pure_scroll(&mut self, _s: f32) -> bool { false }
     #[inline(always)] fn finish_spatial_pure_scroll_interaction(&mut self, _hit_changed: bool) -> bool { false }
