@@ -2,7 +2,7 @@
 //! Pixel-level coverage for cases 8 (isolated group opacity) and 11 (near-collinear AA sliver
 //! edges) lives in `crates/rune/tests/integration/shape_fade.rs`.
 
-use rune_shape::{Area, FillRule, Op, Path, Shape, Subpath};
+use rune_shape::{Area, FillRule, GradientKind, Op, Path, Shape, Subpath};
 
 use crate::{LottieAnimation, LottieLimits, LottieWarningKind};
 
@@ -10,7 +10,7 @@ use crate::{LottieAnimation, LottieLimits, LottieWarningKind};
 fn shape_contains(shape: &Shape, pt: [f32; 2]) -> bool {
     for op in &shape.ops {
         let hit = match op {
-            Op::Rect { rect: [x, y, w, h], .. } => {
+            Op::Rect { rect: [x, y, w, h], .. } | Op::RectGradient { rect: [x, y, w, h], .. } => {
                 pt[0] >= *x && pt[0] <= x + w && pt[1] >= *y && pt[1] <= y + h
             }
             Op::RectCorners(rc) => {
@@ -417,4 +417,224 @@ fn case_10_merged_move_and_scale_preserves_shared_easing_and_warns_on_cap() {
         "expected EasingSubdivisionCapped warning, got {:?}",
         capped.warnings()
     );
+}
+
+#[test]
+fn nested_group_outer_fill_and_stroke_apply_with_transform() {
+    // Direct small square at (15, 15) size 10, nested group with 20x20 square scaled 2x and
+    // translated to (70, 70) -> covers (50..90, 50..90), doubly-nested 10x10 square translated
+    // to (20, 80), hidden nested group at (80, 20), and a trailing group after `fl` at (50, 10).
+    let fill_json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[{"ty":"gr","it":[
+        {"ty":"rc","p":{"a":0,"k":[15,15]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[20,20]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":0,"k":[70,70]},"s":{"a":0,"k":[200,200]}}
+        ]},
+        {"ty":"gr","it":[
+          {"ty":"gr","it":[
+            {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+            {"ty":"tr","p":{"a":0,"k":[10,30]}}
+          ]},
+          {"ty":"tr","p":{"a":0,"k":[10,50]}}
+        ]},
+        {"ty":"gr","hd":true,"it":[
+          {"ty":"rc","p":{"a":0,"k":[80,20]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":0,"k":[0,0]}}
+        ]},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}},
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[50,10]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":0,"k":[0,0]}}
+        ]}
+      ]}]}]
+    }"##;
+    let s = LottieAnimation::from_json_str(fill_json).expect("nested fill parses").sample_shape(0.0);
+    assert!(shape_contains(&s, [15.0, 15.0]), "direct square must be filled");
+    assert!(shape_contains(&s, [55.0, 55.0]), "scaled nested square must be filled");
+    assert!(shape_contains(&s, [85.0, 85.0]), "scaled nested square far corner must be filled");
+    assert!(shape_contains(&s, [20.0, 80.0]), "doubly-nested square must be filled");
+    assert!(!shape_contains(&s, [2.0, 2.0]), "nested square must not remain at origin");
+    assert!(!shape_contains(&s, [80.0, 20.0]), "hidden nested group must not be filled");
+    assert!(!shape_contains(&s, [50.0, 10.0]), "group after fill must not be filled");
+
+    // Outer stroke (`st`) and gradient stroke (`gs`) apply to nested group shapes in outer-group
+    // space (stroke width 4 is NOT doubled by the inner group's 200% scale).
+    for paint in [
+        r#"{"ty":"st","c":{"a":0,"k":[0,0,0,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":4}}"#,
+        r#"{"ty":"gs","t":1,"s":{"a":0,"k":[0,0]},"e":{"a":0,"k":[100,0]},"g":{"p":2,"k":{"a":0,"k":[0,1,0,0,1,0,0,1]}},"o":{"a":0,"k":100},"w":{"a":0,"k":4}}"#,
+    ] {
+        let stroke_json = format!(
+            r##"{{
+              "w":100,"h":100,"fr":30,"ip":0,"op":30,
+              "layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+                {{"ty":"rc","p":{{"a":0,"k":[15,15]}},"s":{{"a":0,"k":[10,10]}},"r":{{"a":0,"k":0}}}},
+                {{"ty":"gr","it":[
+                  {{"ty":"rc","p":{{"a":0,"k":[0,0]}},"s":{{"a":0,"k":[20,20]}},"r":{{"a":0,"k":0}}}},
+                  {{"ty":"tr","p":{{"a":0,"k":[70,70]}},"s":{{"a":0,"k":[200,200]}}}}
+                ]}},
+                {paint}
+              ]}}]
+            }}"##
+        );
+        let ss = LottieAnimation::from_json_str(&stroke_json).expect("nested stroke").sample_shape(0.0);
+        let strokes: Vec<(&[[f32; 2]], f32)> = ss
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Stroke { points, width, .. } => Some((points.as_slice(), *width)),
+                Op::StrokeStyled(st) => Some((st.points.as_slice(), st.width)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strokes.len(), 2, "expected direct and nested strokes, got {:?}", ss.ops);
+        for &(_, w) in &strokes {
+            assert!((w - 4.0).abs() < 1e-4, "outer stroke width must stay 4.0, got {w}");
+        }
+        assert!(
+            strokes.iter().any(|(pts, _)| pts.iter().any(|p| p[0] > 85.0 && p[1] > 85.0)),
+            "nested stroke must reach transformed corner (90, 90)"
+        );
+    }
+
+    // Outer gradient fill (`gf`) keeps its start/end coordinates in outer-group space.
+    let grad_json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[20,20]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":0,"k":[60,60]}}
+        ]},
+        {"ty":"gf","t":1,"s":{"a":0,"k":[0,0]},"e":{"a":0,"k":[100,0]},
+         "g":{"p":2,"k":{"a":0,"k":[0,1,0,0,1,0,0,1]}},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let gs = LottieAnimation::from_json_str(grad_json).expect("nested gf").sample_shape(0.0);
+    assert!(shape_contains(&gs, [60.0, 60.0]), "nested rect must receive outer gradient fill");
+    let gid = match gs.ops.as_slice() {
+        [Op::RectGradient { gradient, .. }]
+        | [Op::FillGradient { gradient, .. }]
+        | [Op::FillAreaGradient { gradient, .. }]
+        | [Op::FillCompoundGradient { gradient, .. }] => *gradient,
+        other => panic!("expected single gradient fill op, got {other:?}"),
+    };
+    assert_eq!(
+        gs.gradient(gid).kind(),
+        GradientKind::Linear { start: [0.0, 0.0], end: [100.0, 0.0] },
+        "outer gradient endpoints must stay in outer-group coordinates"
+    );
+}
+
+#[test]
+fn nested_group_inner_fill_draws_on_top_of_outer_fill() {
+    let json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[40,40]},"r":{"a":0,"k":0}},
+          {"ty":"fl","c":{"a":0,"k":[0,0,1,1]},"o":{"a":0,"k":100}},
+          {"ty":"tr","p":{"a":0,"k":[50,50]},"o":{"a":0,"k":50}}
+        ]},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let s = LottieAnimation::from_json_str(json).expect("both fills parse").sample_shape(0.0);
+    match s.ops.as_slice() {
+        [Op::Rect { color: back, .. }, Op::Rect { color: front, .. }] => {
+            assert!(back.r > 0.9 && back.b < 0.1 && (back.a - 1.0).abs() < 1e-4, "outer red fill behind at full alpha: {back:?}");
+            assert!(front.b > 0.9 && front.r < 0.1 && (front.a - 0.5).abs() < 1e-4, "inner blue fill on top with group opacity: {front:?}");
+        }
+        other => panic!("expected [outer red, inner blue] Rect ops, got {other:?}"),
+    }
+}
+
+#[test]
+fn nested_groups_share_outer_compound_fill_for_holes() {
+    for (inner_d, rule) in [(3, 1), (1, 2)] {
+        let json = format!(
+            r##"{{
+              "w":100,"h":100,"fr":30,"ip":0,"op":30,
+              "layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+                {{"ty":"gr","it":[
+                  {{"ty":"rc","d":1,"p":{{"a":0,"k":[0,0]}},"s":{{"a":0,"k":[80,80]}},"r":{{"a":0,"k":0}}}},
+                  {{"ty":"tr","p":{{"a":0,"k":[50,50]}}}}
+                ]}},
+                {{"ty":"gr","it":[
+                  {{"ty":"rc","d":{inner_d},"p":{{"a":0,"k":[0,0]}},"s":{{"a":0,"k":[40,40]}},"r":{{"a":0,"k":0}}}},
+                  {{"ty":"tr","p":{{"a":0,"k":[50,50]}}}}
+                ]}},
+                {{"ty":"fl","r":{rule},"c":{{"a":0,"k":[1,0,0,1]}},"o":{{"a":0,"k":100}}}}
+              ]}}]
+            }}"##
+        );
+        let s = LottieAnimation::from_json_str(&json).expect("compound nested").sample_shape(0.0);
+        assert_eq!(s.ops.len(), 1, "d={inner_d} r={rule}: nested groups must share one compound fill");
+        assert!(shape_contains(&s, [15.0, 50.0]), "d={inner_d} r={rule}: outer frame filled");
+        assert!(!shape_contains(&s, [50.0, 50.0]), "d={inner_d} r={rule}: inner hole empty");
+    }
+}
+
+#[test]
+fn nested_group_animated_transform_and_rotation_under_outer_fill() {
+    let move_json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[20,20]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":1,"k":[
+            {"t":0,"s":[10,50],"o":{"x":0.5,"y":0.5},"i":{"x":0.5,"y":0.5}},
+            {"t":30,"s":[90,50]}
+          ]}}
+        ]},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let mv = LottieAnimation::from_json_str(move_json).expect("moving nested group");
+    for (frame, want_x, miss_x) in [(0.0, 10.0, 50.0), (15.0, 50.0, 10.0), (30.0, 90.0, 50.0)] {
+        let s = mv.sample_shape(mv.frame_to_secs(frame));
+        assert!(shape_contains(&s, [want_x, 50.0]), "frame {frame}: expected fill at x={want_x}");
+        assert!(!shape_contains(&s, [miss_x, 50.0]), "frame {frame}: unexpected fill at x={miss_x}");
+    }
+
+    // 180-degree rotation of a 60x10 horizontal bar must be vertical at the midpoint (90 deg),
+    // not collapsed to the origin by linear endpoint interpolation.
+    let rot_json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[60,10]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":0,"k":[50,50]},"r":{"a":1,"k":[
+            {"t":0,"s":[0],"o":{"x":0.5,"y":0.5},"i":{"x":0.5,"y":0.5}},
+            {"t":30,"s":[180]}
+          ]}}
+        ]},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let rot = LottieAnimation::from_json_str(rot_json).expect("rotating nested group");
+    let mid = rot.sample_shape(rot.frame_to_secs(15.0));
+    assert!(shape_contains(&mid, [50.0, 25.0]), "90-deg bar must cover top tip");
+    assert!(shape_contains(&mid, [50.0, 75.0]), "90-deg bar must cover bottom tip");
+    assert!(!shape_contains(&mid, [25.0, 50.0]), "90-deg bar must not cover horizontal side");
+}
+
+#[test]
+fn nested_group_with_repeater_under_outer_fill() {
+    let json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[10,50]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+          {"ty":"rp","c":{"a":0,"k":3},"o":{"a":0,"k":0},"tr":{"p":{"a":0,"k":[30,0]}}},
+          {"ty":"tr","p":{"a":0,"k":[0,0]}}
+        ]},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let s = LottieAnimation::from_json_str(json).expect("nested repeater").sample_shape(0.0);
+    for x in [10.0, 40.0, 70.0] {
+        assert!(shape_contains(&s, [x, 50.0]), "repeated copy at x={x} must be filled");
+    }
+    assert!(!shape_contains(&s, [25.0, 50.0]), "gap between repeated copies must stay empty");
 }

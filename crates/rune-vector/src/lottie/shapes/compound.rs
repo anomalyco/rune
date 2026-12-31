@@ -11,13 +11,14 @@ use crate::lottie::lower::masks::{
     transform_path_track,
 };
 use crate::morph::{MorphPath, transform_path};
-use crate::scene::VectorNode;
+use crate::lottie::parse::{JsonObj, field_str};
+use crate::scene::{VectorGroup, VectorNode};
 use crate::style::{VectorFill, VectorPaint};
-use crate::track::{Track, TrackKey};
+use crate::track::{Track, TrackEasing, TrackKey};
 use crate::transform::Transform2D;
 use crate::VectorShape;
 
-use super::{ShapeGeom, geom_cost};
+use super::{AreaCache, GeomEntry, ShapeGeom, geom_cost};
 
 const OPAQUE_EPS: f32 = 1.0 - 1e-4;
 
@@ -293,4 +294,204 @@ pub(super) fn emit_compound_fill(
         out.push(VectorNode::Shape(shape));
     }
     Ok(())
+}
+
+const ROT_STEP_RAD: f32 = std::f32::consts::PI / 16.0;
+const SKEW_STEP_RAD: f32 = 0.1;
+const MAX_XFORM_SUBDIVS: usize = 64;
+
+/// Subdivides animated transform segments whose rotation or skew changes so linearly morphing
+/// transformed path vertices follows the arc instead of collapsing through the origin.
+fn subdivide_rotating_xform(
+    xform: &Track<Transform2D>,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Option<Track<Transform2D>>, LottieError> {
+    let keys: Vec<&TrackKey<Transform2D>> = xform.iter_keys().collect();
+    if keys.len() < 2 {
+        return Ok(None);
+    }
+    let mut seg_steps: Vec<usize> = Vec::with_capacity(keys.len() - 1);
+    let mut any_subdiv = false;
+    for w in keys.windows(2) {
+        let (k0, k1) = (w[0], w[1]);
+        if matches!(k0.easing, TrackEasing::Hold) || k1.time <= k0.time + 1e-4 {
+            seg_steps.push(1);
+            continue;
+        }
+        let d_rot = (k1.value.rotate - k0.value.rotate).abs();
+        let d_skew = (k1.value.skew[0] - k0.value.skew[0])
+            .abs()
+            .max((k1.value.skew[1] - k0.value.skew[1]).abs());
+        let rot_steps = if d_rot.is_finite() && d_rot > 1e-2 {
+            (d_rot / ROT_STEP_RAD).ceil().min(MAX_XFORM_SUBDIVS as f32) as usize
+        } else {
+            1
+        };
+        let skew_steps = if d_skew.is_finite() && d_skew > 1e-2 {
+            (d_skew / SKEW_STEP_RAD).ceil().min(MAX_XFORM_SUBDIVS as f32) as usize
+        } else {
+            1
+        };
+        let mut steps = rot_steps.max(skew_steps).clamp(1, MAX_XFORM_SUBDIVS);
+        if steps > 1 && !matches!(k0.easing, TrackEasing::Linear) {
+            steps = steps.max(16);
+        }
+        if steps > 1 {
+            any_subdiv = true;
+        }
+        seg_steps.push(steps);
+    }
+    if !any_subdiv {
+        return Ok(None);
+    }
+    let mut budget = ctx.limits.max_keyframes.saturating_sub(keys.len());
+    let n_curved = seg_steps.iter().filter(|&&s| s > 1).count();
+    let per_seg_cap = budget.checked_div(n_curved).unwrap_or(0);
+    if per_seg_cap == 0 {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(
+        keys.len().saturating_add(budget.min(n_curved.saturating_mul(MAX_XFORM_SUBDIVS))),
+    );
+    let mut extra = 0usize;
+    for (w, &desired) in keys.windows(2).zip(&seg_steps) {
+        let (k0, k1) = (w[0], w[1]);
+        let steps = if desired > 1 {
+            let add = (desired - 1).min(per_seg_cap).min(budget);
+            budget -= add;
+            extra += add;
+            add + 1
+        } else {
+            1
+        };
+        if steps == 1 {
+            out.push(TrackKey::with_easing(k0.time, k0.value, k0.easing));
+        } else {
+            let t0 = k0.time as f64;
+            let span = (k1.time as f64) - t0;
+            for i in 0..steps {
+                let t = t0 + span * (i as f64 / steps as f64);
+                out.push(TrackKey::with_easing(t as f32, xform.sample(t), TrackEasing::Linear));
+            }
+        }
+    }
+    if let Some(last) = keys.last() {
+        out.push(TrackKey::with_easing(last.time, last.value, last.easing));
+    }
+    if extra > 0 {
+        ctx.count_keyframes(extra)?;
+    }
+    Ok(Track::try_from_keys(out))
+}
+
+/// Lifts geometries collected from a nested shape group (or repeater copy) into the enclosing
+/// group's coordinate space so outer `fl`/`gf`/`st`/`gs` items paint them with outer-space
+/// gradient coordinates, stroke widths, and shared compound fill rules.
+pub(super) fn lift_group_geoms(
+    sub_geoms: Vec<GeomEntry>,
+    parent_idx: usize,
+    xform: &Track<Transform2D>,
+    out: &mut Vec<GeomEntry>,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<(), LottieError> {
+    if xform.is_constant() {
+        let m = xform.sample(0.0).to_affine();
+        if !m.is_finite() {
+            return Ok(());
+        }
+        if m.is_identity() {
+            out.extend(sub_geoms.into_iter().map(|(_, g, e, r)| (parent_idx, g, e, r)));
+            return Ok(());
+        }
+        let axis_pos = m.is_axis_aligned_positive();
+        let uniform = (m.0[0] - m.0[3]).abs() <= 1e-6;
+        for (_, geom, emitted, rev) in sub_geoms {
+            if axis_pos
+                && let ShapeGeom::StaticRect { rect, radii, ref points, vertices, .. } = geom
+                && (radii == [0.0; 4] || uniform)
+            {
+                let [a, _, _, d, tx, ty] = m.0;
+                let new_rect = [rect[0] * a + tx, rect[1] * d + ty, rect[2] * a, rect[3] * d];
+                let new_radii = radii.map(|r| r * a);
+                if new_rect.iter().chain(&new_radii).all(|v| v.is_finite()) {
+                    let new_points = points.iter().map(|&p| m.transform_point(p)).collect();
+                    out.push((
+                        parent_idx,
+                        ShapeGeom::StaticRect {
+                            rect: new_rect,
+                            radii: new_radii,
+                            points: new_points,
+                            areas: AreaCache::default(),
+                            vertices,
+                        },
+                        emitted,
+                        rev,
+                    ));
+                    continue;
+                }
+            }
+            let before_verts = ctx.vertices_seen;
+            let (base_verts, _) = geom_cost(&geom);
+            let track = geom_to_path_track(&geom, rev, None, ctx)?;
+            let transformed = transform_path_track(&track, xform, ctx)?;
+            let charged = base_verts.max(ctx.vertices_seen.saturating_sub(before_verts));
+            out.push((
+                parent_idx,
+                ShapeGeom::Path { track: transformed, areas: AreaCache::default(), charged },
+                emitted,
+                false,
+            ));
+        }
+        return Ok(());
+    }
+
+    let sampled = subdivide_rotating_xform(xform, ctx)?;
+    let eff_xform = sampled.as_ref().unwrap_or(xform);
+    for (_, geom, emitted, rev) in sub_geoms {
+        let before_verts = ctx.vertices_seen;
+        let (base_verts, _) = geom_cost(&geom);
+        let track = geom_to_path_track(&geom, rev, None, ctx)?;
+        let transformed = transform_path_track(&track, eff_xform, ctx)?;
+        let charged = base_verts.saturating_add(ctx.vertices_seen.saturating_sub(before_verts));
+        out.push((
+            parent_idx,
+            ShapeGeom::Path { track: transformed, areas: AreaCache::default(), charged },
+            emitted,
+            false,
+        ));
+    }
+    Ok(())
+}
+
+/// Wraps non-empty lowered child nodes in a named [`VectorGroup`].
+pub(super) fn build_group_node(
+    item: &JsonObj,
+    gx: Track<Transform2D>,
+    go: Track<f32>,
+    sub_nodes: Vec<VectorNode>,
+) -> Option<VectorNode> {
+    if sub_nodes.is_empty() {
+        return None;
+    }
+    let mut g = VectorGroup::new().transform(gx).opacity(go);
+    if let Some(nm) = field_str(item, "nm") {
+        g = g.name(nm);
+    }
+    for n in sub_nodes {
+        g.push(n);
+    }
+    Some(VectorNode::Group(g))
+}
+
+/// Bakes a group's `rd` (round corners) radius into unrounded animated `rc` geometries before
+/// exporting them to an enclosing group.
+pub(super) fn apply_round_radius(geoms: &mut [GeomEntry], round_radius: &Track<f32>) {
+    for (_, geom, _, _) in geoms {
+        if let ShapeGeom::Rect { radius, .. } = geom
+            && radius.is_constant()
+            && radius.sample(0.0) <= 0.0
+        {
+            *radius = round_radius.clone();
+        }
+    }
 }

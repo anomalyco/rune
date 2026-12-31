@@ -7,9 +7,11 @@ use super::super::anim::{
 use super::super::compose::parse_transform;
 use super::super::limits::LottieError;
 use super::super::parse::{JsonObj, field_obj, obj_get};
-use super::{fill_copy_cost, stroke_copy_cost};
+use super::compound::lift_group_geoms;
+use super::{GeomEntry, fill_copy_cost, geom_cost, stroke_copy_cost};
 use crate::item::VectorGeometry;
 use crate::scene::{MAX_GROUP_DEPTH, VectorGroup, VectorNode};
+use crate::track::Track;
 use crate::transform::Transform2D;
 
 #[derive(Clone, Copy, Default)]
@@ -156,21 +158,93 @@ pub(super) fn apply_repeater(
         let frac = if copies > 1 { idx as f32 / (copies - 1) as f32 } else { 0.0 };
         let raw_opacity = so + (eo - so) * frac;
         let opacity = if raw_opacity.is_finite() { raw_opacity.clamp(0.0, 1.0) } else { 1.0 };
-        let xform = Transform2D {
-            translate: [
-                finite_or_zero(step_t2d.translate[0] * k),
-                finite_or_zero(step_t2d.translate[1] * k),
-            ],
-            scale: [repeater_scale(step_t2d.scale[0], k), repeater_scale(step_t2d.scale[1], k)],
-            rotate: finite_or_zero(step_t2d.rotate * k),
-            skew: [finite_or_zero(step_t2d.skew[0] * k), finite_or_zero(step_t2d.skew[1] * k)],
-            pivot: step_t2d.pivot,
-        };
+        let xform = repeater_step_xform(step_t2d, k);
         let mut g = VectorGroup::new().transform(xform).opacity(opacity);
         for n in &base_nodes {
             g.push(n.clone());
         }
         out.push(VectorNode::Group(g));
+    }
+    Ok(out)
+}
+
+#[inline]
+fn repeater_step_xform(step_t2d: Transform2D, k: f32) -> Transform2D {
+    Transform2D {
+        translate: [
+            finite_or_zero(step_t2d.translate[0] * k),
+            finite_or_zero(step_t2d.translate[1] * k),
+        ],
+        scale: [repeater_scale(step_t2d.scale[0], k), repeater_scale(step_t2d.scale[1], k)],
+        rotate: finite_or_zero(step_t2d.rotate * k),
+        skew: [finite_or_zero(step_t2d.skew[0] * k), finite_or_zero(step_t2d.skew[1] * k)],
+        pivot: step_t2d.pivot,
+    }
+}
+
+/// Expands exported shape geometries through a group's repeater (`rp`) so an outer fill or stroke
+/// paints every repeated copy, enforcing the same shape, vertex, and keyframe budgets as
+/// [`apply_repeater`].
+pub(super) fn repeat_geoms(
+    rp: &JsonObj,
+    base_geoms: Vec<GeomEntry>,
+    time: TimeMap,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Vec<GeomEntry>, LottieError> {
+    let copies_t = parse_scalar_track(obj_get(rp, "c"), 1.0, 1.0, time, ctx)?;
+    let offset_t = parse_scalar_track(obj_get(rp, "o"), 0.0, 1.0, time, ctx)?;
+    let copies = (copies_t.sample(0.0).round() as isize)
+        .clamp(0, ctx.limits.max_repeater_copies as isize) as usize;
+    if copies == 0 {
+        return Ok(Vec::new());
+    }
+    let extra_copies = copies.saturating_sub(1);
+    if extra_copies > 0 {
+        let mut verts = 0usize;
+        let mut keys = 0usize;
+        for (_, g, _, _) in &base_geoms {
+            let (v, k) = geom_cost(g);
+            verts = verts.saturating_add(v);
+            keys = keys.saturating_add(k);
+        }
+        let added_shapes = extra_copies
+            .checked_mul(base_geoms.len())
+            .ok_or(LottieError::ShapeLimitExceeded { max: ctx.limits.max_shapes })?;
+        ctx.count_shapes(added_shapes)?;
+        if verts > 0 {
+            let added_verts = extra_copies
+                .checked_mul(verts)
+                .ok_or(LottieError::VertexLimitExceeded { max: ctx.limits.max_total_vertices })?;
+            ctx.count_vertices(added_verts)?;
+        }
+        if keys > 0 {
+            let added_keys = extra_copies
+                .checked_mul(keys)
+                .ok_or(LottieError::KeyframeLimitExceeded {
+                    max: ctx.limits.max_total_keyframes,
+                })?;
+            ctx.count_keyframes(added_keys)?;
+        }
+    }
+    let offset = offset_t.sample(0.0);
+    let (step_xform_t, _) = parse_transform(obj_get(rp, "tr"), time, ctx)?;
+    let step_t2d = step_xform_t.sample(0.0);
+    let mut out = Vec::with_capacity(base_geoms.len().saturating_mul(copies));
+    if copies == 1 {
+        let xform = Track::constant(repeater_step_xform(step_t2d, offset));
+        lift_group_geoms(base_geoms, 0, &xform, &mut out, ctx)?;
+        return Ok(out);
+    }
+    for idx in 0..copies {
+        let xform = Track::constant(repeater_step_xform(step_t2d, idx as f32 + offset));
+        let copy: Vec<GeomEntry> = if idx == 0 {
+            base_geoms.clone()
+        } else {
+            // Extra copies were charged above; mark un-emitted so the first outer paint does not
+            // double-charge their vertices and keyframes.
+            base_geoms.iter().map(|(i, g, _, r)| (*i, g.clone(), false, *r)).collect()
+        };
+        lift_group_geoms(copy, idx, &xform, &mut out, ctx)?;
     }
     Ok(out)
 }

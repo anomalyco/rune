@@ -20,7 +20,7 @@ use super::lower::find_group_transform;
 use super::parse::{JsonObj, field_array, field_bool, field_f32, field_i64, field_str, obj_get};
 use super::super::item::VectorShape;
 use super::super::morph::{MorphPath, ellipse_path, regular_polygon_path, star_path};
-use super::super::scene::{MAX_GROUP_DEPTH, VectorGroup, VectorNode};
+use super::super::scene::{MAX_GROUP_DEPTH, VectorNode};
 use super::super::style::{VectorFill, VectorPaint, VectorStroke};
 use super::super::track::{Track, TrackKey};
 use super::super::transform::Transform2D;
@@ -168,6 +168,8 @@ fn parse_trim(
     Ok(TrimSpec { start, end, offset })
 }
 
+type GeomEntry = (usize, ShapeGeom, bool, bool);
+
 pub(super) fn lower_shape_items(
     items: &[Value],
     time: TimeMap,
@@ -175,15 +177,28 @@ pub(super) fn lower_shape_items(
     depth: usize,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Vec<VectorNode>, LottieError> {
+    Ok(lower_shape_items_inner(items, time, inherited_trim, depth, false, ctx)?.0)
+}
+
+fn lower_shape_items_inner(
+    items: &[Value],
+    time: TimeMap,
+    inherited_trim: Option<&TrimSpec>,
+    depth: usize,
+    export_geoms: bool,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<(Vec<VectorNode>, Vec<GeomEntry>), LottieError> {
     if depth >= MAX_GROUP_DEPTH {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     ctx.count_walk_steps(items.len())?;
 
     let mut group_trim: Option<TrimSpec> = inherited_trim.cloned();
     let mut round_radius: Option<Track<f32>> = None;
     let mut repeater: Option<&JsonObj> = None;
-    let mut geoms: Vec<(usize, ShapeGeom, bool, bool)> = Vec::new();
+    let mut last_paint_idx: Option<usize> = None;
+    let mut has_group = false;
+    let mut geoms: Vec<GeomEntry> = Vec::new();
 
     for (idx, iv) in items.iter().enumerate() {
         let Some(item) = iv.as_object() else { continue };
@@ -279,6 +294,12 @@ pub(super) fn lower_shape_items(
                     "merge-paths boolean ops degrade to standard winding",
                 );
             }
+            "gr" => {
+                has_group = true;
+            }
+            "fl" | "gf" | "st" | "gs" => {
+                last_paint_idx = Some(idx);
+            }
             _ => {}
         }
     }
@@ -315,6 +336,39 @@ pub(super) fn lower_shape_items(
         }
     }
 
+    // Lower nested groups that precede a paint in this list (or an enclosing list) up front so
+    // their transformed outlines are available to outer `fl`/`gf`/`st`/`gs` items, while keeping
+    // each group's own rendered node for its original back-to-front slot below (on top of outer
+    // paints). Groups with no following paint stay on the zero-overhead single-pass path.
+    let mut prelowered_groups: Vec<(usize, Option<VectorNode>)> = Vec::new();
+    if has_group && (export_geoms || last_paint_idx.is_some()) {
+        let mut lifted_any = false;
+        for (idx, iv) in items.iter().enumerate() {
+            if !export_geoms && !last_paint_idx.is_some_and(|p| idx < p) {
+                break;
+            }
+            let Some(item) = iv.as_object() else { continue };
+            if field_bool(item, "hd") || field_str(item, "ty") != Some("gr") {
+                continue;
+            }
+            let Some(sub) = field_array(item, "it") else {
+                prelowered_groups.push((idx, None));
+                continue;
+            };
+            let (gx, go) = find_group_transform(sub, time, ctx)?;
+            let (sub_nodes, sub_geoms) =
+                lower_shape_items_inner(sub, time, group_trim.as_ref(), depth + 1, true, ctx)?;
+            if !sub_geoms.is_empty() {
+                compound::lift_group_geoms(sub_geoms, idx, &gx, &mut geoms, ctx)?;
+                lifted_any = true;
+            }
+            prelowered_groups.push((idx, compound::build_group_node(item, gx, go, sub_nodes)));
+        }
+        if lifted_any {
+            geoms.sort_by_key(|entry| entry.0);
+        }
+    }
+
     let mut nodes: Vec<VectorNode> = Vec::new();
     for idx in (0..items.len()).rev() {
         let Some(item) = items[idx].as_object() else { continue };
@@ -324,18 +378,22 @@ pub(super) fn lower_shape_items(
         let ty = field_str(item, "ty").unwrap_or("");
         match ty {
             "gr" => {
-                if let Some(sub) = field_array(item, "it") {
+                if prelowered_groups.last().is_some_and(|&(g_idx, _)| g_idx == idx) {
+                    if let Some((_, Some(node))) = prelowered_groups.pop() {
+                        nodes.push(node);
+                    }
+                } else if let Some(sub) = field_array(item, "it") {
                     let (gx, go) = find_group_transform(sub, time, ctx)?;
-                    let sub_nodes = lower_shape_items(sub, time, group_trim.as_ref(), depth + 1, ctx)?;
-                    if !sub_nodes.is_empty() {
-                        let mut g = VectorGroup::new().transform(gx).opacity(go);
-                        if let Some(nm) = field_str(item, "nm") {
-                            g = g.name(nm);
-                        }
-                        for n in sub_nodes {
-                            g.push(n);
-                        }
-                        nodes.push(VectorNode::Group(g));
+                    let (sub_nodes, _) = lower_shape_items_inner(
+                        sub,
+                        time,
+                        group_trim.as_ref(),
+                        depth + 1,
+                        false,
+                        ctx,
+                    )?;
+                    if let Some(node) = compound::build_group_node(item, gx, go, sub_nodes) {
+                        nodes.push(node);
                     }
                 }
             }
@@ -376,10 +434,22 @@ pub(super) fn lower_shape_items(
     if let Some(rp) = repeater
         && !nodes.is_empty()
     {
-        return apply_repeater(rp, nodes, time, ctx);
+        nodes = apply_repeater(rp, nodes, time, ctx)?;
     }
 
-    Ok(nodes)
+    if !export_geoms {
+        return Ok((nodes, Vec::new()));
+    }
+    if let Some(rr) = &round_radius {
+        compound::apply_round_radius(&mut geoms, rr);
+    }
+    if let Some(rp) = repeater
+        && !geoms.is_empty()
+    {
+        geoms = repeater::repeat_geoms(rp, geoms, time, ctx)?;
+    }
+
+    Ok((nodes, geoms))
 }
 
 fn parse_stroke(

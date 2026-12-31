@@ -1,0 +1,1 @@
+- Fixed Lottie fills, gradient fills, strokes, and gradient strokes (`fl`, `gf`, `st`, `gs`) placed after a nested shape group (`gr`) so they paint the nested group's shapes in outer-group coordinates with the nested group's static or animated transform (including repeaters and shared compound fills) and behind the nested group's own paints (#13876).
