@@ -393,9 +393,14 @@ pub(super) fn try_open_spatial_rigid_translate(
             crate::runtime::paint::helpers::subtree_len_and_dense(&rt.tree, i)
         }
     };
+    let has_atlas_text = gliding && !outline_glides
+        && (rt.tree.node(i).text().is_some() || descendants_have_glyphs(&rt.tree, i, sub_len, dense, false));
     // Keep small step-snapped (`motion_snaps`) offset tracks off `RigidTranslate` so
     // `OffsetTrackSlot` can continue patching them in place during `loop_step` and quiet polls.
+    // Also keep tiny non-presence atlas-text glides on the normal path so quantized `TextQuads`
+    // sub-pixel phases, unsnapped inline images, and settled `PaintKeep` reuse stay intact.
     let allow_small_anim_offset = gliding
+        && (!has_atlas_text || pres_off)
         && !rt.host.renderer_kind.is_cpu()
         && rt.paint.spatial.rigid.promoted.len() < MAX_PROMOTED_RIGID / 2;
     if sub_len == 0
@@ -408,8 +413,6 @@ pub(super) fn try_open_spatial_rigid_translate(
     {
         return false;
     }
-    let has_atlas_text = gliding && !outline_glides
-        && (rt.tree.node(i).text().is_some() || descendants_have_glyphs(&rt.tree, i, sub_len, dense, false));
     let frac_glide = gliding && !has_atlas_text
         && !super::rigid_offset::descendants_have_scroll(&rt.tree, i, sub_len, dense);
     let (nw, nh) = rt.tree.geom(&rt.commit.layout).size(rt.tree.node(i));
@@ -521,28 +524,33 @@ pub(super) fn try_open_spatial_rigid_translate(
             if promoted { rt.paint.spatial.rigid.evict(id); }
             return false;
         }
+        let k = rt.paint.keep.or_init();
+        let clean_in_parent = k.on && k.scan_flag(i, SCAN_CLEAN);
+        let shifted = (is_offset_scope && off_anim && !clean_in_parent) || {
+            let o = if k.on { k.old.get(i).copied().unwrap_or(NONE) as usize } else { NONE as usize };
+            (o != NONE as usize && rt.paint.spatial.prev_sid_of(o) == parent_sid)
+                .then(|| k.drawn.get(o).copied()).flatten()
+                .is_some_and(|d| {
+                    d[0].is_finite() && d[1].is_finite() && d[2] > 0.0 && d[3] > 0.0
+                        && ((grid(nw, s) - d[2]) * s).abs() <= WOBBLE_PX && ((grid(nh, s) - d[3]) * s).abs() <= WOBBLE_PX
+                        && ((p.rect.w - nw) * s).abs() <= WOBBLE_PX && ((p.rect.h - nh) * s).abs() <= WOBBLE_PX
+                        && {
+                            let (dx, dy) = (f64::from((p.rect.x + pinh.dx) - d[0]) * f64::from(s), f64::from((p.rect.y + pinh.dy) - d[1]) * f64::from(s));
+                            (dx.abs() >= 1.0 / 128.0 || dy.abs() >= 1.0 / 128.0)
+                                && (is_offset_scope || self_origin
+                                    || ((dx - dx.round()).abs() <= GLYPH_WOBBLE_PX && (dy - dy.round()).abs() <= GLYPH_WOBBLE_PX)
+                                    || !scope_has_glyphs(&rt.tree, i, sub_len, dense))
+                        }
+                })
+        };
         if !promoted {
-            let shifted = (is_offset_scope && off_anim) || {
-                let k = rt.paint.keep.or_init();
-                let o = if k.on { k.old.get(i).copied().unwrap_or(NONE) as usize } else { NONE as usize };
-                (o != NONE as usize && rt.paint.spatial.prev_sid_of(o) == parent_sid)
-                    .then(|| k.drawn.get(o).copied()).flatten()
-                    .is_some_and(|d| {
-                        d[0].is_finite() && d[1].is_finite() && d[2] > 0.0 && d[3] > 0.0
-                            && ((grid(nw, s) - d[2]) * s).abs() <= WOBBLE_PX && ((grid(nh, s) - d[3]) * s).abs() <= WOBBLE_PX
-                            && ((p.rect.w - nw) * s).abs() <= WOBBLE_PX && ((p.rect.h - nh) * s).abs() <= WOBBLE_PX
-                            && {
-                                let (dx, dy) = (f64::from((p.rect.x + pinh.dx) - d[0]) * f64::from(s), f64::from((p.rect.y + pinh.dy) - d[1]) * f64::from(s));
-                                (dx.abs() >= 1.0 / 128.0 || dy.abs() >= 1.0 / 128.0)
-                                    && (is_offset_scope || self_origin
-                                        || ((dx - dx.round()).abs() <= GLYPH_WOBBLE_PX && (dy - dy.round()).abs() <= GLYPH_WOBBLE_PX)
-                                        || !scope_has_glyphs(&rt.tree, i, sub_len, dense))
-                            }
-                    })
-            };
             if !shifted || !rt.paint.spatial.rigid.promote(id, sub_len as u32) { return false; }
-        } else if rt.paint.spatial.rigid.motion || off_anim {
+        } else if (rt.paint.spatial.rigid.motion || off_anim) && shifted {
             rt.paint.spatial.rigid.refresh_ttl(id, sub_len as u32);
+        } else {
+            // Closed last frame and not shifting now: avoid reopening inside a clean `PaintKeep` ancestor.
+            if !rt.paint.spatial.rigid.motion && !off_anim { rt.paint.spatial.rigid.evict(id); }
+            return false;
         }
         if is_offset_scope { rebase_owner = Some(([target_rect.x, target_rect.y, target_rect.w, target_rect.h], target_anc)); }
         fresh_rigid_scope(id, i, sub_len, dense, is_offset_scope, parent_sid, self_origin, s, target_rect, target_anc, inh_d, pinh.rigid, [nw, nh], pcold.snap_parent, base_lo, base_ext, r_exact, off_pt, off_px)

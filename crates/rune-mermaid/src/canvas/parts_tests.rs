@@ -103,10 +103,20 @@ fn closing_and_reopening_a_zoomed_card_paints_one_backing_per_label() {
             let [x, y, w, h] = label.rect;
             // Count actual layers at an interior point, not just keyed elements.
             let p = [x + 0.37 * w, y + 0.43 * h];
-            let count = rt.instances.iter().filter(|tri| {
-                if tri.params[1] != rune::render::KIND_TRIANGLE { return false; }
-                let [a, b, c, d] = tri.radii;
-                crate::canvas::contains_polygon(&[[a, b], [c, d], [tri.uv[0], tri.uv[1]]], p)
+            let count = rt.instances.iter().filter(|inst| {
+                if inst.params[1] == rune::render::KIND_TRIANGLE {
+                    let [a, b, c, d] = inst.radii;
+                    return crate::canvas::contains_polygon(&[[a, b], [c, d], [inst.uv[0], inst.uv[1]]], p);
+                }
+                // Zoomed rounded-rect chips with sub-pixel boundary slivers route through a
+                // cached tinted analytic-AA coverage mask (`KIND_IMAGE`).
+                if inst.params[1] == rune::render::KIND_IMAGE
+                    && (inst.params[2] as u32 & rune::render::shader_consts::IMAGE_FLAG_TINT) != 0
+                {
+                    let [rx, ry, rw, rh] = inst.rect;
+                    return p[0] >= rx && p[0] <= rx + rw && p[1] >= ry && p[1] <= ry + rh;
+                }
+                false
             }).count();
             assert_eq!(count, 1, "frame {k}, {key}: wanted one backing at {p:?}");
         }

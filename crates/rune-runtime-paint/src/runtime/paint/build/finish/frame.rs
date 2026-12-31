@@ -212,6 +212,13 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         }
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
+        // Snapshot `RigidTranslate` descendant baselines (including `tracks_fp`) before
+        // `refresh_hover_for_build`, `land_unseen_entrances`, and `update_interaction` mutate
+        // `self.scene` for the next frame, so `reconcile_rigid_scopes` compares against what
+        // was actually painted into `PaintKeep`.
+        if !self.paint.spatial.rigid.scopes.is_empty() && self.paint.spatial.is_active_entries() {
+            self.snapshot_spatial_rigid_scopes(self.env.scale);
+        }
         let vp = [0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale];
         if !self.paint.spatial.is_active_entries() { self.record_scroll_slots(vp); }
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
