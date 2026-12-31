@@ -330,11 +330,12 @@ function browserShortcut(event, inField = false) {
         return false;
     }
     // Shift chords: DevTools (Ctrl+Shift+I/J/C off macOS, Cmd+Shift+C on macOS), bookmarks/downloads
-    // (Shift+B/O/J), hard reload / find previous / zoom in, and tab/window management outside PWAs.
+    // (Shift+B/O/J), hard reload / find previous / zoom in, and tab/window management (including
+    // Shift+A tab search) outside PWAs.
     if (event.shiftKey) {
         if (k === 'c' || (!mac && ['i', 'j'].includes(k))) return true;
         if (['b', 'o', 'j'].includes(k)) return true;
-        if (['t', 'w', 'n'].includes(k)) return !appWindow();
+        if (['a', 't', 'w', 'n'].includes(k)) return !appWindow();
         return ['r', 'g', '=', '+'].includes(k);
     }
     // An installed app's window gives the page every key first (Chromium: "In Apps mode, no keys
