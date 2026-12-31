@@ -102,9 +102,9 @@ fn an_app_that_chooses_wgpu_keeps_it_over_the_default() {
     assert!(!defaulted(Some("metal"), None));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
-fn macos_draws_with_the_native_backend_by_default_with_the_feature() {
+fn apple_draws_with_the_native_backend_by_default_with_the_feature() {
     let expected = if cfg!(feature = "metal-backend") { GpuBackend::Metal } else { GpuBackend::Wgpu };
     assert_eq!(DEFAULT, expected);
 }

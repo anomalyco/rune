@@ -681,24 +681,31 @@ fn initial_surface_setup_fallback_state_matrix() {
 #[test]
 fn apple_unavailable_backend_error_covers_feature_and_selection_matrix() {
     assert_eq!(super::apple_unavailable_backend_error_for(false, false, false, false), None);
+    assert_eq!(super::apple_unavailable_backend_error_for(false, false, true, false), None);
 
     let no_backend = super::apple_unavailable_backend_error_for(true, false, false, false)
-        .expect("Apple without metal-backend or wgpu-metal-fallback must return an error");
+        .expect("Apple without metal-backend must return an error");
     assert_eq!(no_backend.kind, Failure::DeviceCreate);
+    assert_eq!(no_backend.message, super::APPLE_NO_BACKEND_ERROR);
     assert!(no_backend.message.contains("metal-backend"), "got {}", no_backend.message);
-    assert!(no_backend.message.contains("wgpu-metal-fallback"), "got {}", no_backend.message);
+    assert!(!no_backend.message.contains("wgpu-metal-fallback"), "got {}", no_backend.message);
 
     assert_eq!(super::apple_unavailable_backend_error_for(true, true, false, true), None);
     let wgpu_missing = super::apple_unavailable_backend_error_for(true, true, false, false)
-        .expect("Apple with metal-backend only and GpuBackend::Wgpu must return an error");
+        .expect("Apple with metal-backend and GpuBackend::Wgpu must return an error");
     assert_eq!(wgpu_missing.kind, Failure::DeviceCreate);
-    assert!(wgpu_missing.message.contains("wgpu-metal-fallback"), "got {}", wgpu_missing.message);
+    assert_eq!(wgpu_missing.message, super::APPLE_WGPU_UNAVAILABLE_ERROR);
+    assert!(wgpu_missing.message.contains("GpuBackend::Wgpu"), "got {}", wgpu_missing.message);
+    assert!(wgpu_missing.message.contains("no longer ships"), "got {}", wgpu_missing.message);
+    assert!(!wgpu_missing.message.contains("wgpu-metal-fallback"), "got {}", wgpu_missing.message);
 
-    assert_eq!(super::apple_unavailable_backend_error_for(true, false, true, false), None);
-    assert_eq!(super::apple_unavailable_backend_error_for(true, true, true, false), None);
+    // The deprecated no-op `wgpu-metal-fallback` alias must not change backend availability.
+    assert_eq!(super::apple_unavailable_backend_error_for(true, false, true, false), Some(no_backend.clone()));
+    assert_eq!(super::apple_unavailable_backend_error_for(true, false, true, true), Some(no_backend.clone()));
+    assert_eq!(super::apple_unavailable_backend_error_for(true, true, true, false), Some(wgpu_missing));
     assert_eq!(super::apple_unavailable_backend_error_for(true, true, true, true), None);
 
-    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
+    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend")))]
     assert_eq!(super::apple_unavailable_backend_error(), Some(no_backend));
     #[cfg(not(target_vendor = "apple"))]
     assert_eq!(super::apple_unavailable_backend_error(), None);
@@ -786,18 +793,18 @@ fn warm_make_owned_records_apple_unavailable_backend_error_without_panicking() {
         "make_owned without an owner latch must fail cleanly without panicking"
     );
 
-    let expected_wgpu = super::apple_unavailable_backend_error_for(true, true, false, false)
-        .expect("missing wgpu-metal-fallback error");
+    let expected_wgpu = super::apple_unavailable_backend_error_for(true, true, true, false)
+        .expect("unavailable GpuBackend::Wgpu error");
     let wgpu_latch = GpuLossLatch::new();
     let wgpu_outcome = crate::render::prewarm::make_owned_with_backend_error(
         rune_gpu::Features::empty(),
         Some(Arc::clone(&wgpu_latch)),
         false,
-        || super::apple_unavailable_backend_error_for(true, true, false, false),
+        || super::apple_unavailable_backend_error_for(true, true, true, false),
     );
     assert!(
         matches!(wgpu_outcome, BuildOutcome::Failed),
-        "make_owned must fail cleanly when GpuBackend::Wgpu is selected without wgpu-metal-fallback"
+        "make_owned must fail cleanly when GpuBackend::Wgpu is selected on Apple"
     );
     assert_eq!(wgpu_latch.kind(), Some(GpuFailureKind::InitFailed));
     assert_eq!(wgpu_latch.reason().as_deref(), Some(expected_wgpu.message.as_str()));

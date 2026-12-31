@@ -6,12 +6,12 @@ use super::super::*;
 impl<S: 'static> App<S> {
     /// Draws with `backend` on macOS. `default` enables `metal-backend` (Rune's direct native Metal
     /// backend); `default-features = false` leaves it off so libraries stay backend-neutral, so
-    /// Apple GPU apps must enable `metal-backend`. With `metal-backend` on and without the
-    /// deprecated no-op `wgpu-metal-fallback` alias, macOS and iOS default to `Metal` (there is no
-    /// `wgpu` fallback after retiring `wgpu`, `wgpu-hal`, and `naga`, and selecting
-    /// `GpuBackend::Wgpu` without that alias is rejected). `RUNE_GPU_BACKEND=wgpu|metal` overrides
-    /// it; call `rune::prewarm_gpu_on` before `prewarm_gpu()` or `LayerHost` on iOS to avoid
-    /// restarting prewarm. Does nothing elsewhere.
+    /// Apple GPU apps must enable `metal-backend`. With `metal-backend` on, macOS and iOS default
+    /// to `Metal` (there is no `wgpu` fallback after retiring `wgpu`, `wgpu-hal`, and `naga`;
+    /// `wgpu-metal-fallback` is a deprecated no-op alias, and selecting `GpuBackend::Wgpu` is
+    /// rejected on Apple targets). `RUNE_GPU_BACKEND=wgpu|metal` overrides it; call
+    /// `rune::prewarm_gpu_on` before `prewarm_gpu()` or `LayerHost` on iOS to avoid restarting
+    /// prewarm. Does nothing elsewhere.
     pub fn gpu_backend(self, backend: crate::GpuBackend) -> Self {
         crate::render::choose_gpu_backend(backend);
         self

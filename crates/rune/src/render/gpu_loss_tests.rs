@@ -277,12 +277,9 @@ mod macos {
     fn macos_prewarmed_wgpu_surface_device_child() {
         let _prewarm = crate::render::lock_prewarm_for_test();
         super::super::enable_uncaptured_logging_for_test();
-        // Production rejects `GpuBackend::Wgpu` on Apple without `wgpu-metal-fallback`;
-        // prewarm the default backend when that feature is off so this test still exercises
-        // prewarm adoption, fresh setup, promotion, and headless validation-error policy.
-        #[cfg(feature = "wgpu-metal-fallback")]
-        crate::prewarm_gpu_on(crate::GpuBackend::Wgpu);
-        #[cfg(not(feature = "wgpu-metal-fallback"))]
+        // Production rejects `GpuBackend::Wgpu` on Apple (Rune no longer ships the wgpu backend);
+        // prewarm the default backend so this test still exercises prewarm adoption, fresh setup,
+        // promotion, and headless validation-error policy.
         crate::prewarm_gpu();
         let layer = layer();
 
