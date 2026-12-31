@@ -365,3 +365,38 @@ fn scissor_for_rows_intersects_outer_and_bound() {
     assert_eq!(scissor_for_rows([40, 150], size, None, Some([0, 150, 100, 50])), None);
     assert_eq!(scissor_for_rows([0, 0], size, None, None), None);
 }
+
+#[test]
+fn layer_reads_no_input_accepts_only_empty_standalone_shaders() {
+    let pure = "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return vec4<f32>(in.uv, 0.0, 1.0); }";
+    let mut l = base_layer();
+    l.begin = 4;
+    l.end = 5;
+    assert!(layer_reads_no_input(&l, false, pure));
+
+    // Compositing attributes still apply to the full-size destination target, so they stay eligible.
+    l.parent = Some(0);
+    l.opacity = 0.5;
+    l.blur = 2.0;
+    l.blend_mode = BlendMode::Multiply;
+    l.turn = Some(LayerTransform::Rotate { angle: 0.25, pivot: [0.0, 0.0] });
+    assert!(layer_reads_no_input(&l, false, pure));
+
+    // Any instance, effect/surface, missing shader, or input-observing source fails closed.
+    assert!(!layer_reads_no_input(&l, true, pure), "effect or surface");
+    l.end = 6;
+    assert!(!layer_reads_no_input(&l, false, pure), "non-empty layer scope");
+    l.end = 5;
+    l.shader = None;
+    assert!(!layer_reads_no_input(&l, false, pure), "missing shader");
+    l.shader = Some(0);
+    for bad in [
+        "let d = textureDimensions(t_src);",
+        "return rune_sample(in.uv);",
+        "let u = rune_src_uv(in.uv);",
+        "let p = in.pos.xy;",
+        "@group(0) @binding(0) var alias: texture_2d<f32>;",
+    ] {
+        assert!(!layer_reads_no_input(&l, false, bad), "must reject: {bad}");
+    }
+}

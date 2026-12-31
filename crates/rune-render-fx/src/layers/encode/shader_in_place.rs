@@ -464,6 +464,40 @@ pub(in crate::layers) fn shader_needs_no_target(renderer: &crate::Renderer, inde
     (sh.has_working_layer_shader)(cache, draw.spec.content_hash(), renderer.format)
 }
 
+/// Pure, fail-closed check for whether an `El::shader` layer scope is empty and its shader source
+/// cannot observe its own input texture (`t_src` or `textureDimensions(t_src)`).
+#[inline]
+pub(crate) fn layer_reads_no_input(
+    l: &Layer,
+    has_effect_or_surface: bool,
+    source: &str,
+) -> bool {
+    l.shader.is_some()
+        && l.begin + 1 == l.end
+        && !has_effect_or_surface
+        && shader_source_stands_alone(source)
+}
+
+/// Returns `true` when layer `index` is an empty `El::shader` scope whose shader cannot read its
+/// own input texture ([`shader_source_stands_alone`]), so its scratch input may be a 1×1 stand-in
+/// while the shader still renders into the full-size layer target.
+pub(in crate::layers) fn shader_reads_no_input(renderer: &crate::Renderer, index: usize) -> bool {
+    let Some(l) = renderer.layers.fx.layers_ref().and_then(|fx| fx.plan.get(index)) else {
+        return false;
+    };
+    if l.begin + 1 != l.end {
+        return false;
+    }
+    let Some(draw) = l.shader.and_then(|s| renderer.layers.pending_shaders.get(s)) else {
+        return false;
+    };
+    layer_reads_no_input(
+        l,
+        super::opaque::layer_has_effect_or_surface(renderer, l),
+        draw.spec.source(),
+    )
+}
+
 /// Returns `true` when any live 1×1 stand-in target belongs to a slot that no longer qualifies for
 /// [`shader_needs_no_target`] (for example, after a secondary output format was registered).
 pub(in crate::layers) fn has_stale_stand_in(renderer: &crate::Renderer) -> bool {

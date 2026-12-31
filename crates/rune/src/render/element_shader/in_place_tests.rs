@@ -255,3 +255,115 @@ fn gpu_in_place_shader_skips_occluded_rows_and_matches_layer() {
         direct[4].1
     );
 }
+
+#[test]
+fn gpu_partial_empty_standalone_shader_uses_1x1_input_and_upgrades() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    const CHECK_DIM_WGSL: &str = r#"
+@fragment
+fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+    let dim = textureDimensions(t_src);
+    let _src = rune_sample(in.uv);
+    if dim.x >= 48u && dim.y >= 48u {
+        return rune_from_srgb(vec4<f32>(0.0, 1.0, 0.0, 1.0));
+    }
+    return rune_from_srgb(vec4<f32>(1.0, 0.0, 0.0, 1.0));
+}
+"#;
+    struct State {
+        source: &'static str,
+        with_child: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut shaded = el()
+            .absolute(8.0, 8.0)
+            .size(48.0, 48.0)
+            .shader(ElementShader::new(s.source).uniform_f32(0.4));
+        if s.with_child {
+            shaded = shaded.child(el().size(16.0, 16.0).fill(Color::WHITE));
+        }
+        el().size(64.0, 64.0).fill(srgb_color(0.1, 0.2, 0.3)).child(shaded)
+    }
+
+    // Reference: identical shader mentioning `t_src` in a comment keeps a full-size input texture.
+    let mut ref_rt = Runtime::new(
+        State { source: LAYERED_WGSL, with_child: false },
+        view,
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    let mut ref_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let ref_target = Offscreen::new(&gpu.device, 64, 64);
+    ref_rt.frame(0.0);
+    ref_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &ref_target, &mut ref_rt);
+    let ref_bytes = ref_renderer.layer_stats().bytes;
+    let ref_pixels = ref_target.read(&gpu.device);
+    assert!(
+        ref_bytes >= 48 * 48 * 4 * 2,
+        "reference shader should allocate full-size target and input, got {ref_bytes} bytes"
+    );
+
+    // Empty standalone partial-window shader backs its input with a 1x1 stand-in and matches pixels.
+    let mut rt = Runtime::new(
+        State { source: STANDALONE_WGSL, with_child: false },
+        view,
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 64, 64);
+    rt.frame(0.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let empty_bytes = renderer.layer_stats().bytes;
+    let empty_pixels = target.read(&gpu.device);
+    assert!(
+        empty_bytes <= ref_bytes / 2 + 16,
+        "empty standalone shader should use a 1x1 input (empty={empty_bytes}, ref={ref_bytes})"
+    );
+    assert_eq!(
+        max_channel_diff(&empty_pixels, &ref_pixels),
+        0,
+        "1x1 input stand-in must match full-size input output byte for byte"
+    );
+
+    // Adding a child upgrades the scratch input to full size.
+    rt.state.with_child = true;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let child_bytes = renderer.layer_stats().bytes;
+    assert_eq!(
+        child_bytes, ref_bytes,
+        "adding a child must upgrade the shader input to full size"
+    );
+
+    // Swapping an empty standalone shader for one that reads `t_src` upgrades the input and
+    // preserves `textureDimensions(t_src)`.
+    let mut swap_rt = Runtime::new(
+        State { source: STANDALONE_WGSL, with_child: false },
+        view,
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    let mut swap_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    swap_rt.frame(0.0);
+    swap_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut swap_rt);
+    assert!(swap_renderer.layer_stats().bytes <= ref_bytes / 2 + 16);
+
+    swap_rt.state.source = CHECK_DIM_WGSL;
+    swap_rt.invalidate();
+    swap_rt.frame(1.0 / 60.0);
+    swap_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut swap_rt);
+    assert_eq!(
+        swap_renderer.layer_stats().bytes,
+        ref_bytes,
+        "swapping to a shader that reads t_src must upgrade the shader input to full size"
+    );
+    let dim_pixels = target.read(&gpu.device);
+    let px = (32 * 64 + 32) * 4;
+    assert!(
+        dim_pixels[px + 1] > 200 && dim_pixels[px] < 20 && dim_pixels[px + 2] < 20,
+        "expected green pixel from full-size textureDimensions(t_src), got {:?}",
+        &dim_pixels[px..px + 4]
+    );
+}

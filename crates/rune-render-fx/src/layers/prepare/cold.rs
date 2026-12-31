@@ -178,11 +178,18 @@ pub(super) fn prepare_layer_shader(
     renderer: &mut crate::Renderer, device: &rune_gpu::Device, staging: &rune_staging::Staging,
     index: usize, shader_idx: usize, rect: [f32; 4],
 ) {
-    let in_place = encode::shader_in_place::shader_needs_no_target(renderer, index);
+    let has_blur = renderer
+        .layers
+        .fx
+        .layers_ref()
+        .and_then(|fx| fx.targets.get(index)?.as_ref())
+        .is_some_and(|t| t.blur.is_some());
+    let stand_in = (!has_blur && encode::shader_in_place::shader_needs_no_target(renderer, index))
+        || encode::shader_in_place::shader_reads_no_input(renderer, index);
     let fx = renderer.layers.fx.layers_mut().expect("active layers FX state");
     let t = fx.targets[index].as_mut().expect("a rendering layer has its target");
     let cache = renderer.layers.element_shaders.as_ref().expect("prepared element shader cache");
-    let tex_size = if in_place && t.blur.is_none() {
+    let tex_size = if stand_in {
         rune_gpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }
     } else {
         t.texture.size()
