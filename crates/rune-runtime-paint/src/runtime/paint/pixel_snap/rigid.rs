@@ -260,6 +260,7 @@ impl Glides {
                 }
             }
             self.rigid_tracks.insert(id, RigidTrack::new(raw, corr, phase, frame));
+            self.reserve_rigid_snapshot();
             return (out_corr, gliding);
         };
         tr.seen = frame;
@@ -581,6 +582,7 @@ impl Glides {
                 tr.last_raw_prev = raw;
             })
             .or_insert_with(|| RigidTrack::new(raw, rest_corr, [RigidPhase::Rest; 2], frame));
+        self.reserve_rigid_snapshot();
         if snapped_y {
             self.snapped_y_this_frame = true;
         }
@@ -712,6 +714,7 @@ impl Glides {
                 self.frame,
             )
         });
+        self.reserve_rigid_snapshot();
     }
 
 

@@ -11,7 +11,7 @@ use rune_runtime::runtime::paint::spatial::{
 
 use super::cpu_boot::{self, Scene, Target};
 use crate::runtime::paint::PaintSlotExt as _;
-use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el, row};
+use crate::{Color, Cx, El, Env, FontSmoothing, Runtime, ScrollSpec, col, el, row, text};
 
 const CLEAR: [f32; 4] = [0.05, 0.06, 0.08, 1.0];
 
@@ -381,4 +381,85 @@ fn renumbered_scope_unit_guards_and_rest_cleanup() {
     assert_eq!(sp.came_from_of(new_child), None);
     sp.release_hidden();
     assert_eq!(sp.heap_bytes(), 0);
+}
+
+#[test]
+fn blurred_sibling_during_scroll_jump_keeps_text_paint_consistent() {
+    fn view(blur_count: &u8, _: &mut Cx<u8>) -> El {
+        let left = col()
+            .key("left")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec::default())
+            .child(text("Heading").key("heading").mt(140.0).h(24.0))
+            .child(text("Footer").key("footer").mt(170.0).h(24.0));
+        let right = col()
+            .key("right")
+            .size(100.0, 200.0)
+            .scroll(ScrollSpec::default())
+            .children((*blur_count >= 1).then(|| text("Soft").blur(4.0)));
+        let extra = col()
+            .key("extra")
+            .size(100.0, 200.0)
+            .scroll(ScrollSpec::default())
+            .children((*blur_count >= 2).then(|| text("Soft2").blur(4.0)));
+        row().size(400.0, 200.0).child(left).child(right).child(extra)
+    }
+
+    for spatial in [true, false] {
+        for scale in [1.0_f32, 1.25] {
+            for blur_count in [1u8, 2] {
+                with_spatial_nodes_enabled(spatial, || {
+                    let mk = || {
+                        let mut rt = Runtime::new(0u8, view, (400.0, 200.0), Env::new(true, scale));
+                        rt.set_system_reduced_motion(false);
+                        rt.set_spatial_nodes_enabled(spatial);
+                        rt.set_font_smoothing(FontSmoothing::WindfoilChromium);
+                        rt.frame(0.0);
+                        rt
+                    };
+                    let mut strict = mk();
+                    let mut copy = mk();
+                    let mut fresh = mk();
+                    strict.set_paint_keep_strict(true);
+                    copy.set_paint_keep_copies(true);
+                    assert!(strict.core().text.draws_outline_glides());
+
+                    for rt in [&mut strict, &mut copy, &mut fresh] {
+                        rt.update(|n, tx| {
+                            *n = blur_count;
+                            tx.scroll_into_view("footer");
+                        });
+                    }
+                    strict.frame(1.0 / 60.0);
+                    copy.frame(1.0 / 60.0);
+                    fresh.core_mut().paint.keep.or_insert().off_once = true;
+                    fresh.frame(1.0 / 60.0);
+
+                    let label = format!("spatial={spatial} scale={scale} blurs={blur_count}");
+                    if spatial {
+                        assert!(
+                            strict.core().paint.spatial.retry_count >= blur_count,
+                            "{label}: expected >= {blur_count} spatial spill retries, got {}",
+                            strict.core().paint.spatial.retry_count
+                        );
+                    }
+                    assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: jump frame mismatch");
+                    assert_instances_byte_eq(&copy, &fresh, &format!("{label} jump"));
+
+                    for step in 1..=8 {
+                        strict.frame(1.0 / 60.0);
+                        copy.frame(1.0 / 60.0);
+                        fresh.core_mut().paint.keep.or_insert().off_once = true;
+                        fresh.frame(1.0 / 60.0);
+                        assert_eq!(
+                            strict.paint_keep_mismatches(),
+                            0,
+                            "{label} step={step}: mismatch"
+                        );
+                        assert_instances_byte_eq(&copy, &fresh, &format!("{label} step={step}"));
+                    }
+                });
+            }
+        }
+    }
 }

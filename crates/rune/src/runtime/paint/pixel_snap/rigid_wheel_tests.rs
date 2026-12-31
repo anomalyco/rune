@@ -755,3 +755,44 @@ fn parent_eq_bits_distinguishes_signed_zero_and_rejects_nan() {
     with_nan.rest.exact[2] = f32::NAN;
     assert!(!with_nan.eq_bits(&with_nan), "Parent::eq_bits must reject NaN");
 }
+
+#[test]
+fn reset_pass_restores_rigid_tracks_to_start_of_frame() {
+    let mut g = super::Glides::default();
+    let int_id = rune_motion::NodeId(901);
+    let frac_id = rune_motion::NodeId(902);
+    let snap_id = rune_motion::NodeId(903);
+    let new_id = rune_motion::NodeId(904);
+
+    g.begin_frame(0.0, [400.0, 200.0]);
+    for id in [int_id, frac_id, snap_id] {
+        let _ = g.rigid_glide(id, [0.0, 0.0], [false, false], [false, false], true);
+    }
+
+    g.snap_rigid_y(snap_id);
+    g.begin_frame(1.0 / 60.0, [400.0, 200.0]);
+
+    let step_all = |g: &mut super::Glides| {
+        let r_int = g.rigid_glide(int_id, [0.0, -150.0], [false, false], [false, false], true);
+        let r_frac = g.rigid_glide(frac_id, [0.0, -150.25], [false, false], [false, false], true);
+        let r_snap = g.rigid_glide(snap_id, [0.0, -150.25], [false, false], [false, false], true);
+        let r_new = g.rigid_glide(new_id, [0.0, -40.0], [false, false], [false, false], true);
+        (r_int, r_frac, r_snap, r_new, g.easing())
+    };
+
+    let first = step_all(&mut g);
+    assert_eq!(first.0.1, [false, true], "integer jump starts gliding on pass 0");
+    assert_eq!(first.1.1, [false, true], "fractional jump starts gliding on pass 0");
+    assert_eq!(first.2.1, [false, false], "snapped jump lands at rest on pass 0");
+    assert_eq!(first.3.1, [false, false], "new resting track starts at rest");
+    assert!(first.4, "fractional untracked jump requests easing");
+    assert!(g.has_rigid_track(new_id));
+
+    for retry in 1..=2 {
+        g.reset_pass();
+        assert!(!g.has_rigid_track(new_id), "retry {retry}: track added in aborted pass removed");
+        assert!(g.snapped_y_this_frame(snap_id), "retry {retry}: snapped_y_this_frame preserved");
+        let again = step_all(&mut g);
+        assert_eq!(again, first, "retry {retry}: rigid glide results must match pass 0");
+    }
+}
