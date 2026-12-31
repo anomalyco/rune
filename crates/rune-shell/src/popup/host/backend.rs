@@ -131,6 +131,10 @@ impl PresentOutcome {
     OutsidePointerPress,
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMoved,
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
+    ParentMovedPopup {
+        id: PopupId,
+    },
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMinimized,
     #[cfg_attr(

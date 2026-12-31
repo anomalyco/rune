@@ -5,18 +5,21 @@
 use rune_x11::{Event as XEvent, xproto::KeyButMask};
 
 use crate::machine::Effects;
-use crate::popup::{BackendEvent, BackendKeyEvent, PopupInputKind};
+use crate::popup::{BackendEvent, BackendKeyEvent, PopupId, PopupInputKind};
 use crate::{Key, KeyModifierState, Mods};
 
 use super::backend::X11PopupBackend;
-use super::geometry::physical_to_logical;
+use super::geometry::{
+    anchor_probe_root_point, physical_to_logical, resolve_x11_popup_geometry_with_shadow,
+};
 use super::keys::{
     decode_x11_modifiers, reconcile_x11_held_mod_sides, should_dismiss_on_x11_focus_out,
     translate_x11_key,
 };
 use super::machine::{
-    X11GrabEvent, X11HitWindow, X11PointerCapture, X11PointerEffect, clear_x11_pointer_capture,
-    decode_x11_button, route_x11_pointer_button, route_x11_pointer_motion,
+    X11GrabEvent, X11HitWindow, X11ParentMoveEntry, X11PointerCapture, X11PointerEffect,
+    X11PopupEffect, clear_x11_pointer_capture, decode_x11_button, plan_x11_parent_move,
+    route_x11_pointer_button, route_x11_pointer_motion, step_reactive_move,
 };
 use super::window::{key_but_mask_bits, notify_detail_u8, notify_mode_u8};
 
@@ -39,7 +42,7 @@ impl X11PopupBackend {
                     && self.last_parent_origin.is_some_and(|prev| prev != origin)
                 {
                     self.last_parent_origin = Some(origin);
-                    self.push_event(BackendEvent::ParentMoved);
+                    self.handle_parent_moved(c.window, origin);
                 }
             }
 
@@ -138,6 +141,130 @@ impl X11PopupBackend {
         }
     }
 
+    fn handle_parent_moved(&mut self, root_xid: u32, root_origin: (i32, i32)) {
+        let snapshot: Vec<X11ParentMoveEntry> = self
+            .creation_order
+            .iter()
+            .filter_map(|&id| {
+                let entry = self.popups.get(&id).filter(|e| e.state.is_live())?;
+                Some(X11ParentMoveEntry {
+                    id,
+                    parent_popup: entry.parent_popup,
+                    reactive: entry.placement.is_reactive(),
+                })
+            })
+            .collect();
+        let plan = plan_x11_parent_move(&snapshot);
+        let mut kept = Vec::with_capacity(plan.reposition.len());
+        let mut failed = Vec::new();
+        for id in plan.reposition {
+            let parent_failed = self
+                .popups
+                .get(&id)
+                .and_then(|e| e.parent_popup)
+                .is_some_and(|pid| failed.contains(&pid));
+            if !parent_failed && self.reposition_reactive_popup(root_xid, root_origin, id) {
+                kept.push(id);
+            } else {
+                failed.push(id);
+            }
+        }
+        if kept.is_empty() {
+            self.push_event(BackendEvent::ParentMoved);
+            return;
+        }
+        let dismiss_ids: Vec<PopupId> = if failed.is_empty() {
+            plan.dismiss
+        } else {
+            self.creation_order
+                .iter()
+                .copied()
+                .rev()
+                .filter(|id| plan.dismiss.contains(id) || failed.contains(id))
+                .collect()
+        };
+        for id in dismiss_ids {
+            self.push_event(BackendEvent::ParentMovedPopup { id });
+        }
+    }
+
+    fn reposition_reactive_popup(
+        &mut self,
+        root_xid: u32,
+        root_origin: (i32, i32),
+        id: PopupId,
+    ) -> bool {
+        let Some((parent_popup, placement, scale, max_dim, req_bleed, translucent, is_open, prev_logical)) =
+            self.popups.get(&id).filter(|e| e.state.is_live()).map(|entry| {
+                (
+                    entry.parent_popup,
+                    entry.placement,
+                    entry.state.scale_factor().unwrap_or(1.0),
+                    entry.max_dim(),
+                    entry.requested_shadow_insets,
+                    entry.translucent,
+                    entry.state.is_open(),
+                    entry.state.logical_rect(),
+                )
+            })
+        else {
+            return false;
+        };
+        let parent_origin = match parent_popup {
+            None => root_origin,
+            Some(_) => match self.resolve_parent_xid_and_origin(root_xid, parent_popup) {
+                Ok((_, origin)) => origin,
+                Err(_) => return false,
+            },
+        };
+        let probe = anchor_probe_root_point(parent_origin, placement.anchor_rect(), scale);
+        let Some(work_area) = self.conn.as_ref().map(|conn| conn.work_area_for_probe(probe)) else {
+            return false;
+        };
+        let Some((resolved, effective_bleed)) = resolve_x11_popup_geometry_with_shadow(
+            &placement,
+            parent_origin,
+            work_area,
+            scale,
+            max_dim,
+            req_bleed,
+            translucent,
+        ) else {
+            return false;
+        };
+        let next_serial = if prev_logical != Some(resolved.logical_rect) {
+            self.alloc_configure_serial()
+        } else {
+            0
+        };
+        let Some((xwindow, effects)) = self.popups.get_mut(&id).map(|entry| {
+            entry.effective_shadow_insets = effective_bleed;
+            let eff = step_reactive_move(
+                &mut entry.state,
+                resolved.physical_rect,
+                resolved.logical_rect,
+                resolved.scale_factor,
+                next_serial,
+            );
+            (entry.xwindow, eff)
+        }) else {
+            return false;
+        };
+        for effect in effects {
+            match effect {
+                X11PopupEffect::ConfigureGeometry { rect } => {
+                    if let Some(conn) = self.conn.as_ref() {
+                        conn.configure_geometry(xwindow, rect, is_open);
+                    }
+                }
+                X11PopupEffect::EmitConfigured { rect, serial } => {
+                    self.push_event(BackendEvent::Configured { id, serial, rect });
+                }
+                _ => {}
+            }
+        }
+        true
+    }
     fn release_all_input(&mut self) {
         self.apply_grab_event(X11GrabEvent::ReleaseAll);
         let effects = clear_x11_pointer_capture(

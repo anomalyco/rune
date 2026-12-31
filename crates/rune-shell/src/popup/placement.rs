@@ -202,8 +202,11 @@ impl PopupPlacement {
         self
     }
 
-    /// Requests reactive compositor repositioning when the parent moves or resizes
-    /// (`xdg_positioner.set_reactive`, `xdg_shell` v3+).
+    /// Requests reactive repositioning when the parent moves or resizes.
+    ///
+    /// On Wayland this sets `xdg_positioner.set_reactive` (`xdg_shell` v3+). On X11, moving the
+    /// parent window keeps the popup open and re-applies its placement rules instead of dismissing
+    /// it with `PopupDismissReason::ParentMoved`.
     pub const fn reactive(mut self, reactive: bool) -> Self {
         self.reactive = reactive;
         self

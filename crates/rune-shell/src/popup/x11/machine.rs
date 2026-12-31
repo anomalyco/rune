@@ -14,7 +14,7 @@ use crate::{GesturePhase, KeyModifierState, Mods, PointerButton};
 use super::geometry::{X11Rect, physical_to_logical};
 
 #[doc(hidden)] pub mod lifecycle;
-#[doc(hidden)] pub use lifecycle::step_lifecycle;
+#[doc(hidden)] pub use lifecycle::{X11ParentMoveEntry, X11ParentMovePlan, plan_x11_parent_move, step_lifecycle, step_reactive_move};
 
 /// Standard X11 discrete wheel notch distance in logical points (matches Rune's wheel line).
 #[doc(hidden)] pub const X11_WHEEL_LINE_POINTS: f32 = 40.0;
