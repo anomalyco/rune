@@ -5,7 +5,7 @@ use rune_core::fx::FxHashMap;
 
 use crate::runtime::api::shared_popup::{
     ForwardedParentKey, SharedPopupIme, SharedPopupInput, SharedPopupOp, SharedPopupOutcome,
-    SharedPopupSyncReq, UnresolvedFocus,
+    SharedPopupSyncReq, UnresolvedFocus, UnresolvedScroll, push_bounded_scroll,
 };
 use crate::runtime::shared_state::catch_unwind_erased;
 use crate::time::Instant;
@@ -41,6 +41,8 @@ pub(super) struct SharedFocusState {
     pub(super) parent_window_focused: bool,
     pub(super) pending_from_parent: Option<UnresolvedFocus>,
     pub(super) pending_to_parent: Option<UnresolvedFocus>,
+    pub(super) pending_scrolls_from_parent: Vec<UnresolvedScroll>,
+    pub(super) pending_scrolls_to_parent: Vec<UnresolvedScroll>,
     pub(super) keys_to_parent: Vec<ForwardedParentKey>,
     pub(super) seen_focus_gen: FxHashMap<PopupId, u64>,
     pub(super) resolved_parent_focus: bool,
@@ -287,7 +289,7 @@ pub(super) fn observe_popup_focus<S: 'static>(
     id: PopupId,
     now: Instant,
 ) -> bool {
-    let (claimed, lost, unresolved) = {
+    let (claimed, lost, unresolved, unresolved_scrolls) = {
         let h = get_host(state);
         let Some(content) = h.entries.get_mut(&id).and_then(|e| e.content.as_deref_mut()) else {
             return false;
@@ -298,6 +300,7 @@ pub(super) fn observe_popup_focus<S: 'static>(
         let focus_gen = content.core().focus_gen();
         let has_focus = content.core().has_focus();
         let unresolved = content.core_mut().take_unresolved_shared_focus();
+        let unresolved_scrolls = content.core_mut().take_unresolved_shared_scrolls();
         let Some(shared) = h.shared.as_deref_mut() else {
             return false;
         };
@@ -308,7 +311,7 @@ pub(super) fn observe_popup_focus<S: 'static>(
         if lost {
             shared.focus.owner = SharedFocusOwner::Unassigned;
         }
-        (claimed, lost, unresolved)
+        (claimed, lost, unresolved, unresolved_scrolls)
     };
     let _ = lost;
     let mut mutated = false;
@@ -320,6 +323,18 @@ pub(super) fn observe_popup_focus<S: 'static>(
         mutated |= m;
         if !matched && let Some(shared) = get_host(state).shared.as_deref_mut() {
             shared.focus.pending_to_parent = Some(req);
+        }
+    }
+    if !unresolved_scrolls.is_empty() {
+        let (unmatched, m) =
+            super::scroll::route_scrolls_to_popups(state, get_host, unresolved_scrolls, Some(id), now);
+        mutated |= m;
+        if !unmatched.is_empty()
+            && let Some(shared) = get_host(state).shared.as_deref_mut()
+        {
+            for req in unmatched {
+                push_bounded_scroll(&mut shared.focus.pending_scrolls_to_parent, req);
+            }
         }
     }
     mutated
@@ -401,17 +416,24 @@ fn sync_owner_window_focus<S: 'static>(
 }
 
 fn collect_outcome(host: &mut PopupHost, mutated: bool, handled: bool) -> SharedPopupOutcome {
-    let (owner, blur_parent, resolved_parent_focus, focus_to_parent, keys_to_parent) =
-        match host.shared.as_deref_mut() {
-            Some(shared) => (
-                shared.focus.owner,
-                std::mem::take(&mut shared.focus.blur_parent),
-                std::mem::take(&mut shared.focus.resolved_parent_focus),
-                shared.focus.pending_to_parent.take(),
-                std::mem::take(&mut shared.focus.keys_to_parent),
-            ),
-            None => return SharedPopupOutcome { mutated, handled, ..Default::default() },
-        };
+    let (
+        owner,
+        blur_parent,
+        resolved_parent_focus,
+        focus_to_parent,
+        scrolls_to_parent,
+        keys_to_parent,
+    ) = match host.shared.as_deref_mut() {
+        Some(shared) => (
+            shared.focus.owner,
+            std::mem::take(&mut shared.focus.blur_parent),
+            std::mem::take(&mut shared.focus.resolved_parent_focus),
+            shared.focus.pending_to_parent.take(),
+            std::mem::take(&mut shared.focus.pending_scrolls_to_parent),
+            std::mem::take(&mut shared.focus.keys_to_parent),
+        ),
+        None => return SharedPopupOutcome { mutated, handled, ..Default::default() },
+    };
 
     let mut popup_focused = false;
     let mut ime: Option<SharedPopupIme> = None;
@@ -439,6 +461,7 @@ fn collect_outcome(host: &mut PopupHost, mutated: bool, handled: bool) -> Shared
         blur_parent: blur_parent && popup_focused,
         resolved_parent_focus,
         focus_to_parent,
+        scrolls_to_parent,
         keys_to_parent,
         ime,
     }
@@ -512,6 +535,9 @@ fn handle_sync<S: 'static>(
         if let Some(unresolved) = req.parent_unresolved_focus {
             shared.focus.pending_from_parent = Some(unresolved);
         }
+        for scroll in req.parent_unresolved_scrolls {
+            push_bounded_scroll(&mut shared.focus.pending_scrolls_from_parent, scroll);
+        }
     }
 
     // 2. Drain backend events, run shared popup views/handlers, and present dirty popups.
@@ -538,6 +564,25 @@ fn handle_sync<S: 'static>(
                 && let Some(sh) = h.shared.as_deref_mut()
             {
                 sh.focus.pending_from_parent = Some(focus_req);
+            }
+        }
+        let pending_scrolls = get_host(s)
+            .shared
+            .as_deref_mut()
+            .map(|sh| std::mem::take(&mut sh.focus.pending_scrolls_from_parent))
+            .unwrap_or_default();
+        if !pending_scrolls.is_empty() {
+            let (unmatched, sm) =
+                super::scroll::route_scrolls_to_popups(s, get_host, pending_scrolls, None, now);
+            m |= sm;
+            let h = get_host(s);
+            if !unmatched.is_empty()
+                && has_unmapped_shared_popup(h)
+                && let Some(sh) = h.shared.as_deref_mut()
+            {
+                for scroll in unmatched {
+                    push_bounded_scroll(&mut sh.focus.pending_scrolls_from_parent, scroll);
+                }
             }
         }
         m |= sync_owner_window_focus(s, get_host, req.parent_window_focused, now);

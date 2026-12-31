@@ -5,7 +5,11 @@
 //! unavailable.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod scroll;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod imp {
+    pub use super::scroll::{MAX_PENDING_SHARED_SCROLLS, UnresolvedScroll, push_bounded_scroll};
     use crate::runtime::driver::AppDriver;
     use crate::runtime::input::action::{Action, PasteTarget};
     use crate::runtime::input::focus_machine::FocusRequest;
@@ -28,7 +32,16 @@ mod imp {
 
     impl UnresolvedFocus {
         pub(crate) fn into_request(self) -> FocusRequest {
-            FocusRequest::Focus(self.scope, self.key, self.ring, self.ask)
+            match self.ask {
+                crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn => {
+                    FocusRequest::StepIn {
+                        scope: self.scope.unwrap_or_default(),
+                        backward: self.ask == crate::el::FocusAsk::PreviousIn,
+                        ring: self.ring,
+                    }
+                }
+                _ => FocusRequest::Focus(self.scope, self.key, self.ring, self.ask),
+            }
         }
     }
 
@@ -98,6 +111,7 @@ mod imp {
         pub parent_claimed_focus: bool,
         pub parent_window_focused: bool,
         pub parent_unresolved_focus: Option<UnresolvedFocus>,
+        pub parent_unresolved_scrolls: Vec<UnresolvedScroll>,
     }
 
     /// Operation invoked on an app-owned `PopupHost` through `SharedPopupSync<S>`.
@@ -126,6 +140,9 @@ mod imp {
         /// An unresolved `Tx::focus*` issued inside a shared popup that should be tried on the
         /// parent window.
         pub focus_to_parent: Option<UnresolvedFocus>,
+        /// Unresolved `Tx::scroll_*` requests issued inside a shared popup that should be tried on
+        /// the parent window.
+        pub scrolls_to_parent: Vec<UnresolvedScroll>,
         /// Keys received on a grabbing shared popup while the parent window owns logical focus.
         pub keys_to_parent: Vec<ForwardedParentKey>,
         /// IME snapshot of the currently focused shared popup, when `popup_focused` is true.
@@ -139,8 +156,10 @@ mod imp {
     pub struct SharedPopupFocus {
         pub popup_focused: bool,
         pub suppress_unresolved: bool,
+        pub suppress_unresolved_scrolls: bool,
         pub last_seen_focus_gen: u64,
         pub unresolved_focus: Option<UnresolvedFocus>,
+        pub unresolved_scrolls: Vec<UnresolvedScroll>,
         pub ime: SharedPopupIme,
     }
 
@@ -172,6 +191,7 @@ mod imp {
                 return false;
             };
             sp.unresolved_focus.is_some()
+                || !sp.unresolved_scrolls.is_empty()
                 || (self.kbd.has_focus() && self.kbd.focus_gen != sp.last_seen_focus_gen)
         }
 
@@ -210,15 +230,51 @@ mod imp {
             }
         }
 
+        #[inline]
+        pub(crate) fn finish_shared_focus_step(
+            &mut self,
+            scope: &str,
+            backward: bool,
+            ring: bool,
+            resolved: bool,
+        ) {
+            let Some(sp) = self.kbd.shared_popup.as_deref_mut() else {
+                return;
+            };
+            let suppressed = std::mem::take(&mut sp.suppress_unresolved);
+            if resolved || suppressed || scope.is_empty() {
+                sp.unresolved_focus = None;
+            } else {
+                sp.unresolved_focus = Some(UnresolvedFocus {
+                    scope: Some(scope.to_owned()),
+                    key: String::new(),
+                    ring,
+                    ask: if backward {
+                        crate::el::FocusAsk::PreviousIn
+                    } else {
+                        crate::el::FocusAsk::NextIn
+                    },
+                });
+            }
+        }
+
         /// Takes any unresolved `Tx::focus*` recorded during the last focus sync.
         #[doc(hidden)]
         pub fn take_unresolved_shared_focus(&mut self) -> Option<UnresolvedFocus> {
             self.kbd.shared_popup.as_deref_mut()?.unresolved_focus.take()
         }
 
-        /// Returns `true` if `req` matches a currently shown, focusable element in this tree.
+        /// Returns `true` if `req` matches a currently shown, focusable element (or, for
+        /// `Tx::focus_next_in` / `Tx::focus_previous_in`, a live scope with a reachable Tab stop)
+        /// in this tree.
         #[doc(hidden)]
         pub fn can_resolve_shared_focus(&self, req: &UnresolvedFocus) -> bool {
+            if matches!(req.ask, crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn) {
+                let Some(scope) = req.scope.as_deref() else {
+                    return false;
+                };
+                return self.can_resolve_focus_step(scope, req.ring);
+            }
             let geom = self.tree.geom(&self.commit.layout);
             let mut suppressed = false;
             self.resolve_asked_focus(
@@ -321,19 +377,20 @@ mod imp {
                 return false;
             }
             self.enable_shared_popup_focus();
-            let (parent_claimed_focus, parent_unresolved_focus) = {
+            let (parent_claimed_focus, parent_unresolved_focus, parent_unresolved_scrolls) = {
                 let focus_gen = self.kbd.focus_gen;
                 let has_focus = self.kbd.has_focus();
                 let sp = self.kbd.shared_popup.get_or_insert_with(Default::default);
                 let claimed = has_focus && focus_gen != sp.last_seen_focus_gen;
                 sp.last_seen_focus_gen = focus_gen;
-                (claimed, sp.unresolved_focus.take())
+                (claimed, sp.unresolved_focus.take(), std::mem::take(&mut sp.unresolved_scrolls))
             };
             let req = SharedPopupSyncReq {
                 parent_commit_gen: self.commit.commit_gen(),
                 parent_claimed_focus,
                 parent_window_focused: self.host.window_focused != Some(false),
                 parent_unresolved_focus,
+                parent_unresolved_scrolls,
             };
             let outcome = app.shared_popup_op(SharedPopupOp::Sync(req), tx);
             self.apply_shared_popup_outcome(app, outcome, tx)
@@ -365,6 +422,18 @@ mod imp {
                     // The popup handler mutated `S`, so the target element may appear on the
                     // parent's upcoming commit. Queue without bouncing back if it stays absent.
                     self.queue_shared_focus_request(req);
+                    changed = true;
+                }
+            }
+
+            if !outcome.scrolls_to_parent.is_empty() {
+                let accepted: Vec<UnresolvedScroll> = outcome
+                    .scrolls_to_parent
+                    .into_iter()
+                    .filter(|r| outcome.mutated || self.can_resolve_shared_scroll(r))
+                    .collect();
+                if !accepted.is_empty() {
+                    self.push_shared_scroll_requests_into(tx, accepted);
                     changed = true;
                 }
             }
@@ -521,6 +590,21 @@ impl crate::runtime::RuntimeCore {
     }
     #[inline(always)]
     pub(crate) fn finish_shared_focus_ask(&mut self, _asked: Option<()>, _resolved: bool) {}
+    #[inline(always)]
+    pub(crate) fn finish_shared_focus_step(
+        &mut self,
+        _scope: &str,
+        _backward: bool,
+        _ring: bool,
+        _resolved: bool,
+    ) {}
+    #[inline(always)]
+    pub(crate) fn capture_unresolved_shared_scrolls(
+        &mut self,
+        _app: &mut dyn crate::runtime::driver::AppDriver,
+        _tx: &mut crate::Tx,
+        _snaps: bool,
+    ) {}
     #[inline(always)]
     pub(crate) fn shared_popup_ime_area(&self) -> Option<Option<[f32; 4]>> {
         None

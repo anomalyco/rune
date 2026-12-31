@@ -20,6 +20,8 @@ mod dispatch;
 #[cfg(not(target_arch = "wasm32"))]
 mod focus;
 mod runtime;
+#[cfg(not(target_arch = "wasm32"))]
+mod scroll;
 use dispatch::{dispatch_shared_event, prepare_and_present_shared};
 
 /// Maximum backend events queued for shared-state popups between `&mut S` sync turns.
