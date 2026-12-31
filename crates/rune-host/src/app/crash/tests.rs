@@ -341,19 +341,75 @@ fn crash_subprocess_entry() {
             unsafe { libc::_exit(42) };
         }
 
+        static CHAIN_OBSERVED_FLAGS: std::sync::atomic::AtomicI32 =
+            std::sync::atomic::AtomicI32::new(0);
+        static CHAIN_OBSERVED_HANDLER: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+        unsafe extern "C" fn prior_sigsegv_inspect(
+            sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _uc: *mut std::ffi::c_void,
+        ) {
+            // SAFETY: `sigaction` with null `act` is async-signal-safe and queries disposition.
+            unsafe {
+                let mut cur: libc::sigaction = core::mem::zeroed();
+                if libc::sigaction(sig, std::ptr::null(), &mut cur) == 0 {
+                    CHAIN_OBSERVED_FLAGS.store(cur.sa_flags, Ordering::Release);
+                    CHAIN_OBSERVED_HANDLER.store(cur.sa_sigaction, Ordering::Release);
+                }
+            }
+        }
+
+        unsafe extern "C" fn prior_sigsegv_reset_dfl(
+            sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _uc: *mut std::ffi::c_void,
+        ) {
+            // SAFETY: Resets `sig` to `SIG_DFL` and returns, mirroring Rust's std handler on
+            // non-overflow faults.
+            unsafe {
+                let mut dfl: libc::sigaction = core::mem::zeroed();
+                libc::sigemptyset(&mut dfl.sa_mask);
+                dfl.sa_sigaction = libc::SIG_DFL;
+                libc::sigaction(sig, &dfl, std::ptr::null_mut());
+            }
+        }
+
+        let query_action = |sig: libc::c_int| -> libc::sigaction {
+            // SAFETY: Queries installed disposition for `sig`.
+            unsafe {
+                let mut act: libc::sigaction = core::mem::zeroed();
+                assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut act), 0);
+                act
+            }
+        };
+        let install_prior = |flags: libc::c_int, handler: usize| {
+            // SAFETY: Installs a test prior `SIGSEGV` handler before Rune's crash capture.
+            unsafe {
+                let mut act: libc::sigaction = core::mem::zeroed();
+                libc::sigemptyset(&mut act.sa_mask);
+                act.sa_flags = flags;
+                act.sa_sigaction = handler;
+                libc::sigaction(libc::SIGSEGV, &act, std::ptr::null_mut());
+            }
+        };
+
         if mode == "sigsegv_chain" {
             let mut bytes = dir.join("chained.marker").as_os_str().as_bytes().to_vec();
             bytes.push(0);
             let leaked = Box::leak(bytes.into_boxed_slice());
             MARKER_PATH.store(leaked.as_mut_ptr().cast(), Ordering::Release);
-            // SAFETY: Install a prior `SA_SIGINFO` handler before Rune's crash capture.
-            unsafe {
-                let mut act: libc::sigaction = core::mem::zeroed();
-                libc::sigemptyset(&mut act.sa_mask);
-                act.sa_flags = libc::SA_SIGINFO;
-                act.sa_sigaction = prior_sigsegv as *const () as usize;
-                libc::sigaction(libc::SIGSEGV, &act, std::ptr::null_mut());
-            }
+            install_prior(libc::SA_SIGINFO, prior_sigsegv as *const () as usize);
+        } else if mode == "sigsegv_chain_recover" || mode == "sigsegv_chain_oneshot" {
+            let flags = if mode == "sigsegv_chain_oneshot" {
+                libc::SA_SIGINFO | libc::SA_RESETHAND
+            } else {
+                libc::SA_SIGINFO
+            };
+            install_prior(flags, prior_sigsegv_inspect as *const () as usize);
+        } else if mode == "sigsegv_chain_reset_dfl" {
+            install_prior(libc::SA_SIGINFO, prior_sigsegv_reset_dfl as *const () as usize);
         }
 
         assert!(super::install_in(&dir));
@@ -371,6 +427,86 @@ fn crash_subprocess_entry() {
             "sigsegv_chain" => {
                 // SAFETY: Intentionally raise `SIGSEGV` in the dedicated test subprocess.
                 unsafe { libc::raise(libc::SIGSEGV) };
+            }
+            "check_flags" => {
+                let required =
+                    libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER | libc::SA_RESETHAND;
+                for sig in [
+                    libc::SIGSEGV, libc::SIGBUS, libc::SIGILL,
+                    libc::SIGFPE, libc::SIGABRT, libc::SIGTRAP,
+                ] {
+                    let act = query_action(sig);
+                    assert_eq!(act.sa_flags & required, required, "signal {sig} flags={:#x}", act.sa_flags);
+                }
+            }
+            "sigsegv_chain_recover" => {
+                // SAFETY: Raise `SIGSEGV` to exercise chaining to a returning handler.
+                unsafe { libc::raise(libc::SIGSEGV) };
+                let guard = libc::SA_NODEFER | libc::SA_RESETHAND;
+                assert_eq!(CHAIN_OBSERVED_FLAGS.load(Ordering::Acquire) & guard, guard);
+                let after = query_action(libc::SIGSEGV);
+                assert_eq!(after.sa_sigaction, prior_sigsegv_inspect as *const () as usize);
+                assert_eq!(after.sa_flags & guard, 0);
+            }
+            "sigsegv_chain_oneshot" => {
+                // SAFETY: Raise `SIGSEGV` to exercise chaining to a prior `SA_RESETHAND` handler.
+                unsafe { libc::raise(libc::SIGSEGV) };
+                assert_eq!(CHAIN_OBSERVED_HANDLER.load(Ordering::Acquire), libc::SIG_DFL);
+                assert_eq!(query_action(libc::SIGSEGV).sa_sigaction, libc::SIG_DFL);
+            }
+            "sigsegv_chain_reset_dfl" => {
+                // SAFETY: Raise `SIGSEGV` to exercise a prior handler that resets `SIG_DFL`.
+                unsafe { libc::raise(libc::SIGSEGV) };
+                assert_eq!(query_action(libc::SIGSEGV).sa_sigaction, libc::SIG_DFL);
+            }
+            "pthread_overflow_altstack" | "pthread_overflow_no_altstack" => {
+                #[allow(unconditional_recursion)]
+                #[inline(never)]
+                fn overflow_stack(n: u64) -> u64 {
+                    let mut pad = [0u8; 4096];
+                    pad[0] = n as u8;
+                    std::hint::black_box(&pad);
+                    overflow_stack(n.wrapping_add(1)).wrapping_add(u64::from(pad[0]))
+                }
+
+                extern "C" fn raw_thread(arg: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+                    let with_alt = !arg.is_null();
+                    if with_alt {
+                        let size = 128 * 1024;
+                        // SAFETY: Maps an alternate signal stack for this raw pthread.
+                        unsafe {
+                            let mem = libc::mmap(
+                                std::ptr::null_mut(),
+                                size,
+                                libc::PROT_READ | libc::PROT_WRITE,
+                                libc::MAP_PRIVATE | libc::MAP_ANON,
+                                -1,
+                                0,
+                            );
+                            if mem != libc::MAP_FAILED {
+                                let mut stack: libc::stack_t = core::mem::zeroed();
+                                stack.ss_sp = mem;
+                                stack.ss_size = size;
+                                libc::sigaltstack(&stack, std::ptr::null_mut());
+                            }
+                        }
+                    }
+                    let _ = std::hint::black_box(overflow_stack(1));
+                    std::ptr::null_mut()
+                }
+
+                let arg = if mode == "pthread_overflow_altstack" {
+                    std::ptr::dangling_mut::<std::ffi::c_void>()
+                } else {
+                    std::ptr::null_mut()
+                };
+                // SAFETY: Spawns a raw pthread (not via `std::thread`, so no Rust alt stack) and
+                // joins it while it intentionally overflows its stack in this test subprocess.
+                unsafe {
+                    let mut tid: libc::pthread_t = core::mem::zeroed();
+                    assert_eq!(libc::pthread_create(&mut tid, std::ptr::null(), raw_thread, arg), 0);
+                    libc::pthread_join(tid, std::ptr::null_mut());
+                }
             }
             "late_library" => {
                 let lib_path =
@@ -579,6 +715,47 @@ fn forced_unix_sigabrt_and_chained_sigsegv_produce_reports() {
     let reports2 = take_crash_reports_in(&dir2.0);
     assert_eq!(reports2.len(), 1);
     assert_eq!(reports2[0].kind, CrashKind::Signal(libc::SIGSEGV));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn unix_handlers_set_nodefer_resethand_and_chain_safely() {
+    let dir = TempDir::new("unix-flags");
+    assert!(run_crash_child("check_flags", &dir.0).success());
+
+    let dir_recover = TempDir::new("unix-chain-recover");
+    assert!(run_crash_child("sigsegv_chain_recover", &dir_recover.0).success());
+    assert_eq!(take_crash_reports_in(&dir_recover.0).len(), 1);
+
+    let dir_oneshot = TempDir::new("unix-chain-oneshot");
+    assert!(run_crash_child("sigsegv_chain_oneshot", &dir_oneshot.0).success());
+    assert_eq!(take_crash_reports_in(&dir_oneshot.0).len(), 1);
+
+    let dir_dfl = TempDir::new("unix-chain-reset-dfl");
+    assert!(run_crash_child("sigsegv_chain_reset_dfl", &dir_dfl.0).success());
+    assert_eq!(take_crash_reports_in(&dir_dfl.0).len(), 1);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn raw_pthread_stack_overflow_exits_and_reports_with_alt_stack() {
+    let dir_alt = TempDir::new("unix-pthread-alt");
+    let status_alt = run_crash_child("pthread_overflow_altstack", &dir_alt.0);
+    assert!(!status_alt.success(), "overflowing pthread with alt stack must terminate");
+    let reports = take_crash_reports_in(&dir_alt.0);
+    assert_eq!(reports.len(), 1, "raw pthread with sigaltstack must produce a crash report");
+    assert!(
+        matches!(
+            reports[0].kind,
+            CrashKind::Signal(libc::SIGSEGV) | CrashKind::Signal(libc::SIGBUS)
+        ),
+        "expected SIGSEGV or SIGBUS, got {:?}",
+        reports[0].kind
+    );
+
+    let dir_no_alt = TempDir::new("unix-pthread-no-alt");
+    let status_no_alt = run_crash_child("pthread_overflow_no_altstack", &dir_no_alt.0);
+    assert!(!status_no_alt.success(), "overflowing pthread without alt stack must terminate");
 }
 
 #[cfg(target_os = "macos")]
