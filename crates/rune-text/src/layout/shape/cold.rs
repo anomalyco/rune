@@ -435,6 +435,7 @@ impl TextSystem {
             line_break::apply_balance(&mut self.engine_scratch, layout, spec, scale, width, indented, align);
         }
         if trimmed {
+            line_metrics::seed_empty_trim_metrics(layout, &self.font_state.fonts, &sans_ids, style, spec.font_width, default_vars.as_slice(), scale);
             line_metrics::apply_text_box_trim(layout, spec.text_box_trim, spec.text_box_edge, style.size * scale);
         }
         if !pre_bold.is_empty() { scratch.dirty |= crate::layout::shape_styles::DIRTY_ROUTES; }

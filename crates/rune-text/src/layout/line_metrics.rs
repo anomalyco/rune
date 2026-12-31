@@ -133,7 +133,60 @@ fn line_primary_metrics(
     if let Some(&fm) = shaped.font_metrics.first() {
         return (fm, fallback_font_size_px);
     }
+    if let Some(sm) = shaped.span_metrics.first()
+        && sm.ascent > 0.0
+        && sm.descent >= 0.0
+    {
+        return (
+            FontMetrics {
+                ascent: sm.ascent,
+                descent: sm.descent,
+                ..FontMetrics::fallback(fallback_font_size_px)
+            },
+            fallback_font_size_px,
+        );
+    }
     (FontMetrics::fallback(fallback_font_size_px), fallback_font_size_px)
+}
+
+/// Seeds `target.shaped.font_metrics` with the root style's exact scaled [`FontMetrics`] when a
+/// trimmed paragraph has no shaped runs (empty text), so [`apply_text_box_trim`] uses the real
+/// font's ascent, descent, cap height, and x-height instead of the `0.8` / `0.2` fallback.
+/// Untrimmed empty paragraphs never call this, keeping their `font_metrics` capacity at zero.
+pub(crate) fn seed_empty_trim_metrics(
+    target: &mut BrokenParagraph,
+    fonts: &crate::fonts::collection::FontCollection,
+    families: &crate::engine::FamilyStack,
+    style: TextStyle,
+    font_width: crate::fonts::locale::FontWidth,
+    variations: &[crate::engine::Variation],
+    scale: f32,
+) {
+    if !target.shaped.runs.is_empty() || !target.shaped.font_metrics.is_empty() {
+        return;
+    }
+    let attrs = crate::fonts::locale::Attributes::new(
+        font_width,
+        if style.italic {
+            crate::fonts::locale::FontStyle::Italic
+        } else {
+            crate::fonts::locale::FontStyle::Normal
+        },
+        crate::fonts::locale::FontWeight::new(style.weight),
+    );
+    let Some(fm) = crate::engine::spans::resolve_face_metrics(
+        fonts,
+        families,
+        attrs,
+        variations,
+        style.size * scale,
+    ) else {
+        return;
+    };
+    if let Some(shaped) = std::sync::Arc::get_mut(&mut target.shaped) {
+        shaped.font_metrics.reserve_exact(1);
+        shaped.font_metrics.push(fm);
+    }
 }
 
 /// Trims space above the first line and/or below the last line of `target` in place according to
