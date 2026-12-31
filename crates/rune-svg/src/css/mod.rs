@@ -14,8 +14,10 @@ use crate::limits::{
     MAX_TOTAL_INLINE_STYLE_DECLARATIONS, SvgError,
 };
 use crate::xml::{NodeId, NsKind, XmlDoc};
+#[cfg(not(feature = "animated"))]
+use parse::parse_stylesheet;
 use parse::{
-    SheetBudget, StyleRule, check_inline_style_len, parse_stylesheet, strip_css_comments_into,
+    SheetBudget, StyleRule, check_inline_style_len, strip_css_comments_into,
     validate_inline_style_budget, visit_declarations,
 };
 use selector::ElementKey;
@@ -31,7 +33,7 @@ const INLINE_MATCHED_RULES: usize = 16;
 const CLASS_SEEN_WORDS: usize = MAX_CSS_RULES.div_ceil(64);
 
 macro_rules! define_props {
-    ($( $variant:ident = $idx:literal => $name:literal, )*) => {
+    ($( $(#[$meta:meta])* $variant:ident = $idx:literal => $name:literal, )*) => {
         /// Closed set of SVG presentation attributes participating in the CSS cascade.
         ///
         /// Discriminants are strictly ordered for `InheritedStyle::apply_props`'s ascending
@@ -44,19 +46,19 @@ macro_rules! define_props {
         #[repr(u8)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum PropId {
-            $( $variant = $idx, )*
+            $( $(#[$meta])* $variant = $idx, )*
         }
 
         impl PropId {
             /// Total number of presentation attributes in the closed cascade set.
             pub(crate) const COUNT: usize = Self::ALL.len();
 
-            const ALL: &[Self] = &[ $( Self::$variant, )* ];
+            const ALL: &[Self] = &[ $( $(#[$meta])* Self::$variant, )* ];
 
             /// Looks up an exact lowercase SVG presentation attribute or CSS property name.
             pub(crate) fn from_name(name: &str) -> Option<Self> {
                 match name {
-                    $( $name => Some(Self::$variant), )*
+                    $( $(#[$meta])* $name => Some(Self::$variant), )*
                     _ => None,
                 }
             }
@@ -97,7 +99,7 @@ macro_rules! define_props {
             #[cfg(test)]
             pub(crate) const fn name(self) -> &'static str {
                 match self {
-                    $( Self::$variant => $name, )*
+                    $( $(#[$meta])* Self::$variant => $name, )*
                 }
             }
         }
@@ -148,9 +150,38 @@ define_props! {
     WordSpacing = 40 => "word-spacing",
     ColorInterpolationFilters = 41 => "color-interpolation-filters",
     Overflow = 42 => "overflow",
+    #[cfg(feature = "animated")] Transform = 43 => "transform",
+    #[cfg(feature = "animated")] TransformOrigin = 44 => "transform-origin",
+    #[cfg(feature = "animated")] TransformBox = 45 => "transform-box",
+    #[cfg(feature = "animated")] Animation = 46 => "animation",
+    #[cfg(feature = "animated")] AnimationName = 47 => "animation-name",
+    #[cfg(feature = "animated")] AnimationDuration = 48 => "animation-duration",
+    #[cfg(feature = "animated")] AnimationTimingFunction = 49 => "animation-timing-function",
+    #[cfg(feature = "animated")] AnimationDelay = 50 => "animation-delay",
+    #[cfg(feature = "animated")] AnimationIterationCount = 51 => "animation-iteration-count",
+    #[cfg(feature = "animated")] AnimationDirection = 52 => "animation-direction",
+    #[cfg(feature = "animated")] AnimationFillMode = 53 => "animation-fill-mode",
+    #[cfg(feature = "animated")] AnimationPlayState = 54 => "animation-play-state",
 }
 
 const _: () = assert!(PropId::COUNT <= 64);
+
+/// Bitmask of non-inherited CSS transform and animation properties (empty when `animated` is off).
+#[cfg(feature = "animated")]
+pub(crate) const ANIM_PROP_MASK: u64 = PropId::Transform.bit()
+    | PropId::TransformOrigin.bit()
+    | PropId::TransformBox.bit()
+    | PropId::Animation.bit()
+    | PropId::AnimationName.bit()
+    | PropId::AnimationDuration.bit()
+    | PropId::AnimationTimingFunction.bit()
+    | PropId::AnimationDelay.bit()
+    | PropId::AnimationIterationCount.bit()
+    | PropId::AnimationDirection.bit()
+    | PropId::AnimationFillMode.bit()
+    | PropId::AnimationPlayState.bit();
+#[cfg(not(feature = "animated"))]
+pub(crate) const ANIM_PROP_MASK: u64 = 0;
 
 #[derive(Clone, Copy, Debug)]
 enum PropVal<'a> {
@@ -337,7 +368,7 @@ fn apply_inline_slot<'a>(
 /// Uses `std::collections::HashMap` (SipHash) because selector keys, IDs, classes, and tags come
 /// from untrusted SVG input. Every bucket preserves ascending `rule_idx` (`source_order`) and keys
 /// keep exact XML case sensitivity to match `selector::matches_compound_tail`.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct RuleIndex {
     by_id: HashMap<Box<str>, Vec<u32>>,
     by_class: HashMap<Box<str>, Vec<u32>>,
@@ -489,15 +520,32 @@ fn append_bucket(candidates: &mut Vec<u32>, bucket: &[u32], needs_sort: &mut boo
 }
 
 /// Parsed document stylesheet collected from all SVG `<style>` elements.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Stylesheet {
     pub(crate) rules: Vec<StyleRule>,
     index: RuleIndex,
     pub(crate) total_inline_bytes: usize,
     pub(crate) total_inline_decls: usize,
+    #[cfg(feature = "animated")]
+    pub(crate) keyframes: HashMap<Box<str>, crate::anim::css::KeyframesRule>,
+    #[cfg(feature = "animated")]
+    pub(crate) has_smil_elements: bool,
 }
 
 impl Stylesheet {
+    #[cfg(feature = "animated")]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = self.rules.capacity().saturating_mul(std::mem::size_of::<StyleRule>());
+        for r in &self.rules {
+            total = total.saturating_add(r.declarations.capacity().saturating_mul(std::mem::size_of::<parse::Declaration>()));
+            for d in &r.declarations { total = total.saturating_add(d.value.len()); }
+        }
+        for (k, v) in &self.keyframes {
+            total = total.saturating_add(k.len()).saturating_add(v.estimated_bytes());
+        }
+        total
+    }
+
     /// Collects and parses all `<style>` blocks in `doc` iteratively, plus validates combined
     /// source inline `style="..."` budgets across all elements without allocating declarations.
     pub(crate) fn from_doc(doc: &XmlDoc, budget: &mut CompileBudget) -> Result<Self, SvgError> {
@@ -508,12 +556,19 @@ impl Stylesheet {
 
         for id in 0..doc.nodes.len() as NodeId {
             if let Some((NsKind::Svg, tag)) = doc.element_tag(id) {
+                #[cfg(feature = "animated")]
+                if matches!(tag, "animate" | "animateTransform" | "animateMotion" | "set") {
+                    sheet.has_smil_elements = true;
+                }
                 if tag == "style" {
                     let is_css = doc.attr(id, "type").is_none_or(|t| {
                         t.trim().is_empty() || t.trim().eq_ignore_ascii_case("text/css")
                     });
                     if is_css {
                         let text = doc.collect_text(id, budget.max_bytes)?;
+                        #[cfg(feature = "animated")]
+                        parse::parse_stylesheet_with_keyframes(&text, &mut sheet.rules, &mut sheet.keyframes, &mut sheet_budget)?;
+                        #[cfg(not(feature = "animated"))]
                         parse_stylesheet(&text, &mut sheet.rules, &mut sheet_budget)?;
                     }
                 }

@@ -345,7 +345,8 @@ const NON_INHERITED_PROP_MASK: u64 = PropId::Opacity.bit()
     | PropId::FloodOpacity.bit()
     | PropId::WordSpacing.bit()
     | PropId::ColorInterpolationFilters.bit()
-    | PropId::Overflow.bit();
+    | PropId::Overflow.bit()
+    | crate::css::ANIM_PROP_MASK;
 
 /// Applies `xml:space` and resolved `props` to `style` copy-on-write, returning
 /// `true` while the element remains rendered (`display != none` and `visible`).

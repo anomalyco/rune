@@ -255,7 +255,8 @@ impl InheritedStyle {
             | PropId::FloodOpacity.bit()
             | PropId::WordSpacing.bit()
             | PropId::ColorInterpolationFilters.bit()
-            | PropId::Overflow.bit();
+            | PropId::Overflow.bit()
+            | crate::css::ANIM_PROP_MASK;
 
         let m = props.mask();
         if m == 0 {
@@ -391,6 +392,19 @@ impl InheritedStyle {
                 | PropId::WordSpacing
                 | PropId::ColorInterpolationFilters
                 | PropId::Overflow => {}
+                #[cfg(feature = "animated")]
+                PropId::Transform
+                | PropId::TransformOrigin
+                | PropId::TransformBox
+                | PropId::Animation
+                | PropId::AnimationName
+                | PropId::AnimationDuration
+                | PropId::AnimationTimingFunction
+                | PropId::AnimationDelay
+                | PropId::AnimationIterationCount
+                | PropId::AnimationDirection
+                | PropId::AnimationFillMode
+                | PropId::AnimationPlayState => {}
             }
         }
         local

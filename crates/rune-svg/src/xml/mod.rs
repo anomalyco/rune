@@ -141,6 +141,15 @@ impl XmlDoc {
         }
     }
 
+    #[cfg(feature = "animated")]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.source
+            .capacity()
+            .saturating_add(self.unescaped.capacity())
+            .saturating_add(self.attrs.capacity().saturating_mul(std::mem::size_of::<XmlAttr>()))
+            .saturating_add(self.nodes.capacity().saturating_mul(std::mem::size_of::<XmlNode>()))
+    }
+
     pub(crate) fn clear(&mut self) {
         self.source.clear();
         self.unescaped.clear();

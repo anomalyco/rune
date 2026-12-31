@@ -106,7 +106,7 @@ pub(crate) enum MaskType {
 ///
 /// Uses `std::collections::HashMap` (SipHash) because `id` attributes and `currentColor` values
 /// come from untrusted SVG input.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct DefsTable {
     /// Last-wins SVG-namespace `id` -> `NodeId` map (ignores non-SVG foreign tags).
     pub(crate) ids: HashMap<String, NodeId>,
@@ -115,6 +115,21 @@ pub(crate) struct DefsTable {
 }
 
 impl DefsTable {
+    #[cfg(feature = "animated")]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = self
+            .ids
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(String, NodeId)>());
+        for k in self.ids.keys() {
+            total = total.saturating_add(k.capacity());
+        }
+        total.saturating_add(
+            self.stops_cache
+                .capacity()
+                .saturating_mul(std::mem::size_of::<((NodeId, [u8; 4]), Arc<[GradientStop]>)>()),
+        )
+    }
     #[cfg(test)]
     /// Collects all SVG elements with an `id` attribute (last-wins, matching `usvg`).
     pub(crate) fn build(doc: &XmlDoc) -> Self {

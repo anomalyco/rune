@@ -15,6 +15,11 @@ svg = ["dep:rune-deflate"]
 # Isolated SFNT/TTC `<text>`/`<tspan>`/`<tref>`/`<foreignObject>` shaping and glyph outline
 # emission via `rune-font` with zero host OS font leakage.
 text = ["svg", "dep:rune-font"]
+# Opt-in declarative SVG animation (SMIL `<animate>`, `<animateTransform>`, `<animateMotion>`,
+# `<set>` and CSS `@keyframes` / `animation*` / 2D `transform*`) with deterministic timestamp
+# sampling on `CompiledSvg`. Off by default so static-only and default wasm builds pay zero
+# code-size or runtime overhead.
+animated = ["svg"]
 
 [dependencies]
 rune-core = { workspace = true }

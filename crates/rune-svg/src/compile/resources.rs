@@ -725,6 +725,10 @@ pub(crate) fn union_bbox(dst: &mut Option<[f32; 4]>, add: [f32; 4]) {
 }
 
 pub(crate) fn is_non_rendering_tag(tag: &str) -> bool {
+    #[cfg(feature = "animated")]
+    if matches!(tag, "animate" | "animateTransform" | "animateMotion" | "set" | "mpath") {
+        return true;
+    }
     matches!(
         tag,
         "defs"
