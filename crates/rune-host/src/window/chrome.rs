@@ -395,7 +395,13 @@ fn custom_frame(w: &Win, borderless: bool, decoration_mode: crate::DecorationMod
     #[cfg(target_os = "macos")]
     mac::titlebar_double_click(window);
     #[cfg(not(target_os = "macos"))]
-    toggle_maximized(window);
+    {
+        #[cfg(target_os = "windows")]
+        if window.fullscreen().is_some() {
+            return;
+        }
+        toggle_maximized(window);
+    }
 }
 
 /// Whether a non-maximized window may be maximized: requires both `resizable` and

@@ -328,7 +328,7 @@ impl WindowState {
         let Some(pending) = self.pending_drag else {
             return false;
         };
-        if !left_down || self.dragging {
+        if !left_down || self.dragging || self.is_fullscreen() {
             self.pending_drag = None;
             return false;
         }
@@ -336,6 +336,15 @@ impl WindowState {
             return false;
         }
         self.begin_os_drag_tracking()
+    }
+
+    /// Whether the window is in (or transitioning into) borderless or exclusive fullscreen.
+    #[inline]
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        self.fullscreen.is_some()
+            || self.window_flags.intersects(
+                WindowFlags::MARKER_BORDERLESS_FULLSCREEN | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
+            )
     }
 
     pub(crate) fn new(
