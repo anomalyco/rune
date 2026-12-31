@@ -191,6 +191,10 @@ impl PopupBackend for UnixDesktopBackend {
         self.active.as_mut().set_buffer_scale(id, scale_factor)
     }
 
+    fn compositor_manages_grab_dismiss(&self) -> bool {
+        self.active.as_ref().compositor_manages_grab_dismiss()
+    }
+
     fn is_frame_pending(&self, id: PopupId) -> bool {
         self.active.as_ref().is_frame_pending(id)
     }

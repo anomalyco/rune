@@ -847,6 +847,122 @@ fn host_threads_native_shadow_and_syncs_content_viewport_to_effective_shadow_ins
     assert_eq!(host.effective_shadow_insets(h.id()), 0.0);
 }
 
+#[test]
+fn compositor_managed_grab_survives_parent_focus_loss_before_popup_enter() {
+    let (mut host, shared) = host_with_mock();
+    shared.borrow_mut().compositor_manages_grab_dismiss = true;
+    let _ = host.record_input_serial(1, 42, PopupInputKind::Pointer);
+
+    let spec = PopupSpec::new(sample_placement())
+        .grab(PopupGrabPolicy::PreferGrab)
+        .dismiss_on_parent_deactivate(true);
+    let handle = host.open(&spec).into_handle().expect("grabbing popup");
+    assert!(handle.grab_attached());
+    assert!(!host.owns_keyboard_focus());
+
+    // Parent receives `wl_keyboard.leave` while the popup is still awaiting initial configure.
+    host.handle_parent_focus_changed(false);
+    assert!(host.state(handle.id()).is_some());
+    assert!(host.take_notifications().is_empty());
+
+    // Still stays open if `wl_keyboard.leave` arrives after mapping but before `enter`.
+    map_popup(
+        &mut host,
+        &shared,
+        handle.id(),
+        PopupAnchorRect::new(40.0, 56.0, 180.0, 120.0),
+        7,
+    );
+    host.handle_parent_focus_changed(false);
+    assert!(host.state(handle.id()).is_some());
+
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::KeyboardFocus {
+            id: handle.id(),
+            focused: true,
+        });
+    let _ = host.poll_events();
+    assert!(host.owns_keyboard_focus());
+
+    // Compositor-driven dismissal still closes the popup via `PopupDone`.
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PopupDone { id: handle.id() });
+    let notes = host.poll_events();
+    assert!(host.state(handle.id()).is_none());
+    assert!(notes.contains(&PopupNotification::Dismissed {
+        id: handle.id(),
+        reason: PopupDismissReason::CompositorDone,
+    }));
+}
+
+#[test]
+fn compositor_managed_grab_rejection_and_ungrabbed_still_dismiss_on_focus_loss() {
+    let (mut host, shared) = host_with_mock();
+    shared.borrow_mut().compositor_manages_grab_dismiss = true;
+    let _ = host.record_input_serial(1, 51, PopupInputKind::Pointer);
+
+    // Pre-map `PopupDone` queued before `handle_parent_focus_changed(false)` reports GrabRejected.
+    let rejected = host
+        .open(
+            &PopupSpec::new(sample_placement())
+                .grab(PopupGrabPolicy::PreferGrab)
+                .dismiss_on_parent_deactivate(true),
+        )
+        .into_handle()
+        .expect("rejected popup");
+    assert!(rejected.grab_attached());
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PopupDone { id: rejected.id() });
+    host.handle_parent_focus_changed(false);
+    assert!(host.state(rejected.id()).is_none());
+    assert!(host.take_notifications().contains(&PopupNotification::Dismissed {
+        id: rejected.id(),
+        reason: PopupDismissReason::GrabRejected,
+    }));
+
+    // Non-grabbing popups still dismiss with `ParentDeactivated` when the parent loses focus.
+    let plain = host
+        .open(
+            &PopupSpec::new(sample_placement())
+                .grab(PopupGrabPolicy::None)
+                .dismiss_on_parent_deactivate(true),
+        )
+        .into_handle()
+        .expect("plain popup");
+    assert!(!plain.grab_attached());
+    host.handle_parent_focus_changed(false);
+    assert!(host.state(plain.id()).is_none());
+    assert!(host.take_notifications().contains(&PopupNotification::Dismissed {
+        id: plain.id(),
+        reason: PopupDismissReason::ParentDeactivated,
+    }));
+
+    // Backends without compositor-managed grabs keep dismissing unfocused grabbing popups.
+    shared.borrow_mut().compositor_manages_grab_dismiss = false;
+    let _ = host.record_input_serial(1, 52, PopupInputKind::Pointer);
+    let local_grab = host
+        .open(
+            &PopupSpec::new(sample_placement())
+                .grab(PopupGrabPolicy::PreferGrab)
+                .dismiss_on_parent_deactivate(true),
+        )
+        .into_handle()
+        .expect("local grab popup");
+    assert!(local_grab.grab_attached());
+    host.handle_parent_focus_changed(false);
+    assert!(host.state(local_grab.id()).is_none());
+    assert!(host.take_notifications().contains(&PopupNotification::Dismissed {
+        id: local_grab.id(),
+        reason: PopupDismissReason::ParentDeactivated,
+    }));
+}
+
 #[path = "host_input_tests.rs"]
 mod host_input_tests;
 

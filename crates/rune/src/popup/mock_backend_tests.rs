@@ -83,6 +83,7 @@ pub(super) struct MockShared {
     pub(super) last_instances: usize,
     pub(super) last_first_rect: Option<[f32; 4]>,
     pub(super) drop_grab_on_open: bool,
+    pub(super) compositor_manages_grab_dismiss: bool,
     pub(super) reposition_error: Option<PopupFallbackReason>,
     pub(super) waker_set_count: usize,
     pub(super) has_waker: bool,
@@ -287,6 +288,9 @@ impl PopupBackend for MockBackend {
             return Err(err);
         }
         Ok(())
+    }
+    fn compositor_manages_grab_dismiss(&self) -> bool {
+        self.shared.borrow().compositor_manages_grab_dismiss
     }
     fn is_frame_pending(&self, id: PopupId) -> bool {
         let s = self.shared.borrow();

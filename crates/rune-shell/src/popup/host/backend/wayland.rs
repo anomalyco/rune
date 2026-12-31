@@ -326,6 +326,10 @@ impl PopupBackend for WaylandBackend {
         crate::popup::wayland::wire::set_buffer_scale(ptr, self.key(id), scale_factor)
     }
 
+    fn compositor_manages_grab_dismiss(&self) -> bool {
+        true
+    }
+
     fn is_frame_pending(&self, id: PopupId) -> bool {
         let Some(ptr) = self.display_ptr else {
             return false;

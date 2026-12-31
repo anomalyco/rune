@@ -1,0 +1,1 @@
+- Popups (Wayland): `PopupHost::handle_parent_focus_changed(false)` no longer dismisses a grabbing `xdg_popup` with `ParentDeactivated` when the compositor sends `wl_keyboard.leave` to the parent window before `wl_keyboard.enter` reaches the popup; dismissal remains driven by `xdg_popup.popup_done` while an explicit grab is active (#13825).
