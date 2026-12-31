@@ -67,8 +67,8 @@ pub use app_args::{
 pub use chrome_spec::Chrome;
 pub use observability::StallReport;
 pub use crash::{
-    CrashFrame, CrashKind, CrashReport, MAX_CRASH_REPORTS, take_crash_reports,
-    take_crash_reports_in,
+    CrashFrame, CrashKind, CrashReport, MAX_CRASH_REPORTS, PendingCrashReport,
+    pending_crash_reports, pending_crash_reports_in, take_crash_reports, take_crash_reports_in,
 };
 pub use frame_sink::{
     CaptureEncode, CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest,

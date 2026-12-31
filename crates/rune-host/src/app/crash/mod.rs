@@ -46,10 +46,13 @@ mod platform;
 mod platform;
 
 #[cfg(test)]
+mod pending_tests;
+#[cfg(test)]
 mod tests;
 
 /// Maximum number of queued crash reports retained across launches and returned per
-/// [`take_crash_reports`] / [`take_crash_reports_in`] call.
+/// [`take_crash_reports`] / [`take_crash_reports_in`] or [`pending_crash_reports`] /
+/// [`pending_crash_reports_in`] call.
 pub const MAX_CRASH_REPORTS: usize = 5;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -219,6 +222,63 @@ impl CrashReport {
     }
 }
 
+/// A pending native crash report read from disk without deleting its backing file yet.
+///
+/// Returned by [`pending_crash_reports`] and [`pending_crash_reports_in`]. Inspect the parsed
+/// [`CrashReport`] via [`Self::report`] (or [`Self::report_mut`]), persist or process it, and
+/// then call [`Self::acknowledge`] to delete the underlying report file. Dropping this handle
+/// without calling [`Self::acknowledge`] leaves the file on disk so a later launch can retry.
+///
+/// Intentionally not `Clone` so each pending report file has a single owner responsible for
+/// acknowledging it.
+#[derive(Debug)]
+pub struct PendingCrashReport {
+    report: CrashReport,
+    #[cfg(not(target_arch = "wasm32"))]
+    path: PathBuf,
+}
+
+impl PendingCrashReport {
+    /// Borrows the parsed [`CrashReport`].
+    #[must_use]
+    pub fn report(&self) -> &CrashReport {
+        &self.report
+    }
+
+    /// Mutably borrows the parsed [`CrashReport`], for example to clear
+    /// [`CrashReport::exception_reason`] before saving a sanitized copy.
+    #[must_use]
+    pub fn report_mut(&mut self) -> &mut CrashReport {
+        &mut self.report
+    }
+
+    /// Deletes the underlying crash report file on disk, marking this report as processed.
+    ///
+    /// Returns `Ok(())` if the file was removed or was already absent (`ErrorKind::NotFound`),
+    /// and returns an I/O error if deletion failed for another reason. Always returns `Ok(())` on
+    /// `wasm32`.
+    pub fn acknowledge(self) -> std::io::Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+    }
+}
+
+impl AsRef<CrashReport> for PendingCrashReport {
+    fn as_ref(&self) -> &CrashReport {
+        &self.report
+    }
+}
+
 struct CrashConfigInner<S> {
     dir: Option<PathBuf>,
     on_crash: Option<OnCrash<S>>,
@@ -344,7 +404,8 @@ impl<S: 'static> App<S> {
 /// Call this before [`App::run`] to recover reports when an app crashes before its first frame.
 /// Returns an empty `Vec` if no app ID has been set, no reports are queued, or on `wasm32`.
 /// Each file is deleted before this function returns so a crash while processing a report cannot
-/// loop.
+/// loop. To keep each report on disk until you finish persisting it, use
+/// [`pending_crash_reports`] instead.
 #[must_use]
 pub fn take_crash_reports() -> Vec<CrashReport> {
     let Some(dir) = resolve_dir(None, super::app_id()) else {
@@ -357,14 +418,63 @@ pub fn take_crash_reports() -> Vec<CrashReport> {
 ///
 /// Each report file is deleted before this function returns (including malformed or oversized
 /// `.report` files, which are discarded without panicking). Returns an empty `Vec` on `wasm32`
-/// or when `dir` does not exist.
+/// or when `dir` does not exist. To delete each report only after saving or processing it, use
+/// [`pending_crash_reports_in`] instead.
 #[must_use]
 pub fn take_crash_reports_in(dir: impl AsRef<Path>) -> Vec<CrashReport> {
     take_crash_reports_inner(dir.as_ref())
 }
 
+/// Reads up to [`MAX_CRASH_REPORTS`] pending crash reports (oldest first) from the default
+/// directory for [`crate::set_app_id`] (`AppDirs::state()/crashes`, honoring `RUNE_DIRS_ROOT`)
+/// without deleting the valid report files yet.
+///
+/// Call [`PendingCrashReport::acknowledge`] on each returned item after saving or processing it
+/// so any unacknowledged reports remain on disk for the next launch if a write fails or the app
+/// exits early. Malformed or oversized `.report` files are discarded without panicking. Returns an
+/// empty `Vec` if no app ID has been set, no reports are queued, or on `wasm32`.
+///
+/// Use [`take_crash_reports`] or [`App::on_crash`] when you want Rune to remove each file before
+/// handling it so a crash while processing a report cannot loop.
+#[must_use]
+pub fn pending_crash_reports() -> Vec<PendingCrashReport> {
+    let Some(dir) = resolve_dir(None, super::app_id()) else {
+        return Vec::new();
+    };
+    pending_crash_reports_in(dir)
+}
+
+/// Reads up to [`MAX_CRASH_REPORTS`] pending crash reports (oldest first) from `dir` without
+/// deleting the valid report files yet.
+///
+/// Call [`PendingCrashReport::acknowledge`] on each returned item after saving or processing it
+/// so any unacknowledged reports remain on disk for a later retry. Malformed or oversized
+/// `.report` files are discarded without panicking, while unrelated files and files that cannot be
+/// read due to a transient I/O error are left untouched. Returns an empty `Vec` on `wasm32` or
+/// when `dir` does not exist.
+///
+/// ```no_run
+/// # fn save_sanitized_copy(_: &std::path::Path, _: &rune::CrashReport) -> std::io::Result<()> { Ok(()) }
+/// # fn import(crash_dir: &std::path::Path, review_dir: &std::path::Path) -> std::io::Result<()> {
+/// for pending in rune::pending_crash_reports_in(crash_dir) {
+///     save_sanitized_copy(review_dir, pending.report())?;
+///     pending.acknowledge()?;
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[must_use]
+pub fn pending_crash_reports_in(dir: impl AsRef<Path>) -> Vec<PendingCrashReport> {
+    pending_crash_reports_inner(dir.as_ref())
+}
+
 #[cfg(target_arch = "wasm32")]
 fn take_crash_reports_inner(_dir: &Path) -> Vec<CrashReport> {
+    Vec::new()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn pending_crash_reports_inner(_dir: &Path) -> Vec<PendingCrashReport> {
     Vec::new()
 }
 
@@ -389,6 +499,71 @@ fn take_crash_reports_inner(dir: &Path) -> Vec<CrashReport> {
             && let Some(report) = format::parse_report(&bytes)
         {
             reports.push(report);
+        }
+    }
+    reports
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum ReadReport {
+    Valid(CrashReport),
+    Discard,
+    Skip,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_report_file(path: &Path) -> ReadReport {
+    use std::io::Read as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut opts, 0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+
+    let Ok(file) = opts.open(path) else {
+        return ReadReport::Skip;
+    };
+    let Ok(meta) = file.metadata() else {
+        return ReadReport::Skip;
+    };
+    #[cfg(windows)]
+    if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x0400 != 0 {
+        return ReadReport::Skip;
+    }
+    if !meta.file_type().is_file() {
+        return ReadReport::Skip;
+    }
+    if meta.len() > format::MAX_REPORT_FILE_BYTES {
+        return ReadReport::Discard;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+    let limit = format::MAX_REPORT_FILE_BYTES + 1;
+    if file.take(limit).read_to_end(&mut bytes).is_err() {
+        return ReadReport::Skip;
+    }
+    if bytes.len() as u64 > format::MAX_REPORT_FILE_BYTES {
+        return ReadReport::Discard;
+    }
+    match format::parse_report(&bytes) {
+        Some(report) => ReadReport::Valid(report),
+        None => ReadReport::Discard,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pending_crash_reports_inner(dir: &Path) -> Vec<PendingCrashReport> {
+    let entries = list_report_files(dir);
+    let mut reports = Vec::new();
+    for path in entries {
+        if reports.len() >= MAX_CRASH_REPORTS {
+            break;
+        }
+        match read_report_file(&path) {
+            ReadReport::Valid(report) => reports.push(PendingCrashReport { report, path }),
+            ReadReport::Discard => drop(std::fs::remove_file(&path)),
+            ReadReport::Skip => {}
         }
     }
     reports
