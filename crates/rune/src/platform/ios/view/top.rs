@@ -151,7 +151,7 @@ unsafe fn hide_edge_effect(effect: *mut AnyObject) {
 /// Hides all four iOS 26+ `UIScrollView` scroll edge effects (`topEdgeEffect`,
 /// `bottomEdgeEffect`, `leftEdgeEffect`, `rightEdgeEffect`) so the invisible 1 pt sentinel
 /// never renders UIKit's blur/tint strip along the top edge of `RuneView`.
-unsafe fn hide_scroll_edge_effects(scroll_view: &AnyObject) {
+pub(super) unsafe fn hide_scroll_edge_effects(scroll_view: &AnyObject) {
     let sv_ptr = ptr::from_ref(scroll_view);
     // SAFETY: each edge-effect getter is guarded by `respondsToSelector:` so iOS < 26 skips it.
     unsafe {

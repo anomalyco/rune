@@ -422,6 +422,10 @@ impl IosApp for BoxedApp {
     fn set_keyboard_inset(&mut self, points: f32) { self.keyboard_inset = points; if let Some(rt) = self.state.core_mut() { rt.set_keyboard_inset(points); } }
     fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve) { self.keyboard_inset = target; if let Some(rt) = self.state.core_mut() { rt.animate_keyboard_inset(target, duration_secs, curve); } }
     fn take_keyboard_dismiss_request(&mut self) -> bool { self.state.core_mut().is_some_and(|rt| rt.take_keyboard_dismiss_request()) }
+    fn has_interactive_keyboard_dismiss_at(&self, x: f32, y: f32) -> bool {
+        let Some((vx, vy)) = self.state.map_window_point(x, y) else { return false; };
+        self.state.core().is_some_and(|rt| rt.has_interactive_keyboard_dismiss_at(vx, vy))
+    }
 
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>) {
         if let Some(rt) = self.state.core_mut() {

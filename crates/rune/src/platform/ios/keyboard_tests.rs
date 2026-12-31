@@ -454,3 +454,15 @@ fn rune_view_empty_input_view_only_when_live_first_responder() {
     assert!(!should_use_empty_input_view(true, false));
     assert!(!should_use_empty_input_view(false, false));
 }
+
+#[test]
+fn interactive_pan_begins_only_for_finite_vertical_dominant_velocity() {
+    use super::keyboard::should_begin_interactive_pan;
+    assert!(should_begin_interactive_pan(0.0, 120.0));
+    assert!(should_begin_interactive_pan(40.0, -120.0));
+    assert!(should_begin_interactive_pan(50.0, 50.0));
+    assert!(!should_begin_interactive_pan(120.0, 40.0));
+    assert!(!should_begin_interactive_pan(-120.0, -40.0));
+    assert!(!should_begin_interactive_pan(f64::NAN, 100.0));
+    assert!(!should_begin_interactive_pan(0.0, f64::INFINITY));
+}

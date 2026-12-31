@@ -135,6 +135,11 @@ open class RuneView @JvmOverloads constructor(
     } else {
         null
     }
+    private val imeDismissController: Any? = if (Build.VERSION.SDK_INT >= 30) {
+        RuneImeDismissController(this) { hideSoftInputNow() }
+    } else {
+        null
+    }
     private val wakeRunnable = Runnable { if (!detached) nativeWake() }
     private val timerWakeRunnable = Runnable { if (!detached) nativeWake() }
     private val showSoftInputRunnable = Runnable {
@@ -884,6 +889,9 @@ open class RuneView @JvmOverloads constructor(
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             ?: return
         if (enabled) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                (imeDismissController as? RuneImeDismissController)?.cancel()
+            }
             if (!hasFocus()) {
                 requestFocus()
             }
@@ -894,13 +902,44 @@ open class RuneView @JvmOverloads constructor(
                 post(showSoftInputRunnable)
             }
         } else if (wasEnabled) {
-            windowToken?.let { token ->
-                imm.hideSoftInputFromWindow(token, 0)
+            val settlingToHidden = Build.VERSION.SDK_INT >= 30 &&
+                (imeDismissController as? RuneImeDismissController)?.isSettlingToHidden() == true
+            if (!settlingToHidden) {
+                windowToken?.let { token ->
+                    imm.hideSoftInputFromWindow(token, 0)
+                }
             }
             if (restart) {
                 imm.restartInput(this)
             }
         }
+    }
+
+    private fun hideSoftInputNow() {
+        if (detached) return
+        removeCallbacks(showSoftInputRunnable)
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        windowToken?.let { token ->
+            imm?.hideSoftInputFromWindow(token, 0)
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            windowInsetsController?.hide(WindowInsets.Type.ime())
+        }
+    }
+
+    /**
+     * Called by Rust (UI thread) to drive interactive software-keyboard dismissal on API 30+
+     * (`phase` 0 = update bottom px, 1 = finish dismiss ms, 2 = finish restore ms, 3 = cancel)
+     * or trigger an immediate hide on any API level (`phase` 4 = dismiss now).
+     */
+    fun controlImeDismiss(phase: Int, value: Int) {
+        if (detached) return
+        if (phase == 4) {
+            hideSoftInputNow()
+            return
+        }
+        if (Build.VERSION.SDK_INT < 30) return
+        (imeDismissController as? RuneImeDismissController)?.dispatch(phase, value)
     }
 
     /**
@@ -1666,6 +1705,9 @@ open class RuneView @JvmOverloads constructor(
     }
 
     private fun cancelActiveImeAnimations() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            (imeDismissController as? RuneImeDismissController)?.cancel()
+        }
         val hadPrepared = imeAnimationPrepared
         clearPreparedImeAnimation()
         val count = activeImeAnimations.size
@@ -3437,6 +3479,7 @@ open class RuneView @JvmOverloads constructor(
         clearPreparedImeAnimation()
         activeImeAnimations.clear()
         if (Build.VERSION.SDK_INT >= 30) {
+            (imeDismissController as? RuneImeDismissController)?.cancel()
             setWindowInsetsAnimationCallback(null)
         }
         unregisterNetworkCallback()

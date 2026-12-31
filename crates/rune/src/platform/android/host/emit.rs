@@ -682,17 +682,16 @@ pub(super) fn dispatch_with_target(
             }
         }
         if !shutdown && !host.state.detached {
-            if pending_exclude_from_capture.is_none() {
-                pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
-            }
+            if pending_exclude_from_capture.is_none() { pending_exclude_from_capture = host.take_exclude_from_capture_sync(env); }
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_pointer_icon = host.take_pointer_icon_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
             pending_device_signals = host.take_device_signals_sync(env);
             pending_color_scheme = host.take_color_scheme_sync(env);
-            if pending_render_error.is_none() {
-                pending_render_error = host.take_render_error_notify(env);
-            }
+            if pending_render_error.is_none() { pending_render_error = host.take_render_error_notify(env); }
+            let scale = host.current_scale();
+            // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+            unsafe { pending_ime.record_dismiss_from_stack(env, &host.bridge, &mut host.stack, scale) };
         }
         if shutdown {
             shutdown_bridge.bridge = host.take_bridge_for_shutdown(env);

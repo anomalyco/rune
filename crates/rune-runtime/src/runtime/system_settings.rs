@@ -267,6 +267,7 @@ impl window_requests::HostState {
         true
     }
 
+
     #[doc(hidden)] pub fn animate_keyboard_inset(
         &mut self,
         target: f32,

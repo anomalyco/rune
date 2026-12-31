@@ -38,6 +38,7 @@ mod bridge;
 mod context_menu;
 mod drag_drop;
 mod inspect;
+mod keyboard_dismiss;
 mod large_content;
 mod lifecycle;
 mod lookup;
@@ -114,6 +115,7 @@ struct ViewCell {
     selection_host: RefCell<selection::SelectionUiHost>,
     pointer_host: RefCell<pointer::PointerHost>,
     trackpad_host: RefCell<trackpad::TrackpadHost>,
+    keyboard_dismiss_host: RefCell<keyboard_dismiss::KeyboardDismissHost>,
     context_menu_host: RefCell<context_menu::ContextMenuHost>,
     drag_drop_host: RefCell<drag_drop::DragDropHost>,
     large_content_host: RefCell<large_content::LargeContentHost>,
@@ -398,6 +400,10 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     // SAFETY: main-thread UIKit setup attaching indirect-only trackpad scroll, pinch, and
     // rotation recognizers (iPhone Mirroring / iPadOS) when supported on the running OS.
     let trackpad_host = unsafe { trackpad::TrackpadHost::attach(&*view, Arc::clone(&slot)) };
+    // SAFETY: main-thread UIKit setup attaching the public-API `UIScrollView` interactive
+    // keyboard-dismiss pan recognizer to the live `RuneView`.
+    let keyboard_dismiss_host =
+        unsafe { keyboard_dismiss::KeyboardDismissHost::attach(&view, Arc::clone(&slot), frame) };
     // SAFETY: main-thread UIKit setup attaching `UIContextMenuInteraction` (iOS 13+).
     let context_menu_host =
         unsafe { context_menu::ContextMenuHost::attach(&*view, Arc::clone(&slot)) };
@@ -452,6 +458,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         selection_host: RefCell::new(selection::SelectionUiHost::default()),
         pointer_host: RefCell::new(pointer_host),
         trackpad_host: RefCell::new(trackpad_host),
+        keyboard_dismiss_host: RefCell::new(keyboard_dismiss_host),
         context_menu_host: RefCell::new(context_menu_host),
         drag_drop_host: RefCell::new(drag_drop_host),
         large_content_host: RefCell::new(large_content_host),

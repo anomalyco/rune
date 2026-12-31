@@ -129,6 +129,9 @@ pub(super) trait AndroidPage {
     fn cursor(&self) -> crate::el::Cursor;
     #[cfg(any(target_os = "android", test))]
     fn touch_gesture_active(&self) -> bool;
+    #[cfg(any(target_os = "android", test))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn take_keyboard_dismiss(&mut self) -> (Option<crate::runtime::InteractiveKeyboardCommand>, bool);
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic>;
     #[cfg(target_os = "android")]
@@ -483,6 +486,11 @@ impl AndroidPage for TypedPage {
     #[cfg(any(target_os = "android", test))]
     fn touch_gesture_active(&self) -> bool {
         self.state.core().is_some_and(|core| core.touch_gesture_active())
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn take_keyboard_dismiss(&mut self) -> (Option<crate::runtime::InteractiveKeyboardCommand>, bool) {
+        self.state.core_mut().map_or((None, false), |core| (core.take_interactive_keyboard_command(), core.take_keyboard_dismiss_request()))
     }
 
     #[cfg(target_os = "android")]

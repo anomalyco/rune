@@ -35,6 +35,7 @@ pub(crate) struct StackEnv {
     pub(crate) app_color_scheme: ColorScheme,
     pub(crate) safe_area: [f32; 4],
     pub(crate) keyboard_inset: f32,
+    pub(crate) interactive_keyboard: bool,
     pub(crate) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(crate) touch_controls: bool,
     pub(crate) touch_long_press: Option<f64>,
@@ -58,6 +59,7 @@ impl Default for StackEnv {
             app_color_scheme: ColorScheme::System,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
+            interactive_keyboard: true,
             display_features: None,
             touch_controls: true,
             touch_long_press: None,
@@ -70,6 +72,23 @@ impl Default for StackEnv {
             languages: None,
             network_status: None,
             hour_cycle: None,
+        }
+    }
+}
+
+impl StackEnv {
+    /// Applies interactive keyboard-dismiss capability and the current keyboard inset to `core`.
+    pub(super) fn apply_keyboard(&self, core: &mut crate::runtime::RuntimeCore, host_sample: bool) {
+        let mode = if self.interactive_keyboard {
+            crate::runtime::InteractiveKeyboardMode::HostDriven
+        } else {
+            crate::runtime::InteractiveKeyboardMode::FallbackOnDrag
+        };
+        core.set_interactive_keyboard_mode(mode);
+        if host_sample {
+            core.set_host_keyboard_inset(self.keyboard_inset);
+        } else {
+            core.set_keyboard_inset(self.keyboard_inset);
         }
     }
 }

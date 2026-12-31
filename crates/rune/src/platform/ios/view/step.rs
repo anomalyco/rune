@@ -27,7 +27,7 @@ use crate::platform::ios::wake_timer::{
 
 use super::modals::{self, PendingModal};
 use super::{
-    ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, inspect, large_content, lifecycle,
+    ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, inspect, keyboard_dismiss, large_content, lifecycle,
     pointer, retain_live_view, selection, trackpad, uiview,
 };
 
@@ -180,6 +180,7 @@ unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) -> Pe
         // gesture recognizer teardown cannot double-borrow `ViewCell`.
         unsafe {
             trackpad::teardown(&cell.trackpad_host, view);
+            keyboard_dismiss::teardown(&cell.keyboard_dismiss_host, view);
         }
     }
     if teardown_context_menu {
