@@ -334,7 +334,7 @@ pub(crate) fn resized_dimensions(
         return (w, h);
     }
     match fit {
-        crate::place::SurfaceFit::Fit => {
+        crate::place::SurfaceFit::Fit | crate::place::SurfaceFit::ScaleDown => {
             if w <= target_w && h <= target_h {
                 return (w, h);
             }

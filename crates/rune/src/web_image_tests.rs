@@ -255,4 +255,7 @@ fn html_export_and_bridge_json_emit_expected_attributes() {
     assert_eq!(item["n"], true);
     assert!(item.get("o").is_none(), "opaque image should omit opacity");
     assert!(item.get("c").is_none(), "unclipped image should omit clip");
+
+    assert_eq!(super::css_fit(Some(SurfaceFit::ScaleDown), false), "scale-down");
+    assert_eq!(super::css_fit(Some(SurfaceFit::ScaleDown), true), "none");
 }

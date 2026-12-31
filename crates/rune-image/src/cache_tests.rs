@@ -781,6 +781,15 @@ fn svg_load_resized_stretch_and_load_mime_honor_default_limits() {
     assert_eq!(stretched.wait(), Ok([60, 40]));
     assert_eq!(stretched.intrinsic_size(), Some([16.0, 8.0]));
 
+    // SurfaceFit::ScaleDown caps SVG rasterization at the default preflight raster size (2x
+    // intrinsic, matching `ImageCache::load`, rather than `Fit`'s 48x24) and shrinks when smaller.
+    let capped = cache.load_resized(&svg[..], [32.0, 12.0], 2.0, SurfaceFit::ScaleDown);
+    assert_eq!(capped.wait(), Ok([32, 16]));
+    assert_eq!(capped.intrinsic_size(), Some([16.0, 8.0]));
+    let shrunk = cache.load_resized(&svg[..], [8.0, 8.0], 1.0, SurfaceFit::ScaleDown);
+    assert_eq!(shrunk.wait(), Ok([8, 4]));
+    assert_eq!(shrunk.intrinsic_size(), Some([16.0, 8.0]));
+
     // `load_mime("image/svg+xml")` must honor `ImageCache::with_default_limits`.
     let gpu_limits = ImageLimits::new().with_gpu_only(true).with_mips(false);
     let gpu_cache = ImageCache::new(Arc::new(|| {})).with_default_limits(gpu_limits);

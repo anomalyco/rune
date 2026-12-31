@@ -691,8 +691,8 @@ pub(crate) fn web_resize_target(
 }
 
 /// Computes the SVG rasterization longest-side target for `resize`, covering both axes on
-/// `SurfaceFit::Fill` / `SurfaceFit::Stretch` and fitting inside the target box on
-/// `SurfaceFit::Fit`.
+/// `SurfaceFit::Fill` / `SurfaceFit::Stretch`, fitting inside the target box on
+/// `SurfaceFit::Fit`, and capping at the default preflight raster size on `SurfaceFit::ScaleDown`.
 fn svg_target_px(
     bytes: &[u8],
     target: crate::mips::ResizeTarget,
@@ -712,6 +712,7 @@ fn svg_target_px(
     let (twf, thf) = (f64::from(target.width), f64::from(target.height));
     let scale = match target.fit {
         crate::place::SurfaceFit::Fit => (twf / iwf).min(thf / ihf),
+        crate::place::SurfaceFit::ScaleDown => (twf / iwf).min(thf / ihf).min(1.0),
         crate::place::SurfaceFit::Fill | crate::place::SurfaceFit::Stretch => {
             (twf / iwf).max(thf / ihf)
         }
@@ -719,7 +720,7 @@ fn svg_target_px(
     (iwf.max(ihf) * scale).round().clamp(1.0, f64::from(crate::MAX_SIDE)) as u32
 }
 
-/// Rasterizes an SVG/SVGZ for `target` (`Fit`/`Fill`/`Stretch`), preserving document
+/// Rasterizes an SVG/SVGZ for `target` (`Fit`/`Fill`/`Stretch`/`ScaleDown`), preserving document
 /// `intrinsic_size` and stretching to exact `[target.width, target.height]` for
 /// `SurfaceFit::Stretch`.
 pub(crate) fn decode_svg_resized_alive(

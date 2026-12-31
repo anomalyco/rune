@@ -164,7 +164,7 @@ fn pixels_fit_matrix_matches_snapshot_and_pointer_helpers_across_fractional_scal
     );
     let elem = [101.3f32, 77.7];
     let scales = [1.1f32, 1.25, 1.333_333_4, 1.5, 1.75, 2.0];
-    let fits = [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch];
+    let fits = [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch, SurfaceFit::ScaleDown];
     let places = [
         SurfacePlace::anchored(Align::Start, Align::Start),
         SurfacePlace::CENTRED,
