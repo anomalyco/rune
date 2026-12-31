@@ -768,3 +768,80 @@ fn image_rect_guards_zero_source_non_positive_non_finite_and_overflow() {
         [10.0, 0.0, 100.0, 50.0],
     );
 }
+
+#[test]
+fn unit_scale_odd_overflow_snaps_crop_to_whole_texels() {
+    let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+    let unscaled = SurfacePlace::CENTRED.with_unscaled(true);
+
+    // Centred 160x96 at 1:1 in 41x41 overflows by 119 and 55 texels (odd on both axes).
+    let (rect, crop_rest) = fit_in(Some(SurfaceFit::Fit), unscaled, [0.0, 0.0, 41.0, 41.0], (160, 96), 1.0);
+    assert_eq!(rect, [0.0, 0.0, 41.0, 41.0]);
+    near2(Some([crop_rest[0] * 160.0, crop_rest[1] * 96.0]), [60.0, 28.0], 1e-3, "unscaled rest start");
+    near2(Some([crop_rest[2] * 160.0, crop_rest[3] * 96.0]), [101.0, 69.0], 1e-3, "unscaled rest end");
+
+    // Moving / unsnapped (`snap_weight == 0`) keeps the exact half-texel start; intermediate weight blends.
+    let (_, crop_move) = fit_in(Some(SurfaceFit::Fit), unscaled, [0.0, 0.0, 41.0, 41.0], (160, 96), 0.0);
+    near2(Some([crop_move[0] * 160.0, crop_move[1] * 96.0]), [59.5, 27.5], 1e-3, "unscaled moving start");
+    let (_, crop_mid) = fit_in(Some(SurfaceFit::Fit), unscaled, [0.0, 0.0, 41.0, 41.0], (160, 96), 0.5);
+    near2(Some([crop_mid[0] * 160.0, crop_mid[1] * 96.0]), [59.75, 27.75], 1e-3, "unscaled mid-blend start");
+    near2(Some([(crop_mid[2] - crop_mid[0]) * 160.0, (crop_mid[3] - crop_mid[1]) * 96.0]), [41.0, 41.0], 1e-3, "unscaled mid-blend span");
+
+    // `SurfaceFit::Fill` at unit scale snaps the overflowing axis on both orientations and stays exact at u=0.
+    let (_, fill_x) = fit_in(Some(SurfaceFit::Fill), SurfacePlace::CENTRED, [0.0, 0.0, 41.0, 96.0], (160, 96), 1.0);
+    near2(Some([fill_x[0] * 160.0, fill_x[1] * 96.0]), [60.0, 0.0], 1e-3, "fill 1:1 x-overflow");
+    near2(Some([fill_x[2] * 160.0, fill_x[3] * 96.0]), [101.0, 96.0], 1e-3, "fill 1:1 x-overflow end");
+    let (_, fill_y) = fit_in(Some(SurfaceFit::Fill), SurfacePlace::CENTRED, [0.0, 0.0, 160.0, 41.0], (160, 96), 1.0);
+    near2(Some([fill_y[0] * 160.0, fill_y[1] * 96.0]), [0.0, 28.0], 1e-3, "fill 1:1 y-overflow");
+    near2(Some([fill_y[2] * 160.0, fill_y[3] * 96.0]), [160.0, 69.0], 1e-3, "fill 1:1 y-overflow end");
+    let (_, fill_x_move) = fit_in(Some(SurfaceFit::Fill), SurfacePlace::CENTRED, [0.0, 0.0, 41.0, 96.0], (160, 96), 0.0);
+    near2(Some([fill_x_move[0] * 160.0, fill_x_move[1] * 96.0]), [59.5, 0.0], 1e-3, "fill 1:1 moving");
+
+    // Odd/even overflows on each axis and anchor stay whole-texel aligned, span-preserving, and in [0, 1].
+    for (w, h) in [(41.0, 41.0), (41.0, 40.0), (40.0, 41.0), (40.0, 40.0), (159.0, 95.0), (160.0, 95.0)] {
+        for ax in [Align::Start, Align::Center, Align::End] {
+            for ay in [Align::Start, Align::Center, Align::End] {
+                let place = SurfacePlace::anchored(ax, ay).with_unscaled(true);
+                let (r, [x0, y0, x1, y1]) = fit_in(Some(SurfaceFit::Fit), place, [3.0, 5.0, w, h], (160, 96), 1.0);
+                assert_eq!(r, [3.0, 5.0, w, h]);
+                assert!(whole(x0 * 160.0) && whole(y0 * 96.0), "{w}x{h} ({ax:?},{ay:?}): [{x0}, {y0}]");
+                assert!(((x1 - x0) * 160.0 - w).abs() < 1e-3 && ((y1 - y0) * 96.0 - h).abs() < 1e-3);
+                assert!(x0 >= 0.0 && y0 >= 0.0 && x1 <= 1.0 && y1 <= 1.0, "{w}x{h} ({ax:?},{ay:?}): [{x1}, {y1}]");
+            }
+        }
+    }
+
+    // Near-integer box widths within `fit_in_exact`'s `1/512` snap window must stay clamped within [0, 1].
+    for w in [159.001_f32, 159.999, 158.999] {
+        for align in [Align::Start, Align::Center, Align::End] {
+            let place = SurfacePlace::anchored(align, Align::Center).with_unscaled(true);
+            let (_, [x0, y0, x1, y1]) = fit_in(Some(SurfaceFit::Fit), place, [0.0, 0.0, w, 96.0], (160, 96), 1.0);
+            assert!(x0 >= 0.0 && y0 >= 0.0 && x1 <= 1.0 && y1 <= 1.0, "w={w} {align:?}: [{x0}, {x1}]");
+            assert!(whole(x0 * 160.0), "w={w} {align:?}: x0={x0}");
+        }
+    }
+
+    // Consistent side for the odd texel across sizes (including odd sizes where f32 `(1 - span) * 0.5 * n` drifts below .5).
+    for texels in [96_u32, 97, 160, 1000, 1921, 3999, 4000] {
+        for shown in 1..=texels.min(1200) {
+            let ([.., w, _], [x0, _, x1, _]) = fit_in(Some(SurfaceFit::Fit), unscaled, [0.0, 0.0, shown as f32, 10.0], (texels, 10), 1.0);
+            let want = (texels - shown).div_ceil(2) as f32;
+            let (start, end) = (x0 * texels as f32, x1 * texels as f32);
+            assert!(w == shown as f32 && (start - want).abs() < 1e-2, "{shown}/{texels}: got {start}, want {want}");
+            assert!((end - want - shown as f32).abs() < 1e-2 && x1 <= 1.0, "{shown}/{texels}: end {end}, x1={x1}");
+        }
+    }
+
+    // Scaled `SurfaceFit::Fill` crops must remain exact and fractional (defaults that must not move).
+    let (r2x, c2x) = fit_in(Some(SurfaceFit::Fill), SurfacePlace::CENTRED, [0.0, 0.0, 41.0, 192.0], (160, 96), 1.0);
+    assert_eq!((r2x, c2x[1], c2x[3]), ([0.0, 0.0, 41.0, 192.0], 0.0, 1.0));
+    near2(Some([c2x[0] * 160.0, c2x[2] * 160.0]), [69.75, 90.25], 1e-3, "2x fill stays exact");
+
+    let (_, c_near_1x) = fit_in(Some(SurfaceFit::Fill), SurfacePlace::CENTRED, [0.0, 0.0, 41.0, 97.0], (160, 96), 1.0);
+    let want_near = (160.0 - 41.0 * 96.0 / 97.0) * 0.5;
+    assert!((c_near_1x[0] * 160.0 - want_near).abs() < 1e-3, "97/96 fill stays exact: {} vs {want_near}", c_near_1x[0] * 160.0);
+
+    // Public `placement` and `source_point` stay aligned with the snapped 1:1 crop.
+    near2(SurfaceFit::Fill.source_point(SurfacePlace::CENTRED, [41.0, 96.0], (160, 96), [0.0, 0.0]), [60.0, 0.0], 1e-3, "source_point fill 1:1");
+    near2(SurfaceFit::Fit.source_point(unscaled, [41.0, 41.0], (160, 96), [0.0, 0.0]), [60.0, 28.0], 1e-3, "source_point unscaled");
+}

@@ -516,8 +516,10 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 };
                 let cx = crop[0] * iw;
                 let cy = crop[1] * ih;
+                let eps_x = (iw * f32::EPSILON).max(1e-4);
+                let eps_y = (ih * f32::EPSILON).max(1e-4);
                 let (border, wrap_param, uv) =
-                    if !is_wrap && ((cx - cx.round()).abs() > 1e-4 || (cy - cy.round()).abs() > 1e-4) {
+                    if !is_wrap && ((cx - cx.round()).abs() > eps_x || (cy - cy.round()).abs() > eps_y) {
                         // Both the GPU shader and CPU painter truncate `uv.xy` to a whole texel.
                         // Route sub-texel crops through `IMAGE_WRAP_EXTEND` with the full image's
                         // placed rect in `border` so sampling starts at the exact fractional crop

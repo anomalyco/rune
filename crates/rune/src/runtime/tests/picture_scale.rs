@@ -791,3 +791,136 @@ fn pixels_fit_exact_aspect_covers_snapped_box_without_slivers_or_jitter() {
     }
     assert_eq!(widths_seen, (true, true), "pan must exercise both 589 px and 590 px snapped widths");
 }
+
+#[test]
+fn unit_scale_odd_overflow_renders_crisp_texels_while_scaled_fill_stays_exact() {
+    use crate::render::cpu_boot::{Scene, Target, paint};
+    use crate::render::{Kind, shader_consts};
+    use crate::{Color, Pixels, SurfaceFit, SurfacePlace};
+
+    // 1-texel-wide vertical black/white stripes (160x96) and horizontal stripes (96x160).
+    let mut v_rgba = Vec::with_capacity(160 * 96 * 4);
+    for _y in 0..96 {
+        for x in 0..160 {
+            let v = if x % 2 == 0 { 255u8 } else { 0u8 };
+            v_rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let v_stripes = Pixels::from_rgba(160, 96, v_rgba);
+
+    let mut h_rgba = Vec::with_capacity(96 * 160 * 4);
+    for y in 0..160 {
+        let v = if y % 2 == 0 { 255u8 } else { 0u8 };
+        for _x in 0..96 {
+            h_rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let h_stripes = Pixels::from_rgba(96, 160, h_rgba);
+
+    // 1. Default Linear filter with odd overflow at 1:1 (both unscaled and Fill at scale 1):
+    // every pixel must be pure black (0) or pure white (255), never blended grey (128), and
+    // each instance must stay on the direct 1:1 unit-aligned path (not IMAGE_WRAP_EXTEND).
+    let cases: [(&str, Pixels, [f32; 2], SurfaceFit, bool); 4] = [
+        ("unscaled-odd-x", v_stripes.clone(), [41.0, 40.0], SurfaceFit::Fit, true),
+        ("unscaled-even-x", v_stripes.clone(), [40.0, 40.0], SurfaceFit::Fit, true),
+        ("fill-1x-odd-x", v_stripes.clone(), [41.0, 96.0], SurfaceFit::Fill, false),
+        ("unscaled-odd-y", h_stripes, [40.0, 41.0], SurfaceFit::Fit, true),
+    ];
+    for (label, px, size, fit, unscaled) in cases {
+        let (pw, ph) = (size[0] as u32, size[1] as u32);
+        let mut rt = Runtime::new(
+            (px.clone(), size, fit, unscaled),
+            |(p, size, fit, unscaled), _| {
+                el().size(size[0], size[1])
+                    .fill(Color::BLACK)
+                    .pixels_fit(p, *fit)
+                    .surface_unscaled(*unscaled)
+            },
+            (size[0], size[1]),
+            Env::new(true, 1.0),
+        );
+        rt.set_srgb_blend(true);
+        rt.frame(0.0);
+
+        let inst = rt
+            .instances
+            .iter()
+            .find(|q| q.kind() == Some(Kind::Image))
+            .unwrap_or_else(|| panic!("{label}: missing KIND_IMAGE instance"));
+        assert_ne!(
+            inst.params[3] as u32,
+            shader_consts::IMAGE_WRAP_EXTEND,
+            "{label}: 1:1 cropped image must not route through sub-texel IMAGE_WRAP_EXTEND",
+        );
+        assert!(
+            rune_paint::is_unit_aligned_image(inst),
+            "{label}: 1:1 cropped image must qualify for unit-aligned single-tap promotion: {inst:?}",
+        );
+
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (pw, ph), [0.0, 0.0, 0.0, 1.0])
+            .srgb_blend(true)
+            .spatial_nodes(rt.spatial_nodes());
+        let mut buf = vec![0u8; (pw * ph * 4) as usize];
+        paint(&scene, &mut Target::new(&mut buf, pw, ph), 1).expect("cpu_boot paint succeeds");
+
+        let place = SurfacePlace::CENTRED.with_unscaled(unscaled);
+        let img_sz = px.size();
+        for y in 0..ph {
+            for x in 0..pw {
+                let off = ((y * pw + x) * 4) as usize;
+                let r = buf[off + 2];
+                assert!(
+                    r == 0 || r == 255,
+                    "{label}: blurred grey pixel {r} at ({x}, {y})",
+                );
+                let [sx, sy] = fit
+                    .source_point(place, size, img_sz, [x as f32 + 0.5, y as f32 + 0.5])
+                    .expect("inside visible box");
+                let coord = if label == "unscaled-odd-y" { sy.floor() as u32 } else { sx.floor() as u32 };
+                let want = if coord % 2 == 0 { 255u8 } else { 0u8 };
+                assert_eq!(r, want, "{label}: pixel ({x}, {y}) disagrees with source_point ({sx}, {sy})");
+            }
+        }
+    }
+
+    // 2. Large odd-width image (3999x8) unscaled in 41x8 still lands on the direct whole-texel path
+    // despite f32 round-trip rounding on normalized crop coordinates.
+    let big = Pixels::from_rgba(3999, 8, [200, 100, 50, 255].repeat(3999 * 8));
+    let mut rt_big = Runtime::new(
+        big,
+        |p, _| el().size(41.0, 8.0).pixels_fit(p, SurfaceFit::Fit).surface_unscaled(true),
+        (41.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    rt_big.frame(0.0);
+    let big_inst = rt_big
+        .instances
+        .iter()
+        .find(|q| q.kind() == Some(Kind::Image))
+        .expect("missing large KIND_IMAGE");
+    assert_ne!(
+        big_inst.params[3] as u32,
+        shader_consts::IMAGE_WRAP_EXTEND,
+        "large 1:1 odd-width image must stay on direct whole-texel path",
+    );
+
+    // 3. Scaled `SurfaceFit::Fill` (2x: 160x96 in 41x192 -> 69.75 texel origin) keeps exact
+    // sub-texel crop routing via `IMAGE_WRAP_EXTEND` (#12413).
+    let mut rt_scaled = Runtime::new(
+        v_stripes,
+        |p, _| el().size(41.0, 192.0).pixels_fit(p, SurfaceFit::Fill),
+        (41.0, 192.0),
+        Env::new(true, 1.0),
+    );
+    rt_scaled.frame(0.0);
+    let scaled_inst = rt_scaled
+        .instances
+        .iter()
+        .find(|q| q.kind() == Some(Kind::Image))
+        .expect("missing scaled KIND_IMAGE");
+    assert_eq!(
+        scaled_inst.params[3] as u32,
+        shader_consts::IMAGE_WRAP_EXTEND,
+        "scaled fractional Fill crop must keep sub-texel IMAGE_WRAP_EXTEND path",
+    );
+}

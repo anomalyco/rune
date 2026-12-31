@@ -103,10 +103,10 @@ impl SurfaceFit {
     /// letterbox/pillarbox band or outside the element), when `image_size` has a zero side, when
     /// `element_size` is non-positive or non-finite, or when `point` is non-finite.
     ///
-    /// Note: when a `Pixels` image is cropped (`SurfaceFit::Fill` or oversized
-    /// `SurfacePlace::unscaled`), the renderer starts atlas sampling at the nearest whole texel of
-    /// the active mip level, while this function inverts the continuous crop window `[x0, y0, x1, y1]`
-    /// produced by `fit_in`.
+    /// Note: when a `Pixels` image is cropped at one texel per device pixel at rest (oversized
+    /// `SurfacePlace::unscaled` or `SurfaceFit::Fill` at unit scale), `fit_in` snaps the crop
+    /// origin onto a whole texel so bilinear sampling stays crisp, while scaled crops keep exact
+    /// fractional origins; this function matches the same crop window `[x0, y0, x1, y1]`.
     ///
     /// For logical layout coordinates (`PointerEvent`, `Drag`) on HiDPI displays (`Env::scale != 1.0`),
     /// use [`Self::source_point_scaled`]. For drags that leave the image, use
@@ -306,6 +306,9 @@ impl SurfacePlace {
     }
 }
 
+/// Tolerance within which a uniform scale factor is treated as one texel per device pixel.
+const UNIT_SCALE_EPS: f32 = 1e-6;
+
 /// Where an image of `size` texels draws in `rect` ([x, y, w, h], device pixels) and which window
 /// of it shows, as fractions [x0, y0, x1, y1]. `None` and `Stretch` draw across the whole
 /// rect; `Fit` letterboxes (on whole pixels at unscaled rest, continuous while scaled); `Fill`
@@ -373,7 +376,13 @@ pub fn fit_in_exact(
         let ((x0, x1), (y0, y1)) = (window(sx, kx), window(sy, ky));
         let exact = [x + (w - dw) * kx, y + (h - dh) * ky, dw, dh];
         let snapped = [x + ((w - dw) * kx).round(), y + ((h - dh) * ky).round(), dw, dh];
-        return (blend(exact, snapped), [x0, y0, x1, y1]);
+        let crop = [x0, y0, x1, y1];
+        let crop = if u > 0.0 {
+            blend(crop, snap_unit_crop(size, [dw, dh], [kx, ky]))
+        } else {
+            crop
+        };
+        return (blend(exact, snapped), crop);
     }
     if fit == Some(SurfaceFit::Stretch) {
         return (rect, whole);
@@ -411,7 +420,31 @@ pub fn fit_in_exact(
     if !(k > 0.0 && k.is_finite()) { return (rect, whole); }
     let (sx, sy) = ((w / (iw * k)).clamp(0.0, 1.0), (h / (ih * k)).clamp(0.0, 1.0));
     let ((x0, x1), (y0, y1)) = (window(sx, kx), window(sy, ky));
-    (rect, [x0, y0, x1, y1])
+    let crop = [x0, y0, x1, y1];
+    if u > 0.0 && (k - 1.0).abs() < UNIT_SCALE_EPS {
+        return (rect, blend(crop, snap_unit_crop(size, [w / k, h / k], [kx, ky])));
+    }
+    (rect, crop)
+}
+
+/// Computes a crop window `[x0, y0, x1, y1]` whose origin sits on whole texels while keeping the
+/// visible span `shown` and staying inside `[0.0, 1.0]`. Used when an image draws at one texel per
+/// device pixel at rest so an odd centred overflow does not start on a half-texel and blur.
+fn snap_unit_crop(size: (u32, u32), shown: [f32; 2], share: [f32; 2]) -> [f32; 4] {
+    let axis = |n: u32, vis: f32, k: f32| -> (f32, f32) {
+        let n = f64::from(n);
+        let vis = f64::from(vis).clamp(0.0, n);
+        let hidden = (n - vis).max(0.0);
+        // Round half away from zero in `f64` so every `u32` odd overflow puts the extra hidden
+        // texel before the crop (matching `image_rect` and spare-margin rounding) without `f32`
+        // drift, and clamp to `hidden.floor()` so near-integer boxes never push the end past `n`.
+        let start = (hidden * f64::from(k)).round().clamp(0.0, hidden.floor());
+        let end = (start + vis).min(n);
+        ((start / n) as f32, (end / n) as f32)
+    };
+    let (x0, x1) = axis(size.0, shown[0], share[0]);
+    let (y0, y1) = axis(size.1, shown[1], share[1]);
+    [x0, y0, x1, y1]
 }
 
 /// The visible fraction `[a, b]` of an axis when `span` of it shows and `share` of the hidden part lies before.
@@ -616,7 +649,7 @@ pub fn image_rect(node: [f32; 4], source: [u32; 2], fit: SurfaceFit, place: Surf
     let x = nx + (nw - w) * kx;
     let y = ny + (nh - h) * ky;
     // At unit scale favour sharp shared text over a subpixel translation of its image.
-    let rect = if (scale - 1.0).abs() < 1e-6 { [x.round(), y.round(), w, h] } else { [x, y, w, h] };
+    let rect = if (scale - 1.0).abs() < UNIT_SCALE_EPS { [x.round(), y.round(), w, h] } else { [x, y, w, h] };
     if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
         rect
     } else {
