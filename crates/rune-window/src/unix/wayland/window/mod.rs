@@ -457,6 +457,20 @@ impl WindowBackend for WaylandWindow {
         let _ = purpose;
     }
 
+    fn set_ime_private(&self, private: bool) {
+        #[cfg(feature = "wayland-full")]
+        {
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.ime_private != private {
+                st.ime_private = private;
+                st.ime_config_dirty = true;
+                self.wake_pipe.wake();
+            }
+        }
+        #[cfg(not(feature = "wayland-full"))]
+        let _ = private;
+    }
+
     fn focus_window(&self) {}
 
     fn has_focus(&self) -> bool {

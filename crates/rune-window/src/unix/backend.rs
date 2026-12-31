@@ -270,6 +270,7 @@ impl WindowBackend for UnixWindow {
     fn set_ime_cursor_area(&self, position: Position, size: Size) { match_unix!(self, w => w.set_ime_cursor_area(position, size)) }
     fn set_ime_allowed(&self, allowed: bool) { match_unix!(self, w => w.set_ime_allowed(allowed)) }
     fn set_ime_purpose(&self, purpose: ImePurpose) { match_unix!(self, w => w.set_ime_purpose(purpose)) }
+    fn set_ime_private(&self, private: bool) { match_unix!(self, w => w.set_ime_private(private)) }
     fn focus_window(&self) { match_unix!(self, w => w.focus_window()) }
     fn has_focus(&self) -> bool { match_unix!(self, w => w.has_focus()) }
     fn request_user_attention(&self, request_type: Option<UserAttentionType>) { match_unix!(self, w => w.request_user_attention(request_type)) }

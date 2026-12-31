@@ -126,6 +126,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         self.ime_area = None;
         self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
         self.edit.ime_purpose = crate::ImePurpose::Normal;
+        self.edit.ime_private = false;
         let now = self.t;
         let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
         let glyph_count = 0usize;

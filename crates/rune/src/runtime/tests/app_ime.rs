@@ -504,6 +504,53 @@ fn memo_reuse_updates_when_ime_purpose_changes() {
     assert_eq!(rt.core().edit.ime_purpose, crate::ImePurpose::Normal);
 }
 
+#[test]
+fn private_input_reaches_runtime_memo_and_ime_sync() {
+    assert!(el().private_input(false).cold.is_empty(), "private_input(false) must not allocate cold storage");
+
+    struct S {
+        private: bool,
+        field: TextEdit,
+        show_field: bool,
+        field_private: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let caret = crate::memo("priv-caret", (), || {
+            el().key("caret").absolute(12.0, 16.0).size(2.0, 18.0).ime_cursor()
+        })
+        .private_input(s.private);
+        let mut root = el().size(200.0, 100.0).child(caret);
+        if s.show_field {
+            root = root.child(
+                text_input(&s.field, TextStyle::new(14.0, 400.0))
+                    .key("f").size(160.0, 28.0).single_line()
+                    .private_input(s.field_private)
+                    .on_edit(|st: &mut S| &mut st.field),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        S { private: false, field: TextEdit::default(), show_field: false, field_private: false },
+        view, (200.0, 100.0), Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.core().ime_private());
+
+    rt.update(|s, tx| { s.private = true; tx.instant(); });
+    rt.frame(0.0);
+    assert!(rt.core().ime_private());
+
+    // Focused ordinary text_input overrides a private ime_cursor, and turning it on flips back.
+    rt.update(|s, tx| { s.show_field = true; s.field.focused = true; tx.instant(); });
+    rt.frame(0.0);
+    assert!(!rt.core().ime_private());
+    rt.update(|s, tx| { s.field_private = true; tx.instant(); });
+    rt.frame(0.0);
+    assert!(rt.core().ime_private());
+}
+
 /// A field the app lays out (`El::text_geometry`): the input method's area follows the app's
 /// lines, not the field's own layout, the clause being converted too; screen readers' caret too.
 #[test]

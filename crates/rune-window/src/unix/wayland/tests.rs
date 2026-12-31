@@ -166,6 +166,18 @@ fn wayland_text_input_end_to_end_leave_disables_on_wire_and_refocuses() {
     assert_eq!(direct.events, vec![(wid, Ime::Enabled)]);
 }
 
+#[cfg(feature = "wayland-full")]
+#[test]
+fn wayland_content_type_private_sets_sensitive_data_without_hiding_text() {
+    use rune_wayland::wp::text_input::zv3::client::zwp_text_input_v3::{ContentHint as H, ContentPurpose as P};
+    use super::seat::text_input::content_type_for as ct;
+    assert_eq!(ct(ImePurpose::Normal, false), (H::None, P::Normal));
+    assert_eq!(ct(ImePurpose::Normal, true), (H::SensitiveData, P::Normal));
+    assert_eq!(ct(ImePurpose::Terminal, true), (H::SensitiveData, P::Terminal));
+    assert_eq!(ct(ImePurpose::Password, false), (H::HiddenText | H::SensitiveData, P::Password));
+    assert_eq!(ct(ImePurpose::Password, true), (H::HiddenText | H::SensitiveData, P::Password));
+}
+
 #[test]
 fn xdg_min_max_normalization_clamps_negatives_overflow_and_inverted_axes() {
     assert_eq!(

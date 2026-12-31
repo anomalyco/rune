@@ -871,3 +871,15 @@ fn ime_sync_note_ime_tracks_same_turn_preedit_and_commit_across_focus_moves() {
         assert!(ime_ops(was, step).is_empty());
     }
 }
+
+#[test]
+fn take_private_change_dedups_and_resends_after_clear_when_private() {
+    let mut sync = ImeSync::default();
+    assert_eq!(sync.take_private_change(false), None);
+    assert_eq!(sync.take_private_change(true), Some(true));
+    assert_eq!(sync.take_private_change(true), None);
+    sync.clear();
+    assert_eq!(sync.take_private_change(false), Some(false));
+    sync.clear();
+    assert_eq!(sync.take_private_change(false), None);
+}

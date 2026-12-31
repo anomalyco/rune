@@ -182,6 +182,48 @@ impl El {
         }
         self
     }
+    /// Ask the platform input method not to learn from or store text typed into this
+    /// [`text_input`](crate::text_input) or [`Self::ime_cursor`] caret, without masking the text
+    /// like [`Self::secure`].
+    ///
+    /// Useful for visible, non-password fields such as private-window searches, private chats,
+    /// recovery phrases, and one-time codes. Off by default (`false`), and always treated as on
+    /// for [`Self::secure`] fields (including fields inside a secure subtree) and
+    /// [`ImePurpose::Password`](crate::ImePurpose::Password) carets.
+    ///
+    /// This is a request, not a guarantee: individual input methods may ignore it.
+    ///
+    /// - **Android** (API 26+): sets `EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING` without
+    ///   changing `inputType`.
+    /// - **Wayland** (windows using `zwp_text_input_v3`): adds `content_hint.sensitive_data` while
+    ///   keeping the field's `content_purpose` and leaving `hidden_text` unset. Layer-shell
+    ///   overlays do not yet forward this hint.
+    /// - **iOS, macOS, Windows, X11, and web**: currently a no-op because public UIKit, AppKit,
+    ///   and HTML expose no non-masking no-learning hint, and Windows uses IMM32 rather than TSF
+    ///   input scopes. Pair with [`Self::autocorrect`], [`Self::autofill`], or
+    ///   [`Self::writing_tools`] when you also want to suppress suggestions, autofill, or Writing
+    ///   Tools.
+    ///
+    /// ```
+    /// # use rune::{TextEdit, TextStyle, text_input};
+    /// # let edit = TextEdit::default();
+    /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+    ///     .single_line()
+    ///     .private_input(true);
+    /// ```
+    pub fn private_input(mut self, on: bool) -> Self {
+        if let Some(input) = self
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.input.as_deref_mut())
+        {
+            input.private_input = on;
+        }
+        if on || self.cold.private_input {
+            self.cold_mut().private_input = on;
+        }
+        self
+    }
     /// Mark the drawn, ancestor-clipped rectangle as native overlay input. Does not add a handler.
     pub fn hit(mut self) -> Self {
         self.vis_flags.set(VisualFlags::HIT, true);

@@ -119,6 +119,7 @@ pub(crate) trait WindowBackend: Send + Sync {
     fn set_ime_cursor_area(&self, position: Position, size: Size);
     fn set_ime_allowed(&self, allowed: bool);
     fn set_ime_purpose(&self, _purpose: ImePurpose) {}
+    fn set_ime_private(&self, _private: bool) {}
     fn focus_window(&self);
     fn has_focus(&self) -> bool;
     fn request_user_attention(&self, _request_type: Option<UserAttentionType>) {}

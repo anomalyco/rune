@@ -136,7 +136,7 @@ fn assert_nodes_match_iter<'a>(
         assert_eq!(a.directed(), b.directed(), "node {i} directed");
         assert_eq!(a.pin(), b.pin(), "node {i} pin");
         assert_eq!(a.ime_option_as_alt(), b.ime_option_as_alt(), "node {i} ime_option_as_alt");
-        assert_eq!(a.ime_purpose(), b.ime_purpose(), "node {i} ime_purpose");
+        assert_eq!(a.ime_purpose(), b.ime_purpose(), "node {i} ime_purpose"); assert_eq!(a.private_input(), b.private_input(), "node {i} private_input");
         assert_eq!(a.cold.is_empty(), b.cold.is_empty(), "node {i} cold empty");
         assert_eq!(a.transition(), b.transition(), "node {i} transition");
         assert_eq!(a.frame_motion(), b.frame_motion(), "node {i} frame_motion");
@@ -1098,7 +1098,7 @@ fn inline_transition_presets_skip_node_cold_and_preserve_semantics() {
         text_wrap: None,
         memo: None,
         window_drag: crate::el::WindowDrag::None,
-        ime_purpose: crate::ImePurpose::Normal,
+        ime_purpose: crate::ImePurpose::Normal, private_input: false,
         motion_overflow: None,
         hover_within_overflow: None,
         lang_overflow: None,

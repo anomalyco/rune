@@ -134,6 +134,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub option_as_alt: OptionAsAlt,
     /// `El::ime_purpose`.
     #[doc(hidden)] pub ime_purpose: ImePurpose,
+    /// `El::private_input`.
+    #[doc(hidden)] pub private_input: bool,
     /// `El::window_drag_only` / `El::window_drag_thresholded` / `El::window_resize` mode, read when `ElFlags` holds the cold drag tag.
     #[doc(hidden)] pub window_drag_cold: WindowDrag,
     pub transition_motion: Option<Box<(Anim, Anim)>>,

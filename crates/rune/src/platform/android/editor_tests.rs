@@ -921,3 +921,71 @@ fn android_runtime_dynamic_autocap_and_autocorrect_restart_ime() {
         [Effect::SetIme { editor: Some(updated), restart: true }],
     );
 }
+
+#[test]
+fn android_private_input_sets_no_personalized_learning_without_masking() {
+    struct Form {
+        field: TextEdit,
+        secret: TextEdit,
+        private: bool,
+        no_correct: bool,
+        caret: Option<(bool, crate::ImePurpose)>,
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        if let Some((private, purpose)) = s.caret {
+            return col().size(320.0, 120.0).child(
+                el().key("caret").size(2.0, 18.0).ime_cursor().private_input(private).ime_purpose(purpose),
+            );
+        }
+        let mut f = text_input(&s.field, TextStyle::new(16.0, 400.0))
+            .key("field").size(260.0, 40.0).single_line()
+            .private_input(s.private).on_edit(|st: &mut Form| &mut st.field);
+        if s.no_correct { f = f.autocorrect(false); }
+        let sec = text_input(&s.secret, TextStyle::new(16.0, 400.0))
+            .key("secret").size(260.0, 40.0).single_line()
+            .secure().private_input(false).on_edit(|st: &mut Form| &mut st.secret);
+        col().size(320.0, 120.0).child(f).child(sec)
+    }
+
+    let base = base_options();
+    let mut host = attach_resumed_host();
+    let mut rt = Runtime::new(
+        Form { field: TextEdit::default(), secret: TextEdit::default(), private: false, no_correct: false, caret: None },
+        view, (320.0, 120.0), Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    tap_key(&mut rt, 1, "field", 0.0);
+    let plain = active_editor_config(rt.core()).unwrap();
+    assert_eq!((plain.input_type, plain.ime_options), (TYPE_CLASS_TEXT, base | IME_ACTION_DONE));
+    let _ = sync_host(&mut rt, &mut host);
+
+    rt.update(|s, _| s.private = true);
+    rt.frame(0.016);
+    let priv_cfg = active_editor_config(rt.core()).unwrap();
+    assert_eq!((priv_cfg.input_type, priv_cfg.ime_options), (TYPE_CLASS_TEXT, base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE));
+    assert_eq!(sync_host(&mut rt, &mut host), [Effect::SetIme { editor: Some(priv_cfg), restart: true }]);
+
+    rt.update(|s, _| s.no_correct = true);
+    rt.frame(0.032);
+    let quiet = active_editor_config(rt.core()).unwrap();
+    assert_eq!((quiet.input_type, quiet.ime_options), (TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_NO_SUGGESTIONS, base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE));
+
+    rt.update(|s, _| { s.private = false; s.no_correct = false; });
+    rt.frame(0.048);
+    assert_eq!(active_editor_config(rt.core()).unwrap().ime_options, base | IME_ACTION_DONE);
+
+    tap_key(&mut rt, 2, "secret", 0.064);
+    let sec = active_editor_config(rt.core()).unwrap();
+    assert_eq!((sec.input_type, sec.ime_options), (TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_PASSWORD, base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE));
+
+    for (private, purpose, expect_flag) in [
+        (false, crate::ImePurpose::Normal, false),
+        (true, crate::ImePurpose::Normal, true),
+        (false, crate::ImePurpose::Password, true),
+    ] {
+        rt.update(|s, tx| { s.caret = Some((private, purpose)); tx.blur(); tx.instant(); });
+        rt.frame(0.08);
+        let cfg = active_editor_config(rt.core()).unwrap();
+        assert_eq!(cfg.ime_options & IME_FLAG_NO_PERSONALIZED_LEARNING != 0, expect_flag, "caret ({private}, {purpose:?})");
+    }
+}

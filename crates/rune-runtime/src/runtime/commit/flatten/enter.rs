@@ -59,7 +59,7 @@ pub(super) struct NodeHeader {
     pub(super) static_scale: f32,
     pub(super) time_scale: f32,
     pub(super) option_as_alt: crate::el::OptionAsAlt,
-    pub(super) ime_purpose: crate::ImePurpose,
+    pub(super) ime_purpose: crate::ImePurpose, pub(super) private_input: bool,
     pub(super) window_drag: crate::el::WindowDrag,
     pub(super) virtual_list: bool,
     pub(super) virtual_items: bool,
@@ -416,7 +416,7 @@ pub(super) fn enter_node_prefix(
     let static_scale = el_ref.scale;
     let time_scale = el_ref.cold.time_scale;
     let option_as_alt = el_ref.cold.option_as_alt;
-    let ime_purpose = el_ref.cold.ime_purpose;
+    let (ime_purpose, private_input) = (el_ref.cold.ime_purpose, el_ref.cold.private_input);
     let window_drag = el_ref.window_drag_mode();
     let virtual_list = el_ref.cold.virtual_estimate.is_some();
     let virtual_items = el_ref.cold.virtual_items.is_some();
@@ -484,7 +484,7 @@ pub(super) fn enter_node_prefix(
             static_scale,
             time_scale,
             option_as_alt,
-            ime_purpose,
+            ime_purpose, private_input,
             window_drag,
             virtual_list,
             virtual_items,
@@ -565,7 +565,7 @@ pub(super) fn push_flattened_node(
         static_scale,
         time_scale,
         option_as_alt,
-        ime_purpose,
+        ime_purpose, private_input,
         window_drag,
         virtual_list,
         virtual_items,
@@ -594,7 +594,7 @@ pub(super) fn push_flattened_node(
         && trace_namespace.is_none() && text_wrap.is_none()
         && memo.is_none()
         && window_drag == crate::el::WindowDrag::None
-        && ime_purpose == crate::ImePurpose::Normal
+        && ime_purpose == crate::ImePurpose::Normal && !private_input
         && motion_overflow.is_none()
         && hover_within_overflow.is_none()
         && lang_overflow.is_none() && font_synthesis.is_all()
@@ -621,7 +621,7 @@ pub(super) fn push_flattened_node(
                 trace_namespace, text_wrap,
                 memo,
                 window_drag,
-                ime_purpose,
+                ime_purpose, private_input,
                 motion_overflow,
                 hover_within_overflow,
                 lang_overflow, font_synthesis,

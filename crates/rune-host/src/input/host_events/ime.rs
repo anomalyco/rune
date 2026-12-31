@@ -111,6 +111,8 @@ impl Default for ImeSync {
 impl ImeSync {
     const FLAG_COMPOSING: u8 = 1 << 0;
     const FLAG_HAS_FOCUS_GEN: u8 = 1 << 1;
+    const FLAG_PRIVATE: u8 = 1 << 2;
+    const FLAG_PRIVATE_UNKNOWN: u8 = 1 << 3;
 
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -136,6 +138,23 @@ impl ImeSync {
         self.focus_gen = next;
         self.flags |= Self::FLAG_HAS_FOCUS_GEN;
         had.then_some(prev)
+    }
+
+    /// Returns `Some(want)` when the host window's cached IME private-input hint differs from
+    /// `want` (or is unknown after [`Self::clear`]), updating the cached bit.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub fn take_private_change(&mut self, want: bool) -> Option<bool> {
+        let unknown = (self.flags & Self::FLAG_PRIVATE_UNKNOWN) != 0;
+        let cur = (self.flags & Self::FLAG_PRIVATE) != 0;
+        if !unknown && cur == want {
+            return None;
+        }
+        self.flags &= !(Self::FLAG_PRIVATE | Self::FLAG_PRIVATE_UNKNOWN);
+        if want {
+            self.flags |= Self::FLAG_PRIVATE;
+        }
+        Some(want)
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -181,13 +200,18 @@ impl ImeSync {
     #[doc(hidden)] pub fn clear(&mut self) {
         let purpose =
             (self.purpose == Some(crate::ImePurpose::Normal)).then_some(crate::ImePurpose::Normal);
+        let private_unknown = if (self.flags & (Self::FLAG_PRIVATE | Self::FLAG_PRIVATE_UNKNOWN)) != 0 {
+            Self::FLAG_PRIVATE_UNKNOWN
+        } else {
+            0
+        };
         *self = Self {
             allowed: ImeAllowed::Disabled,
             platform: PlatformIme::Disabled,
             purpose,
             dead_key: Default::default(),
             focus_gen: self.focus_gen,
-            flags: self.flags & Self::FLAG_HAS_FOCUS_GEN,
+            flags: (self.flags & Self::FLAG_HAS_FOCUS_GEN) | private_unknown,
         };
     }
 
@@ -622,6 +646,9 @@ fn windows_active_layout_uses_ime() -> bool {
     #[cfg(target_os = "windows")]
     if ime_allowed {
         crate::platform::ime::sync(window, rt.ime_text());
+    }
+    if ime_allowed && let Some(private) = ime_state.take_private_change(rt.ime_private()) {
+        window.set_ime_private(private);
     }
     let mut cursor_area = None;
     for op in ime_ops(was_associated, step) {

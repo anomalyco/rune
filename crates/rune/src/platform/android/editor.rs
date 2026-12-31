@@ -87,6 +87,15 @@ impl EditorConfig {
         self
     }
 
+    /// Returns a copy of this configuration with `IME_FLAG_NO_PERSONALIZED_LEARNING` set when
+    /// `private` is `true` (keeping it set if already enabled for a secure field).
+    pub(crate) const fn with_private_input(mut self, private: bool) -> Self {
+        if private {
+            self.ime_options |= IME_FLAG_NO_PERSONALIZED_LEARNING;
+        }
+        self
+    }
+
     /// Returns the Android autofill hint string for `self.autofill`, if any.
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(crate) const fn autofill_hint(self) -> Option<&'static str> {
@@ -247,10 +256,13 @@ pub(crate) fn active_editor_config(rt: &RuntimeCore) -> Option<EditorConfig> {
             rt.focused_editable_accepts_content(),
             rt.focused_editable_autocapitalize(),
             rt.focused_editable_autocorrect(),
-        );
+        )
+        .map(|cfg| cfg.with_private_input(rt.focused_editable_private_input()));
     }
     rt.ime_area.map(|_| {
-        EditorConfig::default_multiline().with_accepts_content(rt.accepts_commit_content())
+        EditorConfig::default_multiline()
+            .with_accepts_content(rt.accepts_commit_content())
+            .with_private_input(rt.ime_private())
     })
 }
 

@@ -410,7 +410,7 @@ impl Empty for ElRare {
         ride_bottom: None, role: "group", live: Vec::new(), above: None, above_boundary: None,
         portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
         animated_changes: false, unmirrored: false, lang: None, text_wrap: None, font_synthesis: None, width_leads: false, instant_entrances: false, mount_whole: false, modal_exempt: false, contents: false, option_as_alt: OptionAsAlt::None,
-        ime_purpose: ImePurpose::Normal, window_drag_cold: WindowDrag::None, transition_motion: None,
+        ime_purpose: ImePurpose::Normal, private_input: false, window_drag_cold: WindowDrag::None, transition_motion: None,
         transition_opacity_motion: None, enter_in_instant: false, opacity_in_unprompted: false, matched: None,
         matched_motion: None, wheel_scrolls: None, stick_bottom_stop: None, maintain_visible: None, scroll_snap: None, scroll_physics: None, key_scroll: None, focus_reveal: None,
         on_path: None, sticky: None,
