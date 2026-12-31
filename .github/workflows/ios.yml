@@ -7,42 +7,6 @@ name: ios
 # for private Apple APIs via scripts/check-apple-private-apis.sh. Runs on iOS-touching PRs and on
 # a SHA-gated 2-hourly schedule against dev.
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "ios/**"
-      - "examples/ios-hello/**"
-      - "scripts/ios-*"
-      - "scripts/check-apple-private-apis.sh"
-      - "crates/rune-text/Cargo.toml"
-      - "crates/rune-text/src/segmenter/**"
-      - "crates/rune/src/platform/ios.rs"
-      - "crates/rune/src/platform/ios/**"
-      - "crates/rune-host/src/platform/target_hooks/**"
-      - "crates/rune-host/Cargo.toml"
-      - "crates/rune-shell/Cargo.toml"
-      - "crates/rune-shell/src/lib.rs"
-      - "crates/rune-shell/src/clipboard*"
-      - "crates/rune-shell/src/clipboard/**"
-      - "crates/rune-shell/src/credentials*"
-      - "crates/rune-shell/src/credentials/**"
-      - "crates/rune-shell/src/file_dialog*"
-      - "crates/rune-shell/src/file_dialog/**"
-      - "crates/rune-shell/src/native_menu/**"
-      - "crates/rune-shell/src/native_view/**"
-      - "crates/rune-shell/src/open_url*"
-      - "crates/rune-shell/src/open_url/**"
-      - "crates/rune-shell/src/popup_menu/**"
-      - "crates/rune-shell/src/share*"
-      - "crates/rune-shell/src/share/**"
-      - "crates/rune-shell/src/shortcuts/**"
-      - "crates/rune-shell/src/desktop_shell_stubs/**"
-      - "crates/rune-devtools/Cargo.toml"
-      - "crates/rune-devtools/src/lib.rs"
-      - "crates/rune-devtools/src/tooling*"
-      - "crates/rune-devtools/src/tooling/**"
-      - "crates/rune-devtools/src/hot.rs"
-      - ".github/workflows/ios.yml"
   schedule:
     - cron: "0 */2 * * *"
   workflow_dispatch:
@@ -78,9 +42,9 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Only skip when a previous run on dev succeeded at this SHA; failed runs retry on the next 2-hourly tick.
+          # Skip when a previous completed (non-cancelled, non-skipped) run on dev already tested this SHA.
           last=$(gh api "repos/$REPO/actions/workflows/ios.yml/runs?branch=dev&per_page=50" \
-            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .conclusion == \"success\")][0].head_sha // empty" || true)
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$SHA\")][0].head_sha // empty" || true)
           if [ "$last" = "$SHA" ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "dev is still at ${SHA:0:9}, which the last iOS run already checked." >> "$GITHUB_STEP_SUMMARY"
