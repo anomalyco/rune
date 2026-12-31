@@ -175,6 +175,7 @@ fn capture_early_snapshot(
             && state.target_rendered_frame == Some(k)
             && state.cpu.is_none()
             && no_lights
+            && !rune_host::app::headless_run::has_headless_popup_snapshots()
             && let Some(g) = state.gpu.as_deref()
             && !g.target.has_readback()
             && super::capture::is_passthrough_rgba8(g.target_format)
@@ -203,6 +204,7 @@ fn capture_early_snapshot(
                 super::paint_traffic_lights(&mut px, state.wp, state.hp, state.scale, &lights);
                 super::chrome::report_traffic_light_overlaps(rt, &lights);
             }
+            rune_host::app::headless_run::composite_headless_popups_rgba8(&mut px, state.wp, state.hp, state.scale);
             let rect = crate::tooling::crop::snap_rect(rt, state.args, state.scale, (state.wp, state.hp))?
                 .unwrap_or([0, 0, state.wp, state.hp]);
             let cropped = (rect != [0, 0, state.wp, state.hp]).then(|| crate::tooling::crop::crop(&px, state.wp, rect));

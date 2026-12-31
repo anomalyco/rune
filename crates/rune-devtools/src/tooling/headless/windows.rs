@@ -142,6 +142,7 @@ impl HostedWindow {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
         rune_host::app::headless_run::note_headless_runtime();
+        rune_host::app::headless_run::set_headless_popup_viewport(Some((size.0, size.1, scale)));
         let (spec, mut rt, shared, shortcuts, menus) = {
             let _startup = observability.scope_stages(None);
             let (spec, state, shared, mut runtime) = app

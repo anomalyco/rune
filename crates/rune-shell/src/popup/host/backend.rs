@@ -417,11 +417,29 @@ impl PopupBackend for UnsupportedBackend {
         all(unix, not(target_os = "ios"), not(target_os = "android"))
     )))]
     Unsupported(UnsupportedBackend),
+    Simulated(Box<super::simulated::SimulatedBackend>),
     #[cfg(any(test, feature = "test-hooks"))]
     Mock(Box<dyn PopupBackend>),
 }
 
 impl HostBackend {
+    #[doc(hidden)] pub fn native(host_id: u64) -> Self {
+        let _ = host_id;
+        #[cfg(target_os = "macos")]
+        { Self::Mac(MacBackend::new(host_id)) }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        { Self::Unix(super::unix::UnixDesktopBackend::new(host_id)) }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
+        { Self::Wayland(WaylandBackend::new(host_id)) }
+        #[cfg(target_os = "windows")]
+        { Self::Win32(Win32Backend::new()) }
+        #[cfg(not(any(
+            target_os = "windows",
+            all(unix, not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        { Self::Unsupported(UnsupportedBackend) }
+    }
+
     #[doc(hidden)] pub fn as_ref(&self) -> &dyn PopupBackend {
         match self {
             #[cfg(target_os = "macos")]
@@ -437,6 +455,7 @@ impl HostBackend {
                 all(unix, not(target_os = "ios"), not(target_os = "android"))
             )))]
             Self::Unsupported(b) => b,
+            Self::Simulated(b) => &**b,
             #[cfg(any(test, feature = "test-hooks"))]
             Self::Mock(b) => &**b,
         }
@@ -457,6 +476,7 @@ impl HostBackend {
                 all(unix, not(target_os = "ios"), not(target_os = "android"))
             )))]
             Self::Unsupported(b) => b,
+            Self::Simulated(b) => &mut **b,
             #[cfg(any(test, feature = "test-hooks"))]
             Self::Mock(b) => &mut **b,
         }

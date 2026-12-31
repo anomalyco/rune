@@ -457,7 +457,6 @@ impl PopupContent {
         self.inner.core_mut()
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn core(&self) -> &RuntimeCore {
         self.inner.core()
     }

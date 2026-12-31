@@ -19,27 +19,15 @@ mod clipboard;
 #[doc(hidden)] pub mod input;
 #[doc(hidden)] pub mod motion;
 #[doc(hidden)] pub mod runtime;
+#[doc(hidden)] pub mod simulated;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[doc(hidden)] pub mod unix;
 #[cfg(not(any(test, feature = "test-hooks", target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
 #[allow(unused_imports)] use backend::BackendOpenRequest;
 use backend::HostBackend;
-#[cfg(target_os = "macos")]
-use backend::MacBackend;
 #[doc(hidden)] pub use backend::PresentOutcome;
-#[cfg(not(any(
-    target_os = "windows",
-    all(unix, not(target_os = "ios"), not(target_os = "android"))
-)))]
-use backend::UnsupportedBackend;
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
-use backend::WaylandBackend;
-#[cfg(target_os = "windows")]
-use backend::Win32Backend;
 #[cfg(any(test, feature = "test-hooks", target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 #[doc(hidden)] pub use backend::{BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupBackend};
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-use unix::UnixDesktopBackend;
 use content::PopupContent;
 use input::HostPointerFocus;
 use motion::PopupClock;
@@ -208,22 +196,17 @@ impl Default for PopupHost {
 
 impl PopupHost {
     /// Creates an unbound [`PopupHost`] (call [`Self::bind_window`] before opening native popups).
+    ///
+    /// Inside a headless runtime (`App::headless_runtime`, `HeadlessStepper`, or `--snap`),
+    /// automatically adopts the simulated backend sized to the headless window's viewport so
+    /// popups can open, place, receive input, and appear in snapshots without a display.
     pub fn new() -> Self {
-        let _host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
-        #[cfg(target_os = "macos")]
-        let backend = HostBackend::Mac(MacBackend::new(_host_id));
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-        let backend = HostBackend::Unix(UnixDesktopBackend::new(_host_id));
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
-        let backend = HostBackend::Wayland(WaylandBackend::new(_host_id));
-        #[cfg(target_os = "windows")]
-        let backend = HostBackend::Win32(Win32Backend::new());
-        #[cfg(not(any(
-            target_os = "windows",
-            all(unix, not(target_os = "ios"), not(target_os = "android"))
-        )))]
-        let backend = HostBackend::Unsupported(UnsupportedBackend);
-        Self::from_backend(backend)
+        let host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((w, h, scale)) = rune_host::app::headless_run::headless_popup_viewport() {
+            return Self::from_simulated_viewport(host_id, (w, h), scale);
+        }
+        Self::from_backend(HostBackend::native(host_id))
     }
 
     /// Creates a [`PopupHost`] bound to `parent`. Serial capture stays lazy until a grabbing popup

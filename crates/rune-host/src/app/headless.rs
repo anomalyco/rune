@@ -89,6 +89,7 @@ impl<S: 'static> App<S> {
             .filter_map(|w| w.into_shared_spec::<S>().ok())
             .collect();
         super::headless_run::note_headless_runtime();
+        super::headless_run::set_headless_popup_viewport(Some((size.0, size.1, env.scale)));
         let (spec, state, shared, mut runtime) = self.into_parts(None);
         runtime.respect_user_font_smoothing = false;
         let woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

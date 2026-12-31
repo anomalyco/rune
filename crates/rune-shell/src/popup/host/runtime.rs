@@ -83,10 +83,7 @@ fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f32)> {
 }
 
 #[doc(hidden)] pub trait PopupRuntimeOps {
-    #[cfg(any(test, feature = "test-hooks"))]
-    fn core(&self) -> &RuntimeCore {
-        unreachable!("test-only hook")
-    }
+    fn core(&self) -> &RuntimeCore;
     #[cfg(any(test, feature = "test-hooks"))]
     fn window_focused(&self) -> bool {
         unreachable!("test-only hook")
@@ -123,7 +120,6 @@ fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f32)> {
 }
 
 impl<S: 'static> PopupRuntimeOps for TypedPopupRuntime<S> {
-    #[cfg(any(test, feature = "test-hooks"))]
     fn core(&self) -> &RuntimeCore {
         self.rt.core()
     }
