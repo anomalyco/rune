@@ -159,7 +159,7 @@ const COMMON_FALLBACK_SAMPLES: [(char, Option<&'static str>); 9] = [
 /// (4 MiB). Font files instead load lazily on first cache miss via `blobs::load_blob` using these
 /// cached paths.
 fn preload_common_fallbacks() {
-    for &name in super::LINUX_SYMBOL_FAMILIES {
+    for &name in super::LINUX_SYMBOL_FAMILIES.iter().chain(super::LINUX_EMOJI_FAMILIES) {
         if !super::system_fonts_enabled() {
             return;
         }
