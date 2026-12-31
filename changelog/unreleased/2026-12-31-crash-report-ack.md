@@ -1,0 +1,1 @@
+- `rune`, `rune-host`: added `PendingCrashReport`, `peek_crash_reports`, `peek_crash_reports_in`, `acknowledge_crash_report`, and `acknowledge_crash_report_in` so apps can read queued crash reports and remove each one only after saving it, while keeping `take_crash_reports`, `take_crash_reports_in`, and `App::on_crash` unchanged. (#13866)
