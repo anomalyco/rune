@@ -381,3 +381,41 @@ fn memo_and_commit_diff_percent_vs_point_transitions_and_preserve_struct_sizes()
         assert_close(rect_of(&rt, "basis-box")[2], want_basis, label);
     }
 }
+
+#[test]
+fn content_sized_column_keeps_growing_child_width_and_stretched_row_height() {
+    fn view(state: &(Option<f32>, &'static str), _: &mut Cx<(Option<f32>, &'static str)>) -> El {
+        let (child_w, reply_text) = *state;
+        let snippet = crate::text("Short quoted line here")
+            .wrap_anywhere()
+            .max_lines(2)
+            .w_full();
+        let mut inner = col().grow(1.0).min_w(0.0).child(snippet);
+        if let Some(w) = child_w {
+            inner = inner.w(w);
+        }
+        let quote = row().shrink().child(inner);
+        let reply = crate::text(reply_text).key("reply").wrap_anywhere();
+        let bubble = col().key("bubble").shrink().child(quote).child(reply);
+        row().child(col().items_start().shrink().child(bubble))
+    }
+
+    let mut short_rt = Runtime::new((Some(180.0), "Ok."), view, (620.0, 400.0), Env::new(true, 2.0));
+    short_rt.frame(0.0);
+    assert!(!short_rt.animating());
+    assert_close(short_rt.presented("bubble").unwrap().0[2], 180.0, "short reply keeps w(180)");
+
+    for child_w in [Some(180.0), Some(60.0), None] {
+        let mut wide_rt = Runtime::new(
+            (child_w, "Pick the option with the crisp outer border."),
+            view,
+            (620.0, 400.0),
+            Env::new(true, 2.0),
+        );
+        wide_rt.frame(0.0);
+        assert!(!wide_rt.animating());
+        let [_, by, _, bh] = wide_rt.presented("bubble").unwrap().0;
+        let [_, ry, _, rh] = wide_rt.presented("reply").unwrap().0;
+        assert_close(by + bh - (ry + rh), 0.0, "no empty space below last child");
+    }
+}
