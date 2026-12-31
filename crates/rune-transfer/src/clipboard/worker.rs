@@ -240,7 +240,11 @@ impl WorkerSlot {
         }
         let wait = super::process::clamp_handoff_timeout(timeout)
             .saturating_add(Duration::from_millis(150));
-        match rx.recv_timeout(wait) {
+        #[cfg(target_os = "macos")]
+        let received = super::macos::recv_pumping(&rx, wait);
+        #[cfg(not(target_os = "macos"))]
+        let received = rx.recv_timeout(wait);
+        match received {
             Ok(outcome) => outcome,
             Err(mpsc::RecvTimeoutError::Timeout) => ClipboardHandoffOutcome::TimedOut,
             Err(mpsc::RecvTimeoutError::Disconnected) => ClipboardHandoffOutcome::Skipped,
@@ -248,10 +252,15 @@ impl WorkerSlot {
     }
 
     pub(super) fn shutdown(&self) {
-        self.slot.shutdown_with_timeout(
-            TrackedRequest::untracked(Request::Shutdown),
-            super::process::shutdown_join_bound(),
-        );
+        let msg = TrackedRequest::untracked(Request::Shutdown);
+        let bound = super::process::shutdown_join_bound();
+        #[cfg(target_os = "macos")]
+        if super::macos::is_main_thread() {
+            let _waiter = super::macos::enter_main_waiter();
+            self.slot.shutdown_with_pump(msg, bound, super::macos::drain_pending);
+            return;
+        }
+        self.slot.shutdown_with_timeout(msg, bound);
     }
 
     #[cfg(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "android"))))]

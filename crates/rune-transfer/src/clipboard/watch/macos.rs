@@ -38,6 +38,13 @@ impl MacClipboardWatch {
         let thread = std::thread::Builder::new()
             .name("rune-clip-watch".into())
             .spawn(move || {
+                struct WakeOnExit;
+                impl Drop for WakeOnExit {
+                    fn drop(&mut self) {
+                        crate::clipboard::macos::notify_main_waiters();
+                    }
+                }
+                let _wake = WakeOnExit;
                 let mut guard = lock(&stop_bg.stopped);
                 while !*guard {
                     let (next_guard, _) = stop_bg
@@ -65,11 +72,11 @@ impl Drop for MacClipboardWatch {
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != std::thread::current().id()
         {
-            thread.join().ok();
+            crate::clipboard::macos::join_pumping(thread);
         }
     }
 }
 
 fn poll_pasteboard_revision() -> Option<u64> {
-    rune_objc::autoreleasepool(crate::clipboard::native::revision)
+    crate::clipboard::native::revision()
 }

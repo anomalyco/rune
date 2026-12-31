@@ -322,7 +322,7 @@ fn system_clipboard_revision_matches_platform_support() {
     {
         // Without a window server session (ssh to a Mac no one is logged in to) there is no
         // pasteboard, and so no counter.
-        if native::general_pasteboard().is_some() {
+        if native::with_general_pasteboard(|_| ()).is_some() {
             assert!(first.is_some() && second.is_some());
         } else {
             assert_eq!((first, second), (None, None));

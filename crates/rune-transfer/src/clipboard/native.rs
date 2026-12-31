@@ -246,56 +246,82 @@ struct MacBoard;
 #[cfg(target_os = "macos")]
 impl MacBoard {
     fn open() -> Option<Self> {
-        general_pasteboard().map(|_| Self)
+        with_general_pasteboard(|_| ()).map(|()| Self)
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Backend for MacBoard {
     fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
-        let pb = general_pasteboard().ok_or_else(|| "system pasteboard unavailable".to_string())?;
+        let unavailable = || "system pasteboard unavailable".to_string();
         if copy.clear_after.is_none() && copy.content.is_rich() {
-            macos::write(&pb, &copy.content)
+            let content = copy.content.clone();
+            let tiff = macos::prepare_content_tiff(&content);
+            with_general_pasteboard(move |pb| macos::write_prepared(pb, &content, tiff.as_deref()))
+                .ok_or_else(unavailable)?
         } else {
-            macos::write_text(&pb, copy.content.text(), copy.clear_after.is_some())
+            let text = Zeroizing::new(copy.content.text().to_owned());
+            let concealed = copy.clear_after.is_some();
+            with_general_pasteboard(move |pb| macos::write_text(pb, &text, concealed))
+                .ok_or_else(unavailable)?
         }
     }
 
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
-        general_pasteboard()
-            .ok_or_else(|| "system pasteboard unavailable".to_string())
-            .and_then(|pb| macos::write_offer_secret(&pb, offer, secret))
+        let prepared = macos::prepare_offer(offer);
+        with_general_pasteboard(move |pb| macos::write_prepared_offer(pb, &prepared, secret))
+            .ok_or_else(|| "system pasteboard unavailable".to_string())?
     }
 
     fn text(&mut self) -> Option<Zeroizing<String>> {
-        general_pasteboard().and_then(|pb| macos::read_text(&pb))
+        with_general_pasteboard(macos::read_text).flatten()
     }
 
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
-        general_pasteboard().and_then(|pb| macos::read(&pb, all))
+        let raw = with_general_pasteboard(move |pb| macos::read_raw(pb, all))?;
+        macos::finish_read(
+            raw,
+            |next| with_general_pasteboard(move |pb| macos::read_raw_image_from(pb, next)).flatten(),
+            || with_general_pasteboard(macos::read_url).unwrap_or((None, None)),
+        )
     }
 
     fn available_formats(&mut self) -> Vec<String> {
-        general_pasteboard()
-            .map(|pb| macos::available_formats(&pb))
-            .unwrap_or_default()
+        with_general_pasteboard(macos::available_formats).unwrap_or_default()
     }
 
     fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
-        general_pasteboard().and_then(|pb| macos::read_format(&pb, mime))
+        let key = mime.to_owned();
+        let raw = with_general_pasteboard(move |pb| macos::read_format_raw(pb, &key))?;
+        match raw {
+            macos::RawFormat::Bytes(bytes) => Some(bytes),
+            macos::RawFormat::Image(first) => {
+                if let Some(img) = macos::decode_raw_image_chain(Some(first), |next| {
+                    with_general_pasteboard(move |pb| macos::read_raw_image_from(pb, next))
+                        .flatten()
+                }) {
+                    return Some(img.png().to_vec());
+                }
+                let fallback = mime.to_owned();
+                with_general_pasteboard(move |pb| macos::read_format_custom(pb, &fallback))
+                    .flatten()
+            }
+            macos::RawFormat::None => None,
+        }
     }
 
     fn find_text(&mut self) -> Option<String> {
-        find_pasteboard()
-            .and_then(|pb| macos::read_text(&pb))
+        with_find_pasteboard(macos::read_text)
+            .flatten()
             .map(|z| z.as_str().to_owned())
             .filter(|s| !s.is_empty())
     }
 
     fn write_find_text(&mut self, text: &str) {
-        if let Some(pb) = find_pasteboard() {
-            macos::write_text(&pb, text, false).ok();
-        }
+        let owned = text.to_owned();
+        with_find_pasteboard(move |pb| {
+            macos::write_text(pb, &owned, false).ok();
+        });
     }
 
     fn revision(&self) -> Option<u64> {
@@ -303,9 +329,8 @@ impl Backend for MacBoard {
     }
 
     fn clear(&mut self) -> Result<(), String> {
-        general_pasteboard()
+        with_general_pasteboard(macos::clear)
             .ok_or_else(|| "system pasteboard unavailable".to_string())
-            .map(|pb| macos::clear(&pb))
     }
 }
 
@@ -473,35 +498,49 @@ fn extract_image_rgba<'a>(
     }
 }
 
-/// The system pasteboard, or `None` when this process has no window server session (over ssh
-/// to a Mac no one is logged in to), where `+generalPasteboard` returns nil.
+/// Runs `f` with the shared system pasteboard inside `macos::with_pasteboard` (main-thread
+/// confined while the main loop runs, serialized, and wrapped in an `autoreleasepool`). Returns
+/// `None` when this process has no window server session (over ssh to a Mac no one is logged in
+/// to), where `+generalPasteboard` returns nil.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(super) fn general_pasteboard() -> Option<rune_objc::Retained<rune_objc::app_kit::NSPasteboard>> {
+pub(super) fn with_general_pasteboard<R: Send + 'static>(
+    f: impl FnOnce(&rune_objc::app_kit::NSPasteboard) -> R + Send + 'static,
+) -> Option<R> {
     use rune_objc::app_kit::NSPasteboard;
     use rune_objc::{Retained, class, msg_send};
-    // SAFETY: a class method with no arguments that returns the shared pasteboard (+0) or nil.
-    let raw: *mut NSPasteboard = unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
-    // SAFETY: `raw` is null or a valid `NSPasteboard` instance; retain for owned return.
-    unsafe { Retained::retain_raw(raw) }
+    macos::with_pasteboard(move || {
+        // SAFETY: `+[NSPasteboard generalPasteboard]` takes no arguments and returns the shared
+        // pasteboard (+0) or nil; `with_pasteboard` confines/serializes access and provides an
+        // `autoreleasepool`.
+        let raw: *mut NSPasteboard = unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
+        // SAFETY: `raw` is null or a valid `NSPasteboard` instance; retain for the closure.
+        let pb = unsafe { Retained::retain_raw(raw) }?;
+        Some(f(&pb))
+    })
 }
 
-/// The shared macOS Find pasteboard (`NSPasteboardNameFind`), or `None` without a window server
-/// session.
+/// Runs `f` with the shared macOS Find pasteboard (`NSPasteboardNameFind`) inside
+/// `macos::with_pasteboard`, or returns `None` without a window server session.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(super) fn find_pasteboard() -> Option<rune_objc::Retained<rune_objc::app_kit::NSPasteboard>> {
+fn with_find_pasteboard<R: Send + 'static>(
+    f: impl FnOnce(&rune_objc::app_kit::NSPasteboard) -> R + Send + 'static,
+) -> Option<R> {
     use rune_objc::NSString;
     use rune_objc::app_kit::{NSPasteboard, NSPasteboardNameFind};
-    // SAFETY: `NSPasteboardNameFind` is an immutable AppKit `NSString *` static.
-    let name = unsafe { NSString::retain_ptr(NSPasteboardNameFind) }?;
-    NSPasteboard::with_name(&name)
+    macos::with_pasteboard(move || {
+        // SAFETY: `NSPasteboardNameFind` is an immutable AppKit `NSString *` static.
+        let name = unsafe { NSString::retain_ptr(NSPasteboardNameFind) }?;
+        let pb = NSPasteboard::with_name(&name)?;
+        Some(f(&pb))
+    })
 }
 
 #[allow(unsafe_code)]
 pub(super) fn revision() -> Option<u64> {
     #[cfg(target_os = "macos")]
-    { return general_pasteboard().map(|pb| pb.change_count() as u64); }
+    { return with_general_pasteboard(|pb| pb.change_count() as u64); }
     #[cfg(target_os = "ios")]
     { return ios::revision(); }
     #[cfg(target_os = "windows")]

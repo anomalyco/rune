@@ -152,8 +152,7 @@ fn resolve_detail(revision: Option<u64>) -> ClipboardChange {
     }
     #[cfg(target_os = "macos")]
     {
-        let formats = super::native::general_pasteboard()
-            .map(|pb| super::macos::available_formats(&pb))
+        let formats = super::native::with_general_pasteboard(super::macos::available_formats)
             .unwrap_or_default();
         let owner = if formats.is_empty() {
             ClipboardOwner::Empty

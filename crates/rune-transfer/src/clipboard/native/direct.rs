@@ -78,6 +78,10 @@ pub fn clear_wayland_focused_offer(expected: Option<ClipboardOfferToken>) {
 /// or owns the clipboard (`clipboard::wayland`), the UI thread answers the worker, so a call made
 /// on it pumps the device while it waits instead of waiting out the timeout.
 fn direct_wait<T>(rx: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvTimeoutError> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::clipboard::macos::recv_pumping(rx, DIRECT_TIMEOUT)
+    }
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
     if wayland::has_clipboard() || wayland::owns_clipboard() {
         let until = rune_core::time::now() + DIRECT_TIMEOUT;
@@ -88,6 +92,7 @@ fn direct_wait<T>(rx: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvTimeoutError> {
             }
         }
     }
+    #[cfg(not(target_os = "macos"))]
     rx.recv_timeout(DIRECT_TIMEOUT)
 }
 
