@@ -114,7 +114,7 @@ impl LayersFxExt for crate::Renderer {
     fn isolates(&self, index: usize) -> bool {
         let Some(fx) = self.layers.fx.layers_ref() else { return false };
         let l = &fx.plan[index];
-        if l.inline_cutout != cutout::InlineCutout::None {
+        if matches!(l.inline_cutout, cutout::InlineCutout::Root(_) | cutout::InlineCutout::Child) {
             return false;
         }
         let additive_parent = l.parent.is_some_and(|p| fx.plan[p].blend == Blend::PlusLighter);

@@ -75,7 +75,7 @@ fn eligible_layer_rect(l: &Layer, atlas_max_dim: u32, has_additive: bool) -> Opt
 #[inline]
 fn layer_isolates(plan: &[Layer], index: usize, scopes_blend: bool) -> bool {
     let l = &plan[index];
-    if l.inline_cutout != cutout::InlineCutout::None {
+    if matches!(l.inline_cutout, cutout::InlineCutout::Root(_) | cutout::InlineCutout::Child) {
         return false;
     }
     let additive_parent = l.parent.is_some_and(|p| plan[p].blend == Blend::PlusLighter);

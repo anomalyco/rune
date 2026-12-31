@@ -153,6 +153,7 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
             let (disp_tag, disp_rect) = match disp {
                 Disposition::Skip => (0u32, [0.0; 4]),
                 Disposition::Inline => (1u32, [0.0; 4]),
+                Disposition::InlineErase => (9u32, [0.0; 4]),
                 Disposition::Render { rect, cache } => {
                     needs_tile_slot = true;
                     (if cache.is_some() { 2u32 } else { 3u32 }, rect)

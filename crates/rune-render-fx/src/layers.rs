@@ -244,7 +244,7 @@ impl Layers {
     /// bounds cover (`Renderer::redraws_in_place`).
     pub fn in_place(&self) -> bool {
         self.plan.iter().enumerate().all(|(i, l)| match self.planner.dispositions.get(i) {
-            Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
+            Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::InlineErase | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
             Some(Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. }) => false,
             Some(Disposition::Render { .. } | Disposition::Cached { .. }) => {
                 l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none() && l.motion_blur.is_none() && l.drop_shadow.is_none()

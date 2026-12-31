@@ -317,7 +317,7 @@ impl Layers {
                         cursor = cursor.max((c.end as usize + 1).min(range_end));
                         child = pb.skip_to[child];
                     }
-                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::BlurAtlas { .. } | Disposition::Skip => {
+                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::BlurAtlas { .. } | Disposition::Skip | Disposition::InlineErase => {
                         // Isolated/cached child composites its own texture; skipped child draws nothing.
                         cursor = cursor.max((c.end as usize + 1).min(range_end));
                         child = pb.skip_to[child];

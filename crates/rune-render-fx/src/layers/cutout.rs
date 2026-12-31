@@ -34,6 +34,8 @@ pub enum InlineCutout {
     Root(u32),
     /// Inner nested cutout layer absorbed into its ancestor `Root`.
     Child,
+    /// A `BlendMode::DstOut` group of plain shapes drawn straight into its parent's target.
+    Erase,
 }
 
 /// One resolved inline leaf cutout draw prepared during `prepare_layers_inner`.
@@ -117,6 +119,68 @@ fn layer_is_plain_cutout(l: &Layer) -> bool {
         && !l.mips
         && l.blur == 0.0
         && l.turn.is_none()
+}
+
+#[inline]
+fn is_plain_erase_kind(kind: Option<Kind>) -> bool {
+    matches!(
+        kind,
+        Some(
+            Kind::Rect
+                | Kind::Shadow
+                | Kind::Inset
+                | Kind::Gradient
+                | Kind::Segment
+                | Kind::Triangle
+                | Kind::Dashed
+                | Kind::Radial
+        )
+    )
+}
+
+/// Whether `l` is a plain `BlendMode::DstOut` group of textureless shapes that can erase its
+/// parent's offscreen target directly without allocating a target or pass of its own.
+///
+/// With `opacity == 1.0` and `SourceOver` children, sequential `DstOut` matches isolated `DstOut`
+/// because `1 - (a + b * (1 - a)) == (1 - a) * (1 - b)`.
+fn layer_only_erases(l: &Layer, instances: &[Instance], has_surface: bool) -> bool {
+    if l.inline_cutout != InlineCutout::None
+        || l.blend_mode != BlendMode::DstOut
+        || l.planned != Planned::Inline
+        || l.parent.is_none()
+        || l.hole[3] != 0.0
+        || l.cache.is_some()
+        || l.shader.is_some()
+        || l.mask.is_some()
+        || l.motion_blur.is_some()
+        || l.scroll_fade_blur.is_some()
+        || l.drop_shadow.is_some()
+        || l.render_effect.is_some()
+        || l.fade_stops.is_some()
+        || l.opacity != 1.0
+        || l.blend != Blend::SourceOver
+        || l.isolated
+        || !l.filter.is_linear()
+        || l.mips
+        || l.blur != 0.0
+        || l.turn.is_some()
+        || l.fade != [0; 4]
+        || !is_scissor_clip(l.clip, l.fade)
+        || has_surface
+    {
+        return false;
+    }
+    let begin = l.begin as usize;
+    let end = l.end as usize;
+    let Some(start) = begin.checked_add(1) else {
+        return false;
+    };
+    if !instances.get(begin).is_some_and(|open| open.spatial_id() == 0) {
+        return false;
+    }
+    instances
+        .get(start..end)
+        .is_some_and(|inside| !inside.is_empty() && inside.iter().all(|i| is_plain_erase_kind(i.kind())))
 }
 
 /// Identifies cutout scopes wrapping a single leaf `Kind::Rect` or `Kind::Image` (up to
@@ -211,6 +275,41 @@ pub fn detect_inline_cutouts(
 }
 
 impl LayersCutoutFxExt for crate::Renderer {
+    /// Marks eligible `BlendMode::DstOut` plain-shape groups (`InlineCutout::Erase`) after layer
+    /// feature checks have confirmed isolation and compiled the fixed-function blend pipelines.
+    fn detect_inline_erases(&mut self, device: &rune_gpu::Device, instances: &[Instance]) {
+        // `blend_pipelines` is built from the full uber shader with `"vs"`, except on Windows DX12
+        // WARP where `PINNED_SLOT_LAYER` only draws `Kind::Layer`.
+        if matches!(self.uber, variant::Uber::FlatCore)
+            || self.vertex_entry != "vs"
+            || self.uses_warp_pinned_layer_composite(device, self.layer_format())
+        {
+            return;
+        }
+        #[cfg(feature = "media")]
+        let surfaces = self.surfaces.as_ref();
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return;
+        };
+        for l in &mut fx.plan {
+            if l.blend_mode != BlendMode::DstOut || l.inline_cutout != InlineCutout::None {
+                continue;
+            }
+            #[cfg(feature = "media")]
+            let has_surface = surfaces.is_some_and(|s| {
+                (0..s.len()).any(|i| {
+                    let b = s.before_instance(i);
+                    b > l.begin && b <= l.end
+                })
+            });
+            #[cfg(not(feature = "media"))]
+            let has_surface = false;
+            if layer_only_erases(l, instances, has_surface) {
+                l.inline_cutout = InlineCutout::Erase;
+            }
+        }
+    }
+
     /// Marks eligible leaf cutout layers in `self.layers.plan` before isolation feature checks.
     fn detect_inline_cutouts(&mut self, instances: &[Instance]) {
         let Some(fx) = self.layers.fx.layers_mut() else {
@@ -422,6 +521,7 @@ impl LayersCutoutFxExt for crate::Renderer {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait LayersCutoutFxExt {
+    fn detect_inline_erases(&mut self, p0: &rune_gpu::Device, p1: &[Instance]);
     fn detect_inline_cutouts(&mut self, p0: &[Instance]);
     fn ensure_inline_cutout_pipelines(&mut self, p0: &rune_gpu::Device);
     fn upload_inline_cutouts(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging);
@@ -599,5 +699,69 @@ mod tests {
         assert_eq!(plan_five[0].inline_cutout, InlineCutout::None);
         // Inner 4 holes can still fold inline inside the isolated outermost layer.
         assert_eq!(plan_five[1].inline_cutout, InlineCutout::Root(0));
+    }
+
+    #[test]
+    fn inline_erase_accepts_only_plain_dst_out_shape_groups() {
+        let mut erase = make_layer(1, 4, Some(0), [0.0; 4]);
+        erase.blend_mode = BlendMode::DstOut;
+        let open = layer_open([0.0; 4]);
+        let list = [open, open, leaf_rect(), leaf_rect(), Instance::end_layer()];
+        assert!(layer_only_erases(&erase, &list, false));
+
+        // Integer-aligned square clip is an exact hardware scissor.
+        let clipped = Layer { clip: [2.0, 4.0, 20.0, 22.0], ..erase };
+        assert!(layer_only_erases(&clipped, &list, false));
+
+        // Textured children, glyphs, nested layers, native surfaces, empty scopes, and root scopes stay isolated.
+        assert!(!layer_only_erases(&erase, &[open, open, leaf_rect(), leaf_image(0.0), Instance::end_layer()], false));
+        let glyph = Instance { params: [0.0, Kind::Glyph.as_f32(), 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed() };
+        assert!(!layer_only_erases(&erase, &[open, open, leaf_rect(), glyph, Instance::end_layer()], false));
+        assert!(!layer_only_erases(&erase, &[open, open, open, leaf_rect(), Instance::end_layer()], false));
+        assert!(!layer_only_erases(&erase, &list, true));
+        assert!(!layer_only_erases(&Layer { end: 2, ..erase }, &list, false));
+        assert!(!layer_only_erases(&Layer { parent: None, ..erase }, &list, false));
+
+        // Opening marker attached to a spatial node stays isolated.
+        let spatial_list = [open, open.with_spatial_id(1), leaf_rect(), leaf_rect(), Instance::end_layer()];
+        assert!(!layer_only_erases(&erase, &spatial_list, false));
+
+        // Any composite attribute beyond plain unit-opacity DstOut stays isolated.
+        for rejected in [
+            Layer { blend_mode: BlendMode::Normal, ..erase },
+            Layer { blend_mode: BlendMode::DstIn, ..erase },
+            Layer { blend: Blend::PlusLighter, ..erase },
+            Layer { opacity: 0.5, ..erase },
+            Layer { blur: 2.0, ..erase },
+            Layer { fade: [1, 0, 0, 0], ..erase },
+            Layer { fade: [0, 0, 0, 1], ..erase },
+            Layer { hole: [12.0, 12.0, 4.0, 6.0], ..erase },
+            Layer { isolated: true, ..erase },
+            Layer { filter: LayerFilter::Nearest, ..erase },
+            Layer { mips: true, ..erase },
+            Layer { clip: [0.5, 0.0, 10.0, 10.0], ..erase },
+            Layer { planned: Planned::Hidden, ..erase },
+            Layer { cache: Some((1, 2)), ..erase },
+            Layer { shader: Some(0), ..erase },
+            Layer { mask: Some(0), ..erase },
+        ] {
+            assert!(!layer_only_erases(&rejected, &list, false), "must reject {rejected:?}");
+        }
+
+        // Planner promotes InlineCutout::Erase only when its direct parent is Disposition::Render.
+        let mut parent = make_layer(0, 5, None, [0.0; 4]);
+        parent.opacity = 0.5;
+        let mut child = erase;
+        child.inline_cutout = InlineCutout::Erase;
+        let slots: [Option<DummyTarget>; 2] = [None, None];
+        let pools = Pools { slots: &slots, retained: &[], spare: &[], bpp: 4 };
+        let mut planner = Planner::default();
+        planner.decide(&[parent, child], &pools, 64 << 20, true, 4096, 8192);
+        assert!(matches!(planner.dispositions[0], Disposition::Render { .. }));
+        assert_eq!(planner.dispositions[1], Disposition::InlineErase);
+
+        // When isolation is off (breaker), both fall back to Inline.
+        planner.decide(&[parent, child], &pools, 64 << 20, false, 4096, 8192);
+        assert_eq!(planner.dispositions, vec![Disposition::Inline, Disposition::Inline]);
     }
 }
