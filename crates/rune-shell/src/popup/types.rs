@@ -57,6 +57,10 @@ impl fmt::Display for PopupId {
 
 /// Rectangle in parent-surface logical points used for popup anchors, configured geometry, and
 /// usable work-area bounds.
+///
+/// For a root window, these are window points measured from the top-left of the window surface,
+/// including any Rune-drawn client-side title bar (matching `Tx::read_layout` and
+/// `Tx::read_presented`, not root-view `.absolute(x, y)`). See [`PopupPlacement`] for details.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PopupAnchorRect {
     x: f32,

@@ -230,6 +230,11 @@ impl PopupHandle {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PopupNotification {
     /// Popup received a configure event and entered [`PopupState::Mapped`](super::super::PopupState::Mapped).
+    ///
+    /// `rect` is in immediate-parent logical points: for a root popup, window points that include
+    /// any Rune-drawn client-side title bar (matching
+    /// [`PopupPlacement`](super::super::PopupPlacement), `Tx::read_layout`, and
+    /// `Tx::read_presented`).
     Placed {
         id: PopupId,
         rect: PopupAnchorRect,
@@ -237,6 +242,9 @@ pub enum PopupNotification {
         configure_serial: u32,
     },
     /// Popup completed a token-matched reposition configure cycle.
+    ///
+    /// `rect` uses the same immediate-parent logical points as [`Self::Placed`] (window points
+    /// including any Rune-drawn client-side title bar for root popups).
     Repositioned {
         id: PopupId,
         token: u32,

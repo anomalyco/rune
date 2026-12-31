@@ -18,6 +18,22 @@ pub fn sanitize_scale_factor(scale_factor: f32) -> f32 {
 ///
 /// Construct with [`Self::new`], [`Self::below`], [`Self::above`], [`Self::right_of`],
 /// [`Self::left_of`], or [`Self::at_point`] and refine with builder methods.
+///
+/// # Coordinate space
+///
+/// All anchor rectangles and points are in **immediate-parent surface logical points**:
+///
+/// - For a root popup (`PopupParent::RootWindow`), `(0, 0)` is the top-left of the parent
+///   window's surface — **window points**, the same coordinate space returned by
+///   `Tx::read_layout`, `Tx::read_presented`, and pointer events. On Wayland compositors without
+///   server-side decorations (such as GNOME), Rune draws its own title bar inside that surface
+///   above the app's root view, so window points **include** the title bar whereas
+///   `.absolute(x, y)` inside the root view counts from below it. Always take element anchors from
+///   `Tx::read_layout` or `Tx::read_presented` instead of reusing root-view `.absolute(x, y)`
+///   coordinates (which only coincide when no in-surface title bar is drawn, such as with
+///   `borderless(true)` or server-side decorations).
+/// - For a nested popup (`PopupParent::Popup`), `(0, 0)` is the top-left of the immediate parent
+///   popup's configured rectangle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PopupPlacement {
     anchor_rect: PopupAnchorRect,
@@ -35,6 +51,9 @@ pub struct PopupPlacement {
 
 impl PopupPlacement {
     /// Creates a default placement anchored at `anchor_rect`'s bottom-left expanding down-right.
+    ///
+    /// `anchor_rect` uses immediate-parent logical points (for root popups, window points
+    /// including any Rune-drawn title bar; see [`PopupPlacement`]).
     pub const fn new(anchor_rect: PopupAnchorRect, size: (f32, f32)) -> Self {
         Self {
             anchor_rect,
@@ -87,7 +106,10 @@ impl PopupPlacement {
             .gap_xy(gap, 0.0)
     }
 
-    /// Places the popup expanding down-right from logical point `(x, y)` (typical for context menus).
+    /// Places the popup expanding down-right from immediate-parent logical point `(x, y)` (typical
+    /// for context menus). For root popups, `(x, y)` is in window points including any Rune-drawn
+    /// title bar — take element anchors from `Tx::read_layout` or `Tx::read_presented` rather than
+    /// root-view `.absolute(x, y)` coordinates.
     pub const fn at_point(x: f32, y: f32, size: (f32, f32)) -> Self {
         Self::new(PopupAnchorRect::from_point(x, y), size)
             .anchor(PopupAnchorEdge::TopLeft)
@@ -213,9 +235,11 @@ impl PopupPlacement {
         self.reactive
     }
 
-    /// Hints the parent surface **content-local** logical size (`xdg_positioner.set_parent_size`,
-    /// v3+). On Wayland under client-side decorations, the backend automatically adds the parent
-    /// window's CSD header and border insets so the compositor receives the full window-geometry size.
+    /// Hints the parent surface logical size in window points (`xdg_positioner.set_parent_size`,
+    /// v3+), including any Rune-drawn in-surface Wayland title bar (unlike `Cx::window_size`,
+    /// which excludes it). When an external Wayland CSD frame reports a separate `xdg_surface`
+    /// window-geometry origin and border insets, the backend adds those insets automatically so
+    /// the compositor receives the full window-geometry size.
     pub const fn parent_size(mut self, width: f32, height: f32) -> Self {
         self.parent_size = Some((width, height));
         self
