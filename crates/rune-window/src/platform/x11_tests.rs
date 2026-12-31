@@ -280,3 +280,23 @@ fn unmapped_net_wm_state_sync_preserves_modal_and_skip_taskbar_and_selects_trans
         X11NetWmStateTransport::ClientMessage
     );
 }
+#[test]
+fn x11_press_serial_pack_unpack_roundtrips_and_rejects_empty_or_invalid_tags() {
+    assert_eq!(super::unpack_x11_press_serial(0), None);
+    assert_eq!(
+        super::unpack_x11_press_serial(super::pack_x11_press_serial(0, super::X11PressKind::Keyboard)),
+        None
+    );
+    assert_eq!(super::unpack_x11_press_serial((7u64 << 2) | 0b11), None);
+
+    for kind in [
+        super::X11PressKind::Pointer,
+        super::X11PressKind::Touch,
+        super::X11PressKind::Keyboard,
+    ] {
+        for serial in [1u32, 42, u32::MAX] {
+            let packed = super::pack_x11_press_serial(serial, kind);
+            assert_eq!(super::unpack_x11_press_serial(packed), Some((serial, kind)));
+        }
+    }
+}

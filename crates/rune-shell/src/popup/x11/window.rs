@@ -438,3 +438,18 @@ impl Drop for X11PopupConnection {
         _ => 255,
     }
 }
+
+/// Reads the latest monotonic pointer, touch, or key press recorded by `rune-window` on `parent`.
+pub(super) fn read_parent_press(
+    parent: Option<&crate::WindowHandle>,
+) -> Option<(u32, crate::popup::PopupInputKind)> {
+    use winit::platform::x11::{WindowExtX11, X11PressKind};
+    let window = parent?.native_window()?;
+    let (serial, kind) = window.x11_last_press_serial()?;
+    let kind = match kind {
+        X11PressKind::Pointer => crate::popup::PopupInputKind::Pointer,
+        X11PressKind::Touch => crate::popup::PopupInputKind::Touch,
+        X11PressKind::Keyboard => crate::popup::PopupInputKind::Keyboard,
+    };
+    Some((serial, kind))
+}
