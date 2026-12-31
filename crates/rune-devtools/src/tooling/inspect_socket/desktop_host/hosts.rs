@@ -87,6 +87,7 @@ use crate::window::tooling_hooks::{InspectHost, OFFSCREEN_FALLBACK_DELAY, Offscr
             "revision": h.inspect_rt().commit_generation(),
             "idle": idle,
             "shown": shown,
+            "foreground": h.inspect_is_foreground(),
             "occluded": h.inspect_is_occluded(),
             "inputDenied": h.inspect_input_denied(),
             "backgroundLocked": h.inspect_state().background_lock,

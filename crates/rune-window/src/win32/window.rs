@@ -163,7 +163,7 @@ impl Win32Window {
             win.set_fullscreen(fullscreen);
             if activate_fullscreen {
                 // SAFETY: activates newly created visible, active fullscreen window cleanly without synthetic input.
-                unsafe { force_window_active(win.hwnd()) };
+                let _ = unsafe { force_window_active(win.hwnd()) };
             }
         } else if maximized {
             win.set_maximized(true);
@@ -466,7 +466,7 @@ impl WindowBackend for Win32Window {
         let (visible, fg) = unsafe { (IsWindowVisible(self.hwnd()) != 0, self.hwnd() == GetForegroundWindow()) };
         if visible && !is_minimized(self.hwnd()) && !fg {
             // SAFETY: activates `self.hwnd()` cleanly via `AllowSetForegroundWindow`.
-            unsafe { force_window_active(self.hwnd()) };
+            let _ = unsafe { force_window_active(self.hwnd()) };
         }
     }
     fn has_focus(&self) -> bool { self.atomics.focused() }
@@ -753,10 +753,22 @@ pub(crate) const fn should_activate_initial_fullscreen(visible: bool, active: bo
     visible && active
 }
 
-/// Brings `handle` to foreground via `AllowSetForegroundWindow` + `SetForegroundWindow`.
-pub(crate) unsafe fn force_window_active(handle: HWND) {
-    // SAFETY: permits current process to move foreground focus without synthetic Alt keys.
-    if unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) } != 0 { crate::win32::ignore(unsafe { SetForegroundWindow(handle) }); }
+/// Returns `true` when `SetForegroundWindow` succeeded and `handle` owns the foreground.
+#[inline]
+pub(crate) fn foreground_activation_succeeded(handle: HWND, set_ok: bool, foreground: HWND) -> bool {
+    !handle.is_null() && set_ok && foreground == handle
+}
+
+/// Brings `handle` to foreground via `AllowSetForegroundWindow` + `SetForegroundWindow`,
+/// returning whether Windows granted activation and `handle` is now the foreground window.
+pub(crate) unsafe fn force_window_active(handle: HWND) -> bool {
+    if handle.is_null() { return false; }
+    // SAFETY: requests foreground focus without synthetic input or `AttachThreadInput`.
+    let set_ok = unsafe {
+        AllowSetForegroundWindow(GetCurrentProcessId()) != 0 && SetForegroundWindow(handle) != 0
+    };
+    // SAFETY: `GetForegroundWindow` is a read-only Win32 query taking no pointers.
+    foreground_activation_succeeded(handle, set_ok, unsafe { GetForegroundWindow() })
 }
 
 fn client_inner_size(hwnd: HWND) -> PhysicalSize<u32> {

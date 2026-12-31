@@ -273,8 +273,35 @@ impl Host {
         self.set_color_scheme(scheme);
     }
 
+    /// Whether this window is currently shown and owns OS foreground/keyboard focus.
+    ///
+    /// On Windows this checks `GetForegroundWindow()` against the live `HWND` so a skipped or
+    /// denied `SetForegroundWindow` call is never reported as active.
+    #[doc(hidden)] pub fn inspect_is_foreground(&self) -> bool {
+        let Some(w) = self.shown_win() else {
+            return false;
+        };
+        #[cfg(target_os = "windows")]
+        {
+            crate::platform::win32::is_foreground_window(&w.window)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(panel) = &w.native.panel {
+                return panel.is_key();
+            }
+            w.window.has_focus()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            w.window.has_focus()
+        }
+    }
+
+    /// Shows and requests focus for this window, returning whether it currently owns foreground
+    /// focus after the request.
     #[inline]
-    #[doc(hidden)] pub fn inspect_show_and_focus(&mut self, event_loop: &ActiveEventLoop) {
+    #[doc(hidden)] pub fn inspect_show_and_focus(&mut self, event_loop: &ActiveEventLoop) -> bool {
         self.native_handle.clear_vanish_snapshot();
         #[cfg(target_os = "macos")]
         self.sync_macos_panel_input();
@@ -282,6 +309,7 @@ impl Host {
             w.show(true);
         }
         self.focus(event_loop);
+        self.inspect_is_foreground()
     }
 
     #[inline]
