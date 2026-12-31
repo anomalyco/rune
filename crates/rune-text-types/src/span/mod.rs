@@ -12,6 +12,7 @@ mod link;
 pub mod map;
 mod proof;
 mod style;
+mod text_box;
 
 #[doc(hidden)]
 pub use boxes::SPAN_BOX;
@@ -29,9 +30,9 @@ pub use proof::{
     record_spans_scanned, resolve_layout_spans,
 };
 pub use style::{
-    LineHeightMode, SpanFamily, SpanStyle, TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder,
-    TextWrap, WordBreak, parse_css_features, push_feature,
+    LineHeightMode, SpanFamily, SpanStyle, TextWrap, WordBreak, parse_css_features, push_feature,
 };
+pub use text_box::{TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder};
 #[doc(hidden)]
 pub use style::{flatten_span_styles, merge_features, merge_variations, push_variation};
 
