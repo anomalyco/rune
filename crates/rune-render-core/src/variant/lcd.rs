@@ -197,6 +197,22 @@ pub(crate) const fn should_avoid_warp_dual_uber_for_spatial(
     is_windows && is_software_adapter && is_dx12_warp
 }
 
+/// Whether a Windows DX12 WARP pass should split every span into per-kind pinned pipeline runs
+/// instead of merging short or alternating spans onto the monolithic Windfoil uber shader.
+///
+/// Spatial WARP frames always force-split (even without pinned pipelines, so LCD passes isolate
+/// `LcdGlyph` runs). Non-spatial WARP frames force-split whenever at least one pinned draw
+/// pipeline is ready, keeping `RUNE_PINNED=off` and explicitly cleared `pinned` tables on the
+/// unsplit general path.
+#[inline]
+pub(crate) const fn should_force_split_warp(
+    prefer_warp_pinned: bool,
+    has_spatial: bool,
+    has_pinned_ready: bool,
+) -> bool {
+    prefer_warp_pinned && (has_spatial || has_pinned_ready)
+}
+
 /// Windfoil's subpixel pipelines for the window, built the first frame text draws subpixel masks
 /// (`FontSmoothing::WindfoilRgb`, `ClearType`) on a Windfoil renderer whose device blends by a
 /// second output. Layers keep the plain pipeline, so text in them draws grayscale.
@@ -707,7 +723,22 @@ mod diagnostic_tests {
     use rune_core::diagnostic::{
         DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics,
     };
-    use super::{Lcd, Renderer, should_avoid_warp_dual_uber_for_spatial};
+    use super::{Lcd, Renderer, should_avoid_warp_dual_uber_for_spatial, should_force_split_warp};
+
+    #[test]
+    fn should_force_split_warp_truth_table() {
+        for prefer in [false, true] {
+            for spatial in [false, true] {
+                for pinned_ready in [false, true] {
+                    assert_eq!(
+                        should_force_split_warp(prefer, spatial, pinned_ready),
+                        prefer && (spatial || pinned_ready),
+                        "({prefer}, {spatial}, {pinned_ready})",
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn should_avoid_warp_dual_uber_for_spatial_truth_table() {

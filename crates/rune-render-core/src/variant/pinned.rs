@@ -404,8 +404,9 @@ impl Renderer {
         // Defer background 10-PSO compilation during Frame 1's `prepare()` so the worker never
         // contends on `wgpu::Device`'s compiler mutex while Frame 1 is encoding/submitting.
         // Cached hits still attach in O(1); direct calls before any `prepare()` (`prepare_seq == 0`)
-        // still start immediately.
-        let defer_bg = !(self.avoid_warp_uber_for_spatial() && self.warp_frame_has_spatial())
+        // and Windows DX12 WARP (which routes Frame 1 draws onto smaller pinned DXBC shaders to
+        // avoid JIT-compiling the monolithic Windfoil uber shader) start immediately.
+        let defer_bg = !self.avoid_warp_uber_for_spatial()
             && !self.first_frame_submitted()
             && self.uploads.prepare_seq > 0;
         #[cfg(not(any(target_os = "windows", target_os = "android", target_os = "linux")))]
