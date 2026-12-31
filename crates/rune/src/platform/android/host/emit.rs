@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use rune_core::android_ffi::{JNI_FALSE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
-    self, LocalRef, call_float_0, call_void_0, call_void_int, call_void_long, jni_clear_exception,
+    self, LocalRef, call_float_0, call_void_0, call_void_long, jni_clear_exception,
     jni_delete_global_ref,
 };
 use crate::platform::android::document;
@@ -191,6 +191,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_exclude_from_capture: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
+    let mut pending_pointer_capture: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_back_intercept: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_device_signals: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_color_scheme: Option<(LocalRef, jmethodID, i32)> = None;
@@ -318,6 +319,7 @@ pub(super) fn dispatch_with_target(
                     // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
                     unsafe { cancel_a11y_wake(env, host) };
                     let _ = host.stack.take_haptics();
+                    let _ = host.stack.pointer_capture_changed(false);
                     if let Some(surface) = &mut host.surface { surface.detach_surface(); }
                     host.release_native_window();
                     host.stack.render_fallback.on_surface_destroyed();
@@ -349,27 +351,23 @@ pub(super) fn dispatch_with_target(
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
                 Effect::SetTouchLongPress(secs) => host.stack.set_touch_long_press(secs),
                 Effect::Touch(touch) => host.dispatch_touch_with_perf(touch),
-                Effect::PointerHover { x, y, telemetry } => {
-                    host.stack.pointer_hover(x, y, telemetry);
-                }
-                Effect::PointerMove { x, y, telemetry } => {
-                    host.stack.pointer_move(x, y, telemetry);
-                }
+                Effect::PointerHover { x, y, telemetry } => host.stack.pointer_hover(x, y, telemetry),
+                Effect::PointerMove { x, y, telemetry } => host.stack.pointer_move(x, y, telemetry),
                 Effect::PointerButton { x, y, button, pressed, telemetry } => {
                     if pressed {
                         host.perf_hint.on_gesture_wake(crate::time::now(), host.present_worker_tid());
                     }
                     host.stack.mouse_button(x, y, button, pressed, telemetry);
                 }
-                Effect::PointerCancel => {
-                    host.stack.cancel_pointer();
-                }
-                Effect::PointerLeave => {
-                    host.stack.pointer_leave();
-                }
+                Effect::PointerCancel => host.stack.cancel_pointer(),
+                Effect::PointerLeave => host.stack.pointer_leave(),
                 Effect::Wheel(wheel) => {
                     host.perf_hint.on_gesture_wake(crate::time::now(), host.present_worker_tid());
                     host.stack.wheel(wheel);
+                }
+                Effect::PointerMotion { dx, dy } => host.stack.pointer_motion(dx, dy),
+                Effect::PointerCaptureChanged(captured) => {
+                    let _ = host.stack.pointer_capture_changed(captured);
                 }
                 Effect::DispatchBack => {
                     let consumed = host.stack.handle_back() == BackOutcome::Consumed;
@@ -685,6 +683,7 @@ pub(super) fn dispatch_with_target(
             if pending_exclude_from_capture.is_none() { pending_exclude_from_capture = host.take_exclude_from_capture_sync(env); }
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_pointer_icon = host.take_pointer_icon_sync(env);
+            pending_pointer_capture = host.take_pointer_capture_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
             pending_device_signals = host.take_device_signals_sync(env);
             pending_color_scheme = host.take_color_scheme_sync(env);
@@ -711,9 +710,8 @@ pub(super) fn dispatch_with_target(
         super::first_frame::invoke_first_frame_presented(env, pending_first_frame);
         super::render_error::invoke_render_error(env, pending_render_error);
         super::apply_bool_sync(env, pending_translucent);
-        if let Some((obj, method, icon_type)) = pending_pointer_icon {
-            call_void_int(env, obj.obj(), method, icon_type);
-        }
+        super::apply_int_sync(env, pending_pointer_icon);
+        super::apply_bool_sync(env, pending_pointer_capture);
         super::apply_bool_sync(env, pending_back_intercept);
         super::apply_int_sync(env, pending_device_signals);
         super::apply_int_sync(env, pending_color_scheme);

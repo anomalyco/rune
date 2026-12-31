@@ -90,6 +90,13 @@ pub(crate) enum Event {
     Scroll(touch::RawAndroidScroll),
     /// One Android `MotionEvent.ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE` mouse button event.
     MouseButton(touch::RawAndroidMouseButton),
+    /// Relative pointer delta (in physical pixels/counts) from `RuneView.onCapturedPointerEvent`.
+    PointerMotion {
+        dx_px: f32,
+        dy_px: f32,
+    },
+    /// Android API 26+ `View.onPointerCaptureChange(hasCapture)` (or immediate refusal / focus loss).
+    PointerCaptureChanged(bool),
     /// Activity destroyed for a configuration change (`isChangingConfigurations == true`):
     /// release the old `Activity`/`RuneView` and surface while keeping the Rust runtime parked.
     DetachForConfigChange,
@@ -172,6 +179,10 @@ pub(crate) enum Effect {
     PointerCancel,
     /// Deliver a decoded mouse-wheel or touchpad scroll in logical dp.
     Wheel(touch::AndroidWheel),
+    /// Deliver a captured relative pointer delta in logical dp to `RuntimeCore::pointer_motion`.
+    PointerMotion { dx: f32, dy: f32 },
+    /// Report an Android pointer-capture grant (`true`) or loss/refusal (`false`).
+    PointerCaptureChanged(bool),
     /// Queue `Key::Escape`, run one synchronous zero-dt frame to route it, and feed
     /// [`Event::BackDone`] with whether Rune consumed the key (`Runtime::take_key_consumed`).
     DispatchBack,

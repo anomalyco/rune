@@ -99,6 +99,8 @@ mod perf_hint_tests;
 pub(crate) mod picker;
 #[cfg(test)]
 mod picker_tests;
+#[cfg(test)]
+mod pointer_lock_tests;
 pub(crate) mod presence;
 pub(crate) mod prewarm;
 #[cfg(test)]

@@ -126,6 +126,11 @@ pub(super) trait AndroidPage {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn wheel(&mut self, wheel: super::touch::AndroidWheel, env: StackEnv, wake: &Waker);
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn pointer_motion(&mut self, dx: f32, dy: f32);
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn pointer_capture_changed(&mut self, captured: bool) -> bool;
+    fn take_pointer_lock_effect(&mut self) -> Option<crate::runtime::LockEffect>;
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn cursor(&self) -> crate::el::Cursor;
     #[cfg(any(target_os = "android", test))]
     fn touch_gesture_active(&self) -> bool;
@@ -460,15 +465,11 @@ impl AndroidPage for TypedPage {
     }
 
     fn cancel_pointer(&mut self) {
-        if let Some(core) = self.state.core_mut() {
-            core.cancel_pointer();
-        }
+        if let Some(core) = self.state.core_mut() { super::touch::apply_android_pointer_cancel(core); }
     }
 
     fn pointer_leave(&mut self) {
-        if let Some(core) = self.state.core_mut() {
-            core.pointer_leave();
-        }
+        if let Some(core) = self.state.core_mut() { super::touch::apply_android_pointer_leave(core); }
     }
 
     fn wheel(&mut self, wheel: super::touch::AndroidWheel, env: StackEnv, wake: &Waker) {
@@ -477,6 +478,20 @@ impl AndroidPage for TypedPage {
         self.state.with_driver(&mut |core, app| {
             super::touch::apply_android_wheel(core, app, wheel);
         });
+    }
+
+    fn pointer_motion(&mut self, dx: f32, dy: f32) {
+        if let Some(core) = self.state.core_mut() { core.pointer_motion(dx, dy); }
+    }
+
+    fn pointer_capture_changed(&mut self, captured: bool) -> bool {
+        self.state.core_mut().is_some_and(|core| {
+            if captured { core.pointer_lock_granted() } else { core.pointer_lock_lost() }
+        })
+    }
+
+    fn take_pointer_lock_effect(&mut self) -> Option<crate::runtime::LockEffect> {
+        self.state.core_mut().and_then(crate::runtime::RuntimeCore::take_pointer_lock_effect)
     }
 
     fn cursor(&self) -> crate::el::Cursor {

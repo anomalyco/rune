@@ -1,12 +1,13 @@
 //! Unified pointer lock and programmatic pointer mode state machine (`El::pointer_lock` and
-//! `Tx::set_pointer_mode`) for desktop windows and web browsers.
+//! `Tx::set_pointer_mode`) for desktop windows, web browsers, and Android (API 26+).
 //!
 //! Both declarative `El::pointer_lock` (`LockState`) and programmatic per-window `PointerMode`
 //! (`ProgrammaticState`) live inside `PointerLock` (owned by `PointerState`) so one state
 //! machine owns `set_cursor_grab` and cursor hiding (`Cursor::Hidden`) without fighting over
 //! the OS cursor:
-//! - **Declarative `El::pointer_lock`**: press-triggered, desktop + web (`LockPolicy::Immediate`
-//!   / `LockPolicy::Async`), consumes Escape, drops on focus loss without re-acquiring, routes
+//! - **Declarative `El::pointer_lock`**: press-triggered, desktop + web + Android API 26+
+//!   (`LockPolicy::Immediate` / `LockPolicy::Async`), consumes Escape, drops on focus loss without
+//!   re-acquiring, routes
 //!   relative motion to `Action::PointerLockMotion`.
 //! - **Programmatic `PointerMode`** (`Tx::set_pointer_mode`): desktop windows
 //!   (`LockPolicy::Immediate`), supports `None` / `Confined` / `Locked` + `hidden`, passes
@@ -73,9 +74,9 @@ impl PointerLock {
         self.policy == LockPolicy::Immediate
     }
 
-    /// Sets the host grant policy (`Immediate` on desktop, `Async` on web, `Unsupported` on
-    /// iOS/Android/overlays/embed). Returns whether visible state (`is_locked()` or `applied_mode()`)
-    /// changed.
+    /// Sets the host grant policy (`Immediate` on desktop, `Async` on web and Android API 26+,
+    /// `Unsupported` on iOS, Android API < 26, overlays, and embed). Returns whether visible state
+    /// (`is_locked()` or `applied_mode()`) changed.
     #[inline]
     #[doc(hidden)] pub fn set_policy(&mut self, policy: LockPolicy) -> bool {
         let mut flipped = false;
@@ -136,7 +137,7 @@ impl PointerLock {
         self.is_locked() != before
     }
 
-    /// Takes any pending declarative grab or release effect owed to the web host.
+    /// Takes any pending declarative grab or release effect owed to an async host (web, Android).
     #[inline]
     #[doc(hidden)] pub fn take_effect(&mut self) -> Option<LockEffect> {
         self.owed.take()

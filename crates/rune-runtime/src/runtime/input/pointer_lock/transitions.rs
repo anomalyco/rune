@@ -8,15 +8,17 @@ use crate::machine::Effects;
 #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum LockPolicy {
-    /// Host does not support pointer lock (iOS, Android, native overlays, embedded): never captures.
+    /// Host does not support pointer lock (iOS, Android API < 26, native overlays, embedded):
+    /// never captures.
     Unsupported,
     /// Desktop / headless host: declarative primary press transitions `Ready -> Locked` immediately;
     /// programmatic `PointerMode` is enabled once a window host confirms it.
     Immediate,
-    /// Browser host (W3C Pointer Lock API): declarative primary press transitions `Ready -> Pending`
-    /// and awaits `LockEvent::Granted` (`pointerlockchange`) or `LockEvent::PlatformReleased`
-    /// (`pointerlockerror` / rejected promise). Programmatic grab without a user gesture is
-    /// unsupported by browsers and stays `PointerMode::FREE`.
+    /// Asynchronous host (web W3C Pointer Lock API, Android API 26+ `View.requestPointerCapture`):
+    /// declarative primary press transitions `Ready -> Pending` and awaits `LockEvent::Granted`
+    /// (`pointerlockchange` / `onPointerCaptureChange(true)`) or `LockEvent::PlatformReleased`
+    /// (`pointerlockerror`, rejected promise, or `onPointerCaptureChange(false)`). Programmatic
+    /// grab is unsupported on these hosts and stays `PointerMode::FREE`.
     Async,
 }
 
