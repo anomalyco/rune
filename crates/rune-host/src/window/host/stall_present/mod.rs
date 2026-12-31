@@ -438,6 +438,14 @@ pub(crate) struct StallPresent;
 #[cfg(not(all(target_os = "macos", feature = "metal-backend", not(feature = "test-gpu-noop"))))]
 impl super::Host {
     #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn stall_present_active(&self) -> bool { false }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn revoke_stall_present_for_draw(&mut self) -> Option<Duration> { None }
+
+    #[inline(always)]
     pub(crate) fn revoke_stall_present(&mut self) {}
 
     #[inline(always)]

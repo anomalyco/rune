@@ -214,6 +214,55 @@ impl FrameClock {
         (animating, step.total())
     }
 
+    /// Re-samples an already-stepped frame forward to `at` after an off-thread stall worker
+    /// presented newer poses while the main thread was blocked in a handler or `view()`.
+    ///
+    /// Already-running motion catches up by `min(at - last, MAX_GAP)` without re-running `poll()`,
+    /// handlers, or `view()`. Tracks started or retargeted during the slow step are delayed by the
+    /// same gap so they keep their first pose instead of jumping ahead.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn resample_after_stall<S: 'static>(
+        &mut self,
+        rt: &mut Runtime<S>,
+        at: Instant,
+    ) -> Option<(bool, f64)> {
+        let (core, mut app) = rt.split_mut();
+        self.resample_after_stall_core(core, &mut app, at)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn resample_after_stall_core(
+        &mut self,
+        rt: &mut RuntimeCore,
+        app: &mut dyn AppDriver,
+        at: Instant,
+    ) -> Option<(bool, f64)> {
+        let Phase::Stepped { last, starts } = &mut self.phase else {
+            return None;
+        };
+        if at <= *last {
+            return None;
+        }
+        let gap = at.saturating_duration_since(*last).as_secs_f64();
+        let step = split(gap, true);
+        let total = step.total();
+        if total <= 0.0 {
+            return None;
+        }
+        *last = at;
+        if !starts.is_empty() {
+            rt.scene
+                .store_mut()
+                .delay(starts, total * f64::from(rt.time_scale));
+        }
+        rt.frame.set_frame_target(at);
+        let animating = rt.resample_motion_after_stall(app, step.catch_up, step.dt);
+        starts.extend_from_slice(rt.scene.store().started());
+        Some((animating, total))
+    }
+
     /// The frame last stepped to finished at `done`. When that's past its target, the motion it
     /// started holds its first pose for the overrun, so the next frame moves it about a frame
     /// rather than by how late this one was. Motion already running keeps real time.

@@ -32,6 +32,11 @@ use crate::time::Instant;
         self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
     }
 
+    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+    fn clock_resample_after_stall(&mut self, clock: &mut FrameClock, at: Instant) -> Option<(bool, f64)> {
+        self.driver(|rt, app| clock.resample_after_stall_core(rt, app, at))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn latch_post_acquire_live(&mut self) -> bool {
         self.driver(|rt, app| rt.latch_post_acquire_live(app))

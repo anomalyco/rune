@@ -475,4 +475,57 @@ impl RuntimeCore {
             self.frame.pending.wakes.push(std::time::Duration::ZERO);
         }
     }
+
+    /// Re-samples already-running motion and repaints after a slow pre-acquire frame step during
+    /// which an off-thread stall worker presented newer poses. Does not re-run `poll()`, queued
+    /// handlers, or `view()`, and leaves interaction-frame tracking intact.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn resample_motion_after_stall(
+        &mut self,
+        app: &mut dyn AppDriver,
+        catch_up: f64,
+        dt: f64,
+    ) -> bool {
+        let total = catch_up + dt;
+        self.clock = self.wall_clock().unwrap_or(self.clock + total);
+        {
+            let _motion = StageGuard::enter(FrameStage::Motion);
+            if catch_up > 0.0 {
+                self.catch_up_motion(catch_up);
+            }
+            self.step_keyboard_inset(total);
+            self.motion
+                .keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
+        }
+        let can_reuse = hooks::paint::invalidate_idle_and_can_reuse_keep_same_frame(&mut self.paint);
+        if can_reuse {
+            hooks::paint::advance_keep_frame(&mut self.paint);
+        }
+        let motion_anim = self.step_motion(app, dt, false, false);
+        let extra = self.host.keyboard_inset_animating();
+        let filling = self.virtual_filling();
+        let retiring_text = self.text.has_retired_paragraphs();
+        let scroll_tell_pending = self.scroll_tell_pending();
+        if self.time_scale <= 0.0 {
+            self.motion.set_anim_sources(0);
+            self.motion.set_non_text_fill_animating(false);
+        }
+        if retiring_text {
+            self.motion.add_anim_sources(AnimSource::TEXT_FILL);
+        }
+        if filling {
+            self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL);
+            self.motion.or_non_text_fill_animating(true);
+        }
+        if scroll_tell_pending {
+            self.motion.or_non_text_fill_animating(true);
+        }
+        let animating = ((motion_anim || extra) && self.time_scale > 0.0)
+            || filling
+            || retiring_text
+            || scroll_tell_pending;
+        self.animating = animating;
+        animating
+    }
 }

@@ -44,6 +44,8 @@ pub(crate) struct StallPresent {
     core: Option<Arc<StallLeaseCore<ArmedFrame>>>,
     thread: Option<JoinHandle<()>>,
     lease_active: bool,
+    last_lead: Duration,
+    last_revoke_drew: bool,
     revision: u64,
     drain_scratch: Vec<StallFrameRecord>,
     hit_history: Option<StallHitHistory>,
@@ -375,6 +377,7 @@ impl Host {
         let present_log = l.native.present_log.clone();
         let lease = surface.lease();
         let gpu_arc = Arc::clone(gpu);
+        self.stall_present.last_lead = lead;
         let _ = rune_gpu::set_metal_surface_off_main_lease(surface, true);
         let armed = self.stall_present.arm(
             ArmedFrame {
@@ -396,6 +399,21 @@ impl Host {
         }
     }
 
+    /// Whether an off-thread stall-present lease is currently armed for this window.
+    #[inline]
+    pub(crate) fn stall_present_active(&self) -> bool {
+        self.stall_present.lease_active
+    }
+
+    /// Revokes any active off-thread stall lease and returns the armed frame's display-link
+    /// `lead` when the worker actually wrote at least one stall frame.
+    pub(crate) fn revoke_stall_present_for_draw(&mut self) -> Option<Duration> {
+        let lead = self.stall_present.last_lead;
+        self.stall_present.last_revoke_drew = false;
+        self.revoke_stall_present();
+        self.stall_present.last_revoke_drew.then_some(lead)
+    }
+
     /// Revokes any active off-thread stall lease, waits for an in-flight worker frame to finish
     /// `wait_until_scheduled`, clears `off_main_lease`, invalidates the renderer's `spatial_buf`
     /// shadow if the worker drew, and registers any worker-presented drawables.
@@ -412,6 +430,7 @@ impl Host {
             let _ = rune_gpu::set_metal_surface_off_main_lease(surface, false);
         }
         if outcome.drew_any {
+            self.stall_present.last_revoke_drew = true;
             if let Some((_, renderer)) = self.gpu.as_mut() {
                 renderer.core.invalidate_spatial_gpu_shadow();
             }

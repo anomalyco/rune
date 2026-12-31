@@ -82,13 +82,15 @@ impl Host {
     /// Applies queued [`crate::Tx::release_damage_copy`] requests and fulfills on-demand
     /// [`crate::Tx::read_gpu_resources`] callbacks against this host's live renderer.
     #[doc(hidden)] pub fn apply_gpu_resource_requests(&mut self) {
-        if self.app.rt_mut().take_release_damage_copy()
-            && let Some((_, renderer)) = &mut self.gpu
-        {
-            renderer.release_damage_copy();
+        if self.app.rt_mut().take_release_damage_copy() {
+            self.revoke_stall_present();
+            if let Some((_, renderer)) = &mut self.gpu {
+                renderer.release_damage_copy();
+            }
         }
         let prewarm = self.app.rt().take_prewarm_shaders();
         if !prewarm.is_empty() {
+            self.revoke_stall_present();
             let gpu_and_renderer = self.gpu.as_mut().map(|(gpu, renderer)| (&**gpu, renderer));
             crate::render::runtime_hooks::apply_prewarm_shaders(
                 &mut self.prewarm_shaders,
@@ -120,6 +122,7 @@ impl Host {
         if !self.app.rt_mut().apply_pending_cold_trim() {
             return;
         }
+        self.revoke_stall_present();
         if let Some((gpu, renderer)) = &mut self.gpu {
             let pools = self.retire.trim_spare_to_warm(
                 gpu,
