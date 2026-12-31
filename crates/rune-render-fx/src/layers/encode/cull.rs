@@ -166,6 +166,7 @@ fn has_dirty_offscreen_work(
             Disposition::Skip
             | Disposition::Inline
             | Disposition::InlineCutout(_)
+            | Disposition::InlineErase
             | Disposition::Cached { .. }
             | Disposition::BlurAtlas { .. } => false,
             Disposition::Render { .. } => render_dirty(i),
@@ -270,7 +271,7 @@ pub(super) fn layer_encode_mask(
     for (i, l) in plan.iter().enumerate() {
         let parent_state = l.parent.map_or(EncodeAncestor::MainPass(NO_CLIP), |p| ancestor_out[p]);
         let (enc, out) = match dispositions.get(i).copied().unwrap_or(Disposition::Skip) {
-            Disposition::Skip | Disposition::Cached { .. } | Disposition::InlineCutout(_) => {
+            Disposition::Skip | Disposition::Cached { .. } | Disposition::InlineCutout(_) | Disposition::InlineErase => {
                 (false, EncodeAncestor::OffscreenSkipped)
             }
             Disposition::Inline => (false, clip_pass(parent_state, l.clip)),

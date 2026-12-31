@@ -222,6 +222,9 @@ impl LayersPrepareFxExt for crate::Renderer {
             self.layers.fx.layers_mut().unwrap().inline_cutouts.clear();
         }
         let (isolate, shader_waiting_isolation) = cold::check_layer_features(self, device);
+        if isolate {
+            self.detect_inline_erases(device, instances);
+        }
         if !self.layers.fx.layers_ref().unwrap().inline_cutouts.is_empty() {
             super::hooks::ensure_inline_cutout_pipelines(self, device);
         }
@@ -652,7 +655,7 @@ impl LayersPreparePrivFxExt for crate::Renderer {
                 (fx.plan[index], fx.planner.dispositions[index])
             };
             match disp {
-                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {}
+                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::InlineErase | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {}
                 Disposition::Cached { rect, cache } => {
                     let mut drop_cache = false;
                     {

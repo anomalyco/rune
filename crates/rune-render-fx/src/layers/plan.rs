@@ -112,6 +112,9 @@ pub enum Disposition {
     /// Single-leaf circular cutout drawn inline via `Layers::inline_cutouts[slot]` with zero
     /// offscreen render pass or target allocation.
     InlineCutout(u32),
+    /// Plain `BlendMode::DstOut` shape group drawn straight into its parent's target with the
+    /// erasing blend and zero offscreen render pass or target allocation.
+    InlineErase,
     /// Drawn into a target of its own, then composited. The target keeps `cache` for the next frame.
     Render {
         rect: [f32; 4],
@@ -140,7 +143,7 @@ impl Disposition {
             | Self::Tiled { rect }
             | Self::ScrollFadeBlur { rect }
             | Self::BlurAtlas { rect } => rect,
-            Self::Skip | Self::Inline | Self::InlineCutout(_) => [0.0; 4],
+            Self::Skip | Self::Inline | Self::InlineCutout(_) | Self::InlineErase => [0.0; 4],
         }
     }
 }

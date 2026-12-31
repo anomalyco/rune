@@ -776,3 +776,129 @@ fn integer_aligned_outer_layer_isolates_porter_duff_masking_on_cpu_and_gpu() {
         }
     }
 }
+
+#[test]
+fn dst_out_plain_shape_groups_erase_parent_target_inline() {
+    use bytemuck::Zeroable;
+    use crate::render::KIND_RECT;
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (w, h) = (64u32, 64u32);
+    let full = [0.0, 0.0, w as f32, h as f32];
+    let white = [1.0, 1.0, 1.0, 1.0];
+    let blue = [0.125, 0.25, 0.75, 1.0];
+    let red = [0.8, 0.1, 0.1, 1.0];
+    let half_erase = [0.0, 0.0, 0.0, 0.5];
+    let full_erase = [0.0, 0.0, 0.0, 1.0];
+
+    let rrect = |r: [f32; 4], radius: f32, fill: [f32; 4]| Instance {
+        rect: r,
+        radii: [radius; 4],
+        clip: NO_CLIP,
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        ..Zeroable::zeroed()
+    };
+
+    let build_scene = |force_isolated: bool| -> Vec<Instance> {
+        let open_erase = |clip: [f32; 4]| {
+            let inst = Instance::begin_layer(full, clip, LayerSpec::default())
+                .with_blend_mode(BlendMode::DstOut);
+            if force_isolated { inst.isolated() } else { inst }
+        };
+        vec![
+            rrect(full, 0.0, white),
+            Instance::begin_layer(full, NO_CLIP, LayerSpec { opacity: 0.5, ..LayerSpec::default() }),
+            rrect(full, 0.0, blue),
+            // Group 0: two overlapping semi-transparent rounded rects.
+            open_erase(NO_CLIP),
+            rrect([4.0, 4.0, 20.0, 20.0], 8.0, half_erase),
+            rrect([12.0, 4.0, 20.0, 20.0], 8.0, half_erase),
+            Instance::end_layer(),
+            // Group 1: overlaps group 0 to test multi-group sequential DstOut.
+            open_erase(NO_CLIP),
+            rrect([8.0, 10.0, 18.0, 18.0], 6.0, half_erase),
+            rrect([14.0, 12.0, 16.0, 16.0], 6.0, half_erase),
+            Instance::end_layer(),
+            // Group 2: integer-aligned scissor clip must restrict erasing to x < 32.
+            open_erase([8.0, 32.0, 32.0, 56.0]),
+            rrect([8.0, 32.0, 48.0, 24.0], 0.0, half_erase),
+            Instance::end_layer(),
+            // Group 3: full-alpha hole punch.
+            open_erase(NO_CLIP),
+            rrect([40.0, 40.0, 12.0, 12.0], 0.0, full_erase),
+            Instance::end_layer(),
+            // Trailing normal rect ensures pipeline, bind group, and scissor are restored.
+            rrect([40.0, 8.0, 12.0, 12.0], 0.0, red),
+            Instance::end_layer(),
+        ]
+    };
+
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_srgb_blend(true);
+    let target = Offscreen::new(&gpu.device, w, h);
+    let expect_inline =
+        !renderer.uses_warp_pinned_layer_composite(&gpu.device, renderer.layer_format());
+
+    let mut render_once = |insts: &[Instance]| -> (Vec<u8>, u64) {
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, insts, (w, h));
+        let before = renderer.layer_encode_passes();
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, white);
+        target.copy(&mut encoder);
+        renderer.submit(&gpu.queue, encoder);
+        (target.read(&gpu.device), renderer.layer_encode_passes() - before)
+    };
+
+    let (inline_rgba, inline_passes) = render_once(&build_scene(false));
+    let (isolated_rgba, isolated_passes) = render_once(&build_scene(true));
+
+    assert_eq!(isolated_passes, 5, "isolated reference must encode parent + 4 DstOut layers");
+    if expect_inline {
+        assert_eq!(inline_passes, 1, "plain DstOut shape groups must erase directly into parent");
+    } else {
+        assert_eq!(inline_passes, 5, "WARP pinned layer composite must keep DstOut isolated");
+    }
+
+    for y in 0..h {
+        for x in 0..w {
+            let a = rgba_at(&inline_rgba, w, x, y);
+            let b = rgba_at(&isolated_rgba, w, x, y);
+            assert_rgba_near(a, b, 2, &format!("inline vs isolated DstOut at ({x}, {y})"));
+        }
+    }
+    // Full-alpha hole reveals the white backdrop; outside group 2's scissor stays untouched blue.
+    assert_rgba_near(rgba_at(&inline_rgba, w, 46, 46), [255, 255, 255, 255], 1, "full hole");
+    assert_rgba_near(
+        rgba_at(&inline_rgba, w, 36, 36),
+        rgba_at(&inline_rgba, w, 60, 60),
+        1,
+        "outside scissor clip stays unerased",
+    );
+
+    // Group opacity < 1.0 cannot fold into sequential DstOut and must stay isolated.
+    let partial_opacity = vec![
+        rrect(full, 0.0, white),
+        Instance::begin_layer(full, NO_CLIP, LayerSpec { opacity: 0.5, ..LayerSpec::default() }),
+        rrect(full, 0.0, blue),
+        Instance::begin_layer(full, NO_CLIP, LayerSpec { opacity: 0.5, ..LayerSpec::default() })
+            .with_blend_mode(BlendMode::DstOut),
+        rrect([8.0, 8.0, 24.0, 24.0], 0.0, half_erase),
+        rrect([16.0, 8.0, 24.0, 24.0], 0.0, half_erase),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
+    let (partial_rgba, partial_passes) = render_once(&partial_opacity);
+    assert_eq!(partial_passes, 2, "opacity < 1.0 DstOut group must remain isolated");
+    let images = crate::pixels::ImageAtlas::default();
+    let mut cpu_bgra = vec![0u8; (w * h * 4) as usize];
+    let scene = CpuScene::new(&partial_opacity, &atlas, &images, (w, h), white);
+    cpu_boot::paint(&scene, &mut CpuTarget::new(&mut cpu_bgra, w, h), 1).expect("cpu_boot paint");
+    assert_rgba_near(
+        rgba_at(&partial_rgba, w, 20, 20),
+        rgba_from_bgra(&cpu_bgra, w, 20, 20),
+        1,
+        "partial-opacity DstOut overlap GPU vs CPU",
+    );
+}

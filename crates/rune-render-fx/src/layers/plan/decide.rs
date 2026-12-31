@@ -257,6 +257,7 @@ impl Planner {
                             | Disposition::Cached { .. }
                             | Disposition::Tiled { .. }
                             | Disposition::InlineCutout(_)
+                            | Disposition::InlineErase
                     )
                 )
             {
@@ -272,7 +273,14 @@ impl Planner {
                     self.dispositions[index] = Disposition::Skip;
                     continue;
                 }
-                super::super::cutout::InlineCutout::None => {}
+                super::super::cutout::InlineCutout::Erase
+                    if isolate && matches!(parent, Some(Disposition::Render { .. })) =>
+                {
+                    self.dispositions[index] = Disposition::InlineErase;
+                    continue;
+                }
+                super::super::cutout::InlineCutout::Erase
+                | super::super::cutout::InlineCutout::None => {}
             }
             if !isolate {
                 // Without isolation (`breaker`), every group draws straight into its parent.
@@ -462,7 +470,7 @@ impl Planner {
         for (index, layer) in plan.iter().enumerate() {
             let (bounds, is_cached) = match self.dispositions[index] {
                 Disposition::Cached { .. } | Disposition::Tiled { .. } => continue,
-                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {
+                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::InlineErase | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {
                     if self.park_slot_untrimmed(index, spare_cap, pools) {
                         parked_needs_trim = true;
                     }

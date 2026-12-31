@@ -587,6 +587,8 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
             let disp = layers.planner.dispositions[i];
             match disp {
                 Disposition::Skip | Disposition::Inline => continue,
+                Disposition::InlineErase if layers.blend_pipelines.iter().any(|&(f, m, _)| f == self.layer_format() && m == BlendMode::DstOut) => continue,
+                Disposition::InlineErase => return false,
                 Disposition::InlineCutout(slot) => {
                     let Some(cutout_cache) = layers.cutout.as_ref() else {
                         return false;

@@ -327,6 +327,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
             let disp_tag: u32 = match disp {
                 layers::Disposition::Skip => 0,
                 layers::Disposition::Inline => 1,
+                layers::Disposition::InlineErase => 8,
                 layers::Disposition::InlineCutout(slot) => {
                     let draw = fx.inline_cutouts.get(slot as usize)?;
                     if !draw.layer_clip.iter().all(|v| v.is_finite()) {

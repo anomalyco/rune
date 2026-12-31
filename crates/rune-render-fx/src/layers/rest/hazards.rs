@@ -159,6 +159,16 @@ impl Layers {
                     mix_words(&mut h1, &mut h2, &[f32_bits(h[0]), f32_bits(h[1]), f32_bits(h[2]), f32_bits(h[3])]);
                 }
                 depth += 1;
+            } else if disp == Disposition::InlineErase {
+                if !l.clip.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                let words = [
+                    4,
+                    f32_bits(l.clip[0]), f32_bits(l.clip[1]), f32_bits(l.clip[2]), f32_bits(l.clip[3]),
+                ];
+                mix_words(&mut h1, &mut h2, &words);
+                depth += 1;
             } else if disp == Disposition::Inline && l.clip != NO_CLIP {
                 if !l.clip.iter().all(|v| v.is_finite()) {
                     return None;
@@ -452,7 +462,7 @@ impl Layers {
                     | Disposition::ScrollFadeBlur { .. }
                     | Disposition::BlurAtlas { .. }),
                 ) => d,
-                Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip)
+                Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::InlineErase | Disposition::Skip)
                 | None => continue,
             };
             let is_tiled = matches!(disp, Disposition::Tiled { .. });
@@ -547,7 +557,7 @@ impl Layers {
                     };
                     LayerContentSig::Tiled { node: t.node }
                 }
-                Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip => continue,
+                Disposition::Inline | Disposition::InlineCutout(_) | Disposition::InlineErase | Disposition::Skip => continue,
             };
             let partial_mode = if is_sfb
                 || l.turn.is_some()

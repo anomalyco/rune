@@ -65,7 +65,7 @@ impl Layers {
         let disposition = self.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
         match disposition {
             Disposition::Skip => Some(backdrop_blur::LayerStep::Skip { end: l.end }),
-            Disposition::Inline | Disposition::InlineCutout(_) => Some(backdrop_blur::LayerStep::Inline),
+            Disposition::Inline | Disposition::InlineCutout(_) | Disposition::InlineErase => Some(backdrop_blur::LayerStep::Inline),
             Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } | Disposition::Tiled { rect } | Disposition::ScrollFadeBlur { rect } | Disposition::BlurAtlas { rect } => {
                 let has_backing = if matches!(disposition, Disposition::Tiled { .. }) {
                     self.tiled.get(index).is_some_and(|al| !al.tiles.is_empty())
@@ -159,7 +159,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             let l = fx.plan[index];
             let disposition = fx.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             match disposition {
-                Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::InlineCutout(_) | Disposition::BlurAtlas { .. } => return None,
+                Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::InlineCutout(_) | Disposition::InlineErase | Disposition::BlurAtlas { .. } => return None,
                 Disposition::ScrollFadeBlur { .. } => { layer = l.parent; }
                 Disposition::Render { .. } => {
                     if fx.targets[index].is_some() {
@@ -606,6 +606,8 @@ impl LayersEncodeFxExt for crate::Renderer {
                 opaque::draw_tiled_composite(self, fx, pass, format, target, &l, al);
             } else if let Disposition::InlineCutout(slot) = disposition {
                 self.draw_inline_cutout(pass, format, slot, target);
+            } else if disposition == Disposition::InlineErase {
+                blend::draw_inline_erase(self, fx, pass, format, target, &l);
             } else if disposition == Disposition::Inline {
                 // An opaque group that needs no target, or any group while layers can't isolate
                 // (`breaker`).

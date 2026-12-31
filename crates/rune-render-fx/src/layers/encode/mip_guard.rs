@@ -42,7 +42,7 @@ impl MipDegradedSet {
         while let Some(p) = cur {
             match disps.get(p).copied().unwrap_or(Disposition::Skip) {
                 Disposition::Skip => break,
-                Disposition::Inline | Disposition::InlineCutout(_) => {}
+                Disposition::Inline | Disposition::InlineCutout(_) | Disposition::InlineErase => {}
                 disp => {
                     let flags = self.flags.get_or_insert_with(|| vec![false; self.len]);
                     if let Some(slot) = flags.get_mut(p) {

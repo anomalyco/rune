@@ -412,7 +412,7 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
                             );
                         }
                     }
-                    Disposition::Skip | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {}
+                    Disposition::Skip | Disposition::InlineErase | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {}
                 }
             }
             cursor = l.end + 1;
