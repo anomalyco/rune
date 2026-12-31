@@ -670,6 +670,11 @@ impl PopupBackend for Win32PopupBackend {
             .map_or(0.0, |e| e.effective_shadow_insets)
     }
 
+    fn create_a11y_adapter(&mut self, id: PopupId, wake: crate::Waker) -> Option<crate::a11y_host::Adapter> {
+        let entry = self.popups.get(&id)?;
+        input::create_popup_a11y_adapter(entry.hwnd, &entry.window_data, wake)
+    }
+
     fn destroy(&mut self, id: PopupId) {
         self.teardown_popup(id, false);
     }

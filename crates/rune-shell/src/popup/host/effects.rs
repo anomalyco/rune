@@ -459,6 +459,7 @@ impl PopupHost {
 
     fn finish_native_destroy(&mut self, id: PopupId) {
         self.clear_pointer_focus_for_destroyed(id);
+        self.detach_popup_a11y(id);
         self.backend.as_mut().destroy(id);
         let parent_and_focus = self.entries.get(&id).map(|e| {
             let wanted = e.subtree_focus == SubtreeFocus::RestoreParentOnDismiss

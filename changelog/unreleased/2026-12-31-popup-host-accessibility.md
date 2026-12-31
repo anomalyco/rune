@@ -1,0 +1,1 @@
+- Popups: attached lazy, non-blocking OS accessibility adapters to mapped `PopupHost` popups (AT-SPI2 on Linux, `NSAccessibility` on macOS, UI Automation on Windows), forwarding focus, bounds, deferred sync deadlines, and incoming accessibility actions while detaching strictly before native surface teardown (#13726).

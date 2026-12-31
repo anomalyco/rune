@@ -348,6 +348,14 @@ impl PopupBackend for WaylandBackend {
             .unwrap_or(0.0)
     }
 
+    fn create_a11y_adapter(
+        &mut self,
+        _id: PopupId,
+        wake: crate::Waker,
+    ) -> Option<crate::a11y_host::Adapter> {
+        crate::a11y_host::Adapter::windowless(wake)
+    }
+
     fn destroy(&mut self, id: PopupId) {
         if let Some(ptr) = self.display_ptr {
             crate::popup::wayland::wire::destroy_popup(ptr, self.key(id));

@@ -51,6 +51,10 @@ impl HostClipboard {
         }
     }
 
+    pub(super) fn waker(&self) -> Option<Waker> {
+        self.wake.clone()
+    }
+
     pub(super) fn configure(&self, content: &mut PopupContent) {
         if let Some(wake) = &self.wake {
             content.connect_clipboard(wake.clone());

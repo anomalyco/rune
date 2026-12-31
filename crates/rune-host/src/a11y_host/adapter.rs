@@ -79,6 +79,63 @@ impl Adapter {
         return Self::surface(link);
     }
 
+    /// An adapter for a caller-owned macOS `NSView` (such as a native popup `NSPanel` content
+    /// view). `install` attaches the view's `NSAccessibility` handler and returns a detach
+    /// callback invoked on drop. Callers must drop the adapter strictly before the view.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn for_macos_view(
+        view: &rune_objc::Retained<rune_objc::app_kit::NSView>,
+        wake: crate::Waker,
+        install: impl FnOnce(
+            std::rc::Rc<dyn winit::platform::macos::MacosA11yViewHandler>,
+        ) -> Option<Box<dyn FnOnce()>>,
+    ) -> Option<Self> {
+        if env_a11y_disabled() { return None; }
+        let link = AccessibilityLink::with_wake(wake);
+        macos::Adapter::for_view(
+            view,
+            Activation(link.shared.clone()),
+            Actions(link.shared.clone()),
+            install,
+        )
+        .map(|inner| Adapter {
+            worker: A11yWorkerHandle::new(),
+            link,
+            throttle: throttle::State::default(),
+            last_sync_dur: std::time::Duration::ZERO,
+            inner,
+        })
+    }
+
+    /// An adapter for a caller-owned Win32 `HWND` (such as a native popup window). `install`
+    /// attaches the `Win32A11yHook` to the window's `WndProc` and returns a detach callback
+    /// invoked on drop unless `WM_NCDESTROY` already ran. Callers must drop the adapter strictly
+    /// before destroying the `HWND`.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn for_win32_hwnd(
+        hwnd: isize,
+        wake: crate::Waker,
+        install: impl FnOnce(
+            std::rc::Rc<dyn winit::platform::windows::Win32A11yHook>,
+        ) -> Option<Box<dyn FnOnce()>>,
+    ) -> Option<Self> {
+        if env_a11y_disabled() { return None; }
+        let link = AccessibilityLink::with_wake(wake);
+        windows::Adapter::for_hwnd(
+            hwnd,
+            Activation(link.shared.clone()),
+            Actions(link.shared.clone()),
+            install,
+        )
+        .map(|inner| Adapter {
+            worker: A11yWorkerHandle::new(),
+            link,
+            throttle: throttle::State::default(),
+            last_sync_dur: std::time::Duration::ZERO,
+            inner,
+        })
+    }
+
     /// An adapter for a surface with no winit window (a Linux layer surface), on platforms where
     /// the tree needs no window handle.
     #[allow(unused_variables, dead_code)]
@@ -432,6 +489,24 @@ impl Adapter {
 impl Adapter {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[inline(always)] #[doc(hidden)] pub fn new(_window: &winit::window::Window, _wake: crate::Waker) -> Option<Self> { None }
+    #[cfg(target_os = "macos")]
+    #[inline(always)]
+    #[doc(hidden)] pub fn for_macos_view(
+        _view: &rune_objc::Retained<rune_objc::app_kit::NSView>,
+        _wake: crate::Waker,
+        _install: impl FnOnce(
+            std::rc::Rc<dyn winit::platform::macos::MacosA11yViewHandler>,
+        ) -> Option<Box<dyn FnOnce()>>,
+    ) -> Option<Self> { None }
+    #[cfg(target_os = "windows")]
+    #[inline(always)]
+    #[doc(hidden)] pub fn for_win32_hwnd(
+        _hwnd: isize,
+        _wake: crate::Waker,
+        _install: impl FnOnce(
+            std::rc::Rc<dyn winit::platform::windows::Win32A11yHook>,
+        ) -> Option<Box<dyn FnOnce()>>,
+    ) -> Option<Self> { None }
     #[inline(always)] #[doc(hidden)] pub fn windowless(_wake: crate::Waker) -> Option<Self> { None }
     #[inline(always)] #[doc(hidden)] pub fn windowless_gated(_wake: crate::Waker, _env_disabled: bool) -> Option<Self> { None }
     #[inline(always)] #[doc(hidden)] pub fn focus(&mut self, _focused: bool) { match *self {} }

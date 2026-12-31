@@ -858,3 +858,6 @@ mod host_motion_tests;
 
 #[path = "host_clipboard_tests.rs"]
 mod host_clipboard_tests;
+
+#[path = "host_a11y_tests.rs"]
+mod host_a11y_tests;

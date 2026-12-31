@@ -31,7 +31,7 @@ use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
 use crate::popup::{PopupAnchorRect, PopupId, PopupInputKind, sanitize_scale_factor};
 use crate::{GesturePhase, Key, KeyEvent, KeyModifierState, Mods, PhysicalKeyCode, PointerButton};
 
-use winit::platform::windows::{Win32HookOutcome, Win32PopupParentHook};
+use winit::platform::windows::{Win32A11yHook, Win32HookOutcome, Win32PopupParentHook};
 
 use super::geometry::{dpi_to_scale, physical_client_to_logical};
 use super::machine::{HoverTrackEffect, HoverTrackEvent, HoverTrackState, step_hover_track};
@@ -290,6 +290,7 @@ impl Win32PopupParentHook for ParentHook {
     hover: Cell<HoverTrackState>,
     closing: Cell<bool>,
     destroyed: Cell<bool>,
+    a11y_hook: RefCell<Option<Rc<dyn Win32A11yHook>>>,
     inbox: Rc<Win32EventInbox>,
 }
 
@@ -307,6 +308,7 @@ impl PopupWindowData {
             hover: Cell::new(HoverTrackState::Outside),
             closing: Cell::new(false),
             destroyed: Cell::new(false),
+            a11y_hook: RefCell::new(None),
             inbox,
         })
     }
@@ -321,6 +323,16 @@ impl PopupWindowData {
 
     #[doc(hidden)] pub fn set_scale(&self, scale: f32) {
         self.scale.set(sanitize_scale_factor(scale));
+    }
+
+    fn set_a11y_hook(&self, hook: Option<Rc<dyn Win32A11yHook>>) {
+        let prev = self.a11y_hook.borrow_mut().take();
+        *self.a11y_hook.borrow_mut() = hook;
+        drop(prev);
+    }
+
+    fn cloned_a11y_hook(&self) -> Option<Rc<dyn Win32A11yHook>> {
+        self.a11y_hook.try_borrow().ok()?.as_ref().map(Rc::clone)
     }
 
     fn step_hover(&self, event: HoverTrackEvent) -> crate::machine::Effects<HoverTrackEffect> {
@@ -471,6 +483,12 @@ fn handle_popup_message(
     lparam: LPARAM,
     data: &PopupWindowData,
 ) -> Option<LRESULT> {
+    if let Some(hook) = data.cloned_a11y_hook()
+        && let Win32HookOutcome::Handled(reply) =
+            hook.on_message(hwnd as isize, message, wparam, lparam)
+    {
+        return Some(reply);
+    }
     match message {
         WM_NCHITTEST if data.passive => Some(HTTRANSPARENT as LRESULT),
 
@@ -602,6 +620,27 @@ fn handle_popup_message(
     }
 }
 
+/// Attaches a UI Automation adapter to a live popup `HWND` via `data`'s `Win32A11yHook` slot.
+pub(super) fn create_popup_a11y_adapter(
+    hwnd: HWND,
+    data: &Rc<PopupWindowData>,
+    wake: crate::Waker,
+) -> Option<crate::a11y_host::Adapter> {
+    if hwnd.is_null() || data.is_destroyed() {
+        return None;
+    }
+    let data = Rc::clone(data);
+    crate::a11y_host::Adapter::for_win32_hwnd(hwnd as isize, wake, move |hook| {
+        data.set_a11y_hook(Some(hook));
+        let weak = Rc::downgrade(&data);
+        Some(Box::new(move || {
+            if let Some(data) = weak.upgrade() {
+                data.set_a11y_hook(None);
+            }
+        }))
+    })
+}
+
 #[allow(unsafe_code)]
 #[doc(hidden)] pub unsafe extern "system" fn popup_wnd_proc(
     hwnd: HWND,
@@ -617,9 +656,14 @@ fn handle_popup_message(
             // SAFETY: clears `GWLP_USERDATA`, marks `destroyed`, and reclaims the single `Rc`
             // owned by `hwnd` inside `catch_unwind` so a panic never unwinds across Win32 FFI.
             drop(catch_unwind(AssertUnwindSafe(|| unsafe {
-                (*ptr).destroyed.set(true);
+                let data = Rc::from_raw(ptr);
+                data.destroyed.set(true);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Rc::from_raw(ptr));
+                let hook = data.a11y_hook.borrow_mut().take();
+                if let Some(hook) = hook {
+                    hook.on_ncdestroy(hwnd as isize);
+                }
+                drop(data);
             })));
         } else if let Some(reply) = catch_unwind(AssertUnwindSafe(|| {
             // Hold a strong reference across message handling so re-entrant teardown never frees `data`.
