@@ -2545,11 +2545,11 @@ open class RuneView @JvmOverloads constructor(
         if (detached || destroyed || intent == null) return false
         val flags = intent.flags
         if ((flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false
-        val payload = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_PAYLOAD)
-        val fallbackId = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_ID)
+        val payload = readNotificationStringExtra(intent, RuneNotificationPayload.EXTRA_NOTIFICATION_PAYLOAD)
+        val fallbackId = readNotificationStringExtra(intent, RuneNotificationPayload.EXTRA_NOTIFICATION_ID)
         if (payload == null && fallbackId == null) return false
-        val action = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_ACTION)
-        val nonce = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_NONCE)
+        val action = readNotificationStringExtra(intent, RuneNotificationPayload.EXTRA_NOTIFICATION_ACTION)
+        val nonce = readNotificationStringExtra(intent, RuneNotificationPayload.EXTRA_NOTIFICATION_NONCE)
         removeNotificationExtras(intent)
         return nativeNotifyTap(payload, fallbackId, action, nonce, flags)
     }
@@ -2584,10 +2584,10 @@ open class RuneView @JvmOverloads constructor(
 
     private fun removeNotificationExtras(intent: Intent) {
         try {
-            intent.removeExtra(EXTRA_NOTIFICATION_PAYLOAD)
-            intent.removeExtra(EXTRA_NOTIFICATION_ID)
-            intent.removeExtra(EXTRA_NOTIFICATION_ACTION)
-            intent.removeExtra(EXTRA_NOTIFICATION_NONCE)
+            intent.removeExtra(RuneNotificationPayload.EXTRA_NOTIFICATION_PAYLOAD)
+            intent.removeExtra(RuneNotificationPayload.EXTRA_NOTIFICATION_ID)
+            intent.removeExtra(RuneNotificationPayload.EXTRA_NOTIFICATION_ACTION)
+            intent.removeExtra(RuneNotificationPayload.EXTRA_NOTIFICATION_NONCE)
         } catch (_: Throwable) {
             // Ignore malformed or unparcelable third-party extras bundles.
         }
@@ -3870,10 +3870,6 @@ open class RuneView @JvmOverloads constructor(
 
         /** `Activity.requestPermissions` code matching `rune-notify`'s `REQUEST_CODE_POST_NOTIFICATIONS`. */
         const val REQUEST_CODE_POST_NOTIFICATIONS: Int = 0x5257
-        private const val EXTRA_NOTIFICATION_ID: String = "dev.rune.notify.NOTIFICATION_ID"
-        private const val EXTRA_NOTIFICATION_PAYLOAD: String = "dev.rune.notify.NOTIFICATION_PAYLOAD"
-        private const val EXTRA_NOTIFICATION_ACTION: String = "dev.rune.notify.NOTIFICATION_ACTION"
-        private const val EXTRA_NOTIFICATION_NONCE: String = "dev.rune.notify.NOTIFICATION_NONCE"
 
         @Volatile
         private var stagedNotificationLaunchRecreated: Boolean = false

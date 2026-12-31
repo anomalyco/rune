@@ -28,6 +28,7 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `RuneShare` / `RuneShareProvider`: drives `Tx::share` through `Intent.createChooser` (reporting `EXTRA_CHOSEN_COMPONENT` via a one-shot `PendingIntent` broadcast receiver and `Ok(None)` on dismissal or unreported outcomes after a 120 ms settle window), surviving configuration changes across `RuneActivity`/`RuneView` recreation and serving shared files read-only via opaque 128-bit tokens.
   - `RuneCredentials`: backs `rune::credentials::Credentials::system()` with a non-exportable `AndroidKeyStore` AES-256-GCM key (fresh random 96-bit IV per write, canonical `(service, account)` GCM AAD) and `MODE_PRIVATE` `SharedPreferences` (`dev.rune.credentials.v1`). Apps enabling Android Auto Backup should exclude `dev.rune.credentials.v1.xml` because Keystore keys do not transfer across devices; unrecoverable or tampered blobs surface cleanly as `CredentialError::Failed`.
   - `RuneAppWidget`: process-wide AndroidX-free bridge for `rune::android::{request_widget_update, notify_widget_view_data_changed}`, broadcasting explicit `AppWidgetManager.ACTION_APPWIDGET_UPDATE` intents and notifying collection views from any Rust thread.
+  - `RuneNotifications` / `RuneNotificationPayload`: AndroidX-free helper (`RuneNotifications.tapIntent(context, activity, id, info)`) that builds an explicit, immutable `PendingIntent` routing notification taps from an app-owned Kotlin/Java service (such as `FirebaseMessagingService`) into `rune_notify::on_click` without loading the Rust `.so` or creating a `RuneView`.
   - `RuneDeviceSignals`: opt-in, AndroidX-free listener helper for `App::on_shake` (`SensorManager` `TYPE_ACCELEROMETER` at `SENSOR_DELAY_UI`, registered only while subscribed and resumed, unregistered on pause/stop/teardown) and `App::on_screenshot` (Android 14+ / API 34+ `Activity.registerScreenCaptureCallback`, registered only while subscribed, started, and `android.permission.DETECT_SCREEN_CAPTURE` is granted; no-op on older API levels or when the permission is omitted).
   - `RuneMediaPlayer` / `RuneHlsEngine`: AndroidX-free hardware video and audio playback via `MediaExtractor` + `MediaCodec` + `ImageReader` + `AudioTrack` for progressive files/streams, with automatic routing to Android's framework `MediaPlayer` (`NuPlayer`) + `ImageReader` on an owned `HandlerThread` for HLS playlists (`.m3u8` fast path plus bounded HTTP manifest sniffing on `MediaExtractor` `IOException`, supporting live streams, ABR resolution changes, metadata probing, and still-frame decoding without Gradle or Media3/AndroidX AARs).
 - **Document picker (`Tx::pick_file`, `Tx::pick_files`, `Tx::pick_save_file`)**:
@@ -245,6 +246,21 @@ Register `App::on_share` in Rust and add `ACTION_SEND` and/or `ACTION_SEND_MULTI
 - **Cold launch, rotation, Recents, and warm launch**: follows the exact same rules as `App::on_open_url` (`savedInstanceState == null` in `onCreate`, skipping `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`, delivering live shares via `onNewIntent`).
 - **Embedded hosts**: activities hosting `RuneView` directly can call `runeView.handleShareIntent(intent)` in `onCreate` (when `savedInstanceState == null`) and in `onNewIntent`.
 - **Testing**: `adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT hi <pkg>/dev.rune.RuneActivity`.
+
+### Notifications from an app-owned push service (`RuneNotifications`)
+
+When a Kotlin or Java service (such as `FirebaseMessagingService`) posts a notification before the Rust library is loaded, build its content `PendingIntent` with `dev.rune.RuneNotifications.tapIntent` so taps reach `rune_notify::on_click` with the same `id` and `info` on both cold and warm starts:
+
+```kotlin
+val contentIntent = RuneNotifications.tapIntent(
+    context = this,
+    activity = RuneActivity::class.java,
+    id = messageId,
+    info = mapOf("session" to sessionId),
+)
+```
+
+`tapIntent` loads no native library, targets `activity` explicitly inside `context`'s own package with `FLAG_UPDATE_CURRENT | FLAG_IMMUTABLE` (API 23+) and `FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_SINGLE_TOP | FLAG_ACTIVITY_CLEAR_TOP`, sets `Intent.setIdentifier(id)` on API 29+, and attaches a unique UUID deduplication nonce. It throws `IllegalArgumentException` if `info` exceeds 256 entries, the encoded payload exceeds 64 KiB of UTF-8, or any string contains an unpaired UTF-16 surrogate.
 
 ### Home screen widgets (`AppWidgetProvider`)
 
