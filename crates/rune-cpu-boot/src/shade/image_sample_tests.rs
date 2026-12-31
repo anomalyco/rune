@@ -669,3 +669,44 @@ fn scrolled_image_on_whole_pixels_uses_direct_1to1_and_keeps_fractional_soft() {
     .expect("paints fractionally clipped scrolled image");
     assert_eq!(frac_px, still_frac_px);
 }
+
+#[test]
+fn scaled_bilinear_row_painting_matches_oracle_across_tiles() {
+    let mut images = ImageAtlas::default();
+    let opaque = make_rgba_pattern(23, 19, |_, _| 255);
+    let mixed = make_rgba_pattern(23, 19, |x, y| match (x + y) % 4 {
+        0 => 0,
+        1 => 97,
+        2 => 203,
+        _ => 255,
+    });
+    let p_opaque = place_pixels(&mut images, 23, 19, opaque);
+    let p_mixed = place_pixels(&mut images, 23, 19, mixed);
+
+    let size = (156, 84); // spans multiple 64x32 tiles with partial edge tiles
+    let clear = [0.15, 0.22, 0.30, 1.0];
+    let clip = [5.0, 3.0, 151.0, 81.0];
+    let vfade = pack_fade([12.0, 0.0, 10.0, 0.0], clip, clip);
+
+    for (label, placed, flags, alpha) in [
+        ("opaque_straight_full", p_opaque, 0, 1.0),
+        ("opaque_premul_full", p_opaque, sc::IMAGE_FLAG_PREMULTIPLIED, 1.0),
+        ("opaque_premul_alpha", p_opaque, sc::IMAGE_FLAG_PREMULTIPLIED, 0.62),
+        ("mixed_straight_full", p_mixed, 0, 1.0),
+        ("mixed_premul_alpha", p_mixed, sc::IMAGE_FLAG_PREMULTIPLIED, 0.78),
+    ] {
+        let mut inst = image_inst([3.3, 2.7, 149.4, 77.6], placed, flags, 1);
+        inst.radii = [9.0, 5.0, 11.0, 0.0];
+        inst.fill[3] = alpha;
+        inst.clip = clip;
+        inst.fade = vfade;
+        let rep = assert_matches_oracle(label, &[inst], &images, size, clear);
+        assert_eq!(rep.span_px, 0, "{label}: scaled image must not count as 1:1 span copy");
+        assert!(rep.shaded_px > 0, "{label}: scaled image must shade interior pixels");
+    }
+
+    // Downscaled bilinear + opaque sRGB parity.
+    let mut down = image_inst([10.25, 8.5, 11.5, 9.25], p_opaque, sc::IMAGE_FLAG_PREMULTIPLIED, 1);
+    down.fill[3] = 0.9;
+    assert_matches_oracle("downscaled_opaque_premul", &[down], &images, (40, 32), clear);
+}

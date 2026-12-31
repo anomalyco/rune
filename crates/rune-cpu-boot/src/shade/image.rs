@@ -58,11 +58,19 @@ pub(super) fn decode_texel_bytes(
     gamut: u8,
     tables: &([f32; 256], [f32; 256]),
 ) -> [f32; 4] {
-    let a = c[3] as f32 / 255.0;
-    if a <= 0.0 {
+    if c[3] == 0 {
         return [0.0; 4];
     }
-    let (decoded, round_trip) = tables;
+    if gamut == 0 && c[3] == 255 {
+        return [
+            c[0] as f32 / 255.0,
+            c[1] as f32 / 255.0,
+            c[2] as f32 / 255.0,
+            1.0,
+        ];
+    }
+    let a = c[3] as f32 / 255.0;
+    let (decoded, _) = tables;
     if gamut != 0 {
         let lin = if premultiplied && c[3] != 255 {
             [
@@ -91,14 +99,6 @@ pub(super) fn decode_texel_bytes(
             (c[1] as f32 / 255.0) * a,
             (c[2] as f32 / 255.0) * a,
             a,
-        ];
-    }
-    if c[3] == 255 {
-        return [
-            round_trip[c[0] as usize],
-            round_trip[c[1] as usize],
-            round_trip[c[2] as usize],
-            1.0,
         ];
     }
     let e = |v: u8| rune_core::color::srgb_encode((decoded[v as usize] / a).clamp(0.0, 1.0)) * a;

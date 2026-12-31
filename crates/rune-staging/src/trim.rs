@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use crate::{Chunk, IDLE_KEEP_BYTES, IDLE_KEEP_CHUNKS, KEEP_CHUNKS, KeepGen, ReturnedQueue, Staging, StagingAtomics, oversized, ring};
+use crate::{Chunk, IDLE_KEEP_BYTES, IDLE_KEEP_CHUNKS, Inner, KEEP_CHUNK_MAX, KEEP_CHUNKS, KeepGen, ReturnedQueue, Staging, StagingAtomics, oversized, ring};
 
 /// Takes `chunks`, just drained from the returned queue, off its residency counters.
 fn release(atomics: &StagingAtomics, chunks: &[Chunk]) {
@@ -217,6 +217,7 @@ impl Staging {
             ) {
                 returned.invalidate_normal_above_idle(atomics);
             }
+            atomics.heavy_active.store(false, Ordering::Release);
             s.step_oversized_no_receive(atomics, returned, oversized::Event::Trim, retired);
             returned.take(atomics, &mut s.returned_scratch);
             retired.append(&mut s.returned_scratch);
@@ -244,6 +245,7 @@ impl Staging {
             if matches!(ring::step(&mut s.normal, event), Some(ring::Effect::InvalidateAboveIdle)) {
                 returned.invalidate_normal_above_idle(atomics);
             }
+            atomics.heavy_active.store(false, Ordering::Release);
             s.step_oversized_no_receive(atomics, returned, oversized::Event::Trim, retired);
             returned.take(atomics, &mut s.returned_scratch);
             if drop_idle_chunk {
@@ -265,5 +267,57 @@ impl Staging {
                 ring::trim_free(&mut s.free, IDLE_KEEP_CHUNKS, IDLE_KEEP_BYTES, retired);
             }
         });
+    }
+}
+
+impl Inner {
+    /// Steps the normal-ring retention state machine on a flush, updates `heavy_active`, and
+    /// applies any `TrimToBurst` / `TrimToSmallActive` effect. Returns the new `keep_chunk_max`.
+    pub(crate) fn step_normal_flush(
+        &mut self,
+        uploaded_bytes: u64,
+        atomics: &StagingAtomics,
+        returned: &ReturnedQueue,
+        retired: &mut Vec<Chunk>,
+    ) -> u64 {
+        let active_normal_bytes: u64 = self
+            .active
+            .iter()
+            .map(|c| c.buffer.size())
+            .filter(|&s| s <= KEEP_CHUNK_MAX)
+            .sum();
+        let normal_live_bytes = active_normal_bytes
+            .saturating_add(atomics.counters.normal_in_flight_bytes.load(Ordering::Relaxed));
+        let effect = ring::step(
+            &mut self.normal,
+            ring::Event::Flush { uploaded_bytes, normal_live_bytes },
+        );
+        atomics.heavy_active.store(self.normal.is_heavy(), Ordering::Release);
+        let keep_chunk_max = self.normal.keep_chunk_max();
+        match effect {
+            Some(ring::Effect::TrimToSmallActive) => {
+                returned.invalidate_normal_burst(atomics);
+                self.receive(atomics, returned, retired);
+                ring::trim_active_free(
+                    &mut self.free,
+                    &mut self.active,
+                    self.normal.keep_bytes(),
+                    keep_chunk_max,
+                    retired,
+                );
+            }
+            Some(ring::Effect::TrimToBurst) => {
+                self.receive(atomics, returned, retired);
+                ring::trim_active_free(
+                    &mut self.free,
+                    &mut self.active,
+                    self.normal.keep_bytes(),
+                    keep_chunk_max,
+                    retired,
+                );
+            }
+            Some(ring::Effect::InvalidateAboveIdle) | None => {}
+        }
+        keep_chunk_max
     }
 }

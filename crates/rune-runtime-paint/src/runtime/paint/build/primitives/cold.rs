@@ -415,7 +415,9 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
                     }
                     crate::el::GradientGeometry::Linear { angle } => {
                         let (sin, cos) = angle.sin_cos();
-                        let (dx, dy) = (sin, -cos);
+                        // Drop the ~1e-7 `f32::to_radians()` residual on 0°/90°/180°/270° axes.
+                        let dx = if sin.abs() <= 2.5e-7 { 0.0 } else { sin };
+                        let dy = if cos.abs() <= 2.5e-7 { 0.0 } else { -cos };
                         let span = (dx.abs() * w + dy.abs() * h).max(1e-3);
                         ([r[0], r[1], w, h], radii, [dx / span, dy / span, 0.0, slant])
                     }

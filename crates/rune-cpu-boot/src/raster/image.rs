@@ -4,6 +4,7 @@
 
 use super::Painter;
 use super::segments::row_segments;
+use super::super::bin::TILE_W;
 use super::super::blend;
 use super::super::shade::{
     Clip, ImageRow, PreparedImage, is_span_opaque, swizzle_opaque_rgba_to_bgra,
@@ -73,6 +74,7 @@ impl Painter<'_, '_> {
             self.segs = segs;
             return;
         }
+        let mut buf = [[0.0f32; 4]; TILE_W as usize];
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
             let row_alpha = seg.row_alpha(clip, py);
@@ -90,13 +92,15 @@ impl Painter<'_, '_> {
                 }
                 let mid_a = ia.max(va);
                 let mid_b = ib.min(vb);
-                for x in mid_a..mid_b {
-                    let c = row.sample_interior(&prep, x as f32 + 0.5);
-                    if c == [0.0; 4] {
-                        continue;
+                let mut x = mid_a;
+                while x < mid_b {
+                    let n = (mid_b - x).min(TILE_W) as usize;
+                    let non_zero = row.sample_interior_row(&prep, x, &mut buf[..n]);
+                    if non_zero > 0 {
+                        self.stats.shaded_px += non_zero;
+                        self.put_row(x, y, &buf[..n], row_alpha);
                     }
-                    self.stats.shaded_px += 1;
-                    self.put(x, y, if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) });
+                    x += n as u32;
                 }
                 let right_start = ib.clamp(va, vb);
                 if right_start < vb {

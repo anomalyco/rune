@@ -9,6 +9,7 @@ mod cutout;
 mod exec;
 mod fp16;
 mod glyph;
+mod gradient;
 mod image;
 mod layers;
 mod scratch;
@@ -41,7 +42,7 @@ pub(super) use shadow_spans::{safe_solid_radii, ulp_pad};
 
 use super::backdrop;
 use super::bin::{Barrier, Bins, Show, Solid, TILE_H, TILE_W, interior};
-use super::blend::q;
+use super::blend::{self, q};
 use super::cache::LayerCache;
 use super::effect::{self, CpuEffectHook, CpuEffectLayer, CpuEffectScratch};
 use super::shade::{self, Clip};
@@ -419,6 +420,29 @@ impl Painter<'_, '_> {
         *d = f16x4(sanitize_layer_rgba(out));
     }
 
+    /// Blends a contiguous row of premultiplied RGBA pixels scaled by `opacity` (`0.0..=1.0`)
+    /// starting at `(x0, y)`, dispatching to the SIMD row compositor on the normal 8-bit root.
+    #[inline]
+    pub(super) fn put_row(&mut self, x0: u32, y: u32, src: &[[f32; 4]], opacity: f32) {
+        if src.is_empty() { return; }
+        if self.depth == 0
+            && !(self.scene.sw_fx.enabled && (!self.scene.srgb_blend || self.scene.sw_fx.root_additive))
+        {
+            let dst = self.surface.row(x0, y, src.len() as u32);
+            if opacity == 1.0 {
+                blend::composite_row(dst, src);
+            } else {
+                blend::composite_row_by(dst, src, opacity);
+            }
+            return;
+        }
+        for (k, &c) in src.iter().enumerate() {
+            if c != [0.0; 4] {
+                self.put(x0 + k as u32, y, if opacity == 1.0 { c } else { c.map(|v| v * opacity) });
+            }
+        }
+    }
+
     fn put_span(&mut self, x0: u32, x1: u32, y: u32, c: [f32; 4]) {
         if x1 <= x0 { return; }
         self.stats.span_px += u64::from(x1 - x0);
@@ -521,10 +545,16 @@ impl Painter<'_, '_> {
                     let (sa, sb) = (ia.max(va), ib.min(vb));
                     if sb > sa {
                         self.stats.span_px += u64::from(sb - sa);
-                        let local_y = py - i.rect[1];
-                        for x in sa..sb {
-                            let d = rune_paint::dither::dither_gradient(c, i.fill, i.uv, [x as f32 + 0.5 - i.rect[0], local_y], srgb_blend);
-                            if d != [0.0; 4] { self.put(x, y, if row_alpha == 1.0 { d } else { d.map(|v| v * row_alpha) }); }
+                        if c != [0.0; 4] {
+                            let local_y = py - i.rect[1];
+                            let mut buf = [[0.0f32; 4]; TILE_W as usize];
+                            let mut x = sa;
+                            while x < sb {
+                                let n = (sb - x).min(TILE_W) as usize;
+                                gradient::dither_const_row(&mut buf[..n], c, i.fill, i.uv, x, i.rect[0], local_y, srgb_blend);
+                                self.put_row(x, y, &buf[..n], row_alpha);
+                                x += n as u32;
+                            }
                         }
                     }
                 } else {
