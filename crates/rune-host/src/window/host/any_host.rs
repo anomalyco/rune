@@ -343,7 +343,7 @@ impl AnyHost for Host {
     fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
     fn wants_display_watch(&self) -> bool {
         #[cfg(target_os = "macos")]
-        { !self.life.finished() && self.app.watches_placement() }
+        { !self.life.finished() && !self.retired_app_owner && self.app.watches_placement() }
         #[cfg(not(target_os = "macos"))]
         { false }
     }
@@ -390,7 +390,7 @@ impl AnyHost for Host {
         Some(crate::frame::work_interval::frame_budget(period, None, now))
     }
     fn pointer_motion(&mut self, dx: f64, dy: f64) {
-        if !self.app.rt().wants_raw_pointer_motion() { return; }
+        if self.retired_app_owner || !self.app.rt().wants_raw_pointer_motion() { return; }
         #[cfg(target_os = "macos")]
         if let Some(budget) = self.work_interval_budget() {
             crate::frame::work_interval::begin_turn(budget);

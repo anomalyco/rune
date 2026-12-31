@@ -128,6 +128,18 @@ impl<S: 'static> SharedIslandRuntime<S> {
             if color_scheme != crate::ColorScheme::System {
                 let _ = core.set_color_scheme(color_scheme);
             }
+            if let Some(on) = spec.wheel_glide {
+                core.set_wheel_glide(on);
+            }
+            if let Some(on) = spec.in_window_popup_menus {
+                core.set_in_window_popup_menus(on);
+            }
+            if let Some(on) = spec.modifier_keys {
+                core.set_modifier_keys(on);
+            }
+            if let Some(on) = spec.tab_visits_controls {
+                core.set_tab_visits_controls(on);
+            }
             core.host.inhibit_shortcuts = spec.inhibit_shortcuts;
             if let Some(policy) = spec.options.blur_policy_override() {
                 core.set_blur_policy(policy);
@@ -154,6 +166,14 @@ impl<S: 'static> SharedIslandRuntime<S> {
             core.host.has_on_input_source_change = spec.on_input_source_change.is_some();
             hooks.on_clock_change = spec.on_clock_change;
             core.host.has_on_clock_change = spec.on_clock_change.is_some();
+            hooks.on_popup_menu = spec.on_popup_menu;
+            hooks.on_field_menu = spec.on_field_menu;
+            hooks.on_file_drag = spec.on_file_drag.as_ref().map(|f| {
+                let f = Arc::clone(f);
+                Rc::new(move |s: &mut S, active: bool, tx: &mut Tx| f(s, active, tx))
+                    as Rc<dyn Fn(&mut S, bool, &mut Tx)>
+            });
+            core.set_has_on_file_drag(hooks.on_file_drag.is_some());
             hooks.on_frame_landed = spec.on_frame_landed.as_ref().map(|f| {
                 let f = Arc::clone(f);
                 Rc::new(move |s: &mut S, landed: crate::FrameLanded, tx: &mut Tx| f(s, landed, tx))

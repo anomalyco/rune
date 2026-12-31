@@ -155,7 +155,7 @@ impl Host {
         let Some(reason) = self.transparent_cpu_fallback.take_pending() else {
             return false;
         };
-        if self.life.finished() || self.poll_gpu_loss() || event_loop.exiting() {
+        if self.life.finished() || self.retired_app_owner || self.poll_gpu_loss() || event_loop.exiting() {
             return false;
         }
         self.record_live_window_state();

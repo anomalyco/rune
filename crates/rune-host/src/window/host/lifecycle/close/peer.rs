@@ -32,7 +32,7 @@ impl Host {
         }
     }
 
-    pub(super) fn try_retire_as_app_owner(&mut self, exiting: bool, already_destroyed: bool) -> bool {
+    pub(in crate::window::host) fn try_retire_as_app_owner(&mut self, exiting: bool, already_destroyed: bool) -> bool {
         if !should_retire_as_app_owner(
             crate::quit::quitting(),
             exiting,
@@ -88,17 +88,18 @@ impl Host {
         ) {
             return None;
         }
+        let run_close = self.life.closes(self.keep_running, window_existed)
+            && !self.closed_for_quit_cleanup;
         self.app.keys_lost();
         self.app.rt_mut().reset_window_focus();
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         self.app.rt_mut().cancel_timer_frame();
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
-        if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
-        if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
+        self.app.cancel_registered_sheets();
         self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
         self.app.rt_mut().cancel_pointer();
-        if window_existed && !self.closed_for_quit_cleanup {
+        if run_close {
             self.app.rt_mut().cancel_pending_pastes();
             self.app.run_on_close();
             self.clipboard.flush_core(self.app.rt_mut());
@@ -120,9 +121,10 @@ impl Host {
         self.retired_app_owner = true;
         self.closed_for_quit_cleanup = true;
         let was_main = std::mem::replace(&mut self.keeps_loop, false);
+        self.first_present.cancel();
+        self.shutdown_stall_present();
         self.stop_showing();
         self.wind_down();
-        self.native_handle.mark_closed(None);
         self.app.rt_mut().set_window_key(None);
         self.app.clear_menu_focus();
         #[cfg(target_os = "macos")]
@@ -138,8 +140,11 @@ impl Host {
         if pending_hide {
             self.release_on_hide();
         } else {
+            // Release before marking the handle closed so `on_window_released` runs while the
+            // handle still reflects the window being released, matching normal close teardown.
             self.release_dropping_gpu();
         }
+        self.native_handle.mark_closed(None);
         if was_main {
             crate::quit::cleanup::on_main_host_finished();
         }

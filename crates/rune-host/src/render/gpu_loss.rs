@@ -161,7 +161,7 @@ impl Drop for RecoverWake {
     #[cfg(not(target_arch = "wasm32"))]
     terminal: TerminalLatches,
     #[cfg(not(target_arch = "wasm32"))]
-    terminal_guard: Arc<TerminalLatchGuard>,
+    _terminal_guard: Arc<TerminalLatchGuard>,
     #[cfg(not(target_arch = "wasm32"))]
     clean_drop: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -236,7 +236,7 @@ impl GpuCallbacks {
             #[cfg(not(target_arch = "wasm32"))]
             terminal,
             #[cfg(not(target_arch = "wasm32"))]
-            terminal_guard,
+            _terminal_guard: terminal_guard,
             #[cfg(not(target_arch = "wasm32"))]
             clean_drop,
             #[cfg(not(target_arch = "wasm32"))]

@@ -195,7 +195,9 @@ fn step_pending_hover(
 #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
 fn sync_device_events(hosts: &[Option<Box<dyn AnyHost>>], event_loop: &ActiveEventLoop) {
     let wants_raw_motion = hosts.iter().flatten().any(|h| {
-        h.as_inspect_host_ref().is_some_and(|host| !host.life.finished() && host.app.rt().wants_raw_pointer_motion())
+        h.as_inspect_host_ref().is_some_and(|host| {
+            !host.life.finished() && !host.retired_app_owner && host.app.rt().wants_raw_pointer_motion()
+        })
     });
     let effects = DEVICE_EVENT_LISTEN.with(|c| {
         let mut s = c.get();
