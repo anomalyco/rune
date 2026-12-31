@@ -583,6 +583,8 @@ pub mod runtime {
             use std::rc::Rc;
             #[path = "commit/retained/coalesce_tests.rs"]
             mod coalesce_tests;
+            #[path = "commit/retained/exiting_splice_tests.rs"]
+            mod exiting_splice_tests;
             #[path = "commit/retained/in_place_tests.rs"]
             mod in_place_tests;
             #[path = "commit/retained/latch_tests.rs"]
