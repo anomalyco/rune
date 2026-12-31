@@ -542,18 +542,22 @@ impl Renderer {
         let pinned = pinned.filter(|_| pinned_forced() != Some(false));
         let pinned_slice = pinned.map(|(p, _)| p);
         let pinned_ready = pinned.map(|(_, ready)| ready);
-        let avoid_warp_uber = pinned_enabled
-            && self.avoid_warp_uber_for_spatial()
-            && self.warp_frame_has_spatial();
+        let prefer_warp_pinned = pinned_enabled && self.avoid_warp_uber_for_spatial();
+        let avoid_warp_uber = prefer_warp_pinned && self.warp_frame_has_spatial();
         let base_pipeline = if avoid_warp_uber {
             self.warp_classic_general_for(format).unwrap_or(&self.pipeline)
         } else {
             &self.pipeline
         };
+        let warp_force_split = variant::lcd::should_force_split_warp(
+            prefer_warp_pinned,
+            avoid_warp_uber,
+            pinned_ready.is_some(),
+        );
         #[cfg(not(feature = "frame-profile"))]
-        let force_split = avoid_warp_uber;
+        let force_split = warp_force_split;
         #[cfg(feature = "frame-profile")]
-        let force_split = pinned_forced() == Some(true) || avoid_warp_uber;
+        let force_split = pinned_forced() == Some(true) || warp_force_split;
         let compact_gpu_gen = arena.compact_gpu_generation();
         let compact_gpu = self.compact_glyphs.active().filter(|cg| {
             self.vertex_entry == "vs"

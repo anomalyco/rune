@@ -138,9 +138,8 @@ impl Renderer {
             target.is_none(),
             format == self.format,
         );
-        let avoid_warp_uber = pinned_enabled
-            && self.avoid_warp_uber_for_spatial()
-            && self.warp_frame_has_spatial();
+        let prefer_warp_pinned = pinned_enabled && self.avoid_warp_uber_for_spatial();
+        let avoid_warp_uber = prefer_warp_pinned && self.warp_frame_has_spatial();
         #[cfg(any(feature = "uber-shaders", test))]
         let base_pipeline = if avoid_warp_uber {
             self.warp_classic_general_for(format).unwrap_or(&self.pipeline)
@@ -179,10 +178,15 @@ impl Renderer {
         let pinned = pinned.filter(|_| pinned_forced() != Some(false));
         let pinned_slice = pinned.map(|(p, _)| p);
         let pinned_ready = pinned.map(|(_, ready)| ready);
+        let warp_force_split = variant::lcd::should_force_split_warp(
+            prefer_warp_pinned,
+            avoid_warp_uber,
+            pinned_ready.is_some(),
+        );
         #[cfg(not(feature = "frame-profile"))]
-        let force_split = avoid_warp_uber;
+        let force_split = warp_force_split;
         #[cfg(feature = "frame-profile")]
-        let force_split = pinned_forced() == Some(true) || avoid_warp_uber;
+        let force_split = pinned_forced() == Some(true) || warp_force_split;
         let mut local_glyph_pack = self.uploads.glyph_pack.is_enabled().then(GlyphPackStats::new);
         let shadow_instances = local_glyph_pack.is_some().then_some(shadow_all).flatten();
         #[cfg(any(test, feature = "test-hooks"))]

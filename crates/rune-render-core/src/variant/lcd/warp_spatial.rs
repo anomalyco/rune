@@ -396,6 +396,11 @@ impl crate::Renderer {
             self.pinned_building.warp.clear_raw();
             return None;
         }
+        // Keep even non-spatial Frame 1 draws (such as headless clip-fade renders) off the
+        // monolithic Windfoil uber shader by waiting for the smaller precompiled pinned DXBC PSOs.
+        if !instances.is_empty() && !Self::warp_pinned_off() {
+            self.ensure_warp_pinned_ready(device);
+        }
         let has_nz = instances.iter().any(instance_has_spatial_id);
         self.pinned_building.warp.has_nonzero_spatial_ids = has_nz;
         if has_nz {
@@ -407,7 +412,6 @@ impl crate::Renderer {
         if !has_nz && !self.uploads.has_active_spatial_nodes() {
             return None;
         }
-        self.ensure_warp_pinned_ready(device);
         let (ready, has_lcd_atlas) = self.warp_ready_and_atlas();
         let summary = scan_instances_requirements(instances, ready, has_lcd_atlas, self.lcd_frame);
         let (force_flatten, needs_general) =
@@ -455,6 +459,9 @@ impl crate::Renderer {
             self.pinned_building.warp.clear_raw();
             return false;
         }
+        if !Self::warp_pinned_off() && chunks.iter().any(|c| !c.instances.is_empty()) {
+            self.ensure_warp_pinned_ready(device);
+        }
         let has_nz = chunks
             .iter()
             .any(|c| c.spatial_id != 0 || c.instances.iter().any(instance_has_spatial_id));
@@ -465,7 +472,6 @@ impl crate::Renderer {
                 return false;
             }
         }
-        self.ensure_warp_pinned_ready(device);
         let (ready, has_lcd_atlas) = self.warp_ready_and_atlas();
         let mut combined = ScanSummary::default();
         for c in chunks {
