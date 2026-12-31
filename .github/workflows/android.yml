@@ -12,6 +12,9 @@ on:
       - "crates/rune/android/**"
       - "crates/rune/src/platform/android.rs"
       - "crates/rune/src/platform/android/**"
+      - "crates/rune-notify/src/android*"
+      - "crates/rune-notify/src/android/**"
+      - "crates/rune-notify/src/android_format/**"
       - "crates/rune-host/src/platform/target_hooks/**"
       - "crates/rune-host/Cargo.toml"
       - "crates/rune-shell/Cargo.toml"
@@ -170,6 +173,15 @@ jobs:
             crates/rune/android/src/main/java/dev/rune/RuneMediaSessionState.kt \
             crates/rune/android/src/test/java/dev/rune/RuneMediaSessionStateTest.kt
           java -jar /tmp/rune-media-session-state-test.jar
+      - name: Test Android notification payload (Kotlin encode -> Rust decode)
+        shell: bash
+        run: |
+          kotlinc -jvm-target 11 -include-runtime -d /tmp/rune-notification-payload-test.jar \
+            crates/rune/android/src/main/java/dev/rune/RuneNotificationPayload.kt \
+            crates/rune/android/src/test/java/dev/rune/RuneNotificationPayloadTest.kt
+          java -jar /tmp/rune-notification-payload-test.jar /tmp/rune-notify-vectors.txt
+          RUNE_KOTLIN_NOTIFY_VECTORS=/tmp/rune-notify-vectors.txt \
+            cargo test -p rune-notify --lib kotlin_encoded_payloads_decode_in_rust -- --nocapture
       - name: Build and verify android-hello APK
         shell: bash
         run: bash scripts/android-run.sh --build-only --abi x86_64

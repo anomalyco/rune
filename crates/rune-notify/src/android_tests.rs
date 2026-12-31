@@ -605,3 +605,123 @@ fn shared_rune_core_notify_constants_match_android_format() {
         rune_core::android_jni::MAX_PENDING_NOTIFY_TAPS,
     );
 }
+
+#[test]
+fn android_format_payload_exact_boundaries() {
+    // "rn1:" (4) + "65524" (5) + ":" (1) + 65524 bytes + "0:" (2) == 65536 bytes.
+    let exact_ascii_id = "x".repeat(65_524);
+    let exact_ascii = encode_payload(&exact_ascii_id, &[]).expect("exact 64 KiB ASCII fits");
+    assert_eq!(exact_ascii.len(), MAX_PAYLOAD_BYTES);
+    assert_eq!(
+        decode_payload(&exact_ascii).expect("exact 64 KiB ASCII decodes").id,
+        exact_ascii_id,
+    );
+    assert_eq!(encode_payload(&"x".repeat(65_525), &[]), None);
+
+    let exact_emoji_id = "🚀".repeat(16_381);
+    let exact_emoji = encode_payload(&exact_emoji_id, &[]).expect("exact 64 KiB emoji fits");
+    assert_eq!(exact_emoji.len(), MAX_PAYLOAD_BYTES);
+    assert_eq!(
+        decode_payload(&exact_emoji).expect("exact 64 KiB emoji decodes").id,
+        exact_emoji_id,
+    );
+    let mut over_emoji = exact_emoji_id;
+    over_emoji.push('a');
+    assert_eq!(encode_payload(&over_emoji, &[]), None);
+
+    let max_entries: Vec<(String, String)> =
+        (0..MAX_INFO_ENTRIES).map(|i| (format!("k{i}"), format!("v{i}"))).collect();
+    let encoded_entries = encode_payload("max-entries", &max_entries).expect("256 entries fit");
+    assert_eq!(
+        decode_payload(&encoded_entries).expect("256 entries decode"),
+        Click { id: "max-entries".to_owned(), info: max_entries },
+    );
+    assert_eq!(request_code_for_id(""), 0x011c_9dc5);
+}
+
+fn decode_hex(hex: &str) -> Vec<u8> {
+    assert_eq!(hex.len() % 2, 0, "hex length must be even");
+    let nibble = |b: u8| -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => panic!("unexpected hex byte: {b}"),
+        }
+    };
+    hex.as_bytes().chunks_exact(2).map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1])).collect()
+}
+
+/// Decodes payloads produced by `RuneNotificationPayloadTest.kt` in CI when
+/// `RUNE_KOTLIN_NOTIFY_VECTORS` points to its emitted vector file.
+#[test]
+fn kotlin_encoded_payloads_decode_in_rust() {
+    let Some(path) = std::env::var_os("RUNE_KOTLIN_NOTIFY_VECTORS") else {
+        return;
+    };
+    let raw = std::fs::read_to_string(&path).expect("read RUNE_KOTLIN_NOTIFY_VECTORS");
+
+    let rich = vec![
+        ("session".to_owned(), "ses_42:with:colons".to_owned()),
+        ("url".to_owned(), "https://example.com/a?x=1&y=2#frag".to_owned()),
+        ("empty_val".to_owned(), String::new()),
+        (String::new(), "empty_key".to_owned()),
+        ("special".to_owned(), "line1\nline2\r\nnull\0byte".to_owned()),
+        ("latin".to_owned(), "café".to_owned()),
+        ("unicode".to_owned(), "日本語 🚀 👨‍👩‍👧‍👦".to_owned()),
+    ];
+    let max_entries: Vec<(String, String)> =
+        (0..MAX_INFO_ENTRIES).map(|i| (format!("k{i}"), format!("v{i}"))).collect();
+    let expected: Vec<(&str, String, Vec<(String, String)>)> = vec![
+        ("empty", String::new(), Vec::new()),
+        ("simple", "msg-1".to_owned(), vec![("room".to_owned(), "general".to_owned())]),
+        ("rich_utf8", "notif:id/🚀\0-1".to_owned(), rich),
+        ("max_entries", "max-entries".to_owned(), max_entries),
+        ("exact_max_ascii", "x".repeat(65_524), Vec::new()),
+        ("exact_max_emoji", "🚀".repeat(16_381), Vec::new()),
+    ];
+
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(lines.len(), expected.len(), "vector count mismatch");
+
+    let service_flags = tap_intent_flags(false) as u32;
+    let mut inbox = TapInbox::default();
+    for (line, (exp_name, exp_id, exp_info)) in lines.iter().zip(&expected) {
+        let mut parts = line.split('\t');
+        let name = parts.next().expect("vector name");
+        let req_code: i32 = parts.next().expect("request code").parse().expect("parse req_code");
+        let nonce = parts.next().expect("nonce");
+        let payload_hex = parts.next().expect("payload hex");
+        assert!(parts.next().is_none(), "unexpected trailing column in {name}");
+
+        assert_eq!(name, *exp_name);
+        assert_eq!(req_code, request_code_for_id(exp_id), "request code mismatch for {name}");
+        assert!(!nonce.is_empty(), "empty nonce for {name}");
+
+        let payload_bytes = decode_hex(payload_hex);
+        let payload = String::from_utf8(payload_bytes).expect("Kotlin payload must be valid UTF-8");
+        assert_eq!(
+            Some(payload.as_str()),
+            encode_payload(exp_id, exp_info).as_deref(),
+            "Kotlin and Rust encodings diverged for {name}",
+        );
+
+        let (click, dedup) = extract_tap(IntentTapInput {
+            recreated: false,
+            flags: service_flags,
+            payload: Some(&payload),
+            fallback_id: Some(exp_id),
+            action: None,
+            nonce: Some(nonce),
+        })
+        .expect("Kotlin payload must decode through extract_tap");
+        assert_eq!(click.id, *exp_id, "decoded id mismatch for {name}");
+        assert_eq!(click.info, *exp_info, "decoded info mismatch for {name}");
+
+        let key = dedup.expect("Kotlin nonce must produce a dedup key");
+        assert!(inbox.record_seen(key.clone()), "first tap for {name} must be accepted");
+        assert!(!inbox.record_seen(key), "replayed tap for {name} must be deduplicated");
+        // Must not collide with Rust's own decimal TAP_NONCE_SEQ ("1").
+        let rust_key = tap_dedup_key(exp_id, None, Some("1")).expect("rust dedup key");
+        assert!(inbox.record_seen(rust_key), "Kotlin nonce collided with Rust nonce for {name}");
+    }
+}

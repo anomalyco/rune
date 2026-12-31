@@ -216,17 +216,35 @@ fn kotlin_and_jni_host_wire_notify_lifecycle_permissions_and_tap_intents() {
         .expect("RuneView.init nativeReattach");
     assert!(attach_pos < reattach_pos);
 
-    for extra in [
-        EXTRA_NOTIFICATION_ID,
-        EXTRA_NOTIFICATION_PAYLOAD,
-        EXTRA_NOTIFICATION_ACTION,
-        EXTRA_NOTIFICATION_NONCE,
+    let payload_src =
+        include_str!("../../../android/src/main/java/dev/rune/RuneNotificationPayload.kt");
+    let notifications_src =
+        include_str!("../../../android/src/main/java/dev/rune/RuneNotifications.kt");
+    for (const_name, extra) in [
+        ("EXTRA_NOTIFICATION_ID", EXTRA_NOTIFICATION_ID),
+        ("EXTRA_NOTIFICATION_PAYLOAD", EXTRA_NOTIFICATION_PAYLOAD),
+        ("EXTRA_NOTIFICATION_ACTION", EXTRA_NOTIFICATION_ACTION),
+        ("EXTRA_NOTIFICATION_NONCE", EXTRA_NOTIFICATION_NONCE),
     ] {
         assert!(
-            view_src.contains(extra),
-            "RuneView.kt must reference notification extra {extra}",
+            payload_src.contains(&format!("internal const val {const_name}: String = \"{extra}\"")),
+            "RuneNotificationPayload.kt must define {const_name} = {extra}",
+        );
+        assert!(
+            view_src.contains(&format!("RuneNotificationPayload.{const_name}")),
+            "RuneView.kt must reference RuneNotificationPayload.{const_name}",
         );
     }
+    assert!(payload_src.contains("internal const val PAYLOAD_VERSION_PREFIX: String = \"rn1:\""));
+    assert!(payload_src.contains("internal const val MAX_PAYLOAD_BYTES: Int = 64 * 1024"));
+    assert!(payload_src.contains("internal const val MAX_INFO_ENTRIES: Int = 256"));
+    assert!(!payload_src.contains("import android."));
+    assert!(!notifications_src.contains("System.loadLibrary"));
+    assert!(notifications_src.contains("Intent(appContext, activity)"));
+    assert!(notifications_src.contains("RuneNotificationPayload.encodePayload(id, info)"));
+    assert!(notifications_src.contains("RuneNotificationPayload.pendingIntentFlags(api)"));
+    assert!(notifications_src.contains("RuneNotificationPayload.requestCodeForId(id)"));
+    assert!(notifications_src.contains("RuneNotificationPayload.nextNonce()"));
     assert!(view_src.contains("private external fun nativeNotifyAttachActivity("));
     assert!(view_src.contains("private external fun nativeNotifyDetachActivity("));
     assert!(view_src.contains("private external fun nativeNotifyPermissionsResult("));

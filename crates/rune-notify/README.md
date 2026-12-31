@@ -68,3 +68,7 @@ Notes:
 - **No-op / pure-Rust calls on macOS:** `register`, `adopt`, `set_badge`, `clear_badge`, `set_click_retention`, `serve_activations`, `wait_activation`, `click_from_url`, `click_from_url_with_scheme`, `open_settings_supported`, and `on_permission_change` (which stores the closure without starting an observer on macOS) do not call AppKit or `UNUserNotificationCenter`.
 
 `rune_mac::notify` re-exports this crate.
+
+## Android push services
+
+An app-owned Kotlin or Java service (such as `FirebaseMessagingService`) can build a notification tap `PendingIntent` that routes into `rune_notify::on_click` without loading the Rust library by calling `dev.rune.RuneNotifications.tapIntent(context, activity, id, info)` (shipped with `rune`'s Android host; see [`ANDROID.md`](../../ANDROID.md)). It throws `IllegalArgumentException` if `info` has more than 256 entries, the encoded payload exceeds 64 KiB of UTF-8, or any string contains an unpaired UTF-16 surrogate.
