@@ -260,10 +260,12 @@ fn lease_core_revoke_waits_for_in_flight_and_cancels_before_due() {
                         TurnOutcome::Disarm {
                             wrote_gpu: true,
                             record: Some(StallFrameRecord {
-                                drawable_seq: u64::from(*payload),
+                                drawable_seq: Some(u64::from(*payload)),
                                 started: now,
                                 encoded: now,
                                 present_returned: now,
+                                sample_at: now,
+                                presented_slot: None,
                             }),
                         },
                     );
@@ -291,7 +293,7 @@ fn lease_core_revoke_waits_for_in_flight_and_cancels_before_due() {
     assert!(finished_before_revoke.load(Ordering::Acquire));
     assert!(out2.was_armed && out2.drew_any);
     assert_eq!(out2.records.len(), 1);
-    assert_eq!(out2.records[0].drawable_seq, 2);
+    assert_eq!(out2.records[0].drawable_seq, Some(2));
 
     let _ = core.begin_shutdown();
     handle.join().unwrap();
@@ -313,10 +315,12 @@ fn lease_core_bounds_records_and_self_disarms() {
                 next_due: now,
                 wrote_gpu: true,
                 record: Some(StallFrameRecord {
-                    drawable_seq: (i + 1) as u64,
+                    drawable_seq: Some((i + 1) as u64),
                     started: now,
                     encoded: now,
                     present_returned: now,
+                    sample_at: now,
+                    presented_slot: None,
                 }),
             },
         );
@@ -541,4 +545,210 @@ fn snapshot_samples_layer_and_scrim_quads_and_guards_cropped_edges() {
     };
     assert!(bind_quad_slots(&[slot], &[], [1 << 2, 0, 0, 0]).is_none());
     assert!(bind_quad_slots(&[slot], &[], [1 << 3, 0, 0, 0]).is_some());
+}
+
+#[test]
+fn presented_time_slot_tracks_pending_presented_and_discarded() {
+    use crate::frame::present_time::slot::{PresentedTimeSlot, SlotState};
+
+    let now = crate::time::now() + Duration::from_secs(10);
+    let slot = PresentedTimeSlot::default();
+    let mut clock_calls = 0usize;
+    assert_eq!(
+        slot.read_with(|| {
+            clock_calls += 1;
+            (now, 100.0)
+        }),
+        SlotState::Pending,
+    );
+    assert_eq!(clock_calls, 0, "pending slot must not read the media clock");
+
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        slot.record(bad);
+        assert_eq!(
+            slot.read_with(|| {
+                clock_calls += 1;
+                (now, 100.0)
+            }),
+            SlotState::Discarded,
+            "value {bad} must mark slot discarded",
+        );
+    }
+    assert_eq!(clock_calls, 0, "discarded slot must not read the media clock");
+
+    slot.record(99.95);
+    let state = slot.read_with(|| {
+        clock_calls += 1;
+        (now, 100.0)
+    });
+    assert_eq!(clock_calls, 1);
+    let SlotState::Presented(at) = state else {
+        panic!("expected Presented, got {state:?}");
+    };
+    let diff = now.saturating_duration_since(at);
+    assert!(
+        diff >= Duration::from_millis(49) && diff <= Duration::from_millis(51),
+        "expected ~50 ms ago, got {diff:?}",
+    );
+}
+
+#[test]
+fn stall_hit_history_selects_frame_visible_at_event_time() {
+    use super::hit::{StallHitHistory, StallPresentedPose};
+    use crate::frame::present_time::slot::PresentedTimeSlot;
+    use crate::runtime::paint::spatial::pose::SpatialPoseStamp;
+
+    let base = crate::time::now() + Duration::from_secs(10);
+    let media_base = 100.0f64;
+    let clock = || (base, media_base);
+    let snap = Arc::new(CommittedSpatialSnapshot {
+        revision: 1,
+        scale: 2.0,
+        viewport_px: [0.0, 0.0, 400.0, 400.0],
+        store_now: 0.0,
+        time_scale: 1.0,
+        anchor: base,
+        rows: vec![CommittedSpatialRow::IDENTITY, CommittedSpatialRow::IDENTITY],
+        quads: Vec::new(),
+    });
+    let stamp = SpatialPoseStamp {
+        build_gen: 1,
+        hit_geom_gen: 1,
+        content_hash: 42,
+        nodes_len: 2,
+        scale_bits: 2.0f32.to_bits(),
+    };
+    let mut hist = StallHitHistory::new(stamp, snap);
+    assert!(hist.is_empty());
+    assert_eq!(hist.sample_at_for(Some(base + Duration::from_millis(50)), clock), None);
+    assert_eq!(hist.sample_at_for(None, clock), None);
+
+    // Frame 1: sampled at +37 ms, actually scanned out at +33 ms.
+    let s1 = Arc::new(PresentedTimeSlot::default());
+    s1.record(media_base + 0.033);
+    let sample1 = base + Duration::from_millis(37);
+    hist.push(StallPresentedPose {
+        sample_at: sample1,
+        fallback_visible_at: sample1,
+        presented_slot: Some(s1),
+    });
+
+    // Frame 2: sampled at +54 ms, skipped/discarded by Metal (presentedTime == 0.0).
+    let s2 = Arc::new(PresentedTimeSlot::default());
+    s2.record(0.0);
+    let sample2 = base + Duration::from_millis(54);
+    hist.push(StallPresentedPose {
+        sample_at: sample2,
+        fallback_visible_at: sample2,
+        presented_slot: Some(s2),
+    });
+
+    // Frame 3: sampled at +70 ms, actually scanned out at +67 ms.
+    let s3 = Arc::new(PresentedTimeSlot::default());
+    s3.record(media_base + 0.067);
+    let sample3 = base + Duration::from_millis(70);
+    hist.push(StallPresentedPose {
+        sample_at: sample3,
+        fallback_visible_at: sample3,
+        presented_slot: Some(s3),
+    });
+
+    // Frame 4: still pending callback; fallback visible at +87 ms.
+    let s4 = Arc::new(PresentedTimeSlot::default());
+    let sample4 = base + Duration::from_millis(87);
+    hist.push(StallPresentedPose {
+        sample_at: sample4,
+        fallback_visible_at: sample4,
+        presented_slot: Some(s4),
+    });
+
+    // Before frame 1 scanned out -> main thread's committed frame (None).
+    assert_eq!(hist.sample_at_for(Some(base + Duration::from_millis(20)), clock), None);
+    // Between frame 1 scanout (33 ms) and frame 3 scanout (67 ms), skipping discarded frame 2.
+    assert_eq!(hist.sample_at_for(Some(base + Duration::from_millis(35)), clock), Some(sample1));
+    assert_eq!(hist.sample_at_for(Some(base + Duration::from_millis(60)), clock), Some(sample1));
+    // After frame 3 scanout (67 ms), before pending frame 4's fallback (87 ms).
+    assert_eq!(hist.sample_at_for(Some(base + Duration::from_millis(80)), clock), Some(sample3));
+    // At/after pending frame 4's fallback (87 ms).
+    assert_eq!(hist.sample_at_for(Some(base + Duration::from_millis(90)), clock), Some(sample4));
+    // Missing timestamp selects the latest non-discarded frame.
+    assert_eq!(hist.sample_at_for(None, clock), Some(sample4));
+
+    // Trailing discarded frame is ignored when selecting latest without timestamp.
+    let s5 = Arc::new(PresentedTimeSlot::default());
+    s5.record(0.0);
+    hist.push(StallPresentedPose {
+        sample_at: base + Duration::from_millis(104),
+        fallback_visible_at: base + Duration::from_millis(104),
+        presented_slot: Some(s5),
+    });
+    assert_eq!(hist.sample_at_for(None, clock), Some(sample4));
+
+    // Bounded at MAX_STALL_RECORDS.
+    for i in 0..MAX_STALL_RECORDS + 10 {
+        let t = base + Duration::from_millis(200 + i as u64);
+        hist.push(StallPresentedPose {
+            sample_at: t,
+            fallback_visible_at: t,
+            presented_slot: None,
+        });
+    }
+    assert_eq!(hist.len(), MAX_STALL_RECORDS);
+}
+
+#[test]
+fn lease_core_tracks_pending_records_without_drawable_seq() {
+    let core = StallLeaseCore::<()>::new();
+    assert!(!core.has_pending_records());
+    let now = crate::time::now();
+    let ep = core.arm((), now);
+    let WorkerWake::Run { epoch, .. } = core.wait_next() else {
+        panic!("expected run");
+    };
+    assert_eq!(epoch, ep);
+    core.finish_turn(
+        epoch,
+        TurnOutcome::Disarm {
+            wrote_gpu: true,
+            record: Some(StallFrameRecord {
+                drawable_seq: None,
+                started: now,
+                encoded: now,
+                present_returned: now,
+                sample_at: now + Duration::from_millis(8),
+                presented_slot: None,
+            }),
+        },
+    );
+    assert!(core.has_pending_records());
+    let mut drained = Vec::new();
+    core.drain_records(&mut drained);
+    assert!(!core.has_pending_records());
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].drawable_seq, None);
+    assert_eq!(drained[0].sample_at, now + Duration::from_millis(8));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_input_time_prefers_window_event_timestamp() {
+    use rune_objc::foundation::NSProcessInfo;
+    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+
+    let uptime = NSProcessInfo::process_info().system_uptime();
+    let past_secs = (uptime - 0.12).max(0.001);
+    let event = WindowEvent::MouseInput {
+        device_id: DeviceId::dummy(),
+        state: ElementState::Pressed,
+        button: MouseButton::Left,
+        time: Duration::try_from_secs_f64(past_secs).ok(),
+    };
+    let before = crate::time::now();
+    let _guard = crate::input::time::arrived(&event).expect("mouse input opens scope");
+    let stamped = crate::input::time::current().expect("current() is set");
+    let age = before.saturating_duration_since(stamped);
+    assert!(
+        age >= Duration::from_millis(80) && age <= Duration::from_secs(2),
+        "expected ~120 ms event age from WindowEvent::time, got {age:?}",
+    );
 }

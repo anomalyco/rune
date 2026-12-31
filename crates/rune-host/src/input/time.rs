@@ -96,10 +96,26 @@ impl Kind {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn native(kind: Kind, _: &winit::event::WindowEvent) -> Option<Instant> {
+fn native(kind: Kind, event: &winit::event::WindowEvent) -> Option<Instant> {
     use rune_objc::app_kit::{NSApplication, NSEventType as T};
     use rune_objc::autoreleasepool;
     use rune_objc::foundation::{NSProcessInfo, NSThread};
+    use winit::event::WindowEvent as E;
+
+    // Prefer the `NSEvent.timestamp` captured directly on the `WindowEvent` so events queued or
+    // deferred across a turn keep their own arrival time even after `NSApp.currentEvent` moves on.
+    let event_stamp = match event {
+        E::KeyboardInput { time, .. }
+        | E::MouseInput { time, .. }
+        | E::CursorMoved { time, .. }
+        | E::MouseWheel { time, .. } => {
+            time.map(|d| d.as_secs_f64()).filter(|&s| s.is_finite() && s > 0.0)
+        }
+        _ => None,
+    };
+    if let Some(timestamp) = event_stamp {
+        return Some(since_boot(crate::time::now(), NSProcessInfo::process_info().system_uptime(), timestamp));
+    }
 
     if !NSThread::is_main_thread() {
         return None;

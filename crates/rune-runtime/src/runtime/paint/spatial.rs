@@ -17,6 +17,7 @@ use rune_paint::{MAX_SPATIAL_NODES, NO_CLIP, SPATIAL_FLAG_EXEMPT_FADE, SpatialNo
 
 mod fade;
 mod populated;
+#[doc(hidden)] pub mod pose;
 #[cfg(debug_assertions)] #[doc(hidden)] pub mod spill_warn;
 #[doc(hidden)] pub mod rigid;
 #[doc(hidden)] pub use rigid::{MAX_PROMOTED_RIGID, MAX_RIGID_TOTAL_CHILDREN, MotionQuadRecord, PromotedRigid, RIGID_PROMOTE_TTL, SpatialRigidChild, SpatialRigidScope, SpatialRigidState};
