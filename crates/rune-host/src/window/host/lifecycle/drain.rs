@@ -56,6 +56,7 @@ impl Host {
             | self.app.rt_mut().take_share_answers()
             | self.app.rt_mut().take_auth_session_answers()
             | self.app.rt_mut().take_open_with_results()
+            | self.app.rt_mut().take_open_url_results()
             | self.app.rt_mut().take_trash_answers();
         let producer_only = !(clipboard || captured || answered);
         #[cfg(all(target_os = "linux", feature = "dbus"))]

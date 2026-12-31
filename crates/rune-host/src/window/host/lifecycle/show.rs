@@ -461,11 +461,7 @@ impl Host {
         }
         let mut queued_callbacks = false;
         for (link, token) in links {
-            let result = self.app.rt_mut().host.open_link_with_token(&link, token.as_deref());
-            if let Some(f) = link.opened.as_ref().and_then(rune_el::open_url::Opened::take) {
-                self.app.rt_mut().url_opened(f, result);
-                queued_callbacks = true;
-            }
+            queued_callbacks |= self.app.rt_mut().open_url_with_token(link, token.as_deref());
         }
         if queued_callbacks {
             self.deliver_url_opened_callbacks(event_loop);

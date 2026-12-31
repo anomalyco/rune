@@ -125,8 +125,11 @@ mod defaults;
         unix,
         not(any(target_os = "macos", target_os = "ios", target_os = "android")),
     ))]
-    #[doc(hidden)] pub open_url_system_with_token:
-        fn(&rune_el::open_url::Link, Option<&str>) -> Result<(), crate::OpenUrlError>,
+    #[doc(hidden)] pub open_url_system_with_token: fn(
+        &rune_el::open_url::Link,
+        Option<&str>,
+        Option<rune_el::open_url::OpenUrlReply>,
+    ) -> Result<(), crate::OpenUrlError>,
     #[doc(hidden)] pub url_scheme_dispatch_native: fn(crate::open_url::scheme::Request),
     #[doc(hidden)] pub url_scheme_dispatch_headless: fn(&mut HostState, crate::open_url::scheme::Request),
     #[cfg(feature = "desktop-shell")]
@@ -635,8 +638,9 @@ pub fn open_url_system(link: &rune_el::open_url::Link) -> Result<(), crate::Open
 pub fn open_url_system_with_token(
     link: &rune_el::open_url::Link,
     token: Option<&str>,
+    on_done: Option<rune_el::open_url::OpenUrlReply>,
 ) -> Result<(), crate::OpenUrlError> {
-    (platform().open_url_system_with_token)(link, token)
+    (platform().open_url_system_with_token)(link, token, on_done)
 }
 
 #[inline]
