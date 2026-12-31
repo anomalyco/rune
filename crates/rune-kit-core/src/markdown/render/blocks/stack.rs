@@ -336,7 +336,7 @@ impl Renderer<'_> {
                     None,
                 )
             }
-            _ => self.leaf_block(b, pb, map, top_level, false, ""),
+            _ => super::clip_inline_math(b, self.leaf_block(b, pb, map, top_level, false, "")),
         }
     }
 
@@ -505,7 +505,7 @@ impl Renderer<'_> {
                                 {
                                     child_el = child_el.trailing_on_last_line(gap, trailing_child);
                                 }
-                                let drawn = finish_block_el(child_el, dir, self.s, cap, key, top);
+                                let drawn = finish_block_el(super::clip_inline_math(b, child_el), dir, self.s, cap, key, top);
                                 if own.is_some() { *last_dir = own; }
                                 push_child_hinted(cur_col, drawn, blocks_slice.len() - i);
                             }
