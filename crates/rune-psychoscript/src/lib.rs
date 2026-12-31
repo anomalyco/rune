@@ -122,6 +122,8 @@ pub use options::PollBudget;
 #[cfg(feature = "runtime")]
 pub use options::ScriptOptions;
 #[cfg(feature = "runtime")]
+pub use options::ScrollWrap;
+#[cfg(feature = "runtime")]
 pub use options::Shadows;
 pub use psychoscript;
 #[cfg(feature = "runtime")]

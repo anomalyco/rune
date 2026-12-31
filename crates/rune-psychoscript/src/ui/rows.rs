@@ -335,8 +335,11 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
         p.key = Some(key);
 
         top(|frame| {
-            p.finish(&mut list, &frame.env, false, None, frame.attach);
-            let el = (frame.attach.rows)(list, spec);
+            let scroll = p.finish_unwrapped(&mut list, &frame.env, false, None, frame.attach);
+            let mut el = (frame.attach.rows)(list, spec);
+            if let Some(axes) = scroll {
+                el = frame.env.wrap_scroll(el, axes);
+            }
             frame.put_with_scroll_op(el, staged_scroll)
         })
         .ok_or("ui nodes can only be built while rendering")?

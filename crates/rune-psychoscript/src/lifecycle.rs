@@ -219,6 +219,7 @@ impl Inner {
             env.surface = surface;
             env.list_seq.set(0);
             env.each_seq.set(0);
+            env.scroll_seq.set(0);
             env.text_color.set(None);
             *env.recording.get_mut() = None;
             return cached;
@@ -236,12 +237,14 @@ impl Inner {
             memo_failed: Cell::new(false),
             palette: self.palette.borrow().clone(),
             shadows: self.shadows.borrow().clone(),
+            scroll_wrap: self.options.scroll_wrap.clone(),
             text: self.options.text,
             weights: self.options.weights,
             prefix: self.prefix.clone(),
             surface,
             list_seq: Cell::new(0),
             each_seq: Cell::new(0),
+            scroll_seq: Cell::new(0),
             nodes: self.nodes.clone(),
             warned: self.warned.clone(),
             colors: vm.colors.clone(),

@@ -224,6 +224,11 @@ impl Props {
                     } else {
                         (x, true)
                     });
+                    if env.scroll_wrap.is_some() {
+                        // Defer `finish` until after children attach so the wrapper encloses the
+                        // populated viewport instead of receiving its children.
+                        self.uncacheable = true;
+                    }
                 }
             }
             Atom::StickBottom => self.stick_bottom = flag(v)?,

@@ -1,0 +1,1 @@
+- Add `ScriptOptions::scroll_wrap` (and `ScrollWrap`) to `rune-psychoscript` so hosts can wrap scrollable `scrollX`, `scrollY`, and `ui.virtualList` viewports with custom chrome such as scrollbars after scroll axes, `onScroll`, keys, and children are attached, while preserving `scrollToIndex`, frozen-style containers, and existing behavior when unset.

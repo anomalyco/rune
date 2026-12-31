@@ -393,3 +393,8 @@ impl ScrollState {
 #[cfg(feature = "compiler")]
 #[path = "scroll_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+#[path = "scroll_wrap_tests.rs"]
+mod wrap_tests;

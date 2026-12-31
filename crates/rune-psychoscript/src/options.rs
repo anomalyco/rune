@@ -5,7 +5,7 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use crate::bridge::{HostCtx, Val};
-use rune::{Shadow, TextStyle, Tx};
+use rune::{El, Shadow, TextStyle, Tx};
 
 use crate::error::{JsResult, ScriptError};
 use crate::ui::host::HostNode;
@@ -55,6 +55,15 @@ pub(crate) type AroundReadFn = dyn Fn(&dyn Any, &mut dyn FnMut());
 
 /// Maps an elevation name (`raised`, `floating`, `overlay`) to its shadows for light or dark mode.
 pub type Shadows = Rc<dyn Fn(&str, bool) -> Option<Vec<Shadow>>>;
+
+/// Wraps a scrollable viewport `El` built by `@rune/ui` (`scrollX`, `scrollY`, or
+/// `ui.virtualList` with its own viewport), for example to attach a host-styled scrollbar.
+///
+/// Receives `(viewport, (scroll_x, scroll_y), dark)` after scroll axes, `onScroll`, `key`, and
+/// children (or `virtual_rows`) are attached to `viewport`, and returns the wrapped `El`.
+/// Unkeyed built-in scroll containers receive a per-render fallback key before the hook runs so
+/// sibling viewports wrapped from a single call site do not collide.
+pub type ScrollWrap = Rc<dyn Fn(El, (bool, bool), bool) -> El>;
 
 /// An owned, deferrable UI callback invocation passed to an [`EventRouter`].
 ///
@@ -151,6 +160,7 @@ impl Default for PollBudget {
 pub struct ScriptOptions {
     pub(crate) palette: Palette,
     pub(crate) shadows: Option<Shadows>,
+    pub(crate) scroll_wrap: Option<ScrollWrap>,
     pub(crate) setup: Option<Rc<SetupFn>>,
     pub(crate) start: Option<Rc<StartFn>>,
     pub(crate) around: Option<Rc<AroundFn>>,
@@ -175,6 +185,7 @@ impl Default for ScriptOptions {
         ScriptOptions {
             palette: default_palette(),
             shadows: None,
+            scroll_wrap: None,
             setup: None,
             start: None,
             around: None,
@@ -211,6 +222,10 @@ impl ScriptOptions {
     setters! {
         palette(palette: Palette) => palette = palette;
         shadows(shadows: Shadows) => shadows = Some(shadows);
+        /// Wraps scrollable `@rune/ui` viewports (`scrollX`, `scrollY`, and `ui.virtualList`) with
+        /// host chrome such as a scrollbar, receiving `(viewport, (scroll_x, scroll_y), dark)`.
+        scroll_wrap(wrap: impl Fn(El, (bool, bool), bool) -> El + 'static)
+            => scroll_wrap = Some(Rc::new(wrap));
         /// Binds host modules, globals, signals, and async Promise functions into each new VM.
         setup(setup: impl Fn(&mut Host<'_>) -> JsResult<()> + 'static) => setup = Some(Rc::new(setup));
         /// Runs once a new VM's entry module returns, receiving `(ctx, module_val, vm_id)`.
