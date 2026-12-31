@@ -738,7 +738,7 @@ impl RuntimeCore {
             }
             return;
         };
-        let now = self.now_clock();
+        let now = self.input_clock();
         let path = self.tree.node(i).path.clone();
         let clicks = self.pointer.press_click(&path, button, now, (x, y), self.double_click_interval, false);
         let d = self.down_drag(i, x, y, clicks, false);

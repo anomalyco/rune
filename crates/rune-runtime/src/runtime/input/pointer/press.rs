@@ -301,7 +301,7 @@ impl RuntimeCore {
             let _ = self.disarm_space_for_pointer(None);
             self.pointer.press.take_first();
             self.host.titlebar.other_press();
-            let now = self.now_clock();
+            let now = self.input_clock();
             let path = self.tree.node(mi).path.clone();
             let clicks = self.pointer.press_click(&path, crate::PointerButton::Primary, now, (x, y), self.double_click_interval, touch);
             let d = self.down_drag(mi, x, y, clicks, touch);
@@ -424,7 +424,7 @@ impl RuntimeCore {
             return false;
         }
         self.host.titlebar.other_press();
-        let now = self.now_clock();
+        let now = self.input_clock();
         let n = self.tree.node(ti);
         let clicks = self.pointer.press_click(&n.path, crate::PointerButton::Primary, now, (x, y), self.double_click_interval, touch);
         let second = n.handlers.on_double_press.is_some() && pending.is_some_and(|first| {
@@ -440,7 +440,7 @@ impl RuntimeCore {
                 if prev_pos.is_some_and(|p| p != (x, y)) {
                     self.refresh_hover(x, y);
                 }
-                self.arm_mouse_long_press((x, y), now, activation);
+                self.arm_mouse_long_press((x, y), self.now_clock(), activation);
             }
             self.queue_press_within(crate::PointerButton::Primary, x, y, Some(ti), activation);
             return true;
@@ -479,7 +479,7 @@ impl RuntimeCore {
             self.arm_app_drag(path, (x, y), threshold);
         }
         if !touch {
-            self.arm_mouse_long_press((x, y), now, activation);
+            self.arm_mouse_long_press((x, y), self.now_clock(), activation);
             self.arm_mouse_scroll_drag(x, y, Some(ti));
         }
         true

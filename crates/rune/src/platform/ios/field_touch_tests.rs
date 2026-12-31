@@ -153,10 +153,14 @@ fn dragging_collapsed_caret_waits_for_slop_moves_caret_and_reopens_menu() {
     assert!(effs.contains(&FieldTouchEffect::MoveFloatingCursor { target: (96.0, 50.0) }));
     assert!(effs.contains(&FieldTouchEffect::RequestEditMenu));
 
-    // Losing the collapsed caret (e.g. long-press word selection) clears PendingCaret cleanly.
+    // Losing the collapsed caret (e.g. word selection) clears PendingCaret cleanly and defers
+    // RequestEditMenu until the finger lifts (long-press menus arrive directly via `menu_opened`).
     let _ = step_field_touch(&mut state, began(3, 50.0, 50.0, 3.0));
     let effs: Vec<_> = step_field_touch(&mut state, sync(Some(range_snapshot(40.0, 90.0, 2)), 1)).into_iter().collect();
     assert_eq!(state.phase, FieldTouchPhase::Idle);
+    assert!(!effs.contains(&FieldTouchEffect::RequestEditMenu));
+    let _ = step_field_touch(&mut state, ended(3, 50.0, 50.0, 3.05));
+    let effs: Vec<_> = step_field_touch(&mut state, sync(Some(range_snapshot(40.0, 90.0, 2)), 1)).into_iter().collect();
     assert!(effs.contains(&FieldTouchEffect::RequestEditMenu));
 }
 
@@ -274,6 +278,8 @@ fn tapping_focused_caret_toggles_edit_menu_and_ignores_non_taps() {
     let _ = step_field_touch(&mut state, began(10, 200.0, 50.0, 9.0));
     let _ = step_field_touch(&mut state, began(11, 240.0, 50.0, 9.02));
     assert_eq!(state.phase, FieldTouchPhase::Idle);
+    let _ = step_field_touch(&mut state, ended(10, 200.0, 50.0, 9.05));
+    let _ = step_field_touch(&mut state, ended(11, 240.0, 50.0, 9.06));
     let _ = step_field_touch(&mut state, began(12, 200.0, 50.0, 10.0));
     let _ = step_field_touch(&mut state, FieldTouchEvent::TouchCancelled { id: 12 });
     assert_eq!(state.phase, FieldTouchPhase::Idle);
@@ -732,8 +738,9 @@ fn range_to_range_touch_update_reopens_edit_menu_except_while_dragging_or_cancel
         .collect();
     assert!(!effs.contains(&FieldTouchEffect::RequestEditMenu));
 
-    // Mid-touch revision bump (e.g. hold-then-drag selection extension) does not reopen the menu
-    // while the finger is still down, and a cancelled touch does not reopen it on release.
+    // A revision bump seen while a finger is down (e.g. a triple-tap landing before the next
+    // finger's frame, or hold-then-drag extension) stays deferred while the finger is down and is
+    // restored once the finger ends or is cancelled if the range remains.
     let _ = step_field_touch(&mut state, began(4, 160.0, 50.0, 3.0));
     let effs: Vec<_> = step_field_touch(&mut state, sync(Some(range_snapshot(12.0, 320.0, 4)), 1))
         .into_iter()
@@ -741,6 +748,15 @@ fn range_to_range_touch_update_reopens_edit_menu_except_while_dragging_or_cancel
     assert!(!effs.contains(&FieldTouchEffect::RequestEditMenu));
     let _ = step_field_touch(&mut state, FieldTouchEvent::TouchCancelled { id: 4 });
     let effs: Vec<_> = step_field_touch(&mut state, sync(Some(range_snapshot(12.0, 320.0, 5)), 1))
+        .into_iter()
+        .collect();
+    assert!(effs.contains(&FieldTouchEffect::RequestEditMenu));
+
+    // CancelAll (background/detach/3-finger gesture) drops a deferred menu request.
+    let _ = step_field_touch(&mut state, began(40, 160.0, 50.0, 3.5));
+    let _ = step_field_touch(&mut state, sync(Some(range_snapshot(12.0, 330.0, 6)), 1));
+    let _ = step_field_touch(&mut state, FieldTouchEvent::CancelAll);
+    let effs: Vec<_> = step_field_touch(&mut state, sync(Some(range_snapshot(12.0, 330.0, 6)), 1))
         .into_iter()
         .collect();
     assert!(!effs.contains(&FieldTouchEffect::RequestEditMenu));
@@ -751,7 +767,7 @@ fn range_to_range_touch_update_reopens_edit_menu_except_while_dragging_or_cancel
     let effs: Vec<_> = step_field_touch(
         &mut state,
         FieldTouchEvent::Sync {
-            snapshot: Some(range_snapshot(12.0, 340.0, 6)),
+            snapshot: Some(range_snapshot(12.0, 340.0, 7)),
             focus_gen: 1,
             menu_opened: true,
         },

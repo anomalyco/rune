@@ -152,7 +152,7 @@ impl RuntimeCore {
         let input_capture = self.edit.input_click.end_press();
         self.pointer.long_press.disarm_mouse();
         self.pointer.end_press_repeat();
-        let now = self.now_clock();
+        let now = self.input_clock();
         let interval = self.double_click_interval;
         let Some(h) = self.pointer.press.held() else { return false };
         // Only clicks pair: a press that dragged or was held past the interval is neither half.

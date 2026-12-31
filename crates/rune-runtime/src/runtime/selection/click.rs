@@ -527,7 +527,7 @@ impl RuntimeCore {
     }
 
     fn record_input_clicks(&mut self, ji: usize, (x, y): (f32, f32), shift: bool, touch: bool) -> u8 {
-        let now = self.now_clock();
+        let now = self.input_clock();
         let path = self.tree.node(ji).path.clone();
         if shift {
             self.edit.input_click.presses.clear();
