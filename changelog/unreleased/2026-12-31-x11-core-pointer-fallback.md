@@ -1,0 +1,1 @@
+- Fall back to core X11 pointer and focus events when XInput2 is unavailable (such as XInput 1.3 under X2Go/nxagent), and omit XI 2.2 touch event masks on XInput 2.0/2.1 servers, without duplicating events when XInput2 is active.

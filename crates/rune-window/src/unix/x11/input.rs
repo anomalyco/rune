@@ -77,6 +77,16 @@ pub(crate) const fn ignores_xinput2_focus(mode: NotifyMode, detail: NotifyDetail
     ) || matches!(detail, NotifyDetail::POINTER)
 }
 
+/// Filters spurious core X11 `FocusIn`/`FocusOut` notifications caused by grabs or pointer
+/// crossings while preserving `Normal` and `WhileGrabbed` transitions.
+pub(crate) const fn ignores_core_focus(
+    mode: xproto::NotifyMode,
+    detail: xproto::NotifyDetail,
+) -> bool {
+    matches!(mode, xproto::NotifyMode::GRAB | xproto::NotifyMode::UNGRAB)
+        || matches!(detail, xproto::NotifyDetail::POINTER)
+}
+
 /// Converts an XI2 `Fp1616` fixed-point value to `f64`.
 #[inline]
 pub(crate) fn fp1616_to_f64(v: i32) -> f64 {
@@ -274,6 +284,53 @@ impl DeviceValuators {
 pub(super) struct RawEventSync {
     focused: bool,
     selected: bool,
+}
+
+/// Core X11 pointer event bits selected on a window only when XInput2 is unavailable.
+pub(super) const CORE_POINTER_EVENT_MASK: xproto::EventMask = xproto::EventMask(
+    xproto::EventMask::BUTTON_PRESS.bits()
+        | xproto::EventMask::BUTTON_RELEASE.bits()
+        | xproto::EventMask::POINTER_MOTION.bits()
+        | xproto::EventMask::ENTER_WINDOW.bits()
+        | xproto::EventMask::LEAVE_WINDOW.bits(),
+);
+
+/// Core X11 event mask selected when creating an application window.
+///
+/// Includes [`CORE_POINTER_EVENT_MASK`] only when `xi2_active` is `false` so servers without
+/// XInput2 (such as XInput 1.3) still deliver mouse input without duplicating XI2 pointer events
+/// on modern servers.
+#[inline]
+pub(super) fn window_core_event_mask(xi2_active: bool) -> xproto::EventMask {
+    let base = xproto::EventMask::EXPOSURE
+        | xproto::EventMask::STRUCTURE_NOTIFY
+        | xproto::EventMask::VISIBILITY_CHANGE
+        | xproto::EventMask::KEY_PRESS
+        | xproto::EventMask::KEY_RELEASE
+        | xproto::EventMask::PROPERTY_CHANGE
+        | xproto::EventMask::FOCUS_CHANGE;
+    if xi2_active { base } else { base | CORE_POINTER_EVENT_MASK }
+}
+
+/// XInput2 event mask selected on an application window for `XIAllMasterDevices`.
+///
+/// Touch events were added in XInput 2.2, so they are omitted on XI 2.0/2.1 servers to keep
+/// `XISelectEvents` from failing with `BadValue`.
+#[inline]
+pub(super) fn window_xinput_event_mask(xi2_version: (u16, u16)) -> xinput::XIEventMask {
+    let mut mask = xinput::XIEventMask::BUTTON_PRESS
+        | xinput::XIEventMask::BUTTON_RELEASE
+        | xinput::XIEventMask::MOTION
+        | xinput::XIEventMask::ENTER
+        | xinput::XIEventMask::LEAVE
+        | xinput::XIEventMask::FOCUS_IN
+        | xinput::XIEventMask::FOCUS_OUT;
+    if xi2_version >= (2, 2) {
+        mask |= xinput::XIEventMask::TOUCH_BEGIN
+            | xinput::XIEventMask::TOUCH_UPDATE
+            | xinput::XIEventMask::TOUCH_END;
+    }
+    mask
 }
 
 /// XInput2 mask always selected on the root window for `XIAllDevices` so scroll valuators stay

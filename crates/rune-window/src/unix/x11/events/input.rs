@@ -4,7 +4,7 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use rune_core::{FxHashMap, FxHashSet};
-use rune_x11::{xinput, xproto};
+use rune_x11::{Event as XrbEvent, xinput, xproto};
 
 use crate::dpi::PhysicalPosition;
 use crate::event::{
@@ -17,8 +17,8 @@ use crate::unix::EventSink;
 use crate::unix::xkb::KeyboardContext;
 
 use super::super::input::{
-    DeviceValuators, ScrollAxis, fp1616_to_f64, fp3232_to_f64, ignores_xinput2_focus,
-    x11_button_to_mouse,
+    DeviceValuators, ScrollAxis, fp1616_to_f64, fp3232_to_f64, ignores_core_focus,
+    ignores_xinput2_focus, x11_button_to_mouse,
 };
 use super::super::make_window_id;
 use super::super::window::X11WindowInner;
@@ -88,6 +88,30 @@ impl X11EventProcessor {
         }
     }
 
+    pub(super) fn on_core_pointer(
+        &mut self,
+        event: &XrbEvent,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
+    ) {
+        let xi2_active = self.xconn.xi2_opcode().is_some();
+        let Some(meta) = push_core_pointer_event(
+            event,
+            xi2_active,
+            |xwin| windows.contains_key(&xwin),
+            &mut self.events_sink,
+        ) else {
+            return;
+        };
+        self.xconn.set_timestamp(meta.time);
+        if meta.record_press {
+            record_x11_window_press(
+                windows,
+                meta.window,
+                crate::platform::x11::X11PressKind::Pointer,
+            );
+        }
+    }
+
     pub(super) fn on_xi_button(
         &mut self,
         ev: &xinput::ButtonPressEvent,
@@ -100,41 +124,17 @@ impl X11EventProcessor {
         {
             return;
         }
-        if let Some(button) = x11_button_to_mouse(ev.detail) {
-            if pressed {
-                record_x11_window_press(windows, ev.event, crate::platform::x11::X11PressKind::Pointer);
+        if let Some((win_ev, record_press)) =
+            translate_x11_button(DeviceId(u64::from(ev.deviceid)), ev.detail, pressed, ev.time)
+        {
+            if record_press {
+                record_x11_window_press(
+                    windows,
+                    ev.event,
+                    crate::platform::x11::X11PressKind::Pointer,
+                );
             }
-            self.events_sink.push_window_event(
-                WindowEvent::MouseInput {
-                    device_id: DeviceId(u64::from(ev.deviceid)),
-                    state: if pressed { ElementState::Pressed } else { ElementState::Released },
-                    button,
-                    time: Some(Duration::from_millis(u64::from(ev.time))),
-                },
-                make_window_id(ev.event),
-            );
-        } else if pressed {
-            let (dx, dy) = match ev.detail {
-                4 => (0.0, 1.0),
-                5 => (0.0, -1.0),
-                6 => (1.0, 0.0),
-                7 => (-1.0, 0.0),
-                _ => return,
-            };
-            self.events_sink.push_window_event(
-                WindowEvent::MouseWheel {
-                    device_id: DeviceId(u64::from(ev.deviceid)),
-                    delta: MouseScrollDelta::LineDelta(dx, dy),
-                    phase: TouchPhase::Moved,
-                    source: MouseScrollSource::Wheel,
-                    inverted: None,
-                    momentum: None,
-                    may_begin: None,
-                    momentum_follows: None,
-                    time: Some(Duration::from_millis(u64::from(ev.time))),
-                },
-                make_window_id(ev.event),
-            );
+            self.events_sink.push_window_event(win_ev, make_window_id(ev.event));
         }
     }
 
@@ -206,6 +206,28 @@ impl X11EventProcessor {
         self.ime_spots.remove_window(xwin);
     }
 
+    pub(super) fn on_core_focus_in(
+        &mut self,
+        ev: &xproto::FocusInEvent,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
+    ) {
+        if ignores_core_focus(ev.mode, ev.detail) {
+            return;
+        }
+        self.handle_focus_in(ev.event, windows);
+    }
+
+    pub(super) fn on_core_focus_out(
+        &mut self,
+        ev: &xproto::FocusOutEvent,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
+    ) {
+        if ignores_core_focus(ev.mode, ev.detail) {
+            return;
+        }
+        self.handle_focus_out(ev.event, windows);
+    }
+
     pub(super) fn on_xi_focus_in(
         &mut self,
         ev: &xinput::FocusInEvent,
@@ -215,36 +237,7 @@ impl X11EventProcessor {
         if ignores_xinput2_focus(ev.mode, ev.detail) {
             return;
         }
-        let Some(win) = windows.get(&ev.event).and_then(Weak::upgrade) else {
-            return;
-        };
-        if let Some(prev_win) = self.active_window.filter(|&w| w != ev.event) {
-            self.unfocus_window_ime(prev_win);
-        }
-        let handoff = apply_focus_in(
-            &mut self.active_window,
-            &mut self.pressed_keys,
-            &mut self.composing_windows,
-            &mut self.events_sink,
-            ev.event,
-        );
-        if let Some(prev_win) = handoff.prev_win {
-            if let Some(prev) = windows.get(&prev_win).and_then(Weak::upgrade) {
-                prev.state.lock().unwrap().has_focus = false;
-            }
-        }
-        if let Some(xim) = self.xim.as_mut() {
-            xim.focus(ev.event);
-        }
-        if handoff.activate_new {
-            win.state.lock().unwrap().has_focus = true;
-            if let Some(st) = self.xkb.state_mut() {
-                self.events_sink.push_window_event(
-                    WindowEvent::ModifiersChanged(Modifiers::from(st.modifiers())),
-                    make_window_id(ev.event),
-                );
-            }
-        }
+        self.handle_focus_in(ev.event, windows);
     }
 
     pub(super) fn on_xi_focus_out(
@@ -253,17 +246,65 @@ impl X11EventProcessor {
         windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
-        if ignores_xinput2_focus(ev.mode, ev.detail) || !windows.contains_key(&ev.event) {
+        if ignores_xinput2_focus(ev.mode, ev.detail) {
             return;
         }
-        self.unfocus_window_ime(ev.event);
+        self.handle_focus_out(ev.event, windows);
+    }
+
+    fn handle_focus_in(
+        &mut self,
+        window: u32,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
+    ) {
+        let Some(win) = windows.get(&window).and_then(Weak::upgrade) else {
+            return;
+        };
+        if let Some(prev_win) = self.active_window.filter(|&w| w != window) {
+            self.unfocus_window_ime(prev_win);
+        }
+        let handoff = apply_focus_in(
+            &mut self.active_window,
+            &mut self.pressed_keys,
+            &mut self.composing_windows,
+            &mut self.events_sink,
+            window,
+        );
+        if let Some(prev_win) = handoff.prev_win {
+            if let Some(prev) = windows.get(&prev_win).and_then(Weak::upgrade) {
+                prev.state.lock().unwrap().has_focus = false;
+            }
+        }
+        if let Some(xim) = self.xim.as_mut() {
+            xim.focus(window);
+        }
+        if handoff.activate_new {
+            win.state.lock().unwrap().has_focus = true;
+            if let Some(st) = self.xkb.state_mut() {
+                self.events_sink.push_window_event(
+                    WindowEvent::ModifiersChanged(Modifiers::from(st.modifiers())),
+                    make_window_id(window),
+                );
+            }
+        }
+    }
+
+    fn handle_focus_out(
+        &mut self,
+        window: u32,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
+    ) {
+        if !windows.contains_key(&window) {
+            return;
+        }
+        self.unfocus_window_ime(window);
         if apply_focus_out(
             &mut self.active_window,
             &mut self.pressed_keys,
             &mut self.events_sink,
-            ev.event,
+            window,
         ) {
-            if let Some(win) = windows.get(&ev.event).and_then(Weak::upgrade) {
+            if let Some(win) = windows.get(&window).and_then(Weak::upgrade) {
                 win.state.lock().unwrap().has_focus = false;
             }
         }
@@ -308,6 +349,132 @@ impl X11EventProcessor {
                 .push_device_event(DeviceEvent::MouseMotion { delta: (dx, dy) }, device_id);
         }
     }
+}
+
+/// Device identifier reported for core X11 pointer events when XInput2 is unavailable.
+pub(crate) const CORE_POINTER_DEVICE_ID: DeviceId = DeviceId(2);
+
+/// Metadata returned by [`push_core_pointer_event`] for connection/window side effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CorePointerMeta {
+    pub(crate) window: u32,
+    pub(crate) time: u32,
+    pub(crate) record_press: bool,
+}
+
+/// Translates an X11 button number (including scroll wheel buttons `4..=7`) into a [`WindowEvent`]
+/// and whether a pointer press serial should be recorded on the target window.
+pub(crate) fn translate_x11_button(
+    device_id: DeviceId,
+    detail: u32,
+    pressed: bool,
+    time_ms: u32,
+) -> Option<(WindowEvent, bool)> {
+    let time = Some(Duration::from_millis(u64::from(time_ms)));
+    if let Some(button) = x11_button_to_mouse(detail) {
+        let state = if pressed { ElementState::Pressed } else { ElementState::Released };
+        Some((WindowEvent::MouseInput { device_id, state, button, time }, pressed))
+    } else if pressed {
+        let (dx, dy) = match detail {
+            4 => (0.0, 1.0),
+            5 => (0.0, -1.0),
+            6 => (1.0, 0.0),
+            7 => (-1.0, 0.0),
+            _ => return None,
+        };
+        Some((
+            WindowEvent::MouseWheel {
+                device_id,
+                delta: MouseScrollDelta::LineDelta(dx, dy),
+                phase: TouchPhase::Moved,
+                source: MouseScrollSource::Wheel,
+                inverted: None,
+                momentum: None,
+                may_begin: None,
+                momentum_follows: None,
+                time,
+            },
+            false,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Translates a core X11 pointer event into `events_sink` when XInput2 is inactive.
+///
+/// Returns `None` when `xi2_active` is `true` (preventing duplicate delivery alongside XI2,
+/// including during core pointer grabs) or when `event` is not a core pointer event.
+pub(crate) fn push_core_pointer_event(
+    event: &XrbEvent,
+    xi2_active: bool,
+    has_window: impl FnOnce(u32) -> bool,
+    events_sink: &mut EventSink,
+) -> Option<CorePointerMeta> {
+    if xi2_active {
+        return None;
+    }
+    let (window, time) = match event {
+        XrbEvent::ButtonPress(ev) | XrbEvent::ButtonRelease(ev) | XrbEvent::MotionNotify(ev) => {
+            (ev.event, ev.time)
+        }
+        XrbEvent::EnterNotify(ev) | XrbEvent::LeaveNotify(ev) => (ev.event, ev.time),
+        _ => return None,
+    };
+    if !has_window(window) {
+        return Some(CorePointerMeta { window, time, record_press: false });
+    }
+    let wid = make_window_id(window);
+    let mut record_press = false;
+    match event {
+        XrbEvent::ButtonPress(ev) => {
+            if let Some((win_ev, is_press)) =
+                translate_x11_button(CORE_POINTER_DEVICE_ID, u32::from(ev.detail), true, ev.time)
+            {
+                record_press = is_press;
+                events_sink.push_window_event(win_ev, wid);
+            }
+        }
+        XrbEvent::ButtonRelease(ev) => {
+            if let Some((win_ev, _)) =
+                translate_x11_button(CORE_POINTER_DEVICE_ID, u32::from(ev.detail), false, ev.time)
+            {
+                events_sink.push_window_event(win_ev, wid);
+            }
+        }
+        XrbEvent::MotionNotify(ev) => {
+            events_sink.push_window_event(
+                WindowEvent::CursorMoved {
+                    device_id: CORE_POINTER_DEVICE_ID,
+                    position: PhysicalPosition::new(f64::from(ev.event_x), f64::from(ev.event_y)),
+                    time: Some(Duration::from_millis(u64::from(ev.time))),
+                },
+                wid,
+            );
+        }
+        XrbEvent::EnterNotify(ev) => {
+            events_sink.push_window_event(
+                WindowEvent::CursorEntered { device_id: CORE_POINTER_DEVICE_ID },
+                wid,
+            );
+            events_sink.push_window_event(
+                WindowEvent::CursorMoved {
+                    device_id: CORE_POINTER_DEVICE_ID,
+                    position: PhysicalPosition::new(f64::from(ev.event_x), f64::from(ev.event_y)),
+                    time: Some(Duration::from_millis(u64::from(ev.time))),
+                },
+                wid,
+            );
+        }
+        XrbEvent::LeaveNotify(_) => {
+            events_sink.push_window_event(
+                WindowEvent::CursorLeft { device_id: CORE_POINTER_DEVICE_ID },
+                wid,
+            );
+        }
+        _ => {}
+    }
+    Some(CorePointerMeta { window, time, record_press })
 }
 
 fn build_xkb_key_event_inner(

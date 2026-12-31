@@ -66,6 +66,16 @@ pub(crate) fn xkb_select_events_masks() -> (xkb::EventType, xkb::MapPart) {
     (events, xkb::MapPart::ALL)
 }
 
+/// Resolves an `XIQueryVersion` reply into a supported XInput2 `(major, minor)` version,
+/// returning `None` for XInput 1.x servers (such as X2Go/nxagent).
+#[inline]
+pub(crate) const fn supported_xi2_version(
+    major_version: u16,
+    minor_version: u16,
+) -> Option<(u16, u16)> {
+    if major_version >= 2 { Some((major_version, minor_version)) } else { None }
+}
+
 /// Shared X11 connection state built directly over `rune_x11::XcbConn`.
 pub(crate) struct XConnection {
     xcb: XcbConn,
@@ -77,6 +87,7 @@ pub(crate) struct XConnection {
     shape_supported: bool,
     sync_supported: bool,
     xi2_opcode: Option<u8>,
+    xi2_version: Option<(u16, u16)>,
     xkb_supported: bool,
     xsettings_screen: Option<xproto::Atom>,
     supported_hints: RwLock<HashSet<xproto::Atom>>,
@@ -157,11 +168,16 @@ impl XConnection {
         let sync_supported = sync_cookie
             .and_then(|c| c.reply().ok())
             .is_some_and(|r| r.major_version >= 3);
-        // Probe XInput 2.2+ for smooth scroll, touch, and raw device events.
-        let xi2_opcode = xi2_cookie.and_then(|(opcode, cookie)| {
+        // Probe XInput 2.x (requesting 2.2 for smooth scroll, touch, and raw device events).
+        // Servers without XI2 (e.g. XInput 1.3 under X2Go/nxagent) fail `XIQueryVersion` or
+        // report `major_version < 2`; callers then fall back to core X11 pointer and focus events.
+        let xi2 = xi2_cookie.and_then(|(opcode, cookie)| {
             let rep = cookie.reply().ok()?;
-            if rep.major_version >= 2 { Some(opcode) } else { None }
+            let version = supported_xi2_version(rep.major_version, rep.minor_version)?;
+            Some((opcode, version))
         });
+        let xi2_opcode = xi2.map(|(opcode, _)| opcode);
+        let xi2_version = xi2.map(|(_, version)| version);
         // Probe XKB extension.
         let xkb_supported = xkb_cookie
             .and_then(|c| c.reply().ok())
@@ -196,6 +212,7 @@ impl XConnection {
             shape_supported,
             sync_supported,
             xi2_opcode,
+            xi2_version,
             xkb_supported,
             xsettings_screen,
             supported_hints: RwLock::new(supported_hints),
@@ -247,6 +264,11 @@ impl XConnection {
     #[inline]
     pub(crate) fn xi2_opcode(&self) -> Option<u8> {
         self.xi2_opcode
+    }
+
+    #[inline]
+    pub(crate) fn xi2_version(&self) -> Option<(u16, u16)> {
+        self.xi2_version
     }
 
     pub(crate) fn set_timestamp(&self, ts: u32) {
