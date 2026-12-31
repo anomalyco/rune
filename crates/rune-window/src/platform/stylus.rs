@@ -208,7 +208,7 @@ impl TabletToolAxes {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static CURRENT_STYLUS: Cell<Option<StylusTelemetry>> = const { Cell::new(None) };
 }
 
