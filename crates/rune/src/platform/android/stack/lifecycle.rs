@@ -77,6 +77,9 @@ impl PageStack {
             && let Some(Some(page)) = self.slots.get_mut(prev)
         {
             page.set_active(false, self.host_visible, self.host_focused, self.env.clone(), &self.waker);
+            if page.take_pointer_lock_effect() == Some(crate::runtime::LockEffect::Ungrab) {
+                self.pending_pointer_ungrab = true;
+            }
         }
         if let Some(pos) = self.visible_stack.iter().position(|&s| s == slot) {
             self.visible_stack.remove(pos);
@@ -125,6 +128,9 @@ impl PageStack {
         let wake = self.waker.clone();
         if let Some(Some(page)) = self.slots.get_mut(slot) {
             page.set_active(false, self.host_visible, self.host_focused, env.clone(), &wake);
+            if was_top && page.take_pointer_lock_effect() == Some(crate::runtime::LockEffect::Ungrab) {
+                self.pending_pointer_ungrab = true;
+            }
         }
         if was_top
             && let Some(&next) = self.visible_stack.last()
@@ -166,6 +172,11 @@ impl PageStack {
         page.cancel_shares();
         page.cancel_auth_sessions();
         page.mark_closed();
+        let owed_ungrab = was_top
+            && page.take_pointer_lock_effect() == Some(crate::runtime::LockEffect::Ungrab);
+        if owed_ungrab {
+            self.pending_pointer_ungrab = true;
+        }
         self.cancel_active_share_for_slot(slot);
         #[cfg(target_os = "android")]
         if self.pending_pick_owner.is_some_and(|(_, owner)| owner == slot) { self.pending_pick_owner = None; }

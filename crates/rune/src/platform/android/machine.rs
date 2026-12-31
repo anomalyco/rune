@@ -631,6 +631,17 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 request_frame(state, &mut effects);
             }
         }
+        Event::PointerMotion { dx_px, dy_px } => {
+            let Surface::Attached { scale, .. } = state.surface else { return effects };
+            if let Some((dx, dy)) = touch::decode_android_pointer_motion(dx_px, dy_px, scale) {
+                effects.push(Effect::PointerMotion { dx, dy });
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::PointerCaptureChanged(captured) => {
+            effects.push(Effect::PointerCaptureChanged(captured));
+            request_frame(state, &mut effects);
+        }
         Event::DetachForConfigChange => {
             state.ime_inset_anim.reset();
             pause_activity(state, &mut effects);

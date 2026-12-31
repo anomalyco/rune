@@ -135,8 +135,8 @@ impl RuntimeCore {
         }
     }
 
-    /// Marks whether the current host supports pointer lock capture (disabled on iOS, Android,
-    /// embedded hosts, and native overlays).
+    /// Marks whether the current host supports pointer lock capture (disabled on iOS, Android
+    /// API < 26, embedded hosts, and native overlays).
     #[inline]
     #[doc(hidden)] pub fn set_pointer_lock_supported(&mut self, supported: bool) {
         let policy = if supported {
@@ -225,25 +225,26 @@ impl RuntimeCore {
         self.step_pointer_lock(LockEvent::Released)
     }
 
-    /// Called by an async host (web `pointerlockchange` -> canvas) when the browser grants
-    /// pointer lock. Returns `true` when `pointer_locked()` flipped to `true`.
-    #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
+    /// Called by an async host (web `pointerlockchange` -> canvas, Android
+    /// `onPointerCaptureChange(true)`) when the platform grants pointer lock. Returns `true` when
+    /// `pointer_locked()` flipped to `true`.
+    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn pointer_lock_granted(&mut self) -> bool {
         self.sync_pointer_lock();
         self.step_pointer_lock(LockEvent::Granted)
     }
 
-    /// Called by an async host (web `pointerlockchange` -> null, `pointerlockerror`, or rejected
-    /// promise) when the browser exits or refuses pointer lock. Returns `true` when
-    /// `pointer_locked()` flipped to `false`.
-    #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
+    /// Called by an async host (web `pointerlockchange` -> null, `pointerlockerror`, rejected
+    /// promise, or Android `onPointerCaptureChange(false)` / focus loss) when the platform exits
+    /// or refuses pointer lock. Returns `true` when `pointer_locked()` flipped to `false`.
+    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn pointer_lock_lost(&mut self) -> bool {
         self.step_pointer_lock(LockEvent::PlatformReleased)
     }
 
-    /// Takes any declarative grab/ungrab effect owed to the web host, syncing against the latest
-    /// tree first.
-    #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
+    /// Takes any declarative grab/ungrab effect owed to an async host (web, Android), syncing
+    /// against the latest tree first.
+    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn take_pointer_lock_effect(&mut self) -> Option<LockEffect> {
         self.sync_pointer_lock();
         self.pointer.pointer_lock.take_effect()

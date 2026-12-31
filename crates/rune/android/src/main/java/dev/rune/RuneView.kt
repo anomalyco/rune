@@ -120,6 +120,8 @@ open class RuneView @JvmOverloads constructor(
     private var colorSchemeApplied = false
     private var currentPointerIconType: Int = POINTER_ICON_ARROW
     private var mousePrimaryPressed = false
+    private var pointerCaptureRequested = false
+    private var pointerCaptured = false
     private var votedRefreshHz: Float = 0f
     private var imeEnabled = false
     private var imeInputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -2020,6 +2022,168 @@ open class RuneView @JvmOverloads constructor(
         }
     }
 
+    override fun onPointerCaptureChange(hasCapture: Boolean) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            super.onPointerCaptureChange(hasCapture)
+        }
+        pointerCaptureRequested = false
+        pointerCaptured = hasCapture
+        if (!detached) {
+            nativePointerCaptureChanged(hasCapture)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus && !detached && Build.VERSION.SDK_INT >= 26) {
+            if (pointerCaptureRequested || pointerCaptured) {
+                releasePointerCaptureIfNeeded()
+                nativePointerCaptureChanged(false)
+            }
+        }
+    }
+
+    override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+        if (!gainFocus && !detached && Build.VERSION.SDK_INT >= 26 && pointerCaptureRequested && !pointerCaptured) {
+            pointerCaptureRequested = false
+            nativePointerCaptureChanged(false)
+        }
+    }
+
+    private fun releasePointerCaptureIfNeeded() {
+        pointerCaptureRequested = false
+        pointerCaptured = false
+        if (Build.VERSION.SDK_INT >= 26 && hasPointerCapture()) {
+            releasePointerCapture()
+        }
+    }
+
+    private fun emitCapturedRelativeMotion(event: MotionEvent, isMouseRelative: Boolean) {
+        var dx = 0f
+        var dy = 0f
+        val history = event.historySize
+        if (isMouseRelative) {
+            for (h in 0 until history) {
+                val hx = event.getHistoricalX(0, h)
+                val hy = event.getHistoricalY(0, h)
+                if (hx.isFinite() && hy.isFinite()) {
+                    dx += hx
+                    dy += hy
+                }
+            }
+            val cx = event.getX(0)
+            val cy = event.getY(0)
+            if (cx.isFinite() && cy.isFinite()) {
+                dx += cx
+                dy += cy
+            }
+        } else {
+            for (h in 0 until history) {
+                val hx = event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, 0, h)
+                val hy = event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, 0, h)
+                if (hx.isFinite() && hy.isFinite()) {
+                    dx += hx
+                    dy += hy
+                }
+            }
+            val cx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X, 0)
+            val cy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y, 0)
+            if (cx.isFinite() && cy.isFinite()) {
+                dx += cx
+                dy += cy
+            }
+        }
+        if (dx != 0f || dy != 0f) {
+            nativePointerMotion(dx, dy)
+        }
+    }
+
+    override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
+        if (Build.VERSION.SDK_INT < 26) return false
+        if (detached) return super.onCapturedPointerEvent(event)
+        if (event.pointerCount <= 0) return super.onCapturedPointerEvent(event)
+        val isMouseRelative = event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+        val isTouchpad = !isMouseRelative && event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+        if (!isMouseRelative && !isTouchpad) {
+            return super.onCapturedPointerEvent(event)
+        }
+        return when (val action = event.actionMasked) {
+            MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_HOVER_MOVE -> {
+                emitCapturedRelativeMotion(event, isMouseRelative)
+                true
+            }
+            MotionEvent.ACTION_SCROLL -> {
+                val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                if (hScroll != 0f || vScroll != 0f) {
+                    val vc = ViewConfiguration.get(context)
+                    nativeScroll(
+                        0f,
+                        0f,
+                        hScroll,
+                        vScroll,
+                        vc.scaledHorizontalScrollFactor,
+                        vc.scaledVerticalScrollFactor,
+                        event.metaState,
+                    )
+                }
+                true
+            }
+            MotionEvent.ACTION_BUTTON_PRESS,
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                val button = event.actionButton
+                if (button != 0) {
+                    val pressed = action == MotionEvent.ACTION_BUTTON_PRESS
+                    nativeMouseButton(pressed, event.getPointerId(0), button, 0f, 0f)
+                }
+                true
+            }
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_UP -> {
+                nativeTouch(
+                    action,
+                    event.flags,
+                    event.getPointerId(0),
+                    MotionEvent.TOOL_TYPE_MOUSE,
+                    event.buttonState,
+                    0f,
+                    0f,
+                    -1f,
+                    0f,
+                    0f,
+                    0f,
+                    0f,
+                    event.eventTime,
+                    -1L,
+                )
+                true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                mousePrimaryPressed = false
+                nativeTouch(
+                    MotionEvent.ACTION_CANCEL,
+                    event.flags,
+                    event.getPointerId(0),
+                    MotionEvent.TOOL_TYPE_MOUSE,
+                    0,
+                    0f,
+                    0f,
+                    -1f,
+                    0f,
+                    0f,
+                    0f,
+                    0f,
+                    event.eventTime,
+                    -1L,
+                )
+                true
+            }
+            else -> super.onCapturedPointerEvent(event)
+        }
+    }
+
     private fun activeDisplay(): Display? {
         val viewDisplay = display
         if (viewDisplay != null) return viewDisplay
@@ -2140,6 +2304,7 @@ open class RuneView @JvmOverloads constructor(
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceAttached = false
         mousePrimaryPressed = false
+        releasePointerCaptureIfNeeded()
         votedRefreshHz = 0f
         selectionOverlay?.dismissAll()
         cancelFrame()
@@ -2422,6 +2587,34 @@ open class RuneView @JvmOverloads constructor(
         if (detached || Build.VERSION.SDK_INT < 24 || currentPointerIconType == iconType) return
         currentPointerIconType = iconType
         setPointerIcon(PointerIcon.getSystemIcon(context, iconType))
+    }
+
+    /**
+     * Called by Rust (UI thread) to request or release Android API 26+ pointer capture for
+     * `El::pointer_lock`. Reports refusal immediately via [nativePointerCaptureChanged] when the
+     * API level is below 26 or the window/view cannot hold focus, because
+     * [View.requestPointerCapture] is otherwise a silent no-op.
+     */
+    fun setPointerCapture(capture: Boolean) {
+        if (detached) return
+        if (!capture) {
+            releasePointerCaptureIfNeeded()
+            return
+        }
+        if (Build.VERSION.SDK_INT < 26 || !hasWindowFocus() || (!hasFocus() && !requestFocus())) {
+            pointerCaptureRequested = false
+            pointerCaptured = false
+            nativePointerCaptureChanged(false)
+            return
+        }
+        if (hasPointerCapture()) {
+            pointerCaptureRequested = false
+            pointerCaptured = true
+            nativePointerCaptureChanged(true)
+            return
+        }
+        pointerCaptureRequested = true
+        requestPointerCapture()
     }
 
     /**
@@ -3165,6 +3358,7 @@ open class RuneView @JvmOverloads constructor(
     fun onPause() {
         deviceSignals.onPause()
         mousePrimaryPressed = false
+        releasePointerCaptureIfNeeded()
         clearRefreshRateVote(holder.surface)
         selectionOverlay?.dismissAll()
         cancelFrame()
@@ -3454,6 +3648,7 @@ open class RuneView @JvmOverloads constructor(
         unregisterClockReceiver()
         unregisterComponentCallbacks()
         mousePrimaryPressed = false
+        releasePointerCaptureIfNeeded()
         imeEnabled = false
         imeAutofillHint = null
         imeAutofillOff = false
@@ -3633,6 +3828,8 @@ open class RuneView @JvmOverloads constructor(
         xPx: Float,
         yPx: Float,
     )
+    private external fun nativePointerMotion(dxPx: Float, dyPx: Float)
+    private external fun nativePointerCaptureChanged(captured: Boolean)
     private external fun nativeTouchControls(touch: Boolean)
     private external fun nativeLongPressTimeout(timeoutMs: Int)
     private external fun nativeWake()

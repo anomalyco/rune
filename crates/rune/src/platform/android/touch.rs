@@ -281,6 +281,15 @@ pub(crate) fn long_press_ms_to_secs(timeout_ms: i32) -> Option<f64> {
     (timeout_ms > 0).then(|| f64::from(timeout_ms) * 1e-3)
 }
 
+/// Minimum Android API level providing `View.requestPointerCapture()` (Android 8.0 Oreo).
+pub(crate) const POINTER_CAPTURE_MIN_API: i32 = 26;
+
+/// Returns whether Android's `View.requestPointerCapture()` API is available at `api_level`.
+#[inline]
+pub(crate) const fn pointer_lock_supported_for_api(api_level: i32) -> bool {
+    api_level >= POINTER_CAPTURE_MIN_API
+}
+
 /// Converts a physical pixel coordinate `(x_px, y_px)` into logical dp using `scale`.
 /// Returns `None` if either coordinate is non-finite.
 #[inline]
@@ -290,6 +299,23 @@ pub(crate) fn px_to_dp_point(x_px: f32, y_px: f32, scale: f32) -> Option<(f32, f
     }
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     Some((x_px / s, y_px / s))
+}
+
+/// Converts a raw captured relative pointer delta `(dx_px, dy_px)` from
+/// `RuneView.onCapturedPointerEvent` into logical dp using display density `scale`
+/// (independent of `Cx::zoom`). Returns `None` if non-finite or zero.
+#[inline]
+pub(crate) fn decode_android_pointer_motion(
+    dx_px: f32,
+    dy_px: f32,
+    scale: f32,
+) -> Option<(f32, f32)> {
+    let (dx, dy) = px_to_dp_point(dx_px, dy_px, scale)?;
+    let (dx, dy) = (clean_zero(dx), clean_zero(dy));
+    if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+        return None;
+    }
+    Some((dx, dy))
 }
 
 /// Raw `MotionEvent.ACTION_SCROLL` sample forwarded from `RuneView.onGenericMotionEvent`.
@@ -451,11 +477,17 @@ pub(crate) fn apply_android_wheel(
     app: &dyn crate::runtime::ViewDriver,
     wheel: AndroidWheel,
 ) {
-    let Some((vx, vy)) = core.map_window_point(app, wheel.x, wheel.y) else {
-        return;
+    let locked = core.pointer_locked();
+    let (vx, vy) = if locked {
+        core.pointer().unwrap_or((0.0, 0.0))
+    } else {
+        let Some(pt) = core.map_window_point(app, wheel.x, wheel.y) else {
+            return;
+        };
+        pt
     };
     let zoom = safe_zoom(core);
-    if core.pointer() != Some((vx, vy)) {
+    if !locked && core.pointer() != Some((vx, vy)) {
         core.with_pointer_telemetry(PointerTelemetry::mouse(), |rt| rt.pointer_move(app, vx, vy));
     }
     let (dx, dy, unrouted_dy) = if let Some(line) = core.wheel_line() {
@@ -529,10 +561,15 @@ pub(crate) fn apply_android_mouse_button(
     pressed: bool,
     telemetry: PointerTelemetry,
 ) {
-    let mapped = core.map_window_point(app, x, y);
+    let locked = core.pointer_locked();
+    let mapped = if locked {
+        Some(core.pointer().unwrap_or((0.0, 0.0)))
+    } else {
+        core.map_window_point(app, x, y)
+    };
     core.with_pointer_telemetry(telemetry, |rt| match mapped {
         Some((vx, vy)) => {
-            if rt.pointer() != Some((vx, vy)) {
+            if !locked && rt.pointer() != Some((vx, vy)) {
                 rt.pointer_move(app, vx, vy);
             }
             if pressed {
@@ -546,6 +583,28 @@ pub(crate) fn apply_android_mouse_button(
             let _ = rt.release_off_plane(app, button);
         }
     });
+}
+
+/// Cancels an active Android mouse pointer stream. While declarative pointer lock is pending or
+/// active, Android synthesizes `ACTION_CANCEL` on the uncaptured `SOURCE_MOUSE` stream during
+/// handoff to `SOURCE_MOUSE_RELATIVE`, so drop active gestures and held buttons without releasing
+/// the lock or clearing the frozen press point; real capture loss arrives via
+/// `onPointerCaptureChange(false)` or `window_focus(false)`.
+pub(crate) fn apply_android_pointer_cancel(core: &mut crate::runtime::RuntimeCore) {
+    if core.pointer_locked() || core.pointer.pointer_lock.is_pending() {
+        core.cancel_pointer_gestures();
+        core.pointer.clear_buttons_down();
+    } else {
+        core.cancel_pointer();
+    }
+}
+
+/// Applies an Android `ACTION_HOVER_EXIT`, keeping the press point intact while a pointer-capture
+/// request is still pending (`RuntimeCore::pointer_leave` already ignores exits once locked).
+pub(crate) fn apply_android_pointer_leave(core: &mut crate::runtime::RuntimeCore) {
+    if !core.pointer.pointer_lock.is_pending() {
+        core.pointer_leave();
+    }
 }
 
 /// Decodes one `Event::Touch` sample for `machine::step`, routing hover, mouse buttons/moves,

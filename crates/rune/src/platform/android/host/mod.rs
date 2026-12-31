@@ -88,6 +88,7 @@ pub(super) struct ViewBridge {
     pub(super) set_surface_translucent: jmethodID,
     pub(super) set_exclude_from_capture: jmethodID,
     pub(super) set_pointer_icon: jmethodID,
+    pub(super) set_pointer_capture: jmethodID,
     pub(super) set_back_gesture_intercept: jmethodID,
     pub(super) set_device_signal_mask: jmethodID,
     pub(super) set_color_scheme: jmethodID,
@@ -154,6 +155,7 @@ impl ViewBridge {
             let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
             let set_exclude_from_capture = get_method(c"setExcludeFromCapture", c"(Z)V");
             let set_pointer_icon = get_method(c"setPointerIconType", c"(I)V");
+            let set_pointer_capture = touch::lookup_pointer_capture_method(env, cls);
             let set_back_gesture_intercept = get_method(c"setBackGestureInterceptEnabled", c"(Z)V");
             let control_ime_dismiss = get_method(c"controlImeDismiss", c"(II)V");
             let set_device_signal_mask = signals::lookup_method(env, cls);
@@ -204,6 +206,7 @@ impl ViewBridge {
                 set_surface_translucent,
                 set_exclude_from_capture,
                 set_pointer_icon,
+                set_pointer_capture,
                 set_back_gesture_intercept,
                 set_device_signal_mask,
                 set_color_scheme,
@@ -252,11 +255,14 @@ impl Host {
             super::media_jni::install();
         }
         let interactive_kb = bridge.api_level >= 30 && !bridge.control_ime_dismiss.is_null();
+        let pointer_lock_supported = super::touch::pointer_lock_supported_for_api(bridge.api_level)
+            && !bridge.set_pointer_capture.is_null();
         let bridge = Arc::new(Mutex::new(Some(bridge)));
         let wake_bridge = Arc::clone(&bridge);
         let waker: Waker = Arc::new(move || post_wake_from_any_thread(&wake_bridge));
         let mut stack = PageStack::new(waker.clone());
         stack.set_interactive_keyboard_supported(interactive_kb);
+        stack.set_pointer_lock_supported(pointer_lock_supported);
         stack.render_fallback.set_mode(render_error::default_render_mode());
         #[cfg(feature = "accessibility")]
         let a11y = crate::a11y::android::Adapter::new(waker.clone());
@@ -360,26 +366,6 @@ impl Host {
         Some((obj, view.set_surface_translucent, want))
     }
 
-    /// Returns a pending `RuneView.setPointerIconType(int)` call when the top page's cursor maps
-    /// to a different Android `PointerIcon` type than what was last pushed to `RuneView`.
-    pub(super) fn take_pointer_icon_sync(
-        &mut self,
-        env: *mut JNIEnv,
-    ) -> Option<(bridge::LocalRef, jmethodID, i32)> {
-        let want = super::touch::cursor_to_android_pointer_icon(self.stack.top_cursor());
-        if want == self.pointer_icon {
-            return None;
-        }
-        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
-        let view = guard.as_ref()?;
-        if view.set_pointer_icon.is_null() {
-            return None;
-        }
-        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
-        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
-        self.pointer_icon = want;
-        Some((obj, view.set_pointer_icon, want))
-    }
 
     /// Returns a pending `RuneView.setBackGestureInterceptEnabled(boolean)` call whenever whether
     /// Rune wants to intercept Android system Back / predictive back gestures differs from what
@@ -437,6 +423,7 @@ impl Host {
         }
         let drained = self.stack.take_haptics();
         drop(drained);
+        self.stack.clear_pointer_capture_for_detach();
         self.release_native_window();
         self.reset_view_state_for_reattach();
         // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
