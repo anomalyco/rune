@@ -633,6 +633,36 @@ mod native {
         ptr::from_ref(app_delegate_objc_class()).cast::<c_void>()
     }
 
+    /// Forces registration of Rune's `UIWindowSceneDelegate` Objective-C class and returns its
+    /// `Class` pointer so an app can attach extra delegate selectors (for example via
+    /// `class_addMethod`) before calling [`crate::App::run`] / [`crate::run`], or instantiate and
+    /// forward to it from a custom scene delegate, without relying on the class name or waiting
+    /// for the first frame.
+    ///
+    /// The returned class is an `NSObject` subclass conforming to `UISceneDelegate` and
+    /// `UIWindowSceneDelegate`. Selectors already implemented by Rune remain owned by Rune
+    /// (`class_addMethod` returns `NO` for existing selectors without replacing them): `init`,
+    /// `window`, `setWindow:`, `scene:willConnectToSession:options:`, `sceneDidDisconnect:`,
+    /// `sceneDidBecomeActive:`, `sceneWillResignActive:`, `sceneWillEnterForeground:`,
+    /// `sceneDidEnterBackground:`, `scene:openURLContexts:`, `scene:continueUserActivity:`, and
+    /// `dealloc`.
+    ///
+    /// # Forwarding from a custom scene delegate
+    ///
+    /// Forwarding is supported when an app needs to inspect callbacks Rune already owns (such as
+    /// non-web `NSUserActivity` payloads in `scene:willConnectToSession:options:` on a cold start
+    /// and `scene:continueUserActivity:` on a warm start). Declare your own
+    /// `UISceneDelegateClassName` in `Info.plist` (Rune preserves an explicit delegate class in
+    /// `application:configurationForConnectingSceneSession:options:`), allocate and initialize
+    /// one instance of the returned class per scene on the main thread (`[[cls alloc] init]`),
+    /// retain it for the scene's lifetime, and forward `window`, `setWindow:`, and every
+    /// `UISceneDelegate` / `UIWindowSceneDelegate` selector listed above to it on the main thread.
+    /// Forwarding `scene:willConnectToSession:options:` creates the scene's `UIWindow` and
+    /// attaches the root `RuneView`, and forwarding `sceneDidDisconnect:` releases them.
+    pub fn scene_delegate_class() -> *const c_void {
+        ptr::from_ref(rune_scene_delegate_class()).cast::<c_void>()
+    }
+
     /// Starts UIKit's `UIApplicationMain` event loop hosting `app` in a full-screen `RuneView`.
     ///
     /// Starts `embed::prewarm()` before `BoxedApp::new` (`init`) and `UIApplicationMain` unless
@@ -674,6 +704,6 @@ mod native {
 }
 
 #[cfg(target_os = "ios")]
-pub use native::app_delegate_class;
+pub use native::{app_delegate_class, scene_delegate_class};
 #[cfg(target_os = "ios")]
 pub(crate) use native::run;

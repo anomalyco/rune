@@ -120,7 +120,7 @@ pub(crate) mod wake_timer;
 mod wake_timer_tests;
 
 #[cfg(target_os = "ios")]
-pub use host::app_delegate_class;
+pub use host::{app_delegate_class, scene_delegate_class};
 #[cfg(target_os = "ios")]
 pub(crate) use host::run;
 #[cfg(target_os = "ios")]
