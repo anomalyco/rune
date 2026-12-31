@@ -1,0 +1,1 @@
+- Keep rows inside a spatial scroll scope stationary at fractional display scales (such as `1.8×`) when rows above resize by preserving `snap_phase_exact` on content inside `try_open_scroll_spatial_scope` to match `SpatialEntry::snap_phase_px` (#13761).

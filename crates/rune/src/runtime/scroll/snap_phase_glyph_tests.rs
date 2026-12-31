@@ -523,3 +523,214 @@ fn pinned_virtual_tail_replace_and_append_preserve_glyphs() {
         assert_eq!(ys(&refl), ys(&ctrl), "virtual tail={tail:?}: reflow shifted glyphs");
     }
 }
+
+/// Regression test for #13761: resizing a mounted row above a detached scroll viewport must keep
+/// visible rows stationary to the exact device pixel at fractional scales when painting inside a
+/// `SpatialNode` scroll scope (not only on the flat `sid = 0` path).
+#[test]
+fn detached_virtual_list_stays_pixel_stable_in_spatial_scroll_scope() {
+    use rune_runtime::runtime::paint::spatial::with_spatial_nodes_enabled;
+
+    struct St {
+        top_h: f32,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let top_h = st.top_h;
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_overscan(2.0, 1.75)
+            .virtual_rows(
+                60,
+                28.0,
+                |_: &St, i| format!("r{i}").into(),
+                move |_: &St, i| {
+                    let h = if i == 35 { top_h } else { 28.0 };
+                    crate::row()
+                        .w_full()
+                        .h(h)
+                        .center_y()
+                        .child(text(format!("Row {i}")).color(crate::Color::WHITE))
+                },
+            );
+        col().w_full().h_full().pt(45.0).child(
+            col()
+                .key("scroll")
+                .w(300.0)
+                .grow(1.0)
+                .shrink()
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(stack),
+        )
+    }
+
+    fn visible_spatial_glyph_ys(rt: &Runtime<St>) -> (Vec<f32>, bool) {
+        let sn = rt.spatial_nodes();
+        let mut ys = Vec::new();
+        let mut all_spatial = true;
+        for q in &rt.instances {
+            if q.kind() != Some(crate::render::Kind::Glyph) {
+                continue;
+            }
+            let sid = q.spatial_id();
+            let (off_y, clip) = sn
+                .get(usize::from(sid))
+                .map_or((0.0, q.clip), |n| (n.offset[1], n.clip));
+            let y0 = q.rect[1] + off_y;
+            let y1 = y0 + q.rect[3];
+            if y1 > clip[1] && y0 < clip[3] {
+                all_spatial &= sid != 0;
+                ys.push(y0);
+            }
+        }
+        (ys, all_spatial && !sn.is_empty())
+    }
+
+    with_spatial_nodes_enabled(true, || {
+        for scale in [1.0f32, 1.25, 1.5, 1.6, 1.8, 2.0, 2.2] {
+            let mut rt = Runtime::new(St { top_h: 28.0 }, view, (320.0, 300.0), Env::new(true, scale));
+            rt.set_paint_keep_strict(true);
+            rt.frame(0.0);
+            // Scroll up so row 35 sits in mounted overscan above the visible viewport.
+            rt.wheel(150.0, 150.0, 6.0);
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            let scroll_off = |rt: &Runtime<St>| rt.core().scroll.scrolls.values().next().unwrap().offset;
+            let off0 = scroll_off(&rt);
+            let (base, base_spatial) = visible_spatial_glyph_ys(&rt);
+            assert!(!base.is_empty(), "scale {scale}: expected visible glyphs");
+            assert!(base_spatial, "scale {scale}: expected glyphs inside a spatial scroll scope");
+
+            let mut saw_shift = false;
+            let mut saw_phase = false;
+            for h in [49.0, 70.0, 35.0, 29.0, 28.0] {
+                rt.update(move |s, tx| {
+                    tx.instant();
+                    s.top_h = h;
+                });
+                rt.frame(1.0 / 60.0);
+                if (scroll_off(&rt) - off0).abs() > 1.0 {
+                    saw_shift = true;
+                }
+                if rt.core().paint.spatial.entries.iter().skip(1).any(|e| e.is_scroll() && e.snap_phase_px[1] != 0.0) {
+                    saw_phase = true;
+                }
+                let (cur, cur_spatial) = visible_spatial_glyph_ys(&rt);
+                assert!(cur_spatial, "scale {scale} top_h {h}: expected spatial scroll scope to stay open");
+                assert_eq!(rt.paint_keep_mismatches(), 0, "scale {scale} top_h {h}: PaintKeep mismatch");
+                assert_eq!(cur, base, "scale {scale} top_h {h}: visible rows shifted in spatial scroll scope");
+            }
+            assert!(saw_shift, "scale {scale}: row 35 resize did not trigger detached anchor shift");
+            if scale.fract() != 0.0 {
+                assert!(saw_phase, "scale {scale}: expected non-zero SpatialEntry snap_phase_px");
+            }
+
+            // Leave a fractional reflow phase active and scroll to verify pure-scroll / PaintKeep.
+            rt.update(|s, tx| {
+                tx.instant();
+                s.top_h = 29.0;
+            });
+            rt.frame(1.0 / 60.0);
+            for step in 0..4 {
+                rt.wheel(150.0, 150.0, 1.0);
+                rt.frame(1.0 / 60.0);
+                assert_eq!(rt.paint_keep_mismatches(), 0, "scale {scale} step {step}: PaintKeep mismatch");
+            }
+        }
+    });
+}
+
+/// Regression test for #13761: bottom-pinned reflow inside a `SpatialNode` scroll scope must keep
+/// both text glyphs and box fills at staggered sub-pixel offsets stationary across scales.
+#[test]
+fn pinned_reflow_stays_pixel_stable_in_spatial_scroll_scope() {
+    use rune_runtime::runtime::paint::spatial::with_spatial_nodes_enabled;
+
+    struct St {
+        delta: f32,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let mut body = col()
+            .w_full()
+            .child(el().key("above").w_full().h(400.0 + st.delta));
+        for i in 0..8 {
+            let inset = i as f32 * 0.125;
+            body = body.child(
+                col()
+                    .key(format!("row-{i}"))
+                    .w_full()
+                    .h(23.0)
+                    .child(el().w(40.0).h(3.0).fill(crate::Color::WHITE).absolute(0.0, inset))
+                    .child(text(format!("Line {i}")).color(crate::Color::WHITE).absolute(44.0, inset)),
+            );
+        }
+        col().size(300.0, 320.0).pt(20.0).child(
+            col()
+                .key("viewport")
+                .size(300.0, 260.0)
+                .scroll(ScrollSpec::stick_bottom())
+                .child(body),
+        )
+    }
+
+    fn resolved_ys(rt: &Runtime<St>, kind: crate::render::Kind) -> (Vec<f32>, bool) {
+        let sn = rt.spatial_nodes();
+        let mut ys = Vec::new();
+        let mut all_spatial = true;
+        for q in &rt.instances {
+            if q.kind() == Some(kind) && (kind != crate::render::Kind::Rect || q.fill[3] > 0.9) {
+                let sid = q.spatial_id();
+                all_spatial &= sid != 0;
+                let off_y = sn.get(usize::from(sid)).map_or(0.0, |n| n.offset[1]);
+                ys.push(q.rect[1] + off_y);
+            }
+        }
+        let ok = all_spatial && !ys.is_empty();
+        (ys, ok)
+    }
+
+    with_spatial_nodes_enabled(true, || {
+        for scale in [1.0f32, 1.25, 1.5, 1.8, 2.0] {
+            let mut rt = Runtime::new(St { delta: 0.0 }, view, (300.0, 320.0), Env::new(true, scale));
+            rt.set_paint_keep_strict(true);
+            rt.frame(0.0);
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            let (base_glyphs, g_sp) = resolved_ys(&rt, crate::render::Kind::Glyph);
+            let (base_boxes, b_sp) = resolved_ys(&rt, crate::render::Kind::Rect);
+            assert!(
+                g_sp && b_sp,
+                "scale {scale}: expected pinned rows in a spatial scroll scope (g_sp={g_sp} n_g={} b_sp={b_sp} n_b={} sn={})",
+                base_glyphs.len(),
+                base_boxes.len(),
+                rt.spatial_nodes().len(),
+            );
+
+            let mut saw_phase = false;
+            for delta in [1.0f32, 8.375, 21.0, 3.5, 0.0] {
+                rt.update(move |s, tx| {
+                    tx.instant();
+                    s.delta = delta;
+                });
+                rt.frame(1.0 / 60.0);
+                if rt.core().paint.spatial.entries.iter().skip(1).any(|e| e.is_scroll() && e.snap_phase_px[1] != 0.0) {
+                    saw_phase = true;
+                }
+                let (cur_glyphs, cur_g_sp) = resolved_ys(&rt, crate::render::Kind::Glyph);
+                let (cur_boxes, cur_b_sp) = resolved_ys(&rt, crate::render::Kind::Rect);
+                assert!(cur_g_sp && cur_b_sp, "scale {scale} delta {delta}: expected spatial scroll scope");
+                assert_eq!(rt.paint_keep_mismatches(), 0, "scale {scale} delta {delta}: PaintKeep mismatch");
+                assert_eq!(cur_glyphs, base_glyphs, "scale {scale} delta {delta}: glyphs shifted");
+                assert_eq!(cur_boxes, base_boxes, "scale {scale} delta {delta}: boxes shifted");
+            }
+            if scale.fract() != 0.0 {
+                assert!(saw_phase, "scale {scale}: expected non-zero SpatialEntry snap_phase_px");
+            }
+        }
+    });
+}
