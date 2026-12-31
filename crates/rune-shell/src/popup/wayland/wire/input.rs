@@ -7,9 +7,14 @@
 
 #[doc(hidden)] pub mod keyboard;
 #[doc(hidden)] pub mod pointer;
+#[doc(hidden)] pub mod touch;
 
 #[doc(hidden)] pub use keyboard::{apply_keyboard_focus_event, handle_keyboard_event};
 #[doc(hidden)] pub use pointer::{apply_pointer_focus_event, handle_pointer_event};
+#[doc(hidden)] pub use touch::{
+    SeatTouchState, clear_touches_for_popup, handle_touch_event, popup_touch_id,
+    reset_seat_touches,
+};
 
 use rune_core::fx::FxHashMap;
 
@@ -587,6 +592,7 @@ impl SeatPressedButtons {
     #[doc(hidden)] pub pointer_focus: SeatPointerFocus,
     #[doc(hidden)] pub pressed_buttons: SeatPressedButtons,
     #[doc(hidden)] pub pointer_axis: PointerAxisState,
+    #[doc(hidden)] pub touch: SeatTouchState,
     #[doc(hidden)] pub keyboard_focus: SeatKeyboardFocus,
     #[doc(hidden)] pub keymap: SeatKeymap,
     /// Last `(Mods, KeyModifierState)` delivered to the currently focused keyboard popup.

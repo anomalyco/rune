@@ -7,7 +7,7 @@ use crate::el::Shell;
 use crate::input::host_events::WheelInput;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
-use crate::{Cx, El, KeyModifierState, Mods, PointerButton, Runtime};
+use crate::{Cx, El, KeyModifierState, Mods, PointerButton, Runtime, TouchPhase};
 
 use super::super::actions::{
     ContentSource, InteractivePopupBuilder, PopupActionSender, PopupBuilder, PopupContext,
@@ -377,6 +377,16 @@ impl PopupContent {
 
     #[doc(hidden)] pub fn pointer_wheel(&mut self, x: f32, y: f32, wheel: WheelInput) -> bool {
         self.inner.pointer_wheel(x, y, wheel)
+    }
+
+    #[doc(hidden)] pub fn touch(
+        &mut self,
+        touch_id: u64,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        self.inner.touch(touch_id, phase, x, y)
     }
 
     #[doc(hidden)] pub fn set_modifiers(&mut self, mods: Mods, state: KeyModifierState) -> bool {

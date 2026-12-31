@@ -829,8 +829,10 @@ fn destroying_unrelated_popup_preserves_other_seat_compose() -> std::io::Result<
             seat: seat_proxy,
             has_pointer: false,
             has_keyboard: true,
+            has_touch: false,
             pointer: None,
             keyboard: None,
+            touch: None,
             input: SeatInputState {
                 keymap: km4,
                 ..SeatInputState::default()

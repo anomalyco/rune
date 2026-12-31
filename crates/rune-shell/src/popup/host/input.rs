@@ -335,6 +335,17 @@ impl PopupHost {
                 BackendEvent::PointerWheel { id, x, y, wheel } => {
                     self.route_pointer_wheel(id, x, y, wheel, now);
                 }
+                BackendEvent::Touch {
+                    id,
+                    touch_id,
+                    seat,
+                    serial,
+                    phase,
+                    x,
+                    y,
+                } => {
+                    self.route_touch(id, touch_id, seat, serial, phase, x, y, now);
+                }
                 BackendEvent::OutsidePointerPress => {
                     self.handle_outside_click();
                 }

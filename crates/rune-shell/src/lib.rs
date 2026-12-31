@@ -192,7 +192,7 @@ pub(crate) use rune_host::render::{
 };
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use rune_host::runtime::{Cx, Env, Occluder, Runtime, Waker};
+pub(crate) use rune_host::runtime::{Cx, Env, Occluder, Runtime, TouchPhase, Waker};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use rune_host::window::spec::MacColorSpace;

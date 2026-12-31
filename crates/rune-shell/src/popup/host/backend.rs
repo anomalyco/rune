@@ -5,7 +5,8 @@ use std::rc::Rc;
 use crate::input::host_events::WheelInput;
 use crate::runtime::RuntimeCore;
 use crate::{
-    KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton, WindowHandle,
+    KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton, TouchPhase,
+    WindowHandle,
 };
 
 use super::super::placement::PopupPlacement;
@@ -127,6 +128,15 @@ impl PresentOutcome {
         x: f32,
         y: f32,
         wheel: WheelInput,
+    },
+    Touch {
+        id: PopupId,
+        touch_id: u64,
+        seat: u32,
+        serial: u32,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
     },
     OutsidePointerPress,
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
