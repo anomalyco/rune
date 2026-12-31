@@ -819,3 +819,21 @@ fn with_connect_lock_serializes_concurrent_callers_and_recovers_from_poison() {
     let after_poison = super::with_connect_lock(|| 42u32);
     assert_eq!(after_poison, 42);
 }
+
+#[test]
+fn allow_events_encodes_opcode_35_mode_and_timestamp() {
+    assert_eq!(xproto::Allow::ASYNC_POINTER.0, 0);
+    assert_eq!(xproto::Allow::SYNC_POINTER.0, 1);
+    assert_eq!(xproto::Allow::REPLAY_POINTER.0, 2);
+    assert_eq!(xproto::Allow::ASYNC_KEYBOARD.0, 3);
+    assert_eq!(xproto::Allow::SYNC_KEYBOARD.0, 4);
+    assert_eq!(xproto::Allow::REPLAY_KEYBOARD.0, 5);
+    assert_eq!(xproto::Allow::ASYNC_BOTH.0, 6);
+    assert_eq!(xproto::Allow::SYNC_BOTH.0, 7);
+
+    let hdr = xproto::encode_allow_events(xproto::Allow::REPLAY_POINTER, 0x1234_5678);
+    assert_eq!(hdr[0], 35);
+    assert_eq!(hdr[1], 2);
+    assert_eq!(&hdr[2..4], &[0, 0]);
+    assert_eq!(u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]), 0x1234_5678);
+}

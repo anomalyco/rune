@@ -550,6 +550,9 @@ impl PopupSpec {
     }
 
     /// Controls whether an outside pointer press dismisses this popup (default `true`).
+    ///
+    /// When a grabbing popup is dismissed by an outside press, the press is passed through to the
+    /// window underneath rather than consumed.
     pub const fn dismiss_on_outside_click(mut self, dismiss: bool) -> Self {
         self.dismiss_on_outside_click = dismiss;
         self

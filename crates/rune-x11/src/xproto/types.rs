@@ -347,6 +347,19 @@ impl GrabStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Allow(pub u8);
+impl Allow {
+    pub const ASYNC_POINTER: Self = Self(0);
+    pub const SYNC_POINTER: Self = Self(1);
+    pub const REPLAY_POINTER: Self = Self(2);
+    pub const ASYNC_KEYBOARD: Self = Self(3);
+    pub const SYNC_KEYBOARD: Self = Self(4);
+    pub const REPLAY_KEYBOARD: Self = Self(5);
+    pub const ASYNC_BOTH: Self = Self(6);
+    pub const SYNC_BOTH: Self = Self(7);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct ClipOrdering(pub u8);
 impl ClipOrdering {
     pub const UNSORTED: Self = Self(0);

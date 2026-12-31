@@ -190,6 +190,9 @@ impl X11PopupState {
     DestroyWindow,
 }
 
+#[doc(hidden)] pub mod grab;
+#[doc(hidden)] pub use grab::{X11PointerAllow, decide_x11_pointer_allow};
+
 /// Explicit X11 pointer + keyboard grab ownership state across a nested popup stack.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub enum X11GrabState {

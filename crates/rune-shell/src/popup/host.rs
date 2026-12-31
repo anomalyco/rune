@@ -485,6 +485,7 @@ impl PopupHost {
                 grab_required: spec.grab_policy() == PopupGrabPolicy::RequireGrab,
                 passive: spec.is_passive(),
                 dismiss_on_escape: spec.dismisses_on_escape(),
+                dismiss_on_outside_click: spec.dismisses_on_outside_click(),
                 native_shadow: spec.has_native_shadow(),
                 shadow_insets: spec.get_shadow_insets(),
             },
