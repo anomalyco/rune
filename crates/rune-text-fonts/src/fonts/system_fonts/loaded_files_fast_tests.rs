@@ -287,3 +287,154 @@ fn inbox_drain_accounts_for_unresolved_flags_and_promotions() {
     assert_eq!(async_fb.unresolved_jobs(), 0);
     assert!(!async_fb.is_ready());
 }
+
+#[cfg(unix)]
+struct TempDirGuard(PathBuf);
+
+#[cfg(unix)]
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rune-inode-dedup-{tag}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+#[cfg(unix)]
+fn pack_ttc(sfnts: &[&[u8]]) -> Vec<u8> {
+    let header_len = 12 + sfnts.len() * 4;
+    let mut out = vec![0u8; header_len];
+    out[0..4].copy_from_slice(b"ttcf");
+    out[4..6].copy_from_slice(&1u16.to_be_bytes());
+    out[6..8].copy_from_slice(&0u16.to_be_bytes());
+    out[8..12].copy_from_slice(&(sfnts.len() as u32).to_be_bytes());
+    for (idx, sfnt) in sfnts.iter().enumerate() {
+        let pad = (4 - (out.len() % 4)) % 4;
+        out.resize(out.len() + pad, 0);
+        let base = out.len();
+        let off_pos = 12 + idx * 4;
+        out[off_pos..off_pos + 4].copy_from_slice(&(base as u32).to_be_bytes());
+        out.extend_from_slice(sfnt);
+        let num_tables = usize::from(u16::from_be_bytes([sfnt[4], sfnt[5]]));
+        for t in 0..num_tables {
+            let rec_off = base + 12 + t * 16 + 8;
+            let orig = u32::from_be_bytes([
+                out[rec_off],
+                out[rec_off + 1],
+                out[rec_off + 2],
+                out[rec_off + 3],
+            ]);
+            out[rec_off..rec_off + 4].copy_from_slice(&(orig + base as u32).to_be_bytes());
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn dedup_paths_by_inode_collapses_links_and_keeps_distinct_or_unstatable_paths() {
+    use super::dedup_paths_by_inode;
+
+    let mut empty: Vec<PathBuf> = Vec::new();
+    dedup_paths_by_inode(&mut empty);
+    assert!(empty.is_empty());
+
+    let mut single = vec![PathBuf::from("/nonexistent/single.ttf")];
+    dedup_paths_by_inode(&mut single);
+    assert_eq!(single, vec![PathBuf::from("/nonexistent/single.ttf")]);
+
+    let tmp = TempDirGuard::new("paths");
+    let orig = tmp.0.join("orig.ttf");
+    let hard = tmp.0.join("hard.ttf");
+    let sym = tmp.0.join("sym.ttf");
+    let copy = tmp.0.join("copy.ttf");
+    let missing_a = tmp.0.join("missing-a.ttf");
+    let missing_b = tmp.0.join("missing-b.ttf");
+    let broken = tmp.0.join("broken.ttf");
+
+    std::fs::write(&orig, b"font-bytes").expect("write orig");
+    std::fs::hard_link(&orig, &hard).expect("hard link");
+    std::os::unix::fs::symlink(&orig, &sym).expect("symlink");
+    std::fs::write(&copy, b"font-bytes").expect("write copy");
+    std::os::unix::fs::symlink(&missing_a, &broken).expect("broken symlink");
+
+    let mut paths = vec![
+        orig.clone(),
+        hard,
+        sym,
+        copy.clone(),
+        missing_a.clone(),
+        missing_b.clone(),
+        missing_a.clone(),
+        broken.clone(),
+    ];
+    dedup_paths_by_inode(&mut paths);
+    assert_eq!(paths, vec![orig, copy, missing_a, missing_b, broken]);
+}
+
+#[cfg(unix)]
+#[test]
+fn load_files_dedups_hardlink_and_symlink_while_preserving_ttc_face_indices() {
+    use super::super::blobs;
+
+    const INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/Inter-SemiBold.ttf");
+
+    let _rest_lock = super::super::lock_rest_tests();
+    if !super::super::system_fonts_enabled() {
+        return;
+    }
+
+    let ttc = pack_ttc(&[INTER_REGULAR, INTER_SEMIBOLD]);
+    let tmp = TempDirGuard::new("ttc");
+
+    for shared_mode in [false, true] {
+        let sub = tmp.0.join(if shared_mode { "shared" } else { "private" });
+        let dir_a = sub.join("a");
+        let dir_b = sub.join("b");
+        let dir_c = sub.join("c");
+        std::fs::create_dir_all(&dir_a).expect("create dir a");
+        std::fs::create_dir_all(&dir_b).expect("create dir b");
+        std::fs::create_dir_all(&dir_c).expect("create dir c");
+
+        let orig = dir_a.join("inter.ttc");
+        let hard = dir_b.join("inter.ttc");
+        let sym = dir_c.join("inter.ttc");
+        std::fs::write(&orig, &ttc).expect("write ttc");
+        std::fs::hard_link(&orig, &hard).expect("hard link ttc");
+        std::os::unix::fs::symlink(&orig, &sym).expect("symlink ttc");
+
+        let mut collection = FontCollection::new();
+        let mut aliases = FamilyAliases::default();
+        let mut loaded = if shared_mode { LoadedFiles::new_shared() } else { LoadedFiles::new() };
+
+        let before = blobs::test_load_calls();
+        let ids = loaded.load_files(
+            &mut collection,
+            &mut aliases,
+            [orig.clone(), hard.clone(), sym.clone()],
+        );
+        assert_eq!(blobs::test_load_calls(), before + 1, "inode aliases must map only once");
+        assert!(blobs::try_cached_blob(&orig).is_some_and(|b| b.is_some()));
+        assert!(blobs::try_cached_blob(&hard).is_none());
+        assert!(blobs::try_cached_blob(&sym).is_none());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.registered_len(), 1);
+        assert_eq!(ids.len(), 1);
+
+        let family = collection.family(ids[0]).expect("registered Inter family");
+        let faces = family.fonts();
+        assert_eq!(faces.len(), 2, "both TTC face indices must be registered exactly once");
+        let mut indices: Vec<u32> = faces.iter().map(|f| f.index()).collect();
+        indices.sort_unstable();
+        assert_eq!(indices, vec![0, 1]);
+        assert_eq!(faces[0].blob().id(), faces[1].blob().id());
+    }
+}

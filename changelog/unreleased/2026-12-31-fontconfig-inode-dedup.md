@@ -1,0 +1,1 @@
+- Linux/BSD and Unix: deduplicate system font file paths that resolve to the same `(dev, ino)` (hardlinks and symlinks) during Fontconfig family/fallback lookups and `LoadedFiles::load_files`, so identical files are mapped and registered once while preserving distinct `.ttc`/`.otc` face indices, separate file copies, and unreadable paths (#13759).

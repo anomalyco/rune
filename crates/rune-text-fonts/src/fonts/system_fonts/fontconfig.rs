@@ -236,6 +236,9 @@ pub fn family_files(names: &[&str]) -> Vec<PathBuf> {
         };
         push_unique(&mut out, paths);
     }
+    if names.len() > 1 {
+        super::loaded_files::dedup_paths_by_inode(&mut out);
+    }
     out
 }
 
@@ -364,6 +367,7 @@ pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<PathBu
     if let Some(hit) = try_cached_fallback_family_files(chars, locale) {
         return hit;
     }
+    let multi_script = scripts.len() > 1;
     let mut out = Vec::new();
     for script in scripts {
         let key = canonical_script_cache_key(script, locale);
@@ -385,6 +389,9 @@ pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<PathBu
             }
         };
         push_unique(&mut out, paths);
+    }
+    if multi_script {
+        super::loaded_files::dedup_paths_by_inode(&mut out);
     }
     out
 }
@@ -439,6 +446,7 @@ pub fn missing_char_family_files(chars: &[char], locale: Option<&str>) -> Vec<Pa
         }
     }
     if uncached.is_empty() {
+        super::loaded_files::dedup_paths_by_inode(&mut out);
         return out;
     }
     let resolved = with_system(|system| system.char_fallback_family_files(&uncached, &out, locale));
@@ -449,6 +457,7 @@ pub fn missing_char_family_files(chars: &[char], locale: Option<&str>) -> Vec<Pa
             push_unique(&mut out, paths);
         }
     }
+    super::loaded_files::dedup_paths_by_inode(&mut out);
     out
 }
 

@@ -365,15 +365,15 @@ fn fc_weight_to_css(fc: f32) -> f32 {
 
 pub(super) struct FcFaceEntry {
     pub(super) path: PathBuf,
-    index: u32,
-    weight: f32,
-    weight_range: Option<(f32, f32)>,
-    slant: i32,
-    spacing: Option<i32>,
+    pub(super) index: u32,
+    pub(super) weight: f32,
+    pub(super) weight_range: Option<(f32, f32)>,
+    pub(super) slant: i32,
+    pub(super) spacing: Option<i32>,
 }
 
 pub(super) struct FcFamilyEntry {
-    name: String,
+    pub(super) name: String,
     pub(super) faces: Vec<FcFaceEntry>,
 }
 
@@ -516,13 +516,14 @@ impl FontconfigSystem {
         with_lowercase(name, |lower| self.by_lower.get(lower).copied())
     }
 
-    fn unique_paths(entry: &FcFamilyEntry) -> Vec<PathBuf> {
+    pub(super) fn unique_paths(entry: &FcFamilyEntry) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for face in &entry.faces {
             if !out.contains(&face.path) {
                 out.push(face.path.clone());
             }
         }
+        super::loaded_files::dedup_paths_by_inode(&mut out);
         out
     }
 

@@ -31,10 +31,19 @@ pub(crate) fn prioritize_family_paths(
         return Vec::new();
     }
     let mut out = Vec::with_capacity(family_paths.len().min(limit));
-    if let Some(m) = matched
-        && family_paths.iter().any(|p| p.as_path() == m)
-    {
-        out.push(m.to_path_buf());
+    if let Some(m) = matched {
+        let preferred = family_paths
+            .iter()
+            .find(|p| p.as_path() == m)
+            .or_else(|| {
+                let id = super::super::loaded_files::file_identity(m)?;
+                family_paths
+                    .iter()
+                    .find(|p| super::super::loaded_files::file_identity(p) == Some(id))
+            });
+        if let Some(p) = preferred {
+            out.push(p.clone());
+        }
     }
     for path in family_paths {
         if out.len() >= limit {
