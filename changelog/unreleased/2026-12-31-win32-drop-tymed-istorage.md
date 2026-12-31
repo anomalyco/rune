@@ -1,0 +1,1 @@
+- Support `TYMED_ISTORAGE` (`IStorage`) in the Windows OLE promised-file drop target (`FileGroupDescriptorW` + `FileContents`), materializing dragged OLE2 compound files such as Classic Outlook `.msg` emails directly to disk while keeping hover lazy and cleaning up partial files on failure (#13747).

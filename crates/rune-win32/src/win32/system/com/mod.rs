@@ -29,6 +29,7 @@ pub type COINIT = i32;
 pub type DATADIR = i32;
 pub type DVASPECT = u32;
 pub type REGCLS = i32;
+pub type STGC = i32;
 pub type STGM = u32;
 pub type STREAM_SEEK = u32;
 pub type TYMED = i32;
@@ -45,10 +46,14 @@ pub const COINIT_MULTITHREADED: COINIT = 0i32;
 pub const DATADIR_GET: DATADIR = 1i32;
 pub const DVASPECT_CONTENT: DVASPECT = 1u32;
 pub const REGCLS_MULTIPLEUSE: REGCLS = 1i32;
+pub const STGC_DEFAULT: STGC = 0i32;
+pub const STGM_FAILIFTHERE: STGM = 0u32;
 pub const STGM_READ: STGM = 0u32;
 pub const STGM_READWRITE: STGM = 2u32;
 pub const STGM_SHARE_DENY_WRITE: STGM = 32u32;
+pub const STGM_SHARE_EXCLUSIVE: STGM = 16u32;
 pub const TYMED_HGLOBAL: TYMED = 1i32;
+pub const TYMED_ISTORAGE: TYMED = 8i32;
 pub const TYMED_ISTREAM: TYMED = 4i32;
 
 #[repr(C)]

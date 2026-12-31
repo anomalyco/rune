@@ -1,4 +1,4 @@
-//! Shared Win32 OLE COM vtables (`IDataObject`, `IEnumFORMATETC`, `ISequentialStream`, `IStream`).
+//! Shared Win32 OLE COM vtables (`IDataObject`, `IEnumFORMATETC`, `ISequentialStream`, `IStream`, `IStorage`).
 //!
 //! Reused across `rune-transfer` (drag-out) and `rune` (drop-target / clipboard streams).
 
@@ -6,9 +6,10 @@
 
 use super::{ComInterface, Guid, HResult, IUnknownVtbl};
 use core::ffi::c_void;
-use core::mem::size_of;
-use rune_win32::Win32::System::Com::{FORMATETC, STATSTG, STGMEDIUM, STREAM_SEEK};
-use rune_win32::core::BOOL;
+use core::mem::{offset_of, size_of};
+use rune_win32::Win32::Foundation::FILETIME;
+use rune_win32::Win32::System::Com::{FORMATETC, STATSTG, STGM, STGMEDIUM, STREAM_SEEK};
+use rune_win32::core::{BOOL, PCWSTR};
 
 /// 12-slot `IDataObject` vtable (`IUnknown` + 9 OLE data-transfer methods).
 #[repr(C)]
@@ -170,9 +171,110 @@ unsafe impl ComInterface for IStream {
     const IID: Guid = Guid::from_u128(0x0000000c_0000_0000_c000_000000000046);
 }
 
+/// 18-slot `IStorage` vtable (`IUnknown` + 15 structured-storage methods).
+#[repr(C)]
+#[allow(non_snake_case)]
+pub struct IStorageVtbl {
+    pub base: IUnknownVtbl,
+    pub CreateStream: unsafe extern "system" fn(
+        this: *mut c_void,
+        pwcsname: PCWSTR,
+        grfmode: STGM,
+        reserved1: u32,
+        reserved2: u32,
+        ppstm: *mut *mut c_void,
+    ) -> HResult,
+    pub OpenStream: unsafe extern "system" fn(
+        this: *mut c_void,
+        pwcsname: PCWSTR,
+        reserved1: *mut c_void,
+        grfmode: STGM,
+        reserved2: u32,
+        ppstm: *mut *mut c_void,
+    ) -> HResult,
+    pub CreateStorage: unsafe extern "system" fn(
+        this: *mut c_void,
+        pwcsname: PCWSTR,
+        grfmode: STGM,
+        reserved1: u32,
+        reserved2: u32,
+        ppstg: *mut *mut c_void,
+    ) -> HResult,
+    pub OpenStorage: unsafe extern "system" fn(
+        this: *mut c_void,
+        pwcsname: PCWSTR,
+        pstgpriority: *mut c_void,
+        grfmode: STGM,
+        snbexclude: *const *const u16,
+        reserved: u32,
+        ppstg: *mut *mut c_void,
+    ) -> HResult,
+    pub CopyTo: unsafe extern "system" fn(
+        this: *mut c_void,
+        ciidexclude: u32,
+        rgiidexclude: *const Guid,
+        snbexclude: *const *const u16,
+        pstgdest: *mut c_void,
+    ) -> HResult,
+    pub MoveElementTo: unsafe extern "system" fn(
+        this: *mut c_void,
+        pwcsname: PCWSTR,
+        pstgdest: *mut c_void,
+        pwcsnewname: PCWSTR,
+        grfflags: u32,
+    ) -> HResult,
+    pub Commit: unsafe extern "system" fn(this: *mut c_void, grfcommitflags: u32) -> HResult,
+    pub Revert: unsafe extern "system" fn(this: *mut c_void) -> HResult,
+    pub EnumElements: unsafe extern "system" fn(
+        this: *mut c_void,
+        reserved1: u32,
+        reserved2: *mut c_void,
+        reserved3: u32,
+        ppenum: *mut *mut c_void,
+    ) -> HResult,
+    pub DestroyElement: unsafe extern "system" fn(this: *mut c_void, pwcsname: PCWSTR) -> HResult,
+    pub RenameElement: unsafe extern "system" fn(
+        this: *mut c_void,
+        pwcsoldname: PCWSTR,
+        pwcsnewname: PCWSTR,
+    ) -> HResult,
+    pub SetElementTimes: unsafe extern "system" fn(
+        this: *mut c_void,
+        pwcsname: PCWSTR,
+        pctime: *const FILETIME,
+        patime: *const FILETIME,
+        pmtime: *const FILETIME,
+    ) -> HResult,
+    pub SetClass: unsafe extern "system" fn(this: *mut c_void, clsid: *const Guid) -> HResult,
+    pub SetStateBits:
+        unsafe extern "system" fn(this: *mut c_void, grfstatebits: u32, grfmask: u32) -> HResult,
+    pub Stat: unsafe extern "system" fn(
+        this: *mut c_void,
+        pstatstg: *mut STATSTG,
+        grfstatflag: u32,
+    ) -> HResult,
+}
+
+/// Marker type for `IStorage`.
+pub struct IStorage;
+
+// SAFETY: `IStorageVtbl` embeds `IUnknownVtbl` at offset 0 and matches `IID_IStorage` (`objidl.h`).
+unsafe impl ComInterface for IStorage {
+    type Vtbl = IStorageVtbl;
+    const IID: Guid = Guid::from_u128(0x0000000b_0000_0000_c000_000000000046);
+}
+
 const _: () = {
     assert!(size_of::<IDataObjectVtbl>() == 12 * size_of::<usize>());
     assert!(size_of::<IEnumFORMATETCVtbl>() == 7 * size_of::<usize>());
     assert!(size_of::<ISequentialStreamVtbl>() == 5 * size_of::<usize>());
     assert!(size_of::<IStreamVtbl>() == 14 * size_of::<usize>());
+    assert!(size_of::<IStorageVtbl>() == 18 * size_of::<usize>());
+    assert!(offset_of!(IStorageVtbl, CreateStream) == 3 * size_of::<usize>());
+    assert!(offset_of!(IStorageVtbl, OpenStream) == 4 * size_of::<usize>());
+    assert!(offset_of!(IStorageVtbl, CreateStorage) == 5 * size_of::<usize>());
+    assert!(offset_of!(IStorageVtbl, OpenStorage) == 6 * size_of::<usize>());
+    assert!(offset_of!(IStorageVtbl, CopyTo) == 7 * size_of::<usize>());
+    assert!(offset_of!(IStorageVtbl, Commit) == 9 * size_of::<usize>());
+    assert!(offset_of!(IStorageVtbl, Stat) == 17 * size_of::<usize>());
 };

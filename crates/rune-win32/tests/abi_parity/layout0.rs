@@ -552,6 +552,7 @@ fn layout0() {
     check_layout!(Win32::System::Com::STATSTG);
     check_offsets!(Win32::System::Com::STATSTG => pwcsName, r#type, cbSize, mtime, ctime, atime, grfMode, grfLocksSupported, clsid, grfStateBits, reserved);
     check_default::<rune_win32::Win32::System::Com::STATSTG>();
+    check_layout!(Win32::System::Com::STGC);
     check_layout!(Win32::System::Com::STGM);
     check_layout!(Win32::System::Com::STGMEDIUM);
     check_offsets!(Win32::System::Com::STGMEDIUM => tymed, u, pUnkForRelease);
