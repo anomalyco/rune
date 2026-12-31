@@ -82,6 +82,8 @@ fn raise_events(events: QueuedEvents) {
     worker_active: AtomicBool,
     /// Last host-focus state sent to the active worker (`0` = unset, `1` = false, `2` = true).
     last_worker_focus: AtomicU8,
+    /// Optional logical host-focus override (`0` = follow Win32, `1` = false, `2` = true).
+    focus_override: AtomicU8,
     /// Monotonic session token bumped on detach/respawn so detached workers cannot mutate new state.
     worker_session: AtomicU64,
     worker_mailbox: Mutex<Option<Arc<WorkerMailbox>>>,
@@ -140,6 +142,7 @@ impl SharedState {
             destroyed: AtomicBool::new(false),
             worker_active: AtomicBool::new(false),
             last_worker_focus: AtomicU8::new(0),
+            focus_override: AtomicU8::new(0),
             worker_session: AtomicU64::new(0),
             worker_mailbox: Mutex::new(None),
         }
@@ -173,6 +176,24 @@ impl SharedState {
     #[inline]
     pub(super) fn is_worker_session(&self, session_id: u64) -> bool {
         self.worker_session.load(Ordering::Acquire) == session_id
+    }
+
+    #[inline]
+    fn effective_focus_with(
+        &self,
+        hwnd: isize,
+        sample: &impl Fn(isize) -> NativeFocus,
+    ) -> NativeFocus {
+        match self.focus_override.load(Ordering::Acquire) {
+            1 => NativeFocus { foreground: false, thread_focus: false },
+            2 => NativeFocus { foreground: true, thread_focus: true },
+            _ => sample(hwnd),
+        }
+    }
+
+    #[inline]
+    fn effective_focus(&self, hwnd: isize) -> NativeFocus {
+        self.effective_focus_with(hwnd, &sample_focus)
     }
 
     fn try_send_host_focus(&self, focused: bool) -> bool {
@@ -253,6 +274,28 @@ fn apply_focus_event(
     }
 }
 
+#[doc(hidden)] pub fn set_focus_override_with(
+    shared: &SharedState,
+    hwnd: isize,
+    override_focus: Option<bool>,
+    sample: &impl Fn(isize) -> NativeFocus,
+    raise: &mut impl FnMut(QueuedEvents),
+) {
+    let encoded = match override_focus {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    if shared.focus_override.swap(encoded, Ordering::AcqRel) == encoded {
+        return;
+    }
+    let eff_sample = |h| shared.effective_focus_with(h, sample);
+    let effective = eff_sample(hwnd);
+    if !shared.try_send_host_focus(effective.is_focused()) {
+        apply_focus_event(shared, hwnd, FocusEvent::Reconcile(effective), &eff_sample, raise);
+    }
+}
+
 #[doc(hidden)] pub fn handle_focus_message(
     shared: &SharedState,
     hwnd: isize,
@@ -261,6 +304,9 @@ fn apply_focus_event(
     sample: &impl Fn(isize) -> NativeFocus,
     raise: &mut impl FnMut(QueuedEvents),
 ) {
+    if shared.focus_override.load(Ordering::Acquire) != 0 {
+        return;
+    }
     let Some(event) = focus_event_for_message(message, wparam, || sample(hwnd)) else {
         return;
     };
@@ -432,10 +478,11 @@ impl Win32A11yHook for A11yHook {
                     crate::time::now(),
                 );
                 if shared.reconcile_pending.load(Ordering::Acquire) {
-                    if shared.try_send_host_focus(sample_focus(hwnd).is_focused()) {
+                    let sample = |h| shared.effective_focus(h);
+                    if shared.try_send_host_focus(sample(hwnd).is_focused()) {
                         shared.reconcile_pending.store(false, Ordering::Release);
                     } else {
-                        flush_pending_focus(shared, hwnd, &sample_focus, &mut raise_events);
+                        flush_pending_focus(shared, hwnd, &sample, &mut raise_events);
                     }
                 }
                 if let Some(result) = result {
@@ -453,10 +500,12 @@ impl Win32A11yHook for A11yHook {
                 );
             }
             WM_SETFOCUS | WM_KILLFOCUS | WM_ACTIVATEAPP | WM_ACTIVATE => {
-                if let Some(event) = focus_event_for_message(message, wparam, || sample_focus(hwnd))
+                if shared.focus_override.load(Ordering::Acquire) == 0
+                    && let Some(event) = focus_event_for_message(message, wparam, || sample_focus(hwnd))
                     && !shared.try_send_host_focus(event.is_focused())
                 {
-                    apply_focus_event(shared, hwnd, event, &sample_focus, &mut raise_events);
+                    let sample = |h| shared.effective_focus(h);
+                    apply_focus_event(shared, hwnd, event, &sample, &mut raise_events);
                 }
             }
             _ => {}
@@ -554,8 +603,12 @@ impl Adapter {
 
     pub(super) fn sync_changed_focus_to_worker(&self) {
         self.shared.reconcile_pending.store(false, Ordering::Release);
-        let focused = sample_focus(self.hwnd).is_focused();
+        let focused = self.shared.effective_focus(self.hwnd).is_focused();
         let _ = self.shared.try_send_host_focus(focused);
+    }
+
+    pub(super) fn set_focus_override(&self, override_focus: Option<bool>) {
+        set_focus_override_with(&self.shared, self.hwnd, override_focus, &sample_focus, &mut raise_events);
     }
 
     pub(super) fn has_pending_win_events(&self) -> bool {
@@ -607,7 +660,7 @@ impl Adapter {
             now,
             rune_a11y::windows::Adapter::uia_clients_are_listening,
             super::system_screen_reader_active,
-            &sample_focus,
+            &|h| self.shared.effective_focus(h),
             raise_events,
         )
     }
@@ -620,12 +673,13 @@ impl TreeCommitTarget for Adapter {
         apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
         apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
     ) {
+        let sample = |h| self.shared.effective_focus(h);
         self.shared.reconcile_pending.store(false, Ordering::Release);
         apply_focus_event(
             &self.shared,
             self.hwnd,
-            FocusEvent::Reconcile(sample_focus(self.hwnd)),
-            &sample_focus,
+            FocusEvent::Reconcile(sample(self.hwnd)),
+            &sample,
             &mut raise_events,
         );
         let events = match self.shared.state.try_lock() {
@@ -638,7 +692,7 @@ impl TreeCommitTarget for Adapter {
         if let Some(events) = events {
             raise_events(events);
         }
-        flush_pending_focus(&self.shared, self.hwnd, &sample_focus, &mut raise_events);
+        flush_pending_focus(&self.shared, self.hwnd, &sample, &mut raise_events);
     }
 
     fn commit_delta(
@@ -646,12 +700,13 @@ impl TreeCommitTarget for Adapter {
         shared_tree: &mut rune_a11y::SharedA11yTree,
         apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
     ) {
+        let sample = |h| self.shared.effective_focus(h);
         self.shared.reconcile_pending.store(false, Ordering::Release);
         apply_focus_event(
             &self.shared,
             self.hwnd,
-            FocusEvent::Reconcile(sample_focus(self.hwnd)),
-            &sample_focus,
+            FocusEvent::Reconcile(sample(self.hwnd)),
+            &sample,
             &mut raise_events,
         );
         let events = match self.shared.state.try_lock() {
@@ -664,7 +719,7 @@ impl TreeCommitTarget for Adapter {
         if let Some(events) = events {
             raise_events(events);
         }
-        flush_pending_focus(&self.shared, self.hwnd, &sample_focus, &mut raise_events);
+        flush_pending_focus(&self.shared, self.hwnd, &sample, &mut raise_events);
     }
 }
 

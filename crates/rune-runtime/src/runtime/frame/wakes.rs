@@ -217,6 +217,10 @@ impl RuntimeCore {
                 self.commit.dirty = true;
             }
             self.host.window_focused = Some(focused);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.shared_popup_owns_focus() {
+                self.schedule_wakes([std::time::Duration::ZERO]);
+            }
             if app.has_on_focus() {
                 let (mut one, stall) = self.begin_update(app);
                 if self.panic_recovery_enabled() {

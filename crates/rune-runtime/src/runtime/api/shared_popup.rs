@@ -178,7 +178,8 @@ mod imp {
         /// Returns `true` when a shared popup owns logical focus and the parent window has not
         /// locally moved focus onto one of its own elements since the last sync.
         #[inline]
-        pub(crate) fn shared_popup_owns_focus(&self) -> bool {
+        #[doc(hidden)]
+        pub fn shared_popup_owns_focus(&self) -> bool {
             let Some(sp) = self.kbd.shared_popup.as_deref() else {
                 return false;
             };
@@ -605,6 +606,11 @@ impl crate::runtime::RuntimeCore {
         _tx: &mut crate::Tx,
         _snaps: bool,
     ) {}
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn shared_popup_owns_focus(&self) -> bool {
+        false
+    }
     #[inline(always)]
     pub(crate) fn shared_popup_ime_area(&self) -> Option<Option<[f32; 4]>> {
         None

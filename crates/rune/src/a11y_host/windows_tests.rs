@@ -962,3 +962,30 @@ fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_
         "label change must still materialize PlatformNode and enqueue UIA property change",
     );
 }
+
+#[test]
+fn logical_focus_override_governs_uia_host_focus_until_cleared() {
+    let hwnd = 0x5501isize;
+    let focused = Cell::new(false);
+    let sample = |_: isize| NativeFocus { foreground: focused.get(), thread_focus: focused.get() };
+    let (shared, _link) = make_shared(hwnd, sample(hwnd));
+    let mut ignore = |_: rune_a11y::windows::QueuedEvents| {};
+    assert!(!adapter_is_host_focused(&shared));
+
+    // Ungrabbed shared popup: override to focused even while Win32 reports unfocused.
+    super::set_focus_override_with(&shared, hwnd, Some(true), &sample, &mut ignore);
+    assert!(adapter_is_host_focused(&shared));
+    handle_focus_message(&shared, hwnd, WM_KILLFOCUS, 0, &sample, &mut ignore);
+    assert!(adapter_is_host_focused(&shared));
+
+    // Parent window yielding to a shared popup: override to unfocused even while Win32 is focused.
+    focused.set(true);
+    super::set_focus_override_with(&shared, hwnd, Some(false), &sample, &mut ignore);
+    assert!(!adapter_is_host_focused(&shared));
+    handle_focus_message(&shared, hwnd, WM_SETFOCUS, 0, &sample, &mut ignore);
+    assert!(!adapter_is_host_focused(&shared));
+
+    // Clearing the override restores the live Win32 focus reading immediately.
+    super::set_focus_override_with(&shared, hwnd, None, &sample, &mut ignore);
+    assert!(adapter_is_host_focused(&shared));
+}

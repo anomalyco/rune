@@ -239,6 +239,10 @@ impl Host {
                 && !turn.a11y_wake
                 && !a11y_owed
                 && (deferred_motion_settled || self.app.rt().a11y_urgent());
+            let popup_owns_focus = self.app.rt().shared_popup_owns_focus();
+            if let Some(adapter) = self.win.as_mut().and_then(|w| w.a11y.as_mut()) {
+                adapter.set_focus_suppressed(popup_owns_focus);
+            }
             let now = crate::time::now();
             if !turn.should_run(sync_deadline, now, a11y_owed, a11y_urgent) {
                 return;

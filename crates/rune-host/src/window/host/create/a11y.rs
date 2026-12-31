@@ -60,13 +60,18 @@ impl Host {
         let Some(w) = self.win.as_ref() else { return };
         let adapter = self.a11y_adapter(&w.window);
         crate::marks::mark("window.a11y");
+        let popup_owns_focus = self.app.rt().shared_popup_owns_focus();
         let Some(w) = self.win.as_mut() else { return };
         w.native.a11y_start = w.native.a11y_start.made();
         w.a11y = adapter;
         #[cfg(target_os = "windows")]
-        if let Some(a) = &w.a11y { a.notify_structure(); }
+        if let Some(a) = &mut w.a11y {
+            a.set_focus_suppressed(popup_owns_focus);
+            a.notify_structure();
+        }
         #[cfg(target_os = "linux")]
         if let Some(a) = &mut w.a11y {
+            a.set_focus_suppressed(popup_owns_focus);
             a.focus(w.window.has_focus());
             if let (Ok(outer), Ok(inner)) = (w.window.outer_position(), w.window.inner_position()) {
                 let rect = |p: winit::dpi::PhysicalPosition<i32>, s: winit::dpi::PhysicalSize<u32>| [f64::from(p.x), f64::from(p.y), f64::from(s.width), f64::from(s.height)];
@@ -91,10 +96,12 @@ impl Host {
         if need_a11y {
             let adapter = self.win.as_ref().and_then(|w| self.a11y_adapter(&w.window));
             crate::marks::mark("window.a11y");
+            let popup_owns_focus = self.app.rt().shared_popup_owns_focus();
             if let Some(w) = self.win.as_mut() {
                 w.native.a11y_start = w.native.a11y_start.made();
                 w.a11y = adapter;
                 if let Some(a) = &mut w.a11y {
+                    a.set_focus_suppressed(popup_owns_focus);
                     a.focus(w.window.has_focus());
                 }
             }
