@@ -31,7 +31,7 @@ type TabPad = (u32, u32, u32);
 
 /// UTF-8 byte length of each UAX #9 isolate mark (`\u{2066}` LRI / `\u{2069}` PDI) inserted by
 /// [`El::isolate`](rune::El::isolate).
-const ISOLATE_MARK_LEN: u32 = 3;
+pub(in crate::markdown) const ISOLATE_MARK_LEN: u32 = 3;
 
 /// `(drawn_start, drawn_end, vis_start)` mapping bytes of a drawn `Inline` / code string (which
 /// may contain unmapped inline-code padding, inner isolate marks, or outer `El::isolate` marks)
@@ -141,7 +141,7 @@ fn unexpand_tab_offset(drawn: usize, tabs: &[TabPad]) -> usize {
 /// `El::isolate` mark (matching `El::isolate`'s bounds, char-boundary, and first-writer-wins
 /// disjointness checks on `inline_dir_and_units`'s start-sorted runs). Touching runs `a..b` and
 /// `b..c` emit `b` twice so both the closing PDI and opening LRI are counted.
-fn inline_isolate_marks(inl: &Inline) -> Vec<u32> {
+pub(in crate::markdown) fn inline_isolate_marks(inl: &Inline) -> Vec<u32> {
     let (_, runs) = bidi::inline_dir_and_units(inl);
     if runs.is_empty() {
         return Vec::new();

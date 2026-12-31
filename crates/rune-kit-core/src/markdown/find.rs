@@ -14,6 +14,7 @@ mod ranges;
 mod supported;
 
 pub use place::TextStep;
+pub(super) use place::{ISOLATE_MARK_LEN, inline_isolate_marks};
 
 #[cfg(feature = "mermaid")]
 use supported::mermaid_supported;
@@ -287,7 +288,7 @@ struct Seg {
     linear: bool,
 }
 
-fn is_linear_seg(src: &str, vis: &str, s_seg: &Range<usize>, o_seg: &Range<usize>) -> bool {
+pub(super) fn is_linear_seg(src: &str, vis: &str, s_seg: &Range<usize>, o_seg: &Range<usize>) -> bool {
     s_seg.len() == o_seg.len()
         && (s_seg.len() == 1
             || src.get(s_seg.clone()).is_some_and(|s| vis.get(o_seg.clone()) == Some(s)))
