@@ -12,7 +12,7 @@ use crate::time::Instant;
 use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton};
 
 impl PopupHost {
-    fn mapped_geometry(&self, id: PopupId) -> Option<(PopupAnchorRect, f32)> {
+    pub(in super::super) fn mapped_geometry(&self, id: PopupId) -> Option<(PopupAnchorRect, f32)> {
         let entry = self.entries.get(&id)?;
         if !entry.state.is_mapped() {
             return None;
@@ -21,7 +21,7 @@ impl PopupHost {
         Some((rect, entry.effective_scale(self.scale_factor)))
     }
 
-    fn finish_content_input(
+    pub(in super::super) fn finish_content_input(
         &mut self,
         id: PopupId,
         rect: PopupAnchorRect,

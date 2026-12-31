@@ -113,6 +113,8 @@ fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f32)> {
     fn pointer_wheel(&mut self, x: f32, y: f32, wheel: WheelInput) -> bool;
     fn set_modifiers(&mut self, mods: Mods, state: KeyModifierState) -> bool;
     fn keyboard_key(&mut self, input: PopupKeyDispatch) -> bool;
+    #[cfg(target_os = "linux")]
+    fn serve_primary(&mut self);
 }
 
 #[doc(hidden)] pub struct TypedPopupRuntime<S: 'static> {
@@ -336,5 +338,11 @@ impl<S: 'static> PopupRuntimeOps for TypedPopupRuntime<S> {
             }
             (false, _) => self.rt.key_up(ev),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn serve_primary(&mut self) {
+        let (core, mut driver) = self.rt.split_mut();
+        core.serve_primary(&mut driver);
     }
 }

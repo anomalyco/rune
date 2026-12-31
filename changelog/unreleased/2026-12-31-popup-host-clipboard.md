@@ -1,0 +1,1 @@
+- Popups: wired per-popup clipboard clients in `PopupHost` so native popup runtimes carry out copy, paste, and clipboard read requests (plus Linux primary selection) and wake the bound parent window or overlay when async replies arrive (#13727).

@@ -855,3 +855,6 @@ mod host_surface_tests;
 
 #[path = "host_motion_tests.rs"]
 mod host_motion_tests;
+
+#[path = "host_clipboard_tests.rs"]
+mod host_clipboard_tests;
