@@ -764,3 +764,235 @@ fn clipped_static_shader_allows_idle_skip_while_orphan_draw_fails_closed() {
     assert_eq!(orphan_rt.core().tree.build_gen, b1 + 1, "orphan shader draw must fail closed");
     assert_eq!(orphan_rt.core().paint.fast.or_init().idle_build_skips, 0);
 }
+
+fn turned_live_bars(phase: usize, count: usize, w: f32, h: f32, mut sh: Shape) -> Shape {
+    let tint = Color { r: 0.25, g: 0.63, b: 1.0, a: 0.6 };
+    for k in 0..count {
+        let x = ((phase as f32 * 7.0 + k as f32 * (w / 4.0)) % (w + 16.0)) - 8.0;
+        let y = -3.0 + (k as f32) * 2.5;
+        sh = sh.rounded_rect([x, y, 22.0, h], 4.0, tint);
+    }
+    sh
+}
+
+#[test]
+fn active_splice_under_turned_ancestor_matches_fresh_and_keeps_rec_unkept() {
+    #[derive(Clone, Copy)]
+    enum Variant {
+        Single,
+        Nested,
+        ClippedRounded,
+    }
+
+    struct St {
+        rev: LiveRev,
+        step: Rc<Cell<(usize, usize)>>,
+        variant: Variant,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let step = Rc::clone(&st.step);
+        let leaf = canvas_with_live(&st.rev, move |[w, h], _, sh| {
+            let (phase, count) = step.get();
+            turned_live_bars(phase, count, w, h, sh)
+        })
+        .key("live")
+        .size(100.0, 24.0);
+        let panel = col()
+            .key("turned")
+            .size(140.0, 64.0)
+            .fill(SIBLING)
+            .rotate(0.3)
+            .child(el().key("lead").size(40.0, 10.0).fill(BAR_A))
+            .child(leaf)
+            .child(el().key("trail").size(50.0, 12.0).fill(BAR_B));
+        let wrapped = match st.variant {
+            Variant::Single => panel,
+            Variant::Nested => col().key("outer-turn").size(160.0, 80.0).rotate(-0.15).child(panel),
+            Variant::ClippedRounded => col().key("round").size(150.0, 72.0).clip_rounded(8.0).child(panel),
+        };
+        col()
+            .key("root")
+            .size(240.0, 160.0)
+            .fill(BG)
+            .child(el().key("before").size(60.0, 16.0).fill(BAR_A))
+            .child(wrapped)
+            .child(el().key("after").size(60.0, 16.0).fill(BAR_B))
+    }
+
+    let make = |variant: Variant, scale: f32, init: (usize, usize)| {
+        let rev = LiveRev::new();
+        let step = Rc::new(Cell::new(init));
+        let mut rt = Runtime::new(
+            St { rev: rev.clone(), step: Rc::clone(&step), variant },
+            view,
+            (240.0, 160.0),
+            Env::new(true, scale),
+        );
+        rt.core_mut().track_marks = true;
+        rt.frame(0.0);
+        (rt, rev, step)
+    };
+
+    for (variant, label) in [
+        (Variant::Single, "single"),
+        (Variant::Nested, "nested"),
+        (Variant::ClippedRounded, "clipped_rounded"),
+    ] {
+        for scale in [1.0f32, 2.0] {
+            let (mut rt, rev, step) = make(variant, scale, (0, 3));
+            let live_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("live")).unwrap().id;
+            let live_idx = rt.core().tree.slot_of_id(live_id).unwrap();
+            let slot0 = rt.core().paint.fast.or_init().shape_slots[&live_id];
+            assert!(slot0.painted, "{label}@{scale}: live shape must be painted");
+            assert!(slot0.in_open_layer, "{label}@{scale}: live shape must be in open layer");
+            assert!(slot0.turned_splice_ok, "{label}@{scale}: turned_splice_ok must be set");
+            assert!(!rt.core().paint.keep.or_init().recs[live_idx].keep(), "{label}@{scale}: rec.keep must stay false");
+
+            let rec0 = rt.core().paint.keep.or_init().recs[live_idx];
+            let (lo, hi) = rt.core().outer_layer_bounds_for_node(
+                live_idx,
+                (rec0.inst_start + slot0.rel_inst[0]) as usize,
+                (rec0.inst_start + slot0.rel_inst[1]) as usize,
+            );
+            assert_eq!(rt.core().instances[lo].kind(), Some(crate::render::Kind::Layer), "{label}@{scale}: outer lo");
+            assert_eq!(rt.core().instances[hi - 1].kind(), Some(crate::render::Kind::LayerEnd), "{label}@{scale}: outer hi");
+
+            let b0 = rt.core().tree.build_gen;
+            for (idx, next) in [(1, 3), (2, 5), (3, 2), (4, 6), (5, 4)].into_iter().enumerate() {
+                step.set(next);
+                rev.bump();
+                assert!(!rt.frame(1.0 / 60.0));
+                assert_eq!(rt.core().tree.build_gen, b0, "{label}@{scale} step {next:?}: must splice without build()");
+                assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, (idx + 1) as u64);
+                assert!(!rt.core().paint.keep.or_init().recs[live_idx].keep(), "{label}@{scale}: rec.keep must remain false");
+                let (fresh, _, _) = make(variant, scale, next);
+                assert_bit_identical(&rt, &fresh, &format!("{label}@{scale} step {next:?}"));
+            }
+
+            // Dropping to 1 primitive inside an open layer fails closed to full build().
+            let splices_before = rt.core().paint.fast.or_init().active_shape_splices;
+            step.set((6, 1));
+            rev.bump();
+            assert!(!rt.frame(1.0 / 60.0));
+            assert_eq!(rt.core().tree.build_gen, b0 + 1, "{label}@{scale}: 4->1 must fail closed");
+            assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, splices_before);
+            let (fresh, _, _) = make(variant, scale, (6, 1));
+            assert_bit_identical(&rt, &fresh, &format!("{label}@{scale} 4->1 fallback"));
+        }
+    }
+}
+
+#[test]
+fn active_splice_under_turned_ancestor_fails_closed_on_hazards() {
+    #[derive(Clone, Copy)]
+    enum Hazard {
+        SelfRotatedFilled,
+        FoldedInnerOpacitySingle,
+        FoldedInnerOpacityDisjoint,
+        TurnedAndBlurred,
+        TurnedAndCached,
+    }
+
+    struct St {
+        ls: LiveShape,
+        hazard: Hazard,
+        angle: f32,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let leaf = canvas_live(&st.ls).key("live").size(100.0, 24.0);
+        let wrapped = match st.hazard {
+            Hazard::SelfRotatedFilled => leaf.fill(SIBLING).rotate(st.angle),
+            Hazard::FoldedInnerOpacitySingle | Hazard::FoldedInnerOpacityDisjoint => col()
+                .key("turned")
+                .size(140.0, 60.0)
+                .fill(SIBLING)
+                .rotate(st.angle)
+                .child(col().key("inner-op").size(100.0, 24.0).opacity(0.6).child(leaf)),
+            Hazard::TurnedAndBlurred => col()
+                .key("turned")
+                .size(140.0, 60.0)
+                .fill(SIBLING)
+                .rotate(st.angle)
+                .blur(2.0)
+                .child(leaf),
+            Hazard::TurnedAndCached => col()
+                .key("turned")
+                .size(140.0, 60.0)
+                .fill(SIBLING)
+                .rotate(st.angle)
+                .cache()
+                .child(leaf),
+        };
+        col().key("root").size(220.0, 120.0).fill(BG).child(wrapped)
+    }
+
+    let disjoint_pair = |dx: f32| {
+        Shape::new()
+            .rect([2.0 + dx, 2.0, 12.0, 16.0], BAR_A)
+            .rect([60.0 + dx, 2.0, 12.0, 16.0], BAR_B)
+    };
+
+    for (hazard, label) in [
+        (Hazard::SelfRotatedFilled, "self_rotated_filled"),
+        (Hazard::FoldedInnerOpacitySingle, "folded_inner_single"),
+        (Hazard::FoldedInnerOpacityDisjoint, "folded_inner_disjoint"),
+        (Hazard::TurnedAndBlurred, "turned_blurred"),
+        (Hazard::TurnedAndCached, "turned_cached"),
+    ] {
+        let (init, next) = match hazard {
+            Hazard::FoldedInnerOpacitySingle => (
+                Shape::new().rect([2.0, 2.0, 20.0, 16.0], BAR_A),
+                Shape::new().rect([10.0, 2.0, 24.0, 16.0], BAR_B),
+            ),
+            Hazard::FoldedInnerOpacityDisjoint => (disjoint_pair(0.0), disjoint_pair(6.0)),
+            _ => (
+                fixed_bars(0, 3, 100.0, 24.0, BAR_A, Shape::new()),
+                fixed_bars(1, 3, 100.0, 24.0, BAR_A, Shape::new()),
+            ),
+        };
+        let ls = LiveShape::new(init);
+        let mut rt = Runtime::new(St { ls: ls.clone(), hazard, angle: 0.25 }, view, (220.0, 120.0), Env::new(true, 1.0));
+        rt.core_mut().track_marks = true;
+        rt.frame(0.0);
+        if matches!(hazard, Hazard::FoldedInnerOpacitySingle | Hazard::FoldedInnerOpacityDisjoint) {
+            let live_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("live")).unwrap().id;
+            let slot = rt.core().paint.fast.or_init().shape_slots[&live_id];
+            assert!(!slot.turned_splice_ok, "{label}: folded inner layer must clear turned_splice_ok");
+        }
+        let b0 = rt.core().tree.build_gen;
+        assert!(ls.set(next.clone()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 0, "{label}: must fail closed");
+        assert!(rt.core().tree.build_gen > b0, "{label}: must run full build()");
+        let mut fresh = Runtime::new(St { ls: LiveShape::new(next), hazard, angle: 0.25 }, view, (220.0, 120.0), Env::new(true, 1.0));
+        fresh.core_mut().track_marks = true;
+        fresh.frame(0.0);
+        assert_bit_identical(&rt, &fresh, label);
+    }
+
+    // Changing the turned ancestor's angle alongside a live shape bump must rebuild in full.
+    struct AngSt { ls: LiveShape, angle: f32 }
+    fn ang_view(st: &AngSt, _: &mut Cx<AngSt>) -> El {
+        col().key("root").size(220.0, 120.0).fill(BG).child(
+            col().key("turned").size(140.0, 60.0).fill(SIBLING).rotate(st.angle)
+                .child(canvas_live(&st.ls).key("live").size(100.0, 24.0)),
+        )
+    }
+    let ls = LiveShape::new(fixed_bars(0, 3, 100.0, 24.0, BAR_A, Shape::new()));
+    let mut rt = Runtime::new(AngSt { ls: ls.clone(), angle: 0.2 }, ang_view, (220.0, 120.0), Env::new(true, 1.0));
+    rt.core_mut().track_marks = true;
+    rt.frame(0.0);
+    let b0 = rt.core().tree.build_gen;
+    let next = fixed_bars(1, 3, 100.0, 24.0, BAR_A, Shape::new());
+    assert!(ls.set(next.clone()));
+    rt.update(|st, tx| { tx.instant(); st.angle = 0.5; });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 0);
+    assert!(rt.core().tree.build_gen > b0);
+    let mut fresh = Runtime::new(AngSt { ls: LiveShape::new(next), angle: 0.5 }, ang_view, (220.0, 120.0), Env::new(true, 1.0));
+    fresh.core_mut().track_marks = true;
+    fresh.frame(0.0);
+    assert_bit_identical(&rt, &fresh, "angle_change_fallback");
+}

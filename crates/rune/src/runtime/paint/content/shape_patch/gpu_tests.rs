@@ -523,3 +523,102 @@ fn arm_cycle_recomputes_cull_after_paint_cycle_tick_shape_expands_over_dot() {
         "post-splice arm_cycle must not reuse stale pre-splice cull cache"
     );
 }
+
+#[test]
+fn active_splice_under_turned_ancestor_gpu_pixel_parity() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+
+    struct TurnedState {
+        rev: crate::LiveRev,
+        step: Rc<Cell<(usize, usize)>>,
+    }
+
+    fn view(s: &TurnedState, _: &mut Cx<TurnedState>) -> El {
+        let step = Rc::clone(&s.step);
+        let tint = Color { r: 0.25, g: 0.63, b: 1.0, a: 0.6 };
+        let bar = crate::canvas_with_live(&s.rev, move |[w, h], _, mut sh| {
+            let (phase, count) = step.get();
+            for k in 0..count {
+                let x = ((phase as f32 * 9.0 + k as f32 * (w / 4.0)) % (w + 20.0)) - 10.0;
+                let y = -4.0 + k as f32 * 3.0;
+                sh = sh.rounded_rect([x, y, 24.0, h], 5.0, tint);
+            }
+            sh
+        })
+        .key("live")
+        .size(110.0, 28.0);
+        col()
+            .key("root")
+            .size(200.0, 140.0)
+            .fill(BG)
+            .child(el().key("pad").size(200.0, 24.0))
+            .child(
+                col()
+                    .key("turned")
+                    .size(150.0, 72.0)
+                    .fill(SIBLING)
+                    .rotate(0.3)
+                    .child(bar)
+                    .child(el().key("sib").size(60.0, 16.0).fill(BAR_A)),
+            )
+    }
+
+    let logical = (200.0f32, 140.0f32);
+    for scale in [1.0f32, 2.0] {
+        let px_size = ((logical.0 * scale) as u32, (logical.1 * scale) as u32);
+        let mut fast_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut ref_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+        let rev = crate::LiveRev::new();
+        let step = Rc::new(Cell::new((0usize, 3usize)));
+        let mut rt = Runtime::new(
+            TurnedState { rev: rev.clone(), step: Rc::clone(&step) },
+            view,
+            logical,
+            Env::new(true, scale),
+        );
+        rt.frame(0.0);
+        let b0 = rt.core().tree.build_gen;
+
+        let render_rt = |renderer: &mut Renderer, rt: &mut Runtime<TurnedState>, with_prefix: bool| -> Vec<u8> {
+            let (tex, tv, rb) = make_offscreen_target(&gpu.device, "turned-live-splice", px_size);
+            let clear = rt.clear_color();
+            renderer.set_fade_stops(rt.fade_stops());
+            if with_prefix {
+                let paint = rt.core().paint_count();
+                let proof = rt.core().upload_prefix_proof(false);
+                let len = rt.instances.len();
+                renderer.next_instances_with_prefix(paint, None, proof, &rt.instances);
+                rt.core_mut().note_upload_prefix_submitted(paint, proof, len);
+            }
+            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, px_size);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw_timed(&mut enc, &tv, clear, None);
+            rb.copy_from(&mut enc, &tex);
+            renderer.submit(&gpu.queue, enc);
+            rb.read(&gpu.device)
+        };
+
+        let _ = render_rt(&mut fast_renderer, &mut rt, true);
+        for (idx, next) in [(1, 3), (2, 6), (3, 4), (4, 5), (5, 2)].into_iter().enumerate() {
+            step.set(next);
+            rev.bump();
+            rt.frame(DT);
+            assert_eq!(rt.core().tree.build_gen, b0, "scale={scale} step={next:?}: must splice");
+            assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, (idx + 1) as u64);
+            let got = render_rt(&mut fast_renderer, &mut rt, true);
+
+            let mut fresh = Runtime::new(
+                TurnedState { rev: crate::LiveRev::new(), step: Rc::new(Cell::new(next)) },
+                view,
+                logical,
+                Env::new(true, scale),
+            );
+            fresh.frame(0.0);
+            let want = render_rt(&mut ref_renderer, &mut fresh, false);
+            assert_eq!(got, want, "scale={scale} step={next:?}: spliced GPU pixels must match full rebuild");
+        }
+    }
+}
