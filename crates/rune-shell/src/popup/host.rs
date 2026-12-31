@@ -12,6 +12,7 @@ use rune_core::fx::FxHashMap;
 use crate::WindowHandle;
 
 #[doc(hidden)] pub mod backend;
+mod clipboard;
 #[doc(hidden)] pub mod content;
 #[doc(hidden)] pub mod effects;
 #[doc(hidden)] pub mod input;
@@ -178,6 +179,7 @@ pub struct PopupHost {
     order: Vec<PopupId>,
     notifications: VecDeque<PopupNotification>,
     actions: Option<PopupActionQueue>,
+    clipboard: clipboard::HostClipboard,
     pointer_focus: HostPointerFocus,
     retry: FrameRetryState,
     clock: PopupClock,
@@ -259,6 +261,7 @@ impl PopupHost {
             order: Vec::new(),
             notifications: VecDeque::new(),
             actions: None,
+            clipboard: clipboard::HostClipboard::default(),
             pointer_focus: HostPointerFocus::Outside,
             retry: FrameRetryState::Idle,
             clock: PopupClock::System,
@@ -283,6 +286,7 @@ impl PopupHost {
         if let Some(baseline) = self.backend.as_ref().peek_input_serial(Some(&parent)) {
             self.last_observed_wire_serial = Some(baseline);
         }
+        self.clipboard.set_window(&parent);
         self.parent = Some(parent);
     }
 
@@ -295,6 +299,7 @@ impl PopupHost {
         }
         self.serials.invalidate_all();
         self.parent = None;
+        self.clipboard.set_overlay(parent);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(snap) = *crate::sync::lock_unpoisoned(&parent.shared.core.wayland_layer_popup) {
             self.scale_factor = sanitize_scale_factor(snap.scale);
@@ -664,6 +669,7 @@ impl PopupHost {
     pub fn poll_events(&mut self) -> Vec<PopupNotification> {
         let now = self.clock.now();
         let deferred = self.drain_backend_events(now);
+        self.poll_clipboard(now);
         self.flush_dirty_popups(&deferred, now);
         if !self.has_retryable_frames() {
             self.reset_frame_retry();

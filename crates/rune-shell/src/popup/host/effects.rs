@@ -191,6 +191,7 @@ impl PopupHost {
             .is_some_and(|e| e.content.is_none() && need_runtime);
         let sender = should_alloc.then(|| self.ensure_action_queue().sender(id));
         let bleed = self.effective_shadow_insets(id);
+        let clipboard = &self.clipboard;
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
@@ -198,13 +199,15 @@ impl PopupHost {
         if entry.content.is_none()
             && let Some(sender) = sender
         {
-            entry.content = Some(Box::new(PopupContent::new_context(
+            let mut content = PopupContent::new_context(
                 sender,
                 (surface_rect.width(), surface_rect.height()),
                 scale_factor,
                 dark,
                 srgb,
-            )));
+            );
+            clipboard.configure(&mut content);
+            entry.content = Some(Box::new(content));
         }
         if let Some(content) = entry.content.as_deref_mut() {
             content.prepare(surface_rect, scale_factor, dark, srgb, now);
@@ -468,7 +471,10 @@ impl PopupHost {
         });
         let finish_effects = self.step_state_only(id, PopupEvent::NativeDestroyed);
         self.order.retain(|live| *live != id);
-        let entry_info = self.entries.remove(&id);
+        let mut entry_info = self.entries.remove(&id);
+        if let Some(content) = entry_info.as_mut().and_then(|e| e.content.as_deref_mut()) {
+            content.flush_clipboard();
+        }
         let mut restored = false;
         for done_effect in finish_effects {
             match done_effect {
