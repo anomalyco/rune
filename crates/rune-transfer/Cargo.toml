@@ -6,7 +6,11 @@ license.workspace = true
 description = "Cross-platform clipboard, drag-and-drop payload codecs, and bounded OS byte transport for Rune."
 
 [features]
-default = ["png", "x11"]
+default = ["bmp", "png", "x11"]
+# Pure-Rust BMP decoding via `rune-image/bmp` so Linux/BSD clipboard reads decode BMP payloads
+# served under `image/png` or `image/bmp` (zero external dependencies; no effect on browser
+# `wasm32`).
+bmp = ["rune-image/bmp"]
 # Rust PNG decoding/encoding codecs directly via `png` and `rune-image/png` (zero `image` crate
 # or macOS `tiff` codec dependency). Off, `ClipboardImage::from_rgba` and
 # `DragImage::from_rgba` encode with the dependency-free stored-block PNG writer while PNG decode

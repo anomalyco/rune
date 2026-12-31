@@ -1,0 +1,1 @@
+- Clipboard (Linux/BSD): decode non-PNG raster bytes served under `image/png` (such as BMP screenshots from WeChat for Linux) and fall back to `image/bmp` when `image/png` is absent or invalid, re-encoding to PNG within `ImageLimits` while keeping valid PNG bytes untouched.

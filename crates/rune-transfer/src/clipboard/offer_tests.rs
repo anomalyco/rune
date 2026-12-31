@@ -761,3 +761,119 @@ fn clear_offer_by_token_withdraws_only_matching_offer() {
     board.handle(Request::ClearOffer(Some(token_d)));
     assert!(board.content().is_none());
 }
+
+#[cfg(all(feature = "bmp", not(target_arch = "wasm32")))]
+fn make_bmp_24(width: i32, height: i32, pixel_offset: u32, pixels: &[u8]) -> Vec<u8> {
+    let total = (54usize + pixels.len()) as u32;
+    let mut out = Vec::with_capacity(54 + pixels.len());
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&pixel_offset.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(pixels);
+    out
+}
+
+#[cfg(all(feature = "bmp", not(target_arch = "wasm32")))]
+#[test]
+fn assemble_offered_content_decodes_bmp_under_image_png_and_image_bmp() {
+    use super::offer::decode_offered_image;
+
+    // 3x2 24-bit BGR rows padded to 12-byte stride (3 bytes padding per row).
+    let top_row = [0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 0, 0];
+    let bot_row = [255, 255, 255, 10, 20, 30, 0, 0, 0, 0, 0, 0];
+    let mut bottom_up_px = Vec::new();
+    bottom_up_px.extend_from_slice(&bot_row);
+    bottom_up_px.extend_from_slice(&top_row);
+    let bmp_bottom_up = make_bmp_24(3, 2, 54, &bottom_up_px);
+
+    let mut top_down_px = Vec::new();
+    top_down_px.extend_from_slice(&top_row);
+    top_down_px.extend_from_slice(&bot_row);
+    let bmp_top_down = make_bmp_24(3, -2, 54, &top_down_px);
+
+    #[cfg(feature = "png")]
+    let expected_rgba = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+        255, 255, 255, 255, 30, 20, 10, 255, 0, 0, 0, 255,
+    ];
+
+    // 1. Valid PNG under image/png passes through verbatim without probing image/bmp.
+    let real_png = crate::drag_out::encode_png(1, 1, &[12, 34, 56, 255]).expect("encode png");
+    let offered = vec!["image/bmp".to_owned(), MIME_PNG.to_owned()];
+    let mut queries = Vec::new();
+    let passthrough = assemble_offered_content(offered.clone(), true, |_, matched| {
+        queries.push(matched.to_owned());
+        (matched == MIME_PNG).then(|| real_png.clone())
+    })
+    .expect("png content");
+    assert_eq!(queries, vec![MIME_PNG]);
+    assert_eq!(passthrough.image().expect("png image").png(), real_png.as_slice());
+
+    // 2. BMP bytes served under image/png (bottom-up and top-down) decode to PNG without querying image/bmp.
+    for bmp in [&bmp_bottom_up, &bmp_top_down] {
+        let mut seen = Vec::new();
+        let content = assemble_offered_content(offered.clone(), true, |_, matched| {
+            seen.push(matched.to_owned());
+            (matched == MIME_PNG).then(|| bmp.clone())
+        })
+        .expect("bmp-under-png content");
+        assert_eq!(seen, vec![MIME_PNG]);
+        let img = content.image().expect("decoded clipboard image");
+        assert_eq!(img.size(), (3, 2));
+        assert!(img.png().starts_with(b"\x89PNG\r\n\x1a\n"));
+        #[cfg(feature = "png")]
+        assert_eq!(rune_image::png_rgba8(img.png()).expect("decode png").as_raw(), &expected_rgba);
+    }
+
+    // 3. Corrupt/truncated image/png falls back to image/bmp; image/bmp-only also decodes.
+    let fallback = assemble_offered_content(offered.clone(), true, |_, matched| match matched {
+        MIME_PNG => Some(b"\x89PNG\r\n\x1a\ntruncated".to_vec()),
+        "image/bmp" => Some(bmp_bottom_up.clone()),
+        _ => None,
+    })
+    .expect("fallback content");
+    assert_eq!(fallback.image().map(ClipboardImage::size), Some((3, 2)));
+
+    let bmp_only = assemble_offered_content(vec!["image/bmp".into()], true, |req, matched| {
+        assert_eq!((req, matched), ("image/bmp", "image/bmp"));
+        Some(bmp_bottom_up.clone())
+    })
+    .expect("bmp-only content");
+    assert_eq!(bmp_only.image().map(ClipboardImage::size), Some((3, 2)));
+
+    // 4. all=false skips both image/png and image/bmp.
+    assert_eq!(
+        assemble_offered_content(offered, false, |_, _| unreachable!("images skipped when all=false")),
+        None,
+    );
+
+    // 5. Malformed, truncated, overflowing, and oversized BMP payloads are rejected cleanly.
+    let bad_payloads = [
+        Vec::new(),
+        b"BM".to_vec(),
+        make_bmp_24(3, 2, 54, &[0u8; 8]),
+        make_bmp_24(3, 2, 10, &bottom_up_px),
+        make_bmp_24(3, 2, 9999, &bottom_up_px),
+        make_bmp_24(0, 2, 54, &bottom_up_px),
+        make_bmp_24(-3, 2, 54, &bottom_up_px),
+        make_bmp_24(3, 0, 54, &bottom_up_px),
+        make_bmp_24(3, i32::MIN, 54, &bottom_up_px),
+        make_bmp_24(9_000, 1, 54, &[]),
+        make_bmp_24(100_000, 100_000, 54, &[]),
+    ];
+    for bad in bad_payloads {
+        assert!(decode_offered_image(bad).is_none());
+    }
+    let mut over_cap = vec![0u8; MAX_IMAGE_BYTES + 1];
+    over_cap[..2].copy_from_slice(b"BM");
+    assert!(decode_offered_image(over_cap).is_none());
+}

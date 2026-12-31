@@ -606,10 +606,19 @@ pub(super) fn assemble_offered_content(
         .flatten()
         .and_then(|matched| read_matched(MIME_HTML, matched))
         .and_then(|b| String::from_utf8(b).ok());
-    let png = (all && !offered.is_empty())
-        .then(|| match_mime(&offered, MIME_PNG))
-        .flatten()
-        .and_then(|matched| read_matched(MIME_PNG, matched));
+    let image = if all && !offered.is_empty() {
+        const MIME_BMP: &str = "image/bmp";
+        match_mime(&offered, MIME_PNG)
+            .and_then(|matched| read_matched(MIME_PNG, matched))
+            .and_then(decode_offered_image)
+            .or_else(|| {
+                match_mime(&offered, MIME_BMP)
+                    .and_then(|matched| read_matched(MIME_BMP, matched))
+                    .and_then(decode_offered_image)
+            })
+    } else {
+        None
+    };
     let (files, url) = (all && !offered.is_empty())
         .then(|| match_mime(&offered, MIME_URI_LIST))
         .flatten()
@@ -624,12 +633,48 @@ pub(super) fn assemble_offered_content(
     ClipboardContent::from_read_forms(ReadForms {
         text,
         html,
-        png,
+        image,
         files,
         url,
         offered_types,
         ..ReadForms::default()
     })
+}
+
+/// Decodes bytes advertised under `image/png` (or a fallback `image/bmp` target): keeps valid PNG
+/// bytes untouched, and converts non-PNG raster bytes (such as BMP served under `image/png` by
+/// Linux apps like WeChat) to upright straight-alpha sRGB PNG through `rune-image` using its
+/// enabled codecs and default [`rune_image::ImageLimits`] (8192 px/side, 64 MP, 256 MiB).
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
+pub(super) fn decode_offered_image(bytes: Vec<u8>) -> Option<ClipboardImage> {
+    if bytes.is_empty() || bytes.len() > super::MAX_IMAGE_BYTES {
+        return None;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return ClipboardImage::from_png(bytes);
+    }
+    #[cfg(any(
+        all(test, not(target_arch = "wasm32")),
+        all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
+    ))]
+    {
+        let (w, h, rgba) = rune_image::raster_rgba_contain(
+            &bytes,
+            u32::MAX,
+            u32::MAX,
+            rune_image::ImageLimits::new(),
+        )
+        .ok()?;
+        drop(bytes);
+        ClipboardImage::from_rgba(w, h, &rgba)
+    }
+    #[cfg(not(any(
+        all(test, not(target_arch = "wasm32")),
+        all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
+    )))]
+    {
+        None
+    }
 }
 
 /// Deduplicates and filters a list of advertised MIME type names while preserving first-seen order.
