@@ -562,7 +562,7 @@ impl PaintBuildPoseCoreExt for RuntimeCore {
             return 1.0;
         }
         if self.paint.spatial.has_open() {
-            return self.apply_spatial_sticky(i, node_parent, p, sticky_y, sticky_x, pinh, *pinh_clips, pcold_buf.as_ref(), layers);
+            return self.apply_spatial_sticky(i, node_parent, p, sticky_y, sticky_x, pinh, *pinh_clips, pcold_buf, layers);
         }
         self.apply_sticky_inh_active(i, node_parent, p, sticky_y, sticky_x, pinh, pinh_clips, pcold_buf, layers)
     }

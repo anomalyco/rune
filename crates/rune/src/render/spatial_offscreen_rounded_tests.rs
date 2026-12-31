@@ -342,12 +342,12 @@ fn cull_shift_reuse_rejects_intersecting_and_unbounded_cull() {
     sp.prev_scopes.push(PrevSpatialScope {
         node_id: NodeId(0), parent: 0, kind: SpatialKind::Scroll, outline_glide: false,
         populated_local_rect: [0.0; 4], cull_local_rect: [0.0; 4],
-        offset: [0.0; 2], offset_pt: [0.0; 2], clip: NO_CLIP,
+        offset: [0.0; 2], offset_pt: [0.0; 2], base_y_pt: 0.0, clip: NO_CLIP,
     });
     sp.prev_scopes.push(PrevSpatialScope {
         node_id: NodeId(7), parent: 0, kind: SpatialKind::Scroll, outline_glide: false,
         populated_local_rect: prev, cull_local_rect: prev,
-        offset: [0.0; 2], offset_pt: [0.0; 2], clip: [0.0, 0.0, 400.0, 200.0],
+        offset: [0.0; 2], offset_pt: [0.0; 2], base_y_pt: 0.0, clip: [0.0, 0.0, 400.0, 200.0],
     });
     sp.prev_had_spatial = true;
     sp.prev_node_sid = vec![0, 0, 1];

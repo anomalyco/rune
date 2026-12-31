@@ -472,3 +472,154 @@ fn spilled_scrollport_recovers_spatial_scope_while_scrolling_without_tree_change
         assert_eq!(rt.paint_keep_mismatches(), 0);
     });
 }
+
+/// Regression test for #13814: `virtual_rows` (both plain `scroll` and `scroll_xy` with a
+/// `sticky_top` header) keeps its `SpatialNode` scroll scope, draw chunks, and pure-scroll fast
+/// path past `VIRTUAL_REBASE_THRESHOLD` (131,072 pt) with exact window-space positioning across
+/// `1x`, `1.5x`, `1.8x`, and `2x` scales.
+#[test]
+fn virtual_rows_keeps_scroll_chunks_past_rebase_threshold() {
+    const ROWS: usize = 20_000;
+    const ROW_H: f32 = 36.0;
+
+    fn line(label: String, shade: f32) -> El {
+        let cell = |s: String| text(s).font(TextStyle::new(14.0, 400.0)).color(Color::WHITE);
+        row()
+            .w_full()
+            .h(ROW_H)
+            .gap(8.0)
+            .fill(rgb(shade, shade, shade + 0.05))
+            .child(cell(label))
+            .child(cell("12 KB".into()))
+    }
+
+    fn view(table: &bool, _: &mut Cx<bool>) -> El {
+        let rows = col().w_full().virtual_rows(
+            ROWS,
+            ROW_H,
+            |_: &bool, i| format!("r{i}").into(),
+            |_: &bool, i| line(format!("Row {i}"), if i % 2 == 0 { 0.14 } else { 0.2 }),
+        );
+        let list = col().key("list").w_full().h_full();
+        if *table {
+            let head = line("Head".into(), 0.3).h(40.0).key("head").sticky_top(0.0);
+            list.scroll_xy().child(col().w(600.0).child(head).child(rows))
+        } else {
+            list.scroll(ScrollSpec { stick_bottom: false }).child(rows)
+        }
+    }
+
+    fn visible_ys(rt: &Runtime<bool>, kind: Kind) -> Vec<f32> {
+        let sn = rt.spatial_nodes();
+        let mut ys = Vec::new();
+        for q in &rt.instances {
+            if q.kind() != Some(kind) {
+                continue;
+            }
+            let sid = q.spatial_id();
+            let (off_y, clip) = sn
+                .get(usize::from(sid))
+                .map_or((0.0, q.clip), |n| (n.offset[1], n.clip));
+            let y0 = q.rect[1] + off_y;
+            let y1 = y0 + q.rect[3];
+            if y1 > clip[1] && y0 < clip[3] {
+                ys.push(y0);
+            }
+        }
+        ys
+    }
+
+    for table in [false, true] {
+        for scale in [1.0_f32, 1.5, 1.8, 2.0] {
+            let (mut rt, mut flat) = (
+                with_spatial_nodes_enabled(true, || {
+                    let mut r = Runtime::new(table, view, (320.0, 400.0), Env::new(true, scale));
+                    r.set_paint_keep_strict(true);
+                    r.frame_after_gap(1.0 / 60.0);
+                    for _ in 0..10 {
+                        scroll_y(&mut r, "list", 200_000.0);
+                    }
+                    r
+                }),
+                with_spatial_nodes_enabled(false, || {
+                    let mut r = Runtime::new(table, view, (320.0, 400.0), Env::new(true, scale));
+                    r.frame_after_gap(1.0 / 60.0);
+                    for _ in 0..10 {
+                        scroll_y(&mut r, "list", 200_000.0);
+                    }
+                    r
+                }),
+            );
+
+            let paints_before = rt.paint_count();
+            let hits_before = rt.core().paint.spatial.fast_scroll_hits;
+            let frames = 100usize;
+            for step in 1..=frames {
+                let y = 200_000.0 + (step as f64) * 8.0;
+                with_spatial_nodes_enabled(true, || scroll_y(&mut rt, "list", y));
+                assert!(
+                    !rt.draw_chunks().is_empty(),
+                    "table={table} scale={scale} y={y}: expected draw chunks past 131,072 pt"
+                );
+                assert_eq!(
+                    rt.paint_keep_mismatches(),
+                    0,
+                    "table={table} scale={scale} y={y}: PaintKeep mismatch"
+                );
+                if step == 1 || step == 50 || step == frames {
+                    with_spatial_nodes_enabled(false, || scroll_y(&mut flat, "list", y));
+                    let sp_glyphs = visible_ys(&rt, Kind::Glyph);
+                    let fl_glyphs = visible_ys(&flat, Kind::Glyph);
+                    assert!(!sp_glyphs.is_empty(), "table={table} scale={scale} y={y}: no glyphs");
+                    assert_eq!(
+                        sp_glyphs, fl_glyphs,
+                        "table={table} scale={scale} y={y}: visible glyph Ys diverged from flat path"
+                    );
+                    let sp_rects = visible_ys(&rt, Kind::Rect);
+                    let fl_rects = visible_ys(&flat, Kind::Rect);
+                    assert_eq!(
+                        sp_rects, fl_rects,
+                        "table={table} scale={scale} y={y}: visible rect Ys diverged from flat path"
+                    );
+                    if table {
+                        let head = rt
+                            .elements()
+                            .into_iter()
+                            .find(|e| e.key.as_deref() == Some("head"))
+                            .expect("sticky head element");
+                        assert!(
+                            head.rect[1].abs() < 1e-3,
+                            "scale={scale} y={y}: sticky head drifted to {}",
+                            head.rect[1]
+                        );
+                    }
+                }
+            }
+            let paints = rt.paint_count() - paints_before;
+            let hits = rt.core().paint.spatial.fast_scroll_hits - hits_before;
+            assert!(
+                paints <= 15,
+                "table={table} scale={scale}: expected rare repaints past 131,072 pt, got {paints}/{frames}"
+            );
+            assert!(
+                hits >= 80,
+                "table={table} scale={scale}: expected pure-scroll hits past 131,072 pt, got {hits}/{frames}"
+            );
+
+            // Jump across a scope-origin rebase step (> 16,384 pt) and verify chunks and parity.
+            let y_far = 400_000.0;
+            with_spatial_nodes_enabled(true, || {
+                scroll_y(&mut rt, "list", y_far);
+                scroll_y(&mut rt, "list", y_far + 8.0);
+            });
+            with_spatial_nodes_enabled(false, || scroll_y(&mut flat, "list", y_far + 8.0));
+            assert!(!rt.draw_chunks().is_empty(), "table={table} scale={scale}: chunks at 400k");
+            assert_eq!(rt.paint_keep_mismatches(), 0, "table={table} scale={scale}: mismatch at 400k");
+            assert_eq!(
+                visible_ys(&rt, Kind::Glyph),
+                visible_ys(&flat, Kind::Glyph),
+                "table={table} scale={scale}: glyph Ys diverged at 400k"
+            );
+        }
+    }
+}

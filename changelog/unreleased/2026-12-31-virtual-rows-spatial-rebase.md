@@ -1,0 +1,1 @@
+- Keep spatial scroll scopes and draw chunks active past `131,072` pt by rebasing `SpatialEntry` vertical offsets onto a `4,096` pt-aligned origin (including `sticky_top` headers and fractional display scales), avoiding a full repaint on every scroll frame in long `virtual_rows` lists (#13814).

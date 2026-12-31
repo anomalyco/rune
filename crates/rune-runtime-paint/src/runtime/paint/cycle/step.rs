@@ -64,7 +64,7 @@ fn slide_spatial_holds(rt: &RuntimeCore, sl: &super::super::slide::Slide) -> boo
     if s.to_bits() != sl.s.to_bits() || !rt.scroll.requests.is_empty() || sp.nodes().get(idx).is_none() { return false; }
     let Some(e) = sp.entries.get(idx).filter(|e| {
         e.node_id == nid && e.parent == 0 && e.is_scroll() && !e.has_soft_fade && e.snap_int == [true, true]
-            && e.offset_pt.map(|v| (-v + 0.0).to_bits()) == [dx, dy]
+            && [(-e.offset_pt[0] + 0.0).to_bits(), (e.base_y_pt - e.offset_pt[1] + 0.0).to_bits()] == [dx, dy]
             && rt.tree.get_node(e.node_idx).is_some_and(|n| n.id == nid)
     }) else { return false };
     let Some(st) = rt.scroll.scrolls.get(&nid).filter(|st| st.slack.height() == 0.0) else { return false };
