@@ -19,8 +19,13 @@ pub mod platform {
     #[path = "."]
     pub(crate) mod embed_frame {
         #[allow(dead_code, unused_imports)]
+        #[path = "embed_frame/damage.rs"]
+        mod damage;
+        #[allow(dead_code, unused_imports)]
         #[path = "embed_frame/inner.rs"]
         mod inner;
+        #[allow(dead_code, unused_imports)]
+        pub(crate) use self::damage::*;
         #[allow(dead_code, unused_imports)]
         pub(crate) use self::inner::*;
         #[allow(unused_imports)]
