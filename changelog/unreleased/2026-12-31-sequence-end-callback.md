@@ -1,0 +1,1 @@
+- Add `El::on_sequence_end`, `El::on_sequence_end_any`, and `El::on_sequence_end_handler` to notify an element once when its one-shot `El::sequence` finishes, including when Reduce Motion or an explicit settle lands it immediately (repeating, dropped, replaced, and unmounted/exiting sequences do not fire).

@@ -371,6 +371,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_scroll_snap,
         on_growth_settled,
         on_anim_complete,
+        on_sequence_end,
         on_far_from_bottom,
         on_near_top,
         on_visible_rows,
@@ -473,6 +474,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.on_scroll_snap.is_some() == on_scroll_snap.is_some()
         && a.on_growth_settled.is_some() == on_growth_settled.is_some()
         && a.on_anim_complete.is_some() == on_anim_complete.is_some()
+        && a.on_sequence_end.is_some() == on_sequence_end.is_some()
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,
             (Some((da, ba, _)), Some((db, bb, _))) => da.to_bits() == db.to_bits() && ba == bb,

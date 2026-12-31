@@ -13,6 +13,8 @@ use super::*;
     // evicted entries accumulate.
     events: Vec<MotionEvent>,
     events_head: usize,
+    /// Present nodes holding both an unreported one-shot `Sequence` and `El::on_sequence_end`.
+    sequence_end_watchers: Vec<NodeId>,
 }
 
 impl CompletionState {
@@ -75,6 +77,22 @@ impl CompletionState {
             self.events_head = 0;
         }
         crate::runtime::rest::shrink_vec(&mut self.events, 16);
+        crate::runtime::rest::shrink_vec(&mut self.sequence_end_watchers, 8);
+    }
+
+    #[inline]
+    pub(crate) fn clear_sequence_end_watchers(&mut self) {
+        self.sequence_end_watchers.clear();
+    }
+
+    #[inline]
+    pub(crate) fn watch_sequence_end(&mut self, id: NodeId) {
+        self.sequence_end_watchers.push(id);
+    }
+
+    #[inline]
+    pub(crate) fn has_sequence_end_watchers(&self) -> bool {
+        !self.sequence_end_watchers.is_empty()
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -159,7 +177,7 @@ impl RuntimeCore {
     /// least one callback action was queued for the next frame.
     #[inline]
     #[doc(hidden)] pub fn drain_motion_completions(&mut self) -> bool {
-        if self.scene.store().events().is_empty() {
+        if self.scene.store().events().is_empty() && !self.motion.completions.has_sequence_end_watchers() {
             return false;
         }
         self.drain_motion_completions_cold()
@@ -168,29 +186,106 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn drain_motion_completions_cold(&mut self) -> bool {
-        let Self { scene, motion, tree, frame, .. } = self;
-        let store_events = scene.store().events();
         let mut queued = false;
-        for &ev in store_events {
-            let MotionEvent::Completed { token, node, finished, .. } = ev else { continue };
-            if token == 0 {
-                continue;
-            }
-            motion.completions.record_event(ev);
-            let has_tx = motion.completions.has_callback(token);
-            let el_path = tree.slot_of_id(node).and_then(|i| {
-                let n = tree.node(i);
-                n.handlers
-                    .get()
-                    .and_then(|h| h.on_anim_complete.as_ref())
-                    .map(|_| n.path.clone())
-            });
-            if has_tx || el_path.is_some() {
-                frame.queue.push(Action::AnimComplete { path: el_path, token, finished });
-                queued = true;
+        if !self.scene.store().events().is_empty() {
+            let Self { scene, motion, tree, frame, .. } = self;
+            let store_events = scene.store().events();
+            for &ev in store_events {
+                let MotionEvent::Completed { token, node, finished, .. } = ev else { continue };
+                if token == 0 {
+                    continue;
+                }
+                motion.completions.record_event(ev);
+                let has_tx = motion.completions.has_callback(token);
+                let el_path = tree.slot_of_id(node).and_then(|i| {
+                    let n = tree.node(i);
+                    n.handlers
+                        .get()
+                        .and_then(|h| h.on_anim_complete.as_ref())
+                        .map(|_| n.path.clone())
+                });
+                if has_tx || el_path.is_some() {
+                    frame.queue.push(Action::AnimComplete { path: el_path, token, finished });
+                    queued = true;
+                }
             }
         }
+        if self.motion.completions.has_sequence_end_watchers() {
+            queued |= self.drain_sequence_ends();
+        }
         queued
+    }
+
+    fn drain_sequence_ends(&mut self) -> bool {
+        let mut watchers = std::mem::take(&mut self.motion.completions.sequence_end_watchers);
+        let mut queued = false;
+        watchers.retain(|&id| {
+            let Some(slot) = self.tree.slot_of_id(id) else {
+                return false;
+            };
+            if !self.tree.is_present(slot)
+                || self.subtree_exiting(slot)
+                || self.subtree_unmounted(slot)
+            {
+                return false;
+            }
+            let n = self.tree.node(slot);
+            if n.hidden()
+                || n.looping.is_none()
+                || !n
+                    .handlers
+                    .get()
+                    .and_then(|h| h.rare_get())
+                    .is_some_and(|r| r.on_sequence_end.is_some())
+            {
+                return false;
+            }
+            let now = self.scene.store().node_time(id);
+            let Some(track) = self.motion.loops.get_mut(&id) else {
+                return false;
+            };
+            if !track.is_enabled() || !track.is_one_shot_sequence() {
+                return false;
+            }
+            if track.take_sequence_end(now) {
+                let path = self.tree.node(slot).path.clone();
+                self.frame.queue.push(Action::SequenceEnd(path, id));
+                queued = true;
+                return false;
+            }
+            !track.sequence_end_reported()
+        });
+        self.motion.completions.sequence_end_watchers = watchers;
+        queued
+    }
+
+    /// Runs a queued `Action::SequenceEnd` if the same live element still holds the ended
+    /// one-shot sequence and an `El::on_sequence_end` handler.
+    #[doc(hidden)] pub fn run_sequence_end(
+        &mut self,
+        app: &mut dyn AppDriver,
+        path: &str,
+        id: NodeId,
+        one: &mut Tx,
+    ) -> bool {
+        let Some(n) = self.node(path) else { return false };
+        if n.id != id || n.hidden() || n.looping.is_none() {
+            return false;
+        }
+        let Some(track) = self.motion.loop_track(id) else { return false };
+        if !track.is_enabled() || !track.is_one_shot_sequence() || !track.sequence_end_reported() {
+            return false;
+        }
+        let Some(f) = n
+            .handlers
+            .get()
+            .and_then(|h| h.rare_get())
+            .and_then(|r| r.on_sequence_end.clone())
+        else {
+            return false;
+        };
+        f(app.states(), one);
+        true
     }
 
     /// Runs a queued `Action::AnimComplete`, invoking any registered `Tx::on_anim_complete`

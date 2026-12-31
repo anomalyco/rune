@@ -294,6 +294,7 @@ impl HandlersRare {
         count_opt_rc(&self.on_scroll_snap, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_growth_settled, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_anim_complete, seen, &mut sealed_bytes, &mut sealed_count);
+        count_opt_rc(&self.on_sequence_end, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_visible_rows, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_fully_visible_rows, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_visible_rows_detail, seen, &mut sealed_bytes, &mut sealed_count);

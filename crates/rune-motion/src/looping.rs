@@ -284,8 +284,9 @@ enum Phase {
     /// Playing, with phase 0 landing on `since`. A delayed start is a `since` still ahead.
     Playing { since: f64 },
     /// A finite track that played out: it holds its end pose, and enabling it again leaves
-    /// it there. It does not replay.
-    Done,
+    /// it there. It does not replay. `reported` records whether [`LoopTrack::take_sequence_end`]
+    /// has already claimed this play's completion (stored in the enum's padding).
+    Done { reported: bool },
 }
 
 #[inline]
@@ -323,7 +324,7 @@ impl LoopTrack {
         assert!(spec.period.is_finite() && spec.period > 0.0);
         assert!(spec.delay.is_finite() && spec.delay >= 0.0);
         let times = supports_times(spec.kind).then_some(times);
-        let phase = if times == Some(0) { Phase::Done } else { Phase::Playing { since: playing_since(now, spec.delay) } };
+        let phase = if times == Some(0) { Phase::Done { reported: false } } else { Phase::Playing { since: playing_since(now, spec.delay) } };
         Self { spec, times, phase, phase0: 0.0,
             amplitude: Animated::new(1.0).with_class(PropClass::Opacity) }
     }
@@ -379,7 +380,7 @@ impl LoopTrack {
             return false;
         }
         let done = match self.phase {
-            Phase::Done => true,
+            Phase::Done { .. } => true,
             Phase::Playing { since } => now.is_finite() && now >= since + self.total_duration(),
         };
         done && (self.ignores_envelope() || !now.is_finite() || self.amplitude.is_settled(now))
@@ -418,7 +419,7 @@ impl LoopTrack {
         let since = match self.phase {
             Phase::Playing { since } => since,
             // A played-out finite track rests at its end pose.
-            Phase::Done => return 1.0,
+            Phase::Done { .. } => return 1.0,
         };
         if !now.is_finite() {
             return if self.is_finite() {
@@ -541,14 +542,35 @@ impl LoopTrack {
     /// Lands a finite track at its end pose (an explicit settle, or reduced motion holding it);
     /// periodic loops keep their phase.
     pub fn finish(&mut self) {
-        if self.is_finite() { self.phase = Phase::Done; }
+        if self.is_finite() && !matches!(self.phase, Phase::Done { .. }) {
+            self.phase = Phase::Done { reported: false };
+        }
+    }
+    /// Whether this track is a finite (non-repeating) [`LoopKind::Sequence`].
+    #[inline]
+    pub fn is_one_shot_sequence(&self) -> bool {
+        matches!(self.spec.kind, LoopKind::Sequence(frames) if !frames.is_repeating())
+    }
+    /// Whether [`Self::take_sequence_end`] has already reported this play's completion.
+    #[inline]
+    pub fn sequence_end_reported(&self) -> bool {
+        matches!(self.phase, Phase::Done { reported: true })
+    }
+    /// Returns `true` once when an enabled one-shot [`LoopKind::Sequence`] has ended by `now`.
+    /// Subsequent calls return `false` until the track is replaced via [`Self::retime`].
+    pub fn take_sequence_end(&mut self, now: f64) -> bool {
+        if !self.is_enabled() || !self.is_one_shot_sequence() || self.sequence_end_reported() || !self.has_ended(now) {
+            return false;
+        }
+        self.phase = Phase::Done { reported: true };
+        true
     }
     pub fn active(&self, now: f64) -> bool {
         if !now.is_finite() {
             return false;
         }
         match self.phase {
-            Phase::Done => false,
+            Phase::Done { .. } => false,
             // A cooled finite track keeps its phase clock but draws nothing, so it asks for no
             // frames.
             Phase::Playing { since } if self.is_finite() => {
@@ -699,7 +721,7 @@ impl LoopTrack {
             }
             SequenceMode::Release if reduced || !self.active(now) => None,
             SequenceMode::Hold | SequenceMode::Release => {
-                let at = if reduced || self.phase == Phase::Done { frames.duration() } else { self.phase(now) * frames.duration() };
+                let at = if reduced || matches!(self.phase, Phase::Done { .. }) { frames.duration() } else { self.phase(now) * frames.duration() };
                 Some((frames.sample(at), 1.0))
             }
         }
@@ -759,7 +781,7 @@ impl LoopTrack {
             }
             SequenceMode::Release if reduced || !self.active(now) => Some(frames.rest()),
             SequenceMode::Hold | SequenceMode::Release => {
-                let at = if reduced || self.phase == Phase::Done { frames.duration() } else { self.phase(now) * frames.duration() };
+                let at = if reduced || matches!(self.phase, Phase::Done { .. }) { frames.duration() } else { self.phase(now) * frames.duration() };
                 Some(frames.sample(at))
             }
         }

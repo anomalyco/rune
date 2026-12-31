@@ -288,6 +288,8 @@ impl DerefMut for HandlersMid {
     pub on_growth_settled: Option<PressFn>,
     /// `El::on_anim_complete`: runs when an animation tagged with `AnimExt::completion(token)` settles or cancels.
     pub on_anim_complete: Option<AnimCompleteFn>,
+    /// `El::on_sequence_end`: runs once when a one-shot `El::sequence` finishes.
+    pub on_sequence_end: Option<PressFn>,
     /// `on_far_from_bottom` / `on_scroll_tail_gap`: its distance threshold in points, whether it
     /// clamps against the viewport/frame height or stays fixed, and its handler.
     pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
@@ -758,7 +760,7 @@ impl Empty for HandlersRare {
         on_at_bottom: None,
         on_scroll_snap: None,
         on_growth_settled: None,
-        on_anim_complete: None,
+        on_anim_complete: None, on_sequence_end: None,
         on_far_from_bottom: None,
         on_near_top: None,
         on_visible_rows: None,
