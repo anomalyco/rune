@@ -35,6 +35,22 @@ use super::hosts::{
 };
 use super::{InspectBridge, PendingKind};
 
+/// Builds the JSON-RPC `result` payload for `window.foreground` after releasing Rune's background
+/// activation lock, reporting the observed OS `foreground` state separately from
+/// `backgroundLocked`.
+#[doc(hidden)] pub fn window_foreground_result(
+    window: &str,
+    frame: u64,
+    foreground: bool,
+) -> rune_json::Value {
+    json!({
+        "window": window,
+        "frame": frame,
+        "foreground": foreground,
+        "backgroundLocked": false,
+    })
+}
+
 #[doc(hidden)] pub struct ActiveRecording {
     #[doc(hidden)] pub recorder: LiveRecorder,
     #[doc(hidden)] pub next_tick: Instant,
@@ -274,13 +290,8 @@ impl InspectBridge {
             rune_host::app::shell_hooks::menu_register();
             crate::platform::macos::set_dock_icon(true);
         }
-        host.inspect_show_and_focus(event_loop);
-        reply.send_ok(json!({
-            "window": key,
-            "frame": host.inspect_presented_frame(),
-            "foreground": true,
-            "backgroundLocked": false,
-        }));
+        let foreground = host.inspect_show_and_focus(event_loop);
+        reply.send_ok(window_foreground_result(&key, host.inspect_presented_frame(), foreground));
     }
 
     #[doc(hidden)] pub fn dispatch_record_start(

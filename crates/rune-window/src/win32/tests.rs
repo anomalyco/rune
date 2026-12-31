@@ -332,7 +332,7 @@ fn syskeydown_alt_f4_fullscreen_styles_pack_points_and_dpi_refit_guards() {
         assert_eq!((lp >> 16) as i16, y);
     }
     // SAFETY: null HWND is a safe no-op smoke test verifying linkage without `SendInput`.
-    unsafe { force_window_active(super::show_plan::dummy_null_hwnd()) };
+    assert!(!unsafe { force_window_active(super::show_plan::dummy_null_hwnd()) });
 }
 #[test]
 fn icon_and_mask_is_word_aligned_1bpp_msb_first() {

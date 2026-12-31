@@ -41,6 +41,8 @@ mod hide_now;
 #[doc(hidden)] pub mod window_options;
 #[doc(hidden)] pub mod winrt;
 #[doc(hidden)] pub mod wm_paste;
+#[cfg(test)]
+mod foreground_tests;
 
 #[doc(hidden)] pub use aspect_ratio::AspectRatio;
 #[doc(hidden)] pub use cloak::{Cloak, set_cloaked};
@@ -129,6 +131,25 @@ mod hide_now;
 #[doc(hidden)] pub fn is_visible(window: &winit::window::Window) -> bool {
     // SAFETY: `IsWindowVisible` is a read-only Win32 query on a live top-level window.
     hwnd(window).is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) != 0 })
+}
+
+/// Whether `hwnd` is a non-null handle matching the observed `GetForegroundWindow()` handle.
+#[inline]
+#[doc(hidden)] pub fn is_foreground_hwnd_match(hwnd: HWND, foreground: HWND) -> bool {
+    !hwnd.is_null() && hwnd == foreground
+}
+
+/// Whether `hwnd` identifies a live Win32 window that currently owns the OS foreground
+/// (`GetForegroundWindow() == hwnd`).
+#[allow(unsafe_code)]
+#[doc(hidden)] pub fn is_foreground_hwnd(hwnd: HWND) -> bool {
+    // SAFETY: `GetForegroundWindow` is a read-only Win32 query taking no pointers.
+    is_live_hwnd(hwnd) && is_foreground_hwnd_match(hwnd, unsafe { GetForegroundWindow() })
+}
+
+/// Whether `window`'s native Win32 handle is live and currently owns the OS foreground.
+#[doc(hidden)] pub fn is_foreground_window(window: &winit::window::Window) -> bool {
+    hwnd(window).is_some_and(is_foreground_hwnd)
 }
 
 /// Whether the raw Win32 handle `raw` identifies a live window currently minimized

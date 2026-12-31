@@ -29,6 +29,8 @@ use crate::window::tooling_hooks::{DesktopInspectBridge, OffscreenFallbackCache}
 
 #[doc(hidden)] pub mod hosts;
 #[doc(hidden)] pub mod live;
+#[cfg(test)]
+mod live_tests;
 
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use hosts::overlay_inspect_dispatch_event;
