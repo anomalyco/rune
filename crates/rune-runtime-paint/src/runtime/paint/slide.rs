@@ -287,7 +287,7 @@ fn spatial_counter_scope(sp: &spatial::SpatialTree) -> Option<(u16, NodeId, [u64
     let &[(_, sid)] = sp.active_stack.as_slice() else { return None };
     if sid == 0 || sp.needs_retry || sp.active_rigid_sid().is_some() || sp.active_cull_local_rect().is_none() { return None; }
     let e = sp.entries.get(usize::from(sid)).filter(|e| e.parent == 0 && e.is_scroll() && !e.has_soft_fade && e.snap_int == [true, true])?;
-    Some((sid, e.node_id, [(-e.offset_pt[0] + 0.0).to_bits(), (-e.offset_pt[1] + 0.0).to_bits(), u64::MAX]))
+    Some((sid, e.node_id, [(-e.offset_pt[0] + 0.0).to_bits(), (e.base_y_pt - e.offset_pt[1] + 0.0).to_bits(), u64::MAX]))
 }
 
 impl PaintStateSlideExt for paint_state::PaintState {

@@ -390,7 +390,7 @@ fn push_changed_node(
 }
 
 #[inline] fn same_topology(entries: &[SpatialEntry], prev: &[PrevSpatialScope]) -> bool {
-    entries.len() == prev.len() && (1..entries.len()).all(|s| entries[s].node_id == prev[s].node_id && entries[s].parent == prev[s].parent && entries[s].kind == prev[s].kind)
+    entries.len() == prev.len() && (1..entries.len()).all(|s| entries[s].node_id == prev[s].node_id && entries[s].parent == prev[s].parent && entries[s].kind == prev[s].kind && entries[s].base_y_pt.to_bits() == prev[s].base_y_pt.to_bits())
 }
 
 /// Tier 2 (`O(chunks + S)`, zero heap allocs): emits hints after a full spatial `build()` reading

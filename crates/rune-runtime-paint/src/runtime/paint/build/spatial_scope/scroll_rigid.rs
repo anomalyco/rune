@@ -7,16 +7,17 @@ use super::*;
 
 const MAX_FAST_RIGID_TRACKS: usize = 32;
 
-fn spatial_rigid_input(e: &SpatialEntry, offset_pt: [f64; 2]) -> ([f32; 2], InhCold) {
-    let sp = e.snap_phase_px[1] as f32;
+fn spatial_rigid_input(e: &SpatialEntry, offset_pt: [f64; 2], s: f32) -> ([f32; 2], InhCold) {
+    let phase_y = e.snap_phase_px[1] + spatial::base_frac_px(e.base_y_pt, s);
+    let sp = phase_y as f32;
     let mut cold = InhCold {
         snap_phase: sp,
-        snap_phase_err: e.snap_phase_px[1] - f64::from(sp),
+        snap_phase_err: phase_y - f64::from(sp),
         ..InhCold::DEFAULT
     };
     let mut rigid = e.pre_rigid_pt;
     if e.has_scroll_y_state {
-        let drawn_y = -offset_pt[1];
+        let drawn_y = e.base_y_pt - offset_pt[1];
         let drawn32 = drawn_y as f32;
         if drawn_y != f64::from(drawn32)
             || drawn_y.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD
@@ -39,7 +40,7 @@ pub(super) fn spatial_rigid_raw(
     offset_pt: [f64; 2],
     s: f32,
 ) -> [f32; 2] {
-    let (mut rigid, mut cold) = spatial_rigid_input(e, offset_pt);
+    let (mut rigid, mut cold) = spatial_rigid_input(e, offset_pt, s);
     if e.parent != 0
         && let Some(anc) = scroll_pose::spatial_ancestor_scroll_rigid(entries, e.parent)
     {
@@ -79,9 +80,9 @@ pub(super) fn try_commit_spatial_rigid_scroll(
     for sid in 1..len {
         let e = rt.paint.spatial.entries[sid];
         let p = usize::from(e.parent).min(sid - 1);
-        let own_off = if e.is_sticky() { e.offset_pt } else { next_offsets[sid] };
+        let own_off = if e.is_sticky() { e.offset_pt } else { [next_offsets[sid][0], next_offsets[sid][1] - e.base_y_pt] };
         cum_off[sid] = [cum_off[p][0] + own_off[0], cum_off[p][1] + own_off[1]];
-        cum_phase_y[sid] = cum_phase_y[p] + e.snap_phase_px[1];
+        cum_phase_y[sid] = cum_phase_y[p] + e.snap_phase_px[1] + if e.is_scroll() { spatial::base_frac_px(e.base_y_pt, s) } else { 0.0 };
         if !e.is_scroll() {
             has_anc_scroll[sid] = has_anc_scroll[p];
             next_gliding[sid] = next_gliding[p];
@@ -92,7 +93,7 @@ pub(super) fn try_commit_spatial_rigid_scroll(
         if saved_len >= MAX_FAST_RIGID_TRACKS { ok = false; break; }
         saved[saved_len] = Some((e.node_id, rt.paint.pixel_snap.or_init().rigid_track(e.node_id)));
         saved_len += 1;
-        let (mut next_rigid, mut next_cold) = spatial_rigid_input(&e, next_offsets[sid]);
+        let (mut next_rigid, mut next_cold) = spatial_rigid_input(&e, next_offsets[sid], s);
         let mut pcold = InhCold::DEFAULT;
         if has_anc_scroll[p] {
             scroll_pose::apply_spatial_ancestor_rigid(
@@ -102,7 +103,7 @@ pub(super) fn try_commit_spatial_rigid_scroll(
                 (cum_off[p], cum_phase_y[p], next_gliding[p], next_rigid_corr[p]),
             );
         }
-        let scroll_y = (e.has_scroll_y_state.then_some(-next_offsets[sid][1]), false);
+        let scroll_y = (e.has_scroll_y_state.then_some(e.base_y_pt - next_offsets[sid][1]), false);
         rt.step_node_rigid_glide(e.node_idx, &pcold, &mut next_cold, next_rigid, scroll_y, s);
         let next_snap_int = [!next_cold.rigid_gliding[0], !next_cold.rigid_gliding[1] || locks_y];
         let next_outline_glide = (!next_snap_int[0] || !next_snap_int[1]) && draws_outline;

@@ -33,7 +33,7 @@ pub trait PaintBuildSpatialScopeCoreExt {
     fn close_spatial_scopes_for_node(&mut self, node_parent: Option<usize>, lifted: bool);
     fn disable_keep_for_spatial_retry(&mut self);
     fn spill_active_spatial(&mut self);
-    fn apply_spatial_sticky(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, sticky_y: Option<(StickyEdge, f32, bool)>, sticky_x: Option<(StickyEdge, f32)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, layers: &[(usize, usize, usize)]) -> f32;
+    fn apply_spatial_sticky(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, sticky_y: Option<(StickyEdge, f32, bool)>, sticky_x: Option<(StickyEdge, f32)>, pinh: &mut Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)]) -> f32;
     fn try_open_spatial_promoted_scope(&mut self, i: usize, p: &mut rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)], is_flight: bool, raised: bool, s: f32) -> bool;
     fn tag_spatial_node_instances(&mut self, i: usize, first_instance: usize, blocked: bool);
     fn try_open_scroll_spatial_scope(&mut self, a: SpatialScrollArgs<'_>) -> bool;
@@ -49,7 +49,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
     #[inline(always)] fn close_spatial_scopes_for_node(&mut self, _node_parent: Option<usize>, _lifted: bool) {}
     #[inline(always)] fn disable_keep_for_spatial_retry(&mut self) {}
     #[inline(always)] fn spill_active_spatial(&mut self) {}
-    #[inline(always)] fn apply_spatial_sticky(&mut self, _i: usize, _node_parent: Option<usize>, _p: &rune_motion::Presented, _sticky_y: Option<(StickyEdge, f32, bool)>, _sticky_x: Option<(StickyEdge, f32)>, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _layers: &[(usize, usize, usize)]) -> f32 { 1.0 }
+    #[inline(always)] fn apply_spatial_sticky(&mut self, _i: usize, _node_parent: Option<usize>, _p: &rune_motion::Presented, _sticky_y: Option<(StickyEdge, f32, bool)>, _sticky_x: Option<(StickyEdge, f32)>, _pinh: &mut Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: &mut Option<InhCold>, _layers: &[(usize, usize, usize)]) -> f32 { 1.0 }
     #[inline(always)] fn try_open_spatial_promoted_scope(&mut self, _i: usize, _p: &mut rune_motion::Presented, _pinh: &mut Inh, _pinh_clips: &mut ([f32; 4], [f32; 4]), _pcold_buf: &mut Option<InhCold>, _layers: &[(usize, usize, usize)], _is_flight: bool, _raised: bool, _s: f32) -> bool { false }
     #[inline(always)] fn tag_spatial_node_instances(&mut self, _i: usize, _first_instance: usize, _blocked: bool) {}
     #[inline(always)] fn try_open_scroll_spatial_scope(&mut self, _a: SpatialScrollArgs<'_>) -> bool { false }

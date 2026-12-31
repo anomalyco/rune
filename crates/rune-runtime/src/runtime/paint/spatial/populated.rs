@@ -17,7 +17,7 @@ fn find_prev_scope(
     entry: &SpatialEntry,
 ) -> Option<PrevSpatialScope> {
     let matches = |ps: &&PrevSpatialScope| {
-        ps.node_id == entry.node_id && ps.parent == entry.parent && ps.kind == entry.kind
+        ps.node_id == entry.node_id && ps.parent == entry.parent && ps.kind == entry.kind && ps.base_y_pt.to_bits() == entry.base_y_pt.to_bits()
     };
     prev_scopes
         .get(sid)
@@ -234,4 +234,37 @@ fn nested_orthogonal_rects(
     pop[cross + 2] = c1;
     let cull = [pop[0] - 2.0, pop[1] - 2.0, pop[2] + 2.0, pop[3] + 2.0];
     Some((pop, cull))
+}
+
+/// Fractional device-pixel part of a rebased scroll scope origin `base_y_pt` (in `[-0.5, 0.5]`).
+#[inline]
+#[doc(hidden)]
+pub fn base_frac_px(base_y_pt: f64, scale: f32) -> f64 {
+    if base_y_pt == 0.0 {
+        return 0.0;
+    }
+    let px = base_y_pt * f64::from(scale);
+    let frac = px - px.round();
+    if frac.abs() < 1e-11 { 0.0 } else { frac }
+}
+
+/// Evaluates a sticky node's vertical shift relative to its rebased `base_y` in `f64` without
+/// catastrophic cancellation at large scroll offsets (`d_rel = stuck_y - base_y`).
+#[inline]
+pub(super) fn eval_sticky_rebased_y(
+    edge: crate::el::StickyEdge,
+    inset: f32,
+    st: &super::SpatialSticky,
+    base_y: f64,
+    rel: f64,
+) -> f64 {
+    let (top, bot) = (f64::from(st.local_rect[0]), f64::from(st.local_rect[1]));
+    let (box_top, box_bot) = (f64::from(st.local_box[0]), f64::from(st.local_box[1]));
+    let (band_top, band_bot, ins) = (f64::from(st.band_y[0]), f64::from(st.band_y[1]), f64::from(inset));
+    let d = match edge {
+        crate::el::StickyEdge::Top => (band_top + ins - top - rel).min(box_bot - bot).max(-base_y),
+        crate::el::StickyEdge::Bottom => (band_bot - ins - bot - rel).max(box_top - top).min(-base_y),
+        crate::el::StickyEdge::Left | crate::el::StickyEdge::Right => -base_y,
+    };
+    if d.is_finite() { d + 0.0 } else { -base_y }
 }
