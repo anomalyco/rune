@@ -189,12 +189,39 @@ pub(crate) fn seed_empty_trim_metrics(
     }
 }
 
-/// Trims space above the first line and/or below the last line of `target` in place according to
-/// `trim` and `edge` (CSS `text-box-trim` / `text-box-edge`).
+/// Distance (device px) below a line's baseline for `edge` given its primary font metrics `fm`.
+#[inline]
+fn under_edge_px(fm: FontMetrics, edge: TextBoxUnder) -> f32 {
+    match edge {
+        TextBoxUnder::Text => fm.descent.abs(),
+        TextBoxUnder::Alphabetic => 0.0,
+    }
+}
+
+/// Height (device px) of `l` through line `last` when `max_lines` hides trailing lines and `trim`
+/// trims the end edge, matching [`spec_height_with_mode`]'s rounding for `exact`. Returns `None`
+/// when `trim` does not trim the end edge or `last` is out of range.
+#[doc(hidden)]
+pub fn trimmed_height_to_line(
+    l: &BrokenParagraph,
+    last: usize,
+    trim: TextBoxTrim,
+    edge: TextBoxEdge,
+    font_size_px: f32,
+    exact: bool,
+) -> Option<f32> {
+    let line = l.lines.get(last).filter(|_| trim.trims_end())?;
+    let fm = line_primary_metrics(l, last, font_size_px).0;
+    let h = (line.baseline + under_edge_px(fm, edge.under)).max(0.0);
+    Some(if exact { (h * 64.0).round() / 64.0 } else { h.ceil() })
+}
+
+/// Trims (or, for tight lines, expands) space above the first line and/or below the last line of
+/// `target` in place according to `trim` and `edge` (CSS `text-box-trim` / `text-box-edge`).
 ///
-/// Shifts every line's coordinates up by the trimmed top amount so measured height,
-/// `first_baseline`, painting, and hit testing all follow the trimmed box while glyphs extending
-/// past the trimmed edges remain unclipped.
+/// Shifts every line's coordinates by `-top_trim` so measured height, `first_baseline`, painting,
+/// and hit testing all follow the trimmed box while glyphs extending past the trimmed edges remain
+/// unclipped.
 pub(crate) fn apply_text_box_trim(
     target: &mut BrokenParagraph,
     trim: TextBoxTrim,
@@ -222,26 +249,25 @@ pub(crate) fn apply_text_box_trim(
             .filter(|&v| v.is_finite() && v > 0.0)
             .unwrap_or(first_fm.ascent.max(0.0) * 0.56),
     };
-    let under_px = match edge.under {
-        TextBoxUnder::Text => last_fm.descent.abs(),
-        TextBoxUnder::Alphabetic => 0.0,
-    };
+    let under_px = under_edge_px(last_fm, edge.under);
     let first = target.lines[0];
     let last = target.lines[n - 1];
+    // Negative trims happen on tight lines whose chosen metric extends past the line box; allowing
+    // them expands the outer box to the metric edge.
     let top_trim = if trim.trims_start() {
-        (first.baseline - over_px - first.top).max(0.0)
+        first.baseline - over_px - first.top
     } else {
         0.0
     };
     let bottom_trim = if trim.trims_end() {
-        (last.bottom - (last.baseline + under_px)).max(0.0)
+        last.bottom - (last.baseline + under_px)
     } else {
         0.0
     };
-    if top_trim <= 0.0 && bottom_trim <= 0.0 {
+    if !top_trim.is_finite() || !bottom_trim.is_finite() || (top_trim == 0.0 && bottom_trim == 0.0) {
         return;
     }
-    if top_trim > 0.0 {
+    if top_trim != 0.0 {
         for rec in &mut target.lines {
             rec.top -= top_trim;
             rec.baseline -= top_trim;
@@ -253,7 +279,7 @@ pub(crate) fn apply_text_box_trim(
             ex.content_bottom -= top_trim;
         }
     }
-    if bottom_trim > 0.0 {
+    if bottom_trim != 0.0 {
         let last_rec = &mut target.lines[n - 1];
         last_rec.bottom = (last_rec.bottom - bottom_trim).max(last_rec.top);
     }

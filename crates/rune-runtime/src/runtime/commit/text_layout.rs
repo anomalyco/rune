@@ -758,10 +758,11 @@ fn measures_placeholder(inp: &crate::el::InputSpec) -> bool {
 
 fn clamped_style_height(l: &BrokenParagraph, style: crate::TextStyle, spec: &TextSpec, scale: f32) -> f32 {
     let full = crate::text::spec_height_with_mode(l, style, scale, spec.exact_lines, spec.cold.line_height_mode);
-    match (spec.max_lines as usize).checked_sub(1).and_then(|last| l.lines().nth(last)).filter(|_| l.len() > spec.max_lines as usize) {
-        Some(line) => line.metrics().block_max_coord.ceil().min(full),
-        None => full,
+    let Some(last) = (spec.max_lines as usize).checked_sub(1).filter(|_| l.len() > spec.max_lines as usize) else { return full };
+    if let Some(h) = crate::text::trimmed_height_to_line(l, last, spec.cold.text_box_trim, spec.cold.text_box_edge, style.size * scale, spec.exact_lines) {
+        return h;
     }
+    l.lines().nth(last).map_or(full, |line| line.metrics().block_max_coord.ceil().min(full))
 }
 
 /// The height (device px) of `l` as `spec` shows it: its first `max_lines` lines when set.
