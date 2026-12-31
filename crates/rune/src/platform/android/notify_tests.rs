@@ -1,9 +1,11 @@
-use rune_core::android_jni::{PendingAndroidNotifyTap, should_accept_notify_tap};
+use rune_core::android_jni::{
+    MAX_NOTIFY_PAYLOAD_BYTES, PendingAndroidNotifyTap, should_accept_notify_tap,
+};
 
 use super::links::IntentSource;
 use super::notify::{
     EXTRA_NOTIFICATION_ACTION, EXTRA_NOTIFICATION_ID, EXTRA_NOTIFICATION_NONCE,
-    EXTRA_NOTIFICATION_PAYLOAD, FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY,
+    EXTRA_NOTIFICATION_PAYLOAD, FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY, MAX_SHORT_EXTRA_UNITS,
     REQUEST_CODE_POST_NOTIFICATIONS, is_notification_permission_request,
     should_dispatch_tap_intent,
 };
@@ -216,17 +218,50 @@ fn kotlin_and_jni_host_wire_notify_lifecycle_permissions_and_tap_intents() {
         .expect("RuneView.init nativeReattach");
     assert!(attach_pos < reattach_pos);
 
-    for extra in [
-        EXTRA_NOTIFICATION_ID,
-        EXTRA_NOTIFICATION_PAYLOAD,
-        EXTRA_NOTIFICATION_ACTION,
-        EXTRA_NOTIFICATION_NONCE,
+    let payload_kt_src =
+        include_str!("../../../android/src/main/java/dev/rune/RuneNotificationPayload.kt");
+    let notifications_kt_src =
+        include_str!("../../../android/src/main/java/dev/rune/RuneNotifications.kt");
+
+    for (const_name, extra) in [
+        ("EXTRA_NOTIFICATION_ID", EXTRA_NOTIFICATION_ID),
+        ("EXTRA_NOTIFICATION_PAYLOAD", EXTRA_NOTIFICATION_PAYLOAD),
+        ("EXTRA_NOTIFICATION_ACTION", EXTRA_NOTIFICATION_ACTION),
+        ("EXTRA_NOTIFICATION_NONCE", EXTRA_NOTIFICATION_NONCE),
     ] {
         assert!(
-            view_src.contains(extra),
-            "RuneView.kt must reference notification extra {extra}",
+            payload_kt_src.contains(extra),
+            "RuneNotificationPayload.kt must define notification extra {extra}",
+        );
+        assert!(
+            view_src.contains(&format!("RuneNotificationPayload.{const_name}")),
+            "RuneView.kt must reference RuneNotificationPayload.{const_name}",
         );
     }
+    assert!(payload_kt_src.contains(r#"PAYLOAD_VERSION_PREFIX: String = "rn1:""#));
+    assert!(payload_kt_src.contains("MAX_INFO_ENTRIES: Int = 256"));
+    assert_eq!(MAX_NOTIFY_PAYLOAD_BYTES % 1024, 0);
+    let payload_bytes_kib =
+        format!("const val MAX_PAYLOAD_BYTES: Int = {} * 1024", MAX_NOTIFY_PAYLOAD_BYTES / 1024);
+    let payload_bytes_raw = format!("const val MAX_PAYLOAD_BYTES: Int = {MAX_NOTIFY_PAYLOAD_BYTES}");
+    assert!(
+        payload_kt_src.contains(&payload_bytes_kib) || payload_kt_src.contains(&payload_bytes_raw),
+        "RuneNotificationPayload.kt must match MAX_NOTIFY_PAYLOAD_BYTES ({MAX_NOTIFY_PAYLOAD_BYTES})",
+    );
+    let short_extra_decl = format!("const val MAX_SHORT_EXTRA_UNITS: Int = {MAX_SHORT_EXTRA_UNITS}");
+    assert!(
+        payload_kt_src.contains(&short_extra_decl),
+        "RuneNotificationPayload.kt must match MAX_SHORT_EXTRA_UNITS ({MAX_SHORT_EXTRA_UNITS})",
+    );
+
+    // 5b. RuneNotifications builds tap PendingIntents without loading any native library or AndroidX.
+    assert!(notifications_kt_src.contains("object RuneNotifications"));
+    assert!(notifications_kt_src.contains("fun tapIntent("));
+    assert!(notifications_kt_src.contains("fun buildTapIntent("));
+    assert!(!notifications_kt_src.contains("System.loadLibrary"));
+    assert!(!notifications_kt_src.contains("androidx."));
+    assert!(notifications_kt_src.contains("PendingIntent.getActivity("));
+    assert!(notifications_kt_src.contains("intent.setIdentifier("));
     assert!(view_src.contains("private external fun nativeNotifyAttachActivity("));
     assert!(view_src.contains("private external fun nativeNotifyDetachActivity("));
     assert!(view_src.contains("private external fun nativeNotifyPermissionsResult("));

@@ -1,0 +1,1 @@
+- Android: add `dev.rune.RuneNotifications` (`tapIntent` and `buildTapIntent`) so app-owned background push services (such as `FirebaseMessagingService`) can build notification tap intents without loading the Rust library and have taps reach `rune_notify::on_click` with full `id` and `info` on cold and warm starts (#13754).

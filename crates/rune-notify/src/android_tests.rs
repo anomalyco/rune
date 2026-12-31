@@ -605,3 +605,197 @@ fn shared_rune_core_notify_constants_match_android_format() {
         rune_core::android_jni::MAX_PENDING_NOTIFY_TAPS,
     );
 }
+
+fn decode_hex_utf8(hex: &str) -> String {
+    assert_eq!(hex.len() % 2, 0, "hex payload length must be even");
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for chunk in hex.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(chunk).expect("valid ASCII hex");
+        bytes.push(u8::from_str_radix(s, 16).expect("valid hex byte"));
+    }
+    String::from_utf8(bytes).expect("Kotlin payload must be valid UTF-8")
+}
+
+#[test]
+fn kotlin_notification_contract_matches_rust_constants() {
+    use super::android_format::{
+        EXTRA_NOTIFICATION_ACTION, EXTRA_NOTIFICATION_ID, EXTRA_NOTIFICATION_NONCE,
+        EXTRA_NOTIFICATION_PAYLOAD, PAYLOAD_VERSION_PREFIX,
+    };
+
+    let payload_kt =
+        include_str!("../../rune/android/src/main/java/dev/rune/RuneNotificationPayload.kt");
+    let notifications_kt =
+        include_str!("../../rune/android/src/main/java/dev/rune/RuneNotifications.kt");
+    let view_kt = include_str!("../../rune/android/src/main/java/dev/rune/RuneView.kt");
+    let test_kt =
+        include_str!("../../rune/android/src/test/java/dev/rune/RuneNotificationPayloadTest.kt");
+
+    // Wire-format prefix and limits derived from Rust constants so any drift fails on every host.
+    let prefix_decl =
+        format!("const val PAYLOAD_VERSION_PREFIX: String = \"{PAYLOAD_VERSION_PREFIX}\"");
+    assert!(
+        payload_kt.contains(&prefix_decl),
+        "RuneNotificationPayload.kt missing `{prefix_decl}`",
+    );
+    let entries_decl = format!("const val MAX_INFO_ENTRIES: Int = {MAX_INFO_ENTRIES}");
+    assert!(
+        payload_kt.contains(&entries_decl),
+        "RuneNotificationPayload.kt missing `{entries_decl}`",
+    );
+    assert_eq!(MAX_PAYLOAD_BYTES % 1024, 0);
+    let bytes_decl_kib =
+        format!("const val MAX_PAYLOAD_BYTES: Int = {} * 1024", MAX_PAYLOAD_BYTES / 1024);
+    let bytes_decl_raw = format!("const val MAX_PAYLOAD_BYTES: Int = {MAX_PAYLOAD_BYTES}");
+    assert!(
+        payload_kt.contains(&bytes_decl_kib) || payload_kt.contains(&bytes_decl_raw),
+        "RuneNotificationPayload.kt missing MAX_PAYLOAD_BYTES matching {MAX_PAYLOAD_BYTES}",
+    );
+
+    for (const_name, value) in [
+        ("EXTRA_NOTIFICATION_ID", EXTRA_NOTIFICATION_ID),
+        ("EXTRA_NOTIFICATION_PAYLOAD", EXTRA_NOTIFICATION_PAYLOAD),
+        ("EXTRA_NOTIFICATION_ACTION", EXTRA_NOTIFICATION_ACTION),
+        ("EXTRA_NOTIFICATION_NONCE", EXTRA_NOTIFICATION_NONCE),
+    ] {
+        let decl = format!("const val {const_name}: String = \"{value}\"");
+        assert!(payload_kt.contains(&decl), "RuneNotificationPayload.kt missing `{decl}`");
+        assert!(
+            view_kt.contains(&format!("RuneNotificationPayload.{const_name}")),
+            "RuneView.kt must reference RuneNotificationPayload.{const_name}",
+        );
+    }
+
+    for (const_name, value) in [
+        ("API_PENDING_INTENT_IMMUTABLE", API_PENDING_INTENT_IMMUTABLE),
+        ("API_INTENT_IDENTIFIER", API_INTENT_IDENTIFIER),
+    ] {
+        let decl = format!("const val {const_name}: Int = {value}");
+        assert!(payload_kt.contains(&decl), "RuneNotificationPayload.kt missing `{decl}`");
+    }
+    for (const_name, value) in [
+        ("INTENT_FLAG_ACTIVITY_CLEAR_TOP", INTENT_FLAG_ACTIVITY_CLEAR_TOP),
+        ("INTENT_FLAG_ACTIVITY_NEW_TASK", INTENT_FLAG_ACTIVITY_NEW_TASK),
+        ("INTENT_FLAG_ACTIVITY_SINGLE_TOP", INTENT_FLAG_ACTIVITY_SINGLE_TOP),
+        ("PENDING_INTENT_FLAG_IMMUTABLE", PENDING_INTENT_FLAG_IMMUTABLE),
+        ("PENDING_INTENT_FLAG_UPDATE_CURRENT", PENDING_INTENT_FLAG_UPDATE_CURRENT),
+    ] {
+        let decl = format!("const val {const_name}: Int = 0x{value:08x}");
+        assert!(payload_kt.contains(&decl), "RuneNotificationPayload.kt missing `{decl}`");
+    }
+
+    assert!(notifications_kt.contains("object RuneNotifications"));
+    assert!(notifications_kt.contains("fun tapIntent("));
+    assert!(notifications_kt.contains("fun buildTapIntent("));
+    assert!(!notifications_kt.contains("System.loadLibrary"));
+    assert!(!notifications_kt.contains("androidx."));
+    assert!(test_kt.contains("RuneNotificationPayload.vectors.txt"));
+}
+
+#[test]
+fn kotlin_golden_vectors_decode_and_roundtrip_in_rust() {
+    let golden =
+        include_str!("../../rune/android/src/test/java/dev/rune/RuneNotificationPayload.vectors.txt");
+    let max_entries_info: Vec<(String, String)> = (0..MAX_INFO_ENTRIES)
+        .map(|i| (format!("k{i}"), format!("v{i}")))
+        .collect();
+
+    let mut payload_cases_seen = 0usize;
+    let mut pending_flags_seen = 0usize;
+    for line in golden.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        match cols.first().copied() {
+            Some("PAYLOAD") => {
+                assert_eq!(cols.len(), 6, "malformed PAYLOAD vector line");
+                let case_name = cols[1];
+                let kt_req_code: i32 = cols[2].parse().expect("valid request code");
+                let kt_service_flags: i32 = cols[3].parse().expect("valid service flags");
+                let kt_activity_flags: i32 = cols[4].parse().expect("valid activity flags");
+                let kt_payload = decode_hex_utf8(cols[5]);
+
+                let (expected_id, expected_info): (&str, Vec<(String, String)>) = match case_name {
+                    "empty" => ("", Vec::new()),
+                    "push_basic" => (
+                        "push-42",
+                        vec![
+                            ("thread".to_owned(), "thr_99".to_owned()),
+                            ("sender".to_owned(), "Alice".to_owned()),
+                        ],
+                    ),
+                    "utf8_and_delimiters" => (
+                        "notif:id/🚀\0-1",
+                        vec![
+                            ("session".to_owned(), "ses_42:with:colons".to_owned()),
+                            ("url".to_owned(), "https://example.com/a?x=1&y=2#frag".to_owned()),
+                            ("empty_val".to_owned(), String::new()),
+                            (String::new(), "empty_key".to_owned()),
+                            ("special".to_owned(), "line1\nline2\r\nnull\0byte".to_owned()),
+                            ("unicode".to_owned(), "日本語 🚀 👨‍👩‍👧‍👦".to_owned()),
+                        ],
+                    ),
+                    "max_entries" => ("max-entries", max_entries_info.clone()),
+                    other => panic!("unexpected vector case: {other}"),
+                };
+
+                // Kotlin-encoded payload decodes cleanly in Rust and matches Rust's encoder byte-for-byte.
+                let decoded = decode_payload(&kt_payload).unwrap_or_else(|| {
+                    panic!("Rust decode_payload rejected Kotlin vector `{case_name}`")
+                });
+                assert_eq!(decoded.id, expected_id, "decoded id mismatch for `{case_name}`");
+                assert_eq!(decoded.info, expected_info, "decoded info mismatch for `{case_name}`");
+                assert_eq!(
+                    encode_payload(expected_id, &expected_info).as_deref(),
+                    Some(kt_payload.as_str()),
+                    "Kotlin and Rust encodings diverged for `{case_name}`",
+                );
+
+                // Full cold/warm tap extraction works with Kotlin's flags, payload, and fallback ID.
+                assert_eq!(kt_service_flags, tap_intent_flags(false));
+                assert_eq!(kt_activity_flags, tap_intent_flags(true));
+                assert_eq!(kt_req_code, request_code_for_id(expected_id));
+
+                let (extracted, dedup) = extract_tap(IntentTapInput {
+                    recreated: false,
+                    flags: kt_service_flags as u32,
+                    payload: Some(&kt_payload),
+                    fallback_id: Some(expected_id),
+                    action: None,
+                    nonce: Some("golden-nonce"),
+                })
+                .unwrap_or_else(|| panic!("extract_tap rejected Kotlin vector `{case_name}`"));
+                assert_eq!(extracted, decoded);
+                assert_eq!(dedup, tap_dedup_key(expected_id, None, Some("golden-nonce")));
+                assert!(dedup.is_some());
+
+                // Action button extra propagates to Click::action() without breaking dedup.
+                let (with_action, action_dedup) = extract_tap(IntentTapInput {
+                    recreated: false,
+                    flags: kt_service_flags as u32,
+                    payload: Some(&kt_payload),
+                    fallback_id: Some(expected_id),
+                    action: Some("reply"),
+                    nonce: Some("golden-nonce"),
+                })
+                .expect("extract_tap with action");
+                assert_eq!(with_action.id, expected_id);
+                assert_eq!(with_action.action(), Some("reply"));
+                assert_eq!(
+                    action_dedup,
+                    tap_dedup_key(expected_id, Some("reply"), Some("golden-nonce")),
+                );
+
+                payload_cases_seen += 1;
+            }
+            Some("PENDING_FLAGS") => {
+                assert_eq!(cols.len(), 3);
+                let api: i32 = cols[1].parse().expect("valid api level");
+                let kt_flags: i32 = cols[2].parse().expect("valid pending flags");
+                assert_eq!(kt_flags, pending_intent_flags(api), "pending flags for API {api}");
+                pending_flags_seen += 1;
+            }
+            other => panic!("unexpected vector record: {other:?}"),
+        }
+    }
+    assert_eq!(payload_cases_seen, 4, "expected all 4 Kotlin golden payload vectors");
+    assert_eq!(pending_flags_seen, 5, "expected all 5 PendingIntent API-level vectors");
+}

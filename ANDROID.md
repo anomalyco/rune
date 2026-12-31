@@ -28,6 +28,7 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `RuneShare` / `RuneShareProvider`: drives `Tx::share` through `Intent.createChooser` (reporting `EXTRA_CHOSEN_COMPONENT` via a one-shot `PendingIntent` broadcast receiver and `Ok(None)` on dismissal or unreported outcomes after a 120 ms settle window), surviving configuration changes across `RuneActivity`/`RuneView` recreation and serving shared files read-only via opaque 128-bit tokens.
   - `RuneCredentials`: backs `rune::credentials::Credentials::system()` with a non-exportable `AndroidKeyStore` AES-256-GCM key (fresh random 96-bit IV per write, canonical `(service, account)` GCM AAD) and `MODE_PRIVATE` `SharedPreferences` (`dev.rune.credentials.v1`). Apps enabling Android Auto Backup should exclude `dev.rune.credentials.v1.xml` because Keystore keys do not transfer across devices; unrecoverable or tampered blobs surface cleanly as `CredentialError::Failed`.
   - `RuneAppWidget`: process-wide AndroidX-free bridge for `rune::android::{request_widget_update, notify_widget_view_data_changed}`, broadcasting explicit `AppWidgetManager.ACTION_APPWIDGET_UPDATE` intents and notifying collection views from any Rust thread.
+  - `RuneNotifications` / `RuneNotificationPayload`: AndroidX-free, native-library-free helper (`RuneNotifications.tapIntent`, `RuneNotifications.buildTapIntent`) for app-owned background services (such as `FirebaseMessagingService`) to build notification tap `PendingIntent`s that `RuneActivity` / `RuneView.handleNotificationIntent` deliver to `rune_notify::on_click` with full `id` and `info` on both cold and warm starts.
   - `RuneDeviceSignals`: opt-in, AndroidX-free listener helper for `App::on_shake` (`SensorManager` `TYPE_ACCELEROMETER` at `SENSOR_DELAY_UI`, registered only while subscribed and resumed, unregistered on pause/stop/teardown) and `App::on_screenshot` (Android 14+ / API 34+ `Activity.registerScreenCaptureCallback`, registered only while subscribed, started, and `android.permission.DETECT_SCREEN_CAPTURE` is granted; no-op on older API levels or when the permission is omitted).
   - `RuneMediaPlayer` / `RuneHlsEngine`: AndroidX-free hardware video and audio playback via `MediaExtractor` + `MediaCodec` + `ImageReader` + `AudioTrack` for progressive files/streams, with automatic routing to Android's framework `MediaPlayer` (`NuPlayer`) + `ImageReader` on an owned `HandlerThread` for HLS playlists (`.m3u8` fast path plus bounded HTTP manifest sniffing on `MediaExtractor` `IOException`, supporting live streams, ABR resolution changes, metadata probing, and still-frame decoding without Gradle or Media3/AndroidX AARs).
 - **Document picker (`Tx::pick_file`, `Tx::pick_files`, `Tx::pick_save_file`)**:
@@ -334,6 +335,34 @@ class InboxWidgetProvider : AppWidgetProvider() {
 
 - **Thread safety & no-op behavior**: `request_widget_update` and `notify_widget_view_data_changed` use a process-wide cached `RuneAppWidget` bridge initialized on the UI thread inside `RuneView`, so background `rune::task::spawn` calls never run `FindClass` on a worker thread. Both return `false` cleanly if no widget instances are pinned, the provider class name is invalid, or `RuneView` has not initialized yet.
 - **No AndroidX required**: the pattern uses only framework `android.appwidget.*` APIs and works directly with `rune android build` (`sources = ["android/src"]`, `res = "android/res"`).
+
+### Push service notifications (`RuneNotifications`)
+
+When an app-owned Kotlin `Service` (such as a `FirebaseMessagingService`) posts a notification in a cold-started process before `RuneView` exists or the Rust `.so` is loaded, build its tap `PendingIntent` with `dev.rune.RuneNotifications.tapIntent`:
+
+```kotlin
+import android.app.Notification
+import android.app.NotificationManager
+import dev.rune.RuneActivity
+import dev.rune.RuneNotifications
+
+val tap = RuneNotifications.tapIntent(
+    context = this,
+    activity = RuneActivity::class.java,
+    id = messageId,
+    info = remoteMessage.data,
+)
+val notif = Notification.Builder(this, channelId)
+    .setSmallIcon(R.drawable.ic_notification)
+    .setContentTitle(title)
+    .setContentText(body)
+    .setAutoCancel(true)
+    .setContentIntent(tap)
+    .build()
+getSystemService(NotificationManager::class.java).notify(messageId, 0, notif)
+```
+
+`RuneNotifications.tapIntent` (and `RuneNotifications.buildTapIntent` when you need the raw `Intent`) needs no native library or AndroidX, owns Rune's notification extra keys, per-post deduplication nonce, API-level flags, and `rn1:` length-prefixed payload encoding, and throws `IllegalArgumentException` if `info` exceeds 256 entries or 64 KiB of encoded UTF-8 bytes. Taps reach `rune_notify::on_click` with the same `id` and `info` on both cold starts (`RuneActivity.onCreate`) and warm starts (`RuneActivity.onNewIntent`).
 
 ### Clipboard image copy (`RuneClipboardProvider`)
 

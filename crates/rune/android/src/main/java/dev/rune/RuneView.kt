@@ -3827,10 +3827,10 @@ open class RuneView @JvmOverloads constructor(
 
         /** `Activity.requestPermissions` code matching `rune-notify`'s `REQUEST_CODE_POST_NOTIFICATIONS`. */
         const val REQUEST_CODE_POST_NOTIFICATIONS: Int = 0x5257
-        private const val EXTRA_NOTIFICATION_ID: String = "dev.rune.notify.NOTIFICATION_ID"
-        private const val EXTRA_NOTIFICATION_PAYLOAD: String = "dev.rune.notify.NOTIFICATION_PAYLOAD"
-        private const val EXTRA_NOTIFICATION_ACTION: String = "dev.rune.notify.NOTIFICATION_ACTION"
-        private const val EXTRA_NOTIFICATION_NONCE: String = "dev.rune.notify.NOTIFICATION_NONCE"
+        private const val EXTRA_NOTIFICATION_ID: String = RuneNotificationPayload.EXTRA_NOTIFICATION_ID
+        private const val EXTRA_NOTIFICATION_PAYLOAD: String = RuneNotificationPayload.EXTRA_NOTIFICATION_PAYLOAD
+        private const val EXTRA_NOTIFICATION_ACTION: String = RuneNotificationPayload.EXTRA_NOTIFICATION_ACTION
+        private const val EXTRA_NOTIFICATION_NONCE: String = RuneNotificationPayload.EXTRA_NOTIFICATION_NONCE
 
         @Volatile
         private var stagedNotificationLaunchRecreated: Boolean = false
