@@ -42,6 +42,14 @@ use crate::window::WindowId;
 #[derive(Debug)]
 pub(crate) enum QueuedEvent {
     Window { window_id: WindowId, event: WindowEvent },
+    /// Window event delivered with scoped [`crate::platform::stylus::StylusTelemetry`] so
+    /// `WindowEvent` stays unchanged and ordinary mouse/touch events pay zero overhead.
+    #[cfg(feature = "wayland-full")]
+    WindowWithStylus {
+        window_id: WindowId,
+        event: WindowEvent,
+        stylus: crate::platform::stylus::StylusTelemetry,
+    },
     #[cfg(any(feature = "wayland-full", feature = "x11"))]
     Device { device_id: DeviceId, event: DeviceEvent },
     /// Keeps `InnerSizeWriter`'s shared cell alive across `ScaleFactorChanged` delivery so the
@@ -66,6 +74,16 @@ impl EventSink {
 
     pub(crate) fn push_window_event(&mut self, event: WindowEvent, window_id: WindowId) {
         self.events.push_back(QueuedEvent::Window { window_id, event });
+    }
+
+    #[cfg(feature = "wayland-full")]
+    pub(crate) fn push_window_event_with_stylus(
+        &mut self,
+        event: WindowEvent,
+        window_id: WindowId,
+        stylus: crate::platform::stylus::StylusTelemetry,
+    ) {
+        self.events.push_back(QueuedEvent::WindowWithStylus { window_id, event, stylus });
     }
 
     /// Enqueues [`WindowEvent::Resized`] while dropping any earlier superseded queued resize for

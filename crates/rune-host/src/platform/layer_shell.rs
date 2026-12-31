@@ -60,6 +60,7 @@ use keymap::{key_event, key_modifier_state, key_mods, unmodified_text};
 use keymap::feed_compose;
 
 #[doc(hidden)] pub enum Input {
+    PointerTelemetry(Option<crate::el::PointerTelemetry>),
     Move(f32, f32), Leave, Cancel, Button(bool), Secondary(bool), ExtraButton(crate::PointerButton, bool),
     Wheel(crate::input::host_events::WheelInput),
     Pinch { delta: f64, phase: crate::GesturePhase, cancelled: bool },

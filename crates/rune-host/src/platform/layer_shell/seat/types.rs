@@ -69,6 +69,7 @@ use crate::platform::layer_shell_machine::{keyboard, pointer};
 /// Thread-safe input event routed from a shared `wl_seat` to one registered `LayerSurface`.
 #[derive(Clone, Debug)]
 #[doc(hidden)] pub enum RoutedSeatEvent {
+    PointerTelemetry(Option<crate::el::PointerTelemetry>),
     PointerEnterOverlay { seat: u32, serial: u32, x: f32, y: f32 },
     PointerEnterCatcher { seat: u32, output: u32, x: f32, y: f32 },
     PointerMotion { seat: u32, target: PointerTarget, x: f32, y: f32 },

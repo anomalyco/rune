@@ -147,6 +147,8 @@ impl OverlayCore {
             last_pointer: None,
             position_owner: input::PositionOwner::Managed,
             pointer_owner: pointer_inject::PointerOwnership::Idle,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            layer_pointer_telemetry: None,
             prewarm_effects: crate::PrewarmEffects::NONE,
             prewarm_shaders: Vec::new(),
             terminal_loss: crate::render::loss_latch::TerminalLoss::new(

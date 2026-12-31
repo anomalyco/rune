@@ -21,7 +21,7 @@ use rune_wayland::wp::tablet::zv2::client::{
     zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2,
     zwp_tablet_pad_v2::{self, ZwpTabletPadV2},
     zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
-    zwp_tablet_tool_v2::{self, ButtonState, ZwpTabletToolV2},
+    zwp_tablet_tool_v2::{self, ButtonState, Type as ToolType, ZwpTabletToolV2},
     zwp_tablet_v2::{self, ZwpTabletV2},
 };
 use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child};
@@ -30,6 +30,7 @@ use crate::cursor::Cursor;
 use crate::event::{
     ElementState, MouseScrollSource, TouchPhase, WindowEvent,
 };
+use crate::platform::stylus::StylusToolKind;
 use crate::unix::EventSink;
 use crate::window::WindowId;
 
@@ -272,21 +273,22 @@ fn apply_tool_actions(
                     window_id,
                 );
             }
-            ToolAction::Motion { window_id, position, time_ms } => {
+            ToolAction::Motion { window_id, position, time_ms, stylus } => {
                 let Some(win) = state.windows.get(&window_id) else {
                     continue;
                 };
                 let scale = win.lock().unwrap_or_else(PoisonError::into_inner).scale_factor;
-                state.events_sink.push_window_event(
+                state.events_sink.push_window_event_with_stylus(
                     WindowEvent::CursorMoved {
                         device_id: WAYLAND_DEVICE_ID,
                         position: position.to_physical(scale),
                         time: Some(Duration::from_millis(u64::from(time_ms))),
                     },
                     window_id,
+                    stylus,
                 );
             }
-            ToolAction::Button { window_id, serial, button, pressed, time_ms } => {
+            ToolAction::Button { window_id, serial, button, pressed, time_ms, stylus } => {
                 let Some(win) = state.windows.get(&window_id) else {
                     continue;
                 };
@@ -310,7 +312,7 @@ fn apply_tool_actions(
                 }
                 let el_state =
                     if pressed { ElementState::Pressed } else { ElementState::Released };
-                state.events_sink.push_window_event(
+                state.events_sink.push_window_event_with_stylus(
                     WindowEvent::MouseInput {
                         device_id: WAYLAND_DEVICE_ID,
                         state: el_state,
@@ -318,6 +320,7 @@ fn apply_tool_actions(
                         time: Some(Duration::from_millis(u64::from(time_ms))),
                     },
                     window_id,
+                    stylus,
                 );
             }
             ToolAction::Wheel { window_id, delta, time_ms } => {
@@ -387,13 +390,14 @@ impl Dispatch<ZwpTabletSeatV2, TabletSeatData> for WaylandState {
             zwp_tablet_seat_v2::Event::ToolAdded { id } => {
                 let shape_device = shape_mgr.as_ref().map(|m| m.get_tablet_tool_v2(&id, qh, ()));
                 let tool_id = id.id();
+                let pointer_id = u64::from(tool_id.protocol_id());
                 ts.tools.insert(
                     tool_id,
                     TabletToolState {
                         tool: id,
                         shape_device,
                         wire_surface: None,
-                        machine: TabletToolMachine::default(),
+                        machine: TabletToolMachine::with_pointer_id(pointer_id),
                     },
                 );
             }
@@ -488,14 +492,39 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandState {
                     tool.machine.on_up();
                 }
             }
+            zwp_tablet_tool_v2::Event::Type { tool_type: WEnum::Value(kind) } => {
+                let mapped = match kind {
+                    ToolType::Eraser => StylusToolKind::Eraser,
+                    ToolType::Mouse | ToolType::Lens => StylusToolKind::Mouse,
+                    _ => StylusToolKind::Pen,
+                };
+                if let Some(tool) = state.seats.get_mut(&seat_id).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
+                    tool.machine.on_tool_kind(mapped);
+                }
+            }
             zwp_tablet_tool_v2::Event::Motion { x, y } => {
-                if let Some(tool) = state
-                    .seats
-                    .get_mut(&seat_id)
-                    .and_then(|s| s.tablet_seat.as_mut())
-                    .and_then(|ts| ts.tools.get_mut(&tool_id))
-                {
+                if let Some(tool) = state.seats.get_mut(&seat_id).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
                     tool.machine.on_motion(x, y);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Pressure { pressure } => {
+                if let Some(tool) = state.seats.get_mut(&seat_id).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
+                    tool.machine.on_pressure(pressure);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Tilt { tilt_x, tilt_y } => {
+                if let Some(tool) = state.seats.get_mut(&seat_id).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
+                    tool.machine.on_tilt(tilt_x, tilt_y);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Rotation { degrees } => {
+                if let Some(tool) = state.seats.get_mut(&seat_id).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
+                    tool.machine.on_rotation(degrees);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Slider { position } => {
+                if let Some(tool) = state.seats.get_mut(&seat_id).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
+                    tool.machine.on_slider(position);
                 }
             }
             zwp_tablet_tool_v2::Event::Wheel { degrees, clicks } => {

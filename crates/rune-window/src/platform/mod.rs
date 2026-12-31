@@ -5,6 +5,7 @@
 
 pub mod macos;
 mod macos_quit_key;
+pub mod stylus;
 pub mod wayland;
 pub mod wayland_color;
 pub mod web;

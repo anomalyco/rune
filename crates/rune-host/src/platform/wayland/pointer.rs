@@ -292,3 +292,36 @@ fn window_output_id(window: &winit::window::Window) -> Option<u32> {
     let Some((display, owner)) = window_wayland_ids(window) else { return };
     clear_focus(display, owner);
 }
+
+/// Converts a `rune-window` [`winit::platform::stylus::StylusTelemetry`] snapshot into Rune's
+/// W3C Pointer Events Level 3 [`crate::el::PointerTelemetry`].
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[inline]
+#[doc(hidden)] pub fn stylus_to_pointer_telemetry(
+    s: winit::platform::stylus::StylusTelemetry,
+) -> crate::el::PointerTelemetry {
+    use winit::platform::stylus::StylusToolKind;
+    if s.tool == StylusToolKind::Mouse {
+        return crate::el::PointerTelemetry::mouse_with_id(s.pointer_id);
+    }
+    let mut metrics = crate::PointerMetrics::new()
+        .with_tilt(s.tilt_x, s.tilt_y)
+        .with_twist(s.twist)
+        .with_eraser(s.tool == StylusToolKind::Eraser)
+        .with_barrel(s.barrel);
+    if let Some(p) = s.pressure {
+        metrics = metrics.with_pressure(p);
+    }
+    if let Some(tp) = s.tangential_pressure {
+        metrics = metrics.with_tangential_pressure(tp);
+    }
+    crate::el::PointerTelemetry::pen(s.pointer_id, Some(metrics)).sanitized()
+}
+
+/// Returns the converted [`crate::el::PointerTelemetry`] scoped to the Wayland `WindowEvent`
+/// currently being dispatched on this thread, or `None` for ordinary mouse/touch events.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[inline]
+#[doc(hidden)] pub fn current_stylus_telemetry() -> Option<crate::el::PointerTelemetry> {
+    winit::platform::stylus::current_stylus_telemetry().map(stylus_to_pointer_telemetry)
+}

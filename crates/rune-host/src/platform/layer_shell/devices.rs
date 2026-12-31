@@ -12,6 +12,9 @@ impl State {
         event: RoutedSeatEvent,
     ) {
         match event {
+            RoutedSeatEvent::PointerTelemetry(telemetry) => {
+                self.input.push(Input::PointerTelemetry(telemetry));
+            }
             RoutedSeatEvent::PointerEnterOverlay { seat, serial, x, y } => {
                 if let Some(prev) = self.pointer_over.get(&seat).and_then(|o| o.catcher_output()) {
                     self.step_catcher_gesture_on(seat, prev, outside_machine::GestureEvent::PointerLeave);

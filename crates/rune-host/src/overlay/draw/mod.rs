@@ -136,34 +136,48 @@ impl OverlayCore {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub fn surface_input(&mut self, app: &mut dyn OverlayApp, input: crate::platform::layer_shell::Input) {
         use crate::platform::layer_shell::Input;
-        let _input = (!matches!(input, Input::Focus(_) | Input::EnteredKeys(_) | Input::ClearEnteredKeys(_))
+        let _input = (!matches!(input, Input::Focus(_) | Input::EnteredKeys(_) | Input::ClearEnteredKeys(_) | Input::PointerTelemetry(_))
             && !(matches!(input, Input::Ime(_)) && !self.options.keys.takes_keys()))
             .then(crate::input::time::arrived_now);
         match input {
+            Input::PointerTelemetry(telemetry) => {
+                self.layer_pointer_telemetry = telemetry;
+                return;
+            }
             Input::Move(x, y) => {
+                let prev = app.rt_mut().replace_pointer_telemetry(self.layer_pointer_telemetry);
                 self.native_surface_move(app, x, y);
+                let _ = app.rt_mut().replace_pointer_telemetry(prev);
                 return;
             }
             Input::Leave => {
+                self.layer_pointer_telemetry = None;
                 self.native_pointer_leave(app);
                 return;
             }
             Input::Cancel => {
+                self.layer_pointer_telemetry = None;
                 self.dispatch_pointer(app, pointer_inject::InputSource::Native, crate::PointerInput::Cancel);
                 return;
             }
             Input::Button(down) => {
+                let prev = app.rt_mut().replace_pointer_telemetry(self.layer_pointer_telemetry);
                 self.native_button(app, crate::PointerButton::Primary, down);
+                let _ = app.rt_mut().replace_pointer_telemetry(prev);
                 if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
                 return;
             }
             Input::Secondary(down) => {
+                let prev = app.rt_mut().replace_pointer_telemetry(self.layer_pointer_telemetry);
                 self.native_button(app, crate::PointerButton::Secondary, down);
+                let _ = app.rt_mut().replace_pointer_telemetry(prev);
                 if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
                 return;
             }
             Input::ExtraButton(button, down) => {
+                let prev = app.rt_mut().replace_pointer_telemetry(self.layer_pointer_telemetry);
                 self.native_button(app, button, down);
+                let _ = app.rt_mut().replace_pointer_telemetry(prev);
                 if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
                 return;
             }

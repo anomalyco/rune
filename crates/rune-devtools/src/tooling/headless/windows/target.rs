@@ -2,7 +2,7 @@
 //! the order windows are probed in, and the live window the script drives.
 
 use super::*;
-use crate::tooling::{Ev, Kind, Pos, script_point};
+use crate::tooling::{Ev, Pos, script_point};
 
 impl WindowPool {
     /// Switches the active script window to the live window keyed `key`.
@@ -91,7 +91,7 @@ impl WindowPool {
                     self.find_key_window(key)
                 }
             }
-            _ if matches!(e.kind, Kind::Move) || e.kind.is_up() => {
+            _ if e.kind.is_move() || e.kind.is_up() => {
                 self.pointer_captured.unwrap_or_else(|| self.default_target())
             }
             _ => self.default_target(),
