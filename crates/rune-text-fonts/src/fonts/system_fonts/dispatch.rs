@@ -34,13 +34,12 @@ use super::{blobs, platform};
 pub fn empty_fallback_result(job: &FallbackJob) -> FallbackResult {
     match job {
         #[cfg(not(windows))]
-        FallbackJob::Symbols { .. } => FallbackResult::Symbols {
+        FallbackJob::Symbols { .. } => FallbackResult::Symbols { entries: Vec::new() },
+        FallbackJob::Emoji => FallbackResult::Emoji {
             entries: Vec::new(),
             #[cfg(all(unix, not(target_vendor = "apple")))]
-            emoji: None,
+            fallback: None,
         },
-        #[cfg(any(windows, target_vendor = "apple"))]
-        FallbackJob::Emoji => FallbackResult::Emoji { entries: Vec::new() },
         FallbackJob::Math => FallbackResult::Math { entries: Vec::new() },
         FallbackJob::Script { index, also_mono_scripts, .. } => FallbackResult::Script {
             index: *index,
@@ -155,6 +154,13 @@ fn try_cached_fallback_emoji() -> Option<Option<(String, Vec<PreloadedFont>)>> {
     let files = super::android::try_cached_emoji_files()?;
     if files.is_empty() { return Some(None); }
     Some(Some((String::new(), blobs::try_cached_paths(&files)?)))
+}
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+pub(super) fn fallback_emoji_paths() -> Option<(String, Vec<PathBuf>)> { super::fontconfig::emoji() }
+#[cfg(target_os = "android")]
+pub(super) fn fallback_emoji_paths() -> Option<(String, Vec<PathBuf>)> {
+    let fs = super::android::emoji_files();
+    (!fs.is_empty()).then(|| (String::new(), fs))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -281,46 +287,40 @@ impl FontState {
     }
 
     #[cfg(not(windows))]
-    pub fn finish_symbol_families(
-        &mut self,
-        entries: FontSource,
-        #[cfg(all(unix, not(target_vendor = "apple")))]
-        fallback_emoji: Option<Option<(String, FontSource)>>,
-    ) -> bool {
+    pub fn finish_symbol_families(&mut self, entries: FontSource) -> bool {
         let was_pending = self.fallbacks.async_load.mark_loaded(FallbackSlot::Symbols);
         self.fallbacks.symbols = true;
         self.load_font_source(entries);
-        #[cfg(target_vendor = "apple")]
+        #[cfg(not(target_arch = "wasm32"))]
         for name in self.present_font_families(SYMBOL_FAMILIES) { self.push_symbol_family(name, false); }
-        #[cfg(not(target_vendor = "apple"))]
+        #[cfg(target_arch = "wasm32")]
         {
             self.symbol_families = self.present_font_families(SYMBOL_FAMILIES);
             self.emoji = self.symbol_families.iter().copied().find(|f| f.contains("Emoji"));
-            #[cfg(all(unix, not(target_vendor = "apple")))]
-            if self.emoji.is_none() {
-                let emoji = fallback_emoji.unwrap_or_else(|| {
-                    #[cfg(not(target_os = "android"))]
-                    { super::fontconfig::emoji().map(|(f, fs)| (f, FontSource::Paths(fs))) }
-                    #[cfg(target_os = "android")]
-                    {
-                        let fs = super::android::emoji_files();
-                        (!fs.is_empty()).then(|| (String::new(), FontSource::Paths(fs)))
-                    }
-                });
-                if let Some((family, emoji_src)) = emoji { self.add_fallback_emoji_source(&family, emoji_src); }
-            }
         }
         was_pending
     }
 
-    #[cfg(any(windows, target_vendor = "apple"))]
-    pub fn finish_emoji_families(&mut self, source: FontSource) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_emoji_families(
+        &mut self,
+        source: FontSource,
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        fallback_emoji: Option<Option<(String, FontSource)>>,
+    ) -> bool {
         let was_pending = self.fallbacks.async_load.mark_loaded(FallbackSlot::Emoji);
         self.fallbacks.asked.insert('\u{FE0F}');
-        #[cfg(target_vendor = "apple")]
+        #[cfg(not(windows))]
         {
             self.load_font_source(source);
             for name in self.present_font_families(super::EMOJI_FAMILIES) { self.push_symbol_family(name, true); }
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            if self.emoji.is_none() {
+                let emoji = fallback_emoji.unwrap_or_else(|| {
+                    fallback_emoji_paths().map(|(f, fs)| (f, FontSource::Paths(fs)))
+                });
+                if let Some((family, emoji_src)) = emoji { self.add_fallback_emoji_source(&family, emoji_src); }
+            }
         }
         #[cfg(windows)]
         {
@@ -493,60 +493,60 @@ impl FontState {
             return false;
         }
         let query_names = symbol_query_names(self.fallbacks.slot_fallback);
-        #[cfg(all(unix, not(target_vendor = "apple")))]
-        let cached = try_cached_family_entries(query_names).and_then(|e| {
-            let em = try_cached_fallback_emoji()?.map(|(f, fs)| (f, FontSource::Preloaded(fs)));
-            Some((FontSource::Preloaded(e), Some(em)))
-        });
-        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
-        let cached = try_cached_family_entries(query_names).map(FontSource::Preloaded);
         self.resolve_three_tier(
             Some(FallbackSlot::Symbols),
             (),
-            cached,
+            try_cached_family_entries(query_names).map(FontSource::Preloaded),
             #[cfg(not(target_arch = "wasm32"))]
             |ts, ()| {
                 if emoji_wanted { ts.fallbacks.async_load.emoji_wanted_with_symbols = true; }
                 FallbackJob::Symbols { #[cfg(target_vendor = "apple")] skip_slot_prefix: ts.fallbacks.slot_fallback }
             },
-            |()| {
-                let entries = FontSource::Paths(super::platform::family_files(query_names));
-                #[cfg(all(unix, not(target_vendor = "apple")))]
-                { (entries, None) }
-                #[cfg(not(all(unix, not(target_vendor = "apple"))))]
-                entries
-            },
-            |ts, data| {
-                #[cfg(all(unix, not(target_vendor = "apple")))]
-                ts.finish_symbol_families(data.0, data.1);
-                #[cfg(not(all(unix, not(target_vendor = "apple"))))]
-                ts.finish_symbol_families(data);
-                false
-            },
+            |()| FontSource::Paths(super::platform::family_files(query_names)),
+            |ts, src| { ts.finish_symbol_families(src); false },
         )
     }
 
     pub fn load_emoji_maybe_async(&mut self) -> bool {
-        #[cfg(not(any(windows, target_vendor = "apple")))]
+        #[cfg(target_arch = "wasm32")]
         {
             let loaded = self.load_symbol_families_maybe_async(true);
             if loaded { self.fallbacks.asked.insert('\u{FE0F}'); }
             loaded
         }
-        #[cfg(any(windows, target_vendor = "apple"))]
+        #[cfg(not(target_arch = "wasm32"))]
         {
             if self.is_slot_pending(FallbackSlot::Emoji) { return false; }
-            #[cfg(target_vendor = "apple")]
+            #[cfg(not(windows))]
             let names = super::EMOJI_FAMILIES;
             #[cfg(windows)]
             let names = SYMBOL_FAMILIES;
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            let cached = try_cached_family_entries(names).and_then(|e| {
+                let em = if e.is_empty() { try_cached_fallback_emoji()?.map(|(f, fs)| (f, FontSource::Preloaded(fs))) } else { None };
+                Some((FontSource::Preloaded(e), Some(em)))
+            });
+            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+            let cached = try_cached_family_entries(names).map(FontSource::Preloaded);
             self.resolve_three_tier(
                 Some(FallbackSlot::Emoji),
                 (),
-                try_cached_family_entries(names).map(FontSource::Preloaded),
+                cached,
                 |_, ()| FallbackJob::Emoji,
-                |()| FontSource::Paths(super::platform::family_files(names)),
-                |ts, src| { ts.finish_emoji_families(src); false },
+                |()| {
+                    let entries = FontSource::Paths(super::platform::family_files(names));
+                    #[cfg(all(unix, not(target_vendor = "apple")))]
+                    { (entries, None) }
+                    #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+                    entries
+                },
+                |ts, data| {
+                    #[cfg(all(unix, not(target_vendor = "apple")))]
+                    ts.finish_emoji_families(data.0, data.1);
+                    #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+                    ts.finish_emoji_families(data);
+                    false
+                },
             )
         }
     }

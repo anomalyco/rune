@@ -120,9 +120,6 @@ fn cached_three_tier_hit_preserves_present_font_families_and_invalidation() {
 
     #[cfg(not(windows))]
     {
-        #[cfg(all(unix, not(target_vendor = "apple")))]
-        assert!(!state.finish_symbol_families(FontSource::Preloaded(Vec::new()), Some(None)));
-        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
         assert!(!state.finish_symbol_families(FontSource::Preloaded(Vec::new())));
         assert!(state.fallbacks.symbols);
         assert!(state.symbol_families.contains(&SYMBOL_FAMILIES[0]));
@@ -187,6 +184,169 @@ fn in_memory_faces_discovered_across_maybe_async_loaders() {
     assert!(state.installed_lists.contains("RuneDispatchInstalledCustom"));
     assert!(!state.installed.contains("runedispatchinstalledcustom"));
     assert!(!state.follow_async_fallbacks(("Inter", "Inter")));
+}
+
+#[test]
+fn linux_symbol_families_exclude_color_emoji() {
+    assert!(
+        !super::super::LINUX_SYMBOL_FAMILIES.iter().any(|f| f.contains("Emoji")),
+        "LINUX_SYMBOL_FAMILIES must stay monochrome so plain symbols defer emoji: {:?}",
+        super::super::LINUX_SYMBOL_FAMILIES,
+    );
+    assert_eq!(super::super::LINUX_EMOJI_FAMILIES, &["Noto Color Emoji"]);
+}
+
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+#[test]
+fn symbol_and_emoji_slots_load_independently_in_either_order() {
+    let sym = SYMBOL_FAMILIES[0];
+    let emoji = super::super::EMOJI_FAMILIES[0];
+    let finish_emoji = |state: &mut FontState| {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        { state.finish_emoji_families(FontSource::Preloaded(Vec::new()), Some(None)) }
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        { state.finish_emoji_families(FontSource::Preloaded(Vec::new())) }
+    };
+
+    // Symbols first, then emoji requested later.
+    let mut sym_first = FontState::empty();
+    register_named(&mut sym_first, sym);
+    register_named(&mut sym_first, emoji);
+    assert!(!sym_first.finish_symbol_families(FontSource::Preloaded(Vec::new())));
+    assert!(sym_first.fallbacks.symbols);
+    assert_eq!(sym_first.fallbacks.async_load.slots()[FallbackSlot::Symbols.index_for_test()], SlotLoadState::Loaded);
+    assert_eq!(sym_first.fallbacks.async_load.slots()[FallbackSlot::Emoji.index_for_test()], SlotLoadState::Idle);
+    assert_eq!(sym_first.emoji, None);
+    assert!(!sym_first.fallbacks.asked.contains(&'\u{FE0F}'));
+    assert_eq!(sym_first.symbol_families, vec![sym]);
+
+    assert!(!finish_emoji(&mut sym_first));
+    assert_eq!(sym_first.fallbacks.async_load.slots()[FallbackSlot::Emoji.index_for_test()], SlotLoadState::Loaded);
+    assert!(sym_first.fallbacks.asked.contains(&'\u{FE0F}'));
+    assert_eq!(sym_first.emoji, Some(emoji));
+    assert_eq!(sym_first.symbol_families, vec![sym, emoji]);
+
+    // Emoji first, then symbols: finishing symbols must keep emoji set and last.
+    let mut emoji_first = FontState::empty();
+    register_named(&mut emoji_first, sym);
+    register_named(&mut emoji_first, emoji);
+    assert!(!finish_emoji(&mut emoji_first));
+    assert!(!emoji_first.fallbacks.symbols);
+    assert_eq!(emoji_first.fallbacks.async_load.slots()[FallbackSlot::Symbols.index_for_test()], SlotLoadState::Idle);
+    assert_eq!(emoji_first.emoji, Some(emoji));
+    assert_eq!(emoji_first.symbol_families, vec![emoji]);
+
+    assert!(!emoji_first.finish_symbol_families(FontSource::Preloaded(Vec::new())));
+    assert!(emoji_first.fallbacks.symbols);
+    assert_eq!(emoji_first.emoji, Some(emoji));
+    assert_eq!(emoji_first.symbol_families, vec![sym, emoji]);
+
+    // Aborted/empty async emoji completion settles only the emoji slot.
+    let mut aborted = FontState::empty();
+    assert!(aborted.fallbacks.async_load.mark_pending(FallbackSlot::Emoji));
+    aborted.fallbacks.async_load.push_for_test(super::empty_fallback_result(&super::super::async_load::FallbackJob::Emoji));
+    if system_fonts_enabled() {
+        assert!(aborted.follow_async_fallbacks(("", "")));
+        assert_eq!(aborted.fallbacks.async_load.slots()[FallbackSlot::Emoji.index_for_test()], SlotLoadState::Loaded);
+        assert!(aborted.fallbacks.asked.contains(&'\u{FE0F}'));
+    } else {
+        assert!(!aborted.follow_async_fallbacks(("", "")));
+        assert_eq!(aborted.fallbacks.async_load.slots()[FallbackSlot::Emoji.index_for_test()], SlotLoadState::Idle);
+    }
+    assert_eq!(aborted.fallbacks.async_load.slots()[FallbackSlot::Symbols.index_for_test()], SlotLoadState::Idle);
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[test]
+fn generic_fallback_emoji_loads_only_on_emoji_slot_and_stays_last() {
+    let sym = SYMBOL_FAMILIES[0];
+    let mut state = FontState::empty();
+    register_named(&mut state, sym);
+    register_named(&mut state, "Twemoji");
+
+    // Emoji arrives first via generic fallback (no "Emoji" in the name).
+    assert!(state.fallbacks.async_load.mark_pending(FallbackSlot::Emoji));
+    state.fallbacks.async_load.push_for_test(super::super::async_load::FallbackResult::Emoji {
+        entries: Vec::new(),
+        fallback: Some(Box::new(("Twemoji".to_owned(), Vec::new()))),
+    });
+    if !system_fonts_enabled() {
+        return;
+    }
+    assert!(state.follow_async_fallbacks(("", "")));
+    assert_eq!(state.emoji, Some("Twemoji"));
+    assert_eq!(state.symbol_families, vec!["Twemoji"]);
+    assert!(!state.fallbacks.symbols);
+
+    // Later symbol arrival inserts monochrome families ahead of Twemoji.
+    assert!(state.fallbacks.async_load.mark_pending(FallbackSlot::Symbols));
+    state.fallbacks.async_load.push_for_test(super::super::async_load::FallbackResult::Symbols {
+        entries: Vec::new(),
+    });
+    assert!(state.follow_async_fallbacks(("", "")));
+    assert!(state.fallbacks.symbols);
+    assert_eq!(state.emoji, Some("Twemoji"));
+    assert_eq!(state.symbol_families, vec![sym, "Twemoji"]);
+}
+
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+#[test]
+fn plain_arrows_and_symbols_defer_emoji_until_emoji_requested() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
+    if !system_fonts_enabled() {
+        return;
+    }
+    let sym = SYMBOL_FAMILIES[0];
+    let emoji = super::super::EMOJI_FAMILIES[0];
+    let style = rune_core::tok::TextStyle::new(16.0, 400.0);
+    let empty_mono = rune_text_types::span::map::SpanMap::empty();
+
+    for sample in ["\u{2192}", "\u{2713}", "\u{2194}", "\u{27A1}", "\u{27A1}\u{FE0E}"] {
+        let mut routes = Vec::new();
+        fallback::routes_into(sample, &mut routes);
+        assert!(
+            !routes.iter().any(|(_, r)| *r == fallback::Route::Emoji),
+            "plain text-presentation symbol {sample:?} must not route as emoji: {routes:?}",
+        );
+    }
+
+    for trigger in ["\u{1F642}", "\u{27A1}\u{FE0F}"] {
+        let mut state = FontState::empty();
+        // Inter covers `→` (U+2192) and `✓` (U+2713), so registering it under `sym` satisfies
+        // the symbol fallback without hitting per-character OS fallback.
+        register_named(&mut state, sym);
+        register_named(&mut state, emoji);
+
+        for plain in ["\u{2192}", "\u{2713}"] {
+            let mut routes = Vec::new();
+            fallback::routes_into(plain, &mut routes);
+            state.load_fallbacks(("", ""), plain, style, &[], &empty_mono, &[], &routes, None);
+            assert!(state.fallbacks.symbols, "expected symbol families loaded for {plain:?}");
+            assert_eq!(
+                state.fallbacks.async_load.slots()[FallbackSlot::Emoji.index_for_test()],
+                SlotLoadState::Idle,
+                "plain symbol {plain:?} must leave the emoji slot idle",
+            );
+            assert_eq!(state.emoji, None, "plain symbol {plain:?} must not set emoji family");
+            assert!(!state.fallbacks.asked.contains(&'\u{FE0F}'));
+            assert!(!state.symbol_families.contains(&emoji));
+        }
+
+        let mut routes = Vec::new();
+        fallback::routes_into(trigger, &mut routes);
+        assert!(routes.iter().any(|(_, r)| *r == fallback::Route::Emoji));
+        state.load_fallbacks(("", ""), trigger, style, &[], &empty_mono, &[], &routes, None);
+        assert_eq!(
+            state.fallbacks.async_load.slots()[FallbackSlot::Emoji.index_for_test()],
+            SlotLoadState::Loaded,
+            "emoji {trigger:?} after symbols must still load the emoji slot",
+        );
+        assert!(state.fallbacks.asked.contains(&'\u{FE0F}'));
+        assert_eq!(state.emoji, Some(emoji));
+        let sym_pos = state.symbol_families.iter().position(|&f| f == sym);
+        let emoji_pos = state.symbol_families.iter().position(|&f| f == emoji);
+        assert!(sym_pos.is_some() && emoji_pos.is_some() && sym_pos < emoji_pos);
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

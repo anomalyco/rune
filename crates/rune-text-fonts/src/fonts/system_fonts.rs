@@ -158,8 +158,33 @@ pub const SYMBOL_FAMILIES: &[&str] = &["Segoe UI Emoji"];
 // without one of them, a Latin combining mark Inter lacks (U+0335, U+0322) draws as tofu.
 // Current Noto releases name Symbols 2 with a space ("Noto Sans Symbols 2"), while older packages
 // used "Noto Sans Symbols2"; list both so either matches fontique's family lookup.
-#[cfg_attr(any(target_vendor = "apple", windows, target_os = "android"), allow(dead_code))]
+// Colour emoji loads separately on demand via `FallbackSlot::Emoji` and sits last, matching Apple,
+// so plain text-presentation symbols (such as `→` or `✓`) do not map or copy the emoji font.
+#[cfg_attr(any(target_vendor = "apple", windows, target_os = "android", target_arch = "wasm32"), allow(dead_code))]
 pub const LINUX_SYMBOL_FAMILIES: &[&str] = &[
+    "DejaVu Sans",
+    "Noto Sans",
+    "Noto Sans Symbols 2",
+    "Noto Sans Symbols2",
+    "Noto Sans Symbols",
+    "DejaVu Sans Mono",
+];
+#[cfg_attr(any(target_vendor = "apple", windows, target_arch = "wasm32"), allow(dead_code))]
+pub const LINUX_EMOJI_FAMILIES: &[&str] = &["Noto Color Emoji"];
+#[cfg(all(unix, not(target_vendor = "apple")))]
+const EMOJI_FAMILIES: &[&str] = LINUX_EMOJI_FAMILIES;
+#[cfg(target_os = "android")]
+pub const SYMBOL_FAMILIES: &[&str] = &[
+    "Roboto",
+    "Noto Sans",
+    "Noto Sans Symbols 2",
+    "Noto Sans Symbols2",
+    "Noto Sans Symbols",
+];
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+pub const SYMBOL_FAMILIES: &[&str] = LINUX_SYMBOL_FAMILIES;
+#[cfg(not(any(unix, windows)))]
+pub const SYMBOL_FAMILIES: &[&str] = &[
     "DejaVu Sans",
     "Noto Sans",
     "Noto Sans Symbols 2",
@@ -168,17 +193,6 @@ pub const LINUX_SYMBOL_FAMILIES: &[&str] = &[
     "DejaVu Sans Mono",
     "Noto Color Emoji",
 ];
-#[cfg(target_os = "android")]
-pub const SYMBOL_FAMILIES: &[&str] = &[
-    "Roboto",
-    "Noto Sans",
-    "Noto Sans Symbols 2",
-    "Noto Sans Symbols2",
-    "Noto Sans Symbols",
-    "Noto Color Emoji",
-];
-#[cfg(not(any(target_vendor = "apple", windows, target_os = "android")))]
-pub const SYMBOL_FAMILIES: &[&str] = LINUX_SYMBOL_FAMILIES;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub const LINUX_SYMBOL_FONT_FILES: &[&str] = &[
     "dejavusans",

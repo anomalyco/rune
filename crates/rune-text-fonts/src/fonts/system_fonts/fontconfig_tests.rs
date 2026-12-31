@@ -31,7 +31,7 @@ fn preload_common_fallbacks_warms_path_caches_without_mapping_blobs() {
 
     let mut resolved = Vec::new();
 
-    for &name in super::super::LINUX_SYMBOL_FAMILIES {
+    for &name in super::super::LINUX_SYMBOL_FAMILIES.iter().chain(super::super::LINUX_EMOJI_FAMILIES) {
         let files = try_cached_family_files(&[name])
             .unwrap_or_else(|| panic!("family_cache missing {name} after prewarm"));
         push_unique(&mut resolved, files);

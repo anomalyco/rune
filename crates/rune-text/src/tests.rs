@@ -608,7 +608,8 @@ fn run_lookups_off_a_grapheme_start_find_nothing() {
 }
 
 /// Both current ("Noto Sans Symbols 2") and legacy ("Noto Sans Symbols2") Noto Symbols 2 family
-/// names match Linux's symbol fallback list and resolve before colour emoji.
+/// names match Linux's monochrome symbol fallback list, while colour emoji is listed separately
+/// in `LINUX_EMOJI_FAMILIES` and stays after them once pushed.
 #[test]
 fn linux_symbol_fallbacks_include_noto_sans_symbols_2() {
     use crate::fonts::blob::FontBlob as Blob;
@@ -622,9 +623,16 @@ fn linux_symbol_fallbacks_include_noto_sans_symbols_2() {
         collection.register_fonts(Blob::from_static(FONT), Some(FontInfoOverride { family_name: Some(family.to_owned()), ..Default::default() }));
         assert_eq!(system_fonts::present_families(&collection, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES), vec![family]);
     }
-    let pos = |name: &str| system_fonts::LINUX_SYMBOL_FAMILIES.iter().position(|f| *f == name);
-    assert!(pos("Noto Sans Symbols 2") < pos("Noto Color Emoji"));
-    assert!(pos("Noto Sans Symbols2") < pos("Noto Color Emoji"));
+    assert!(!system_fonts::LINUX_SYMBOL_FAMILIES.contains(&"Noto Color Emoji"));
+    assert_eq!(system_fonts::LINUX_EMOJI_FAMILIES, &["Noto Color Emoji"]);
+    let mut ts = TextSystem::empty();
+    ts.font_state.push_symbol_family_for_test("Noto Color Emoji", true);
+    ts.font_state.push_symbol_family_for_test("Noto Sans Symbols 2", false);
+    ts.font_state.push_symbol_family_for_test("Noto Sans Symbols2", false);
+    assert_eq!(
+        ts.font_state.symbol_families,
+        vec!["Noto Sans Symbols 2", "Noto Sans Symbols2", "Noto Color Emoji"],
+    );
 }
 
 /// Linux symbol fallbacks include Noto Sans right after DejaVu Sans so Latin combining marks
@@ -636,7 +644,8 @@ fn linux_symbol_fallbacks_include_noto_sans_after_dejavu() {
 
     const FONT: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
 
-    // Noto-only system (no DejaVu Sans): Noto Sans resolves ahead of symbol and emoji fonts.
+    // Noto-only system (no DejaVu Sans): Noto Sans resolves ahead of symbol fonts, and
+    // Noto Color Emoji is excluded until the separate emoji slot loads it.
     let mut noto_only = Collection::new();
     for family in ["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"] {
         noto_only.register_fonts(Blob::from_static(FONT), Some(FontInfoOverride { family_name: Some(family.to_owned()), ..Default::default() }));
@@ -644,7 +653,11 @@ fn linux_symbol_fallbacks_include_noto_sans_after_dejavu() {
     let aliases = fonts::aliases::FamilyAliases::default();
     assert_eq!(
         system_fonts::present_families(&noto_only, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
-        vec!["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"],
+        vec!["Noto Sans", "Noto Sans Symbols 2"],
+    );
+    assert_eq!(
+        system_fonts::present_families(&noto_only, &aliases, system_fonts::LINUX_EMOJI_FAMILIES),
+        vec!["Noto Color Emoji"],
     );
 
     // When DejaVu Sans is also installed, it stays ahead of Noto Sans.

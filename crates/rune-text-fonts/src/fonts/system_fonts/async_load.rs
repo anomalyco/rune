@@ -102,11 +102,11 @@ pub enum SlotLoadState {
 /// loads one of them leaves it `Idle`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FallbackSlot {
-    /// The system symbol families, with the emoji family they bring on some Linux systems.
+    /// The system symbol families (monochrome on native platforms; includes emoji on `wasm32`).
     #[cfg_attr(windows, allow(dead_code))]
     Symbols,
-    /// The emoji families, where the symbol families don't carry them.
-    #[cfg_attr(not(any(windows, target_vendor = "apple")), allow(dead_code))]
+    /// The colour emoji families, loaded separately from `Symbols` on native platforms.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Emoji,
     /// The math families.
     Math,
@@ -174,7 +174,6 @@ pub enum FallbackJob {
         #[cfg(target_vendor = "apple")]
         skip_slot_prefix: bool,
     },
-    #[cfg(any(windows, target_vendor = "apple"))]
     Emoji,
     Math,
     Script {
@@ -221,13 +220,13 @@ pub struct MissingCharsResult {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub enum FallbackResult {
     #[cfg(not(windows))]
-    Symbols {
+    Symbols { entries: Vec<PreloadedFont> },
+    #[cfg(not(target_arch = "wasm32"))]
+    Emoji {
         entries: Vec<PreloadedFont>,
         #[cfg(all(unix, not(target_vendor = "apple")))]
-        emoji: Option<Box<(String, Vec<PreloadedFont>)>>,
+        fallback: Option<Box<(String, Vec<PreloadedFont>)>>,
     },
-    #[cfg(any(windows, target_vendor = "apple"))]
-    Emoji { entries: Vec<PreloadedFont> },
     Math { entries: Vec<PreloadedFont> },
     Script {
         index: usize,
@@ -261,7 +260,7 @@ pub struct AsyncFallbacks {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] unresolved_jobs: usize,
     #[cfg(not(target_arch = "wasm32"))] promotable: Vec<(PendingJobKey, Weak<AtomicBool>)>,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))] deferred_promotable: Vec<(PendingJobKey, Arc<AtomicBool>)>,
-    #[cfg(not(windows))] #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] #[cfg_attr(target_vendor = "apple", allow(dead_code))]
+    #[cfg(not(windows))] #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub emoji_wanted_with_symbols: bool,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub fail_enqueue: bool,
@@ -382,7 +381,7 @@ impl AsyncFallbacks {
                 self.clear_pending(FallbackSlot::Symbols);
                 self.emoji_wanted_with_symbols = false;
             }
-            #[cfg(any(windows, target_vendor = "apple"))]
+            #[cfg(not(target_arch = "wasm32"))]
             FallbackResult::Emoji { .. } => self.clear_pending(FallbackSlot::Emoji),
             FallbackResult::Math { .. } => self.clear_pending(FallbackSlot::Math),
             FallbackResult::Script { index, mono_entries, .. } => {
@@ -417,7 +416,7 @@ impl AsyncFallbacks {
 
     /// Takes whether the symbol load also carried emoji, so the frame that registers the symbol
     /// families asks for U+FE0F too.
-    #[cfg(not(windows))] #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] #[cfg_attr(target_vendor = "apple", allow(dead_code))]
+    #[cfg(not(windows))] #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn take_emoji_wanted_with_symbols(&mut self) -> bool {
         std::mem::take(&mut self.emoji_wanted_with_symbols)
     }
@@ -541,29 +540,23 @@ fn run_job(job: FallbackJob) -> FallbackResult {
             let query_names = super::dispatch::symbol_query_names(skip_slot_prefix);
             #[cfg(not(target_vendor = "apple"))]
             let query_names = super::dispatch::symbol_query_names(false);
-            let entries = blobs::preload_paths(platform::family_files(query_names));
-            #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-            let emoji = super::fontconfig::emoji()
-                .map(|(family, files)| Box::new((family, blobs::preload_paths(files))));
-            #[cfg(target_os = "android")]
-            let emoji = {
-                let files = super::android::emoji_files();
-                (!files.is_empty()).then(|| Box::new((String::new(), blobs::preload_paths(files))))
-            };
-            FallbackResult::Symbols {
-                entries,
-                #[cfg(all(unix, not(target_vendor = "apple")))]
-                emoji,
-            }
+            FallbackResult::Symbols { entries: blobs::preload_paths(platform::family_files(query_names)) }
         }
-        #[cfg(any(windows, target_vendor = "apple"))]
         FallbackJob::Emoji => {
-            #[cfg(target_vendor = "apple")]
+            #[cfg(not(windows))]
             let files = platform::family_files(super::EMOJI_FAMILIES);
             #[cfg(windows)]
             let files = platform::family_files(super::SYMBOL_FAMILIES);
+            let entries = blobs::preload_paths(files);
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            let fallback = entries.is_empty()
+                .then(super::dispatch::fallback_emoji_paths)
+                .flatten()
+                .map(|(family, fs)| Box::new((family, blobs::preload_paths(fs))));
             FallbackResult::Emoji {
-                entries: blobs::preload_paths(files),
+                entries,
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                fallback,
             }
         }
         FallbackJob::Math => FallbackResult::Math {
@@ -708,29 +701,28 @@ impl FontState {
         let files_before = self.font_files.len();
         match result {
             #[cfg(not(windows))]
-            FallbackResult::Symbols {
-                entries,
-                #[cfg(all(unix, not(target_vendor = "apple")))]
-                emoji,
-            } => {
-                let was_pending = self.finish_symbol_families(
-                    FontSource::Preloaded(entries),
-                    #[cfg(all(unix, not(target_vendor = "apple")))]
-                    Some(emoji.map(|boxed| {
-                        let (f, e) = *boxed;
-                        (f, FontSource::Preloaded(e))
-                    })),
-                );
-                #[cfg(not(target_vendor = "apple"))]
+            FallbackResult::Symbols { entries } => {
+                let was_pending = self.finish_symbol_families(FontSource::Preloaded(entries));
+                #[cfg(target_arch = "wasm32")]
                 if self.fallbacks.async_load.take_emoji_wanted_with_symbols() {
                     self.fallbacks.asked.insert('\u{FE0F}');
                 }
                 was_pending || self.font_files.len() > files_before
             }
-            #[cfg(any(windows, target_vendor = "apple"))]
-            FallbackResult::Emoji { entries } => {
-                self.finish_emoji_families(FontSource::Preloaded(entries))
-                    || self.font_files.len() > files_before
+            #[cfg(not(target_arch = "wasm32"))]
+            FallbackResult::Emoji {
+                entries,
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                fallback,
+            } => {
+                self.finish_emoji_families(
+                    FontSource::Preloaded(entries),
+                    #[cfg(all(unix, not(target_vendor = "apple")))]
+                    Some(fallback.map(|boxed| {
+                        let (f, e) = *boxed;
+                        (f, FontSource::Preloaded(e))
+                    })),
+                ) || self.font_files.len() > files_before
             }
             FallbackResult::Math { entries } => {
                 let before = self.math.clone();
