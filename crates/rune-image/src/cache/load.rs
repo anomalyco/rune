@@ -36,6 +36,7 @@ pub(super) const fn fit_tag(fit: SurfaceFit) -> u8 {
         SurfaceFit::Fit => 0,
         SurfaceFit::Fill => 1,
         SurfaceFit::Stretch => 2,
+        SurfaceFit::ScaleDown => 3,
     }
 }
 
@@ -386,7 +387,7 @@ impl ImageCache {
 
     /// Like [`ImageCache::load_scaled`], but targets a rectangular logical box `size_pt`
     /// (`[width_pt, height_pt]`) at `scale` device pixels per point using `fit`
-    /// ([`SurfaceFit::Fit`], [`SurfaceFit::Fill`], or [`SurfaceFit::Stretch`]), decoding directly
+    /// ([`SurfaceFit::Fit`], [`SurfaceFit::Fill`], [`SurfaceFit::Stretch`], or [`SurfaceFit::ScaleDown`]), decoding directly
     /// to exact Retina physical dimensions while preserving the oriented source dimensions on
     /// [`Image::intrinsic_size`].
     ///
@@ -632,7 +633,7 @@ impl ImageCache {
 
     /// Like [`ImageCache::file_scaled`], but targets a rectangular logical box `size_pt`
     /// (`[width_pt, height_pt]`) at `scale` device pixels per point using `fit`
-    /// ([`SurfaceFit::Fit`], [`SurfaceFit::Fill`], or [`SurfaceFit::Stretch`]), decoding directly
+    /// ([`SurfaceFit::Fit`], [`SurfaceFit::Fill`], [`SurfaceFit::Stretch`], or [`SurfaceFit::ScaleDown`]), decoding directly
     /// to exact Retina physical dimensions while preserving the oriented source dimensions on
     /// [`Image::intrinsic_size`].
     ///

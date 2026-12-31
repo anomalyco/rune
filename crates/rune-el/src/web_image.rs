@@ -62,9 +62,9 @@ pub struct WebImageDraw {
     /// Enclosing rounded clips (`El::clip_rounded`, `El::clip_corners`) whose corner zones
     /// overlap the image, outermost to innermost.
     pub rounded_clips: Vec<WebImageClip>,
-    /// Aspect-ratio fit (`None` stretches to `rect`, `Some(SurfaceFit::Fit)` maps to
-    /// `object-fit: contain`, `Some(SurfaceFit::Fill)` maps to `object-fit: cover`). Ignored
-    /// when `unscaled` is true.
+    /// Aspect-ratio fit (`None` or `Some(SurfaceFit::Stretch)` maps to `object-fit: fill`,
+    /// `Some(SurfaceFit::Fit)` to `contain`, `Some(SurfaceFit::Fill)` to `cover`, and
+    /// `Some(SurfaceFit::ScaleDown)` to `scale-down`). Ignored when `unscaled` is true.
     pub fit: Option<crate::SurfaceFit>,
     /// Horizontal and vertical anchor (`El::surface_anchor`, CSS `object-position`).
     pub anchor: [crate::Align; 2],
@@ -107,8 +107,10 @@ impl El {
     }
 
     /// Like [`El::web_image`], keeping the image's aspect ratio: [`SurfaceFit::Fit`](crate::SurfaceFit::Fit)
-    /// maps to CSS `object-fit: contain`, and [`SurfaceFit::Fill`](crate::SurfaceFit::Fill) maps
-    /// to CSS `object-fit: cover`. Combine with [`El::surface_anchor`] to set `object-position`.
+    /// maps to CSS `object-fit: contain`, [`SurfaceFit::Fill`](crate::SurfaceFit::Fill) to
+    /// `object-fit: cover`, and [`SurfaceFit::ScaleDown`](crate::SurfaceFit::ScaleDown) to
+    /// `object-fit: scale-down` (`Stretch` maps to `fill`). Combine with [`El::surface_anchor`]
+    /// to set `object-position`.
     pub fn web_image_fit(self, url: impl Into<String>, fit: crate::SurfaceFit) -> Self {
         self.set_web_image(url.into(), Some(fit))
     }
@@ -138,6 +140,7 @@ impl El {
             None | Some(crate::SurfaceFit::Stretch) => "fill",
             Some(crate::SurfaceFit::Fit) => "contain",
             Some(crate::SurfaceFit::Fill) => "cover",
+            Some(crate::SurfaceFit::ScaleDown) => "scale-down",
         }
     }
 }

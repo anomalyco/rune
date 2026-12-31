@@ -11,7 +11,8 @@ pub enum Align {
 
 /// How an image or surface fits inside its element rectangle (`El::pixels_fit`,
 /// `El::native_surface`, `El::video`, `El::web_image_fit`): preserving its aspect ratio
-/// ([::Fit], [::Fill]) or stretching it to the rectangle ([::Stretch]).
+/// ([`Self::Fit`], [`Self::Fill`], [`Self::ScaleDown`]) or stretching it to the rectangle
+/// ([`Self::Stretch`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SurfaceFit {
     /// Scales uniformly so the whole image is visible, letterboxing or pillarboxing any spare
@@ -24,6 +25,11 @@ pub enum SurfaceFit {
     /// Scales each axis independently so the whole image fills the element rectangle exactly,
     /// ignoring its aspect ratio (`object-fit: fill`).
     Stretch,
+    /// Like [`Self::Fit`], but never enlarges past one texel per device pixel: an image that fits
+    /// inside the element draws at 1:1 (like `El::surface_unscaled`), and a larger one scales down
+    /// uniformly (`object-fit: scale-down` at display scale 1; CSS `object-fit: scale-down` in
+    /// `El::web_image_fit` and HTML export).
+    ScaleDown,
 }
 
 impl SurfaceFit {
@@ -311,7 +317,8 @@ const UNIT_SCALE_EPS: f32 = 1e-6;
 
 /// Where an image of `size` texels draws in `rect` ([x, y, w, h], device pixels) and which window
 /// of it shows, as fractions [x0, y0, x1, y1]. `None` and `Stretch` draw across the whole
-/// rect; `Fit` letterboxes (on whole pixels at unscaled rest, continuous while scaled); `Fill`
+/// rect; `Fit` letterboxes (on whole pixels at unscaled rest, continuous while scaled);
+/// `ScaleDown` draws at 1:1 when the image fits and behaves like `Fit` otherwise; `Fill`
 /// keeps the rect and crops the overflow. Spare space and overflow split by `place`'s anchor
 /// (centred by default); an unscaled place draws one texel per pixel and crops or leaves the rest
 /// empty.
@@ -370,7 +377,7 @@ pub fn fit_in_exact(
             std::array::from_fn(|i| exact[i] + (snapped[i] - exact[i]) * u)
         }
     };
-    if place.unscaled {
+    if place.unscaled || (fit == Some(SurfaceFit::ScaleDown) && iw <= w && ih <= h) {
         let (dw, dh) = (iw.min(w), ih.min(h));
         let (sx, sy) = (dw / iw, dh / ih);
         let ((x0, x1), (y0, y1)) = (window(sx, kx), window(sy, ky));
@@ -387,7 +394,7 @@ pub fn fit_in_exact(
     if fit == Some(SurfaceFit::Stretch) {
         return (rect, whole);
     }
-    if fit == Some(SurfaceFit::Fit) {
+    if matches!(fit, Some(SurfaceFit::Fit | SurfaceFit::ScaleDown)) {
         let (we, he) = if exact_size[0].is_finite()
             && exact_size[1].is_finite()
             && exact_size[0] > 0.0
@@ -639,6 +646,7 @@ pub fn image_rect(node: [f32; 4], source: [u32; 2], fit: SurfaceFit, place: Surf
             SurfaceFit::Fill => a.max(b),
             // Each axis reaches the node's edge: the rect is the node itself.
             SurfaceFit::Stretch => return node,
+            SurfaceFit::ScaleDown => a.min(b).min(1.0),
         }
     };
     if !(scale > 0.0 && scale.is_finite()) {
