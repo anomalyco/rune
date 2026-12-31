@@ -389,7 +389,9 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                     && (slot.isolate_sensitive
                         || slot.emit.direct_turn.is_some()
                         || !slot.emit.cover_is_none
-                        || self.paint.inh_mod_of(&inh).turn != 0
+                        // Inside an open turned layer, descendants paint upright and
+                        // `outer_layer_bounds_for_node` marks the enclosing layer dirty.
+                        || (self.paint.inh_mod_of(&inh).turn != 0 && !slot.in_open_layer)
                         || self.paint.inh_cold_of(&inh).blur != 0.0
                         || in_cached_subtree
                         || ancestor_blurred
@@ -415,7 +417,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 ));
                 continue;
             }
-            if !rec_keep {
+            if !rec_keep && !(active_pass && slot.turned_keep_ok) {
                 ok = false;
                 break;
             }

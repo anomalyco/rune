@@ -764,3 +764,163 @@ fn clipped_static_shader_allows_idle_skip_while_orphan_draw_fails_closed() {
     assert_eq!(orphan_rt.core().tree.build_gen, b1 + 1, "orphan shader draw must fail closed");
     assert_eq!(orphan_rt.core().paint.fast.or_init().idle_build_skips, 0);
 }
+
+#[test]
+fn active_shape_under_turned_ancestor_layer_splices_with_bit_parity_and_guards() {
+    use crate::render::Kind;
+
+    struct TurnedSt {
+        rev: LiveRev,
+        phase: Rc<Cell<u32>>,
+        count: Rc<Cell<usize>>,
+        scale: f32,
+        trailing_cells: usize,
+    }
+
+    fn turned_view(st: &TurnedSt, _: &mut Cx<TurnedSt>) -> El {
+        let (phase, count) = (Rc::clone(&st.phase), Rc::clone(&st.count));
+        let live_bar = canvas_with_live(&st.rev, move |[w, h], _, mut sh| {
+            let p = phase.get() as f32;
+            for k in 0..count.get() {
+                let x = (p * 5.0 + k as f32 * w / 4.0) % (w + 16.0) - 8.0;
+                sh = sh.rounded_rect([x, -3.0 + k as f32 * 2.5, 22.0, h], 4.0, BAR_A.alpha(0.6));
+            }
+            sh
+        })
+        .key("turned-live")
+        .size(120.0, 28.0);
+
+        let prefix = (0..40).map(|i| el().key(format!("pre-{i}")).size(6.0, 6.0).fill(SIBLING));
+        let suffix = (0..st.trailing_cells).map(|i| el().key(format!("suf-{i}")).size(6.0, 6.0).fill(SIBLING));
+        col()
+            .key("root")
+            .size(360.0, 240.0)
+            .fill(BG)
+            .child(row().key("prefix").children(prefix))
+            .child(
+                col()
+                    .key("turned-parent")
+                    .size(180.0, 72.0)
+                    .padding(8.0)
+                    .rotate(0.3)
+                    .scale(st.scale)
+                    .fill(SIBLING)
+                    .child(live_bar)
+                    .child(el().key("turned-sib").size(60.0, 16.0).fill(BAR_B.alpha(0.5))),
+            )
+            .child(row().key("suffix").children(suffix))
+    }
+
+    let make_fresh = |phase: u32, count: usize, scale: f32, trailing_cells: usize| {
+        let mut r = Runtime::new(
+            TurnedSt { rev: LiveRev::new(), phase: Rc::new(Cell::new(phase)), count: Rc::new(Cell::new(count)), scale, trailing_cells },
+            turned_view,
+            (360.0, 240.0),
+            Env::new(true, 2.0),
+        );
+        r.core_mut().track_marks = true;
+        r.frame(0.0);
+        r
+    };
+
+    for scale in [1.0f32, 1.3] {
+        let (rev, phase, count) = (LiveRev::new(), Rc::new(Cell::new(0u32)), Rc::new(Cell::new(3usize)));
+        let mut rt = Runtime::new(
+            TurnedSt { rev: rev.clone(), phase: Rc::clone(&phase), count: Rc::clone(&count), scale, trailing_cells: 40 },
+            turned_view,
+            (360.0, 240.0),
+            Env::new(true, 2.0),
+        );
+        rt.core_mut().track_marks = true;
+        rt.frame(0.0);
+        let (p0, pr0, l0) = (rt.core().paint_count(), rt.core().upload_prefix_proof(false), rt.core().instances.len());
+        rt.core_mut().note_upload_prefix_submitted(p0, pr0, l0);
+
+        let turned_layer_start = rt
+            .core()
+            .instances
+            .iter()
+            .position(|q| q.kind() == Some(Kind::Layer) && q.layer_transform().is_some())
+            .expect("turned ancestor must emit a transformed Kind::Layer");
+        let build0 = rt.core().tree.build_gen;
+
+        // Same-length and variable-length (>= 2) updates under a turned ancestor must splice.
+        let mut prev_count = 3usize;
+        for (step_idx, &(next_phase, next_count)) in [(1, 3), (2, 5), (3, 6), (4, 2), (5, 2)].iter().enumerate() {
+            let paints_before = rt.core().paint_count();
+            phase.set(next_phase);
+            count.set(next_count);
+            rev.bump();
+            assert!(!rt.frame(1.0 / 60.0));
+            assert_eq!(rt.core().tree.build_gen, build0, "scale={scale} step={step_idx}: turned ancestor live shape must splice without build()");
+            assert_eq!(rt.core().paint_count(), paints_before + 1);
+            assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, (step_idx + 1) as u64);
+            let turned_layer_end = rt.core().instances.iter().rposition(|q| q.kind() == Some(Kind::LayerEnd)).expect("Kind::LayerEnd") + 1;
+            let proof = rt.core().upload_prefix_proof(false).expect("spliced frame must emit UploadPrefixProof");
+            let cur_len = rt.core().instances.len();
+            assert!(proof.prefix_len <= turned_layer_start, "scale={scale} step={step_idx}: prefix entered turned layer");
+            assert!(cur_len.saturating_sub(proof.suffix_len) >= turned_layer_end, "scale={scale} step={step_idx}: suffix entered turned layer");
+            if next_count == prev_count {
+                assert!(proof.prefix_len > 0 && proof.suffix_len > 0);
+            }
+            let cur_paint = rt.core().paint_count();
+            rt.core_mut().note_upload_prefix_submitted(cur_paint, Some(proof), cur_len);
+            prev_count = next_count;
+            assert_bit_identical(&rt, &make_fresh(next_phase, next_count, scale, 40), &format!("turned splice scale={scale} step={step_idx}"));
+        }
+
+        // Transitioning to 1 primitive inside an open layer still falls back to full build().
+        let splices_before = rt.core().paint.fast.or_init().active_shape_splices;
+        phase.set(6);
+        count.set(1);
+        rev.bump();
+        assert!(!rt.frame(1.0 / 60.0));
+        assert_eq!(rt.core().tree.build_gen, build0 + 1, "scale={scale}: <=1 transition in open layer must fail closed");
+        assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, splices_before);
+        assert_bit_identical(&rt, &make_fresh(6, 1, scale, 40), &format!("turned <=1 fallback scale={scale}"));
+
+        #[cfg(debug_assertions)]
+        {
+            rt.core_mut().paint.keep.or_insert().strict_check = true;
+            rt.core_mut().invalidate();
+            assert!(!rt.frame(1.0 / 60.0));
+            assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
+        }
+    }
+
+    // Direct-rotated leaf, turned+blurred, turned+cached, and a folded opacity layer nested inside
+    // a turned ancestor must all fail closed to full build() with bit-identical output.
+    #[derive(Clone, Copy)]
+    enum TurnedGuard { DirectLeaf, TurnedBlur, TurnedCache, TurnedFoldedOpacity }
+    for guard in [TurnedGuard::DirectLeaf, TurnedGuard::TurnedBlur, TurnedGuard::TurnedCache, TurnedGuard::TurnedFoldedOpacity] {
+        struct GuardSt { rev: LiveRev, phase: Rc<Cell<u32>>, guard: TurnedGuard }
+        fn guard_view(st: &GuardSt, _: &mut Cx<GuardSt>) -> El {
+            let phase = Rc::clone(&st.phase);
+            let leaf = canvas_with_live(&st.rev, move |[w, h], _, sh| fixed_bars(phase.get(), 3, w, h, BAR_A, sh))
+                .key("leaf")
+                .size(120.0, 24.0);
+            let wrapped = match st.guard {
+                TurnedGuard::DirectLeaf => leaf.rotate(0.3),
+                TurnedGuard::TurnedBlur => col().key("wrap").size(140.0, 40.0).rotate(0.3).blur(2.0).child(leaf),
+                TurnedGuard::TurnedCache => col().key("wrap").size(140.0, 40.0).rotate(0.3).cache().child(leaf),
+                TurnedGuard::TurnedFoldedOpacity => col().key("wrap").size(140.0, 40.0).rotate(0.3)
+                    .child(col().key("fold-fade").size(120.0, 24.0).opacity(0.5).child(leaf)),
+            };
+            col().key("root").size(180.0, 80.0).fill(BG).child(wrapped)
+        }
+        let (rev, phase) = (LiveRev::new(), Rc::new(Cell::new(0u32)));
+        let mut grt = Runtime::new(GuardSt { rev: rev.clone(), phase: Rc::clone(&phase), guard }, guard_view, (180.0, 80.0), Env::new(true, 1.0));
+        grt.core_mut().track_marks = true;
+        grt.frame(0.0);
+        let b0 = grt.core().tree.build_gen;
+        phase.set(1);
+        rev.bump();
+        grt.frame(1.0 / 60.0);
+        assert_eq!(grt.core().paint.fast.or_init().active_shape_splices, 0, "guard must fail closed");
+        assert_eq!(grt.core().tree.build_gen, b0 + 1, "guard must run full build()");
+        let mut fresh = Runtime::new(GuardSt { rev: LiveRev::new(), phase: Rc::new(Cell::new(1)), guard }, guard_view, (180.0, 80.0), Env::new(true, 1.0));
+        fresh.core_mut().track_marks = true;
+        fresh.frame(0.0);
+        assert_bit_identical(&grt, &fresh, "turned guard fallback parity");
+    }
+}

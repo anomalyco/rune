@@ -123,13 +123,13 @@ pub(super) fn finish_versioned_shape_slot_cold(
             srgb: rt.paint.srgb_blend, painted: true,
             rel_inst: [p.abs_inst[0] - rec_inst0, p.abs_inst[1] - rec_inst0],
             had_overlaps: p.had_overlaps, isolate_sensitive, in_open_layer,
-            in_open_cycle, in_retained_capture, emit: p.emit, post,
+            in_open_cycle, in_retained_capture, turned_keep_ok: false, emit: p.emit, post,
         },
         _ => VersionedShapeSlot {
             epoch: node_epoch, inh: rec_inh, scale_bits: rt.env.scale.to_bits(),
             srgb: rt.paint.srgb_blend, painted: false, rel_inst: [0, 0],
             had_overlaps: false, isolate_sensitive, in_open_layer,
-            in_open_cycle, in_retained_capture,
+            in_open_cycle, in_retained_capture, turned_keep_ok: false,
             emit: ShapeEmitArgs::default(), post: ShapePostArgs::default(),
         },
     };

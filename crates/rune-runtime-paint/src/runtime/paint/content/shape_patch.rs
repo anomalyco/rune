@@ -71,6 +71,10 @@ use super::*;
     #[doc(hidden)] pub in_open_layer: bool,
     #[doc(hidden)] pub in_open_cycle: bool,
     #[doc(hidden)] pub in_retained_capture: bool,
+    /// `true` when `keep_painted` cleared `PaintRec::keep` solely because of an ancestor turn
+    /// (`own_turn.is_none() && turn_index != 0 && in_open_layer`), allowing active-frame splicing
+    /// while keeping `PaintKeep::keep_copy` disabled for rotated subtrees.
+    #[doc(hidden)] pub turned_keep_ok: bool,
     #[doc(hidden)] pub emit: ShapeEmitArgs,
     #[doc(hidden)] pub post: ShapePostArgs,
 }

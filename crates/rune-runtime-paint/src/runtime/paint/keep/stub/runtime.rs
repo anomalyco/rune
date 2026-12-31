@@ -380,15 +380,11 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     }
 
     #[inline(always)]
-    fn keep_painted(
-        &mut self,
-        _i: usize,
-        _painted_ok: bool,
-        _shift_node: Option<ShiftNode>,
-    ) {
+    fn keep_painted(&mut self, _i: usize, _painted_ok: bool, _shift_node: Option<ShiftNode>) -> bool {
         self.paint.node_image = NodeImage::None;
         self.paint.keep.or_insert().node_unquantized_tri = false;
         if let Some(fast) = self.paint.fast.get_mut() { fast.node_unshiftable_shape = false; fast.node_clip_culled_shape = false; }
+        false
     }
 
     #[inline(always)]
@@ -766,7 +762,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn keep_open(&mut self, _i: usize, _glyphs: usize);
     fn keep_swap(&mut self);
     fn keep_reset_retry(&mut self);
-    fn keep_painted(&mut self, _i: usize, _painted_ok: bool, _shift_node: Option<ShiftNode>);
+    fn keep_painted(&mut self, _i: usize, _painted_ok: bool, _shift_node: Option<ShiftNode>) -> bool;
     fn keep_close(&mut self, _parent: Option<Option<usize>>, _layers: &mut Vec<(usize, usize, usize)>, _active_cache: &mut Option<ActiveCache>, _glyph_count: &mut usize);
     fn keep_end(&mut self);
     fn keep_or_paint(&mut self, _i: usize, _p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _glyph_count: &mut usize, _tree_order: bool) -> Option<usize>;

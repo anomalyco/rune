@@ -606,7 +606,14 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                         && !self.paint.pixel_snap.or_init().node_gliding(self.tree.node(i).id)
                         && !pc_snap_parent_left_moving
                         && self.paint.pixel_snap.or_init().layer_settled(snap_layer));
-                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised && !opened_spatial && !(self.tree.node(i).vis_flags.hit() && self.paint.spatial.cur_sid_of(i) != 0), Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding: if snap_layer != 0 && snap_kept { pos_gliding } else { gliding }, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity, unclamped_r3, sc }));
+                let keep_sans_turn = !self.paint.node_animated_icon && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised && !opened_spatial && !(self.tree.node(i).vis_flags.hit() && self.paint.spatial.cur_sid_of(i) != 0);
+                let node_keep_ok = self.keep_painted(i, keep_sans_turn && own_turn.is_none() && turn_index == 0, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding: if snap_layer != 0 && snap_kept { pos_gliding } else { gliding }, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity, unclamped_r3, sc }));
+                if self.tree.has_versioned_shapes() && keep_sans_turn && node_keep_ok && own_turn.is_none() && turn_index != 0 && in_open_layer {
+                    let id = self.tree.node(i).id;
+                    if let Some(slot) = self.paint.fast.get_mut().and_then(|fast| fast.shape_slots.get_mut(&id)) {
+                        slot.turned_keep_ok = true;
+                    }
+                }
             }
     }
 

@@ -11,7 +11,7 @@ use super::*;
 #[doc(hidden)] pub mod records;
 
 #[doc(hidden)] pub use invalidation::{PaintStateKeepScanExt, cascade_origin_moved, mark_focus_dirty, mark_links_dirty, prepare_lifted, sync_focus_stamp};
-#[doc(hidden)] pub use records::{classify_unfit_node, unmark_after};
+#[doc(hidden)] pub use records::{classify_unfit_node, unmark_after, unmark_after_with_shapes};
 
 #[doc(hidden)] pub use crate::runtime::paint::state::NodeImage;
 

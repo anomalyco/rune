@@ -5,8 +5,9 @@ use super::*;
 
 impl PaintKeepCloseCoreExt for RuntimeCore {
     /// Node `i` painted itself (not yet its children): what it emitted, and what painting it
-    /// found, say whether it can be copied.
-    fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
+    /// found, say whether it can be copied. Returns whether the node's own paint checks passed
+    /// independently of `painted_ok`.
+    fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) -> bool {
         let node_image = std::mem::take(&mut self.paint.node_image);
         let (node_unshiftable_shape, node_clip_culled_shape) = self.paint.fast.get_mut().map_or((false, false), |fast| {
             (std::mem::take(&mut fast.node_unshiftable_shape), std::mem::take(&mut fast.node_clip_culled_shape))
@@ -14,9 +15,9 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         let (node_unquantized_tri, open_start, inst_start, capture_slot) = {
             let k = self.paint.keep.or_insert();
             let node_unquantized_tri = std::mem::take(&mut k.node_unquantized_tri);
-            if !k.recording || k.in_lifted { return; }
+            if !k.recording || k.in_lifted { return false; }
             debug_assert_eq!(k.open.last().copied(), Some(i));
-            let Some(&open_start) = k.open_starts.last() else { return; };
+            let Some(&open_start) = k.open_starts.last() else { return false; };
             let rec = k.recs[i];
             (node_unquantized_tri, open_start, rec.inst_start as usize, rec.capture_slot())
         };
@@ -53,20 +54,19 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         if noted.has_marker {
             k.recs[i].set_has_marker(true);
         }
-        let mut ok = painted_ok
-            && missed == k.node_missed
+        let mut node_ok = missed == k.node_missed
             && noted.inst_keep_ok
             && !(noted.has_outlines && self.text.is_landing_text(self.tree.node(i).id.0));
         match node_image {
             NodeImage::Held(held) if noted.img_insts == 1 => k.images.push(held),
             NodeImage::None if noted.img_insts == 0 => {}
-            _ => ok = false,
+            _ => node_ok = false,
         }
         // Only non-clip unpainted omissions (waiting lazy paragraphs, landing text flights, omitted
         // inline images) clear `keep`; clipped text lines outside `cull_rect_px` are tracked in
         // `RetainedKeepState` without poisoning ancestor row/stack chains.
-        let keep_ok = k.recs[i].keep() && ok;
-        k.recs[i].set_keep(keep_ok);
+        let node_keep_ok = k.recs[i].keep() && node_ok;
+        k.recs[i].set_keep(painted_ok && node_keep_ok);
         k.recs[i].set_layout_vis(noted.layout_vis);
         if self.tree.node(i).elided.is_some() {
             k.recs[i].set_text_elided(true);
@@ -74,6 +74,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         if !k.cur_virtual_origins.is_empty() && i < k.cur_scene_stamps.len() {
             k.cur_scene_stamps[i] = buffers::SceneStamp::capture(scene_access::SceneReadCtx::new(&self.tree, &self.commit.layout, &self.scene), self.tree.node(i));
         }
+        node_keep_ok
     }
 
     /// Closes the records of the open subtrees node `next`'s parent isn't inside (all of them
@@ -99,12 +100,13 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 // A scope folded into its one primitive took its marker out: what its subtree
                 // recorded after the marker moved down one.
                 if folded {
-                    let state::PaintState { keep, layer_paint_order, lifted_anchors, .. } = &mut self.paint;
+                    let state::PaintState { keep, fast, layer_paint_order, lifted_anchors, .. } = &mut self.paint;
                     let k = keep.or_insert();
                     let owner_slot = k.recs[owner].capture_slot();
                     let lifted = if layer_paint_order.is_empty() { &[][..] } else { lifted_anchors.as_slice() };
                     k.invalidate_clean_inst_spans_from(start);
-                    scan::unmark_after(&self.tree, k, owner, start, owner_slot, layer_opacity, lifted);
+                    let shape_slots = fast.get_mut().map(|f| &mut f.shape_slots);
+                    scan::unmark_after_with_shapes(&self.tree, k, shape_slots, owner, start, owner_slot, layer_opacity, lifted);
                 } else {
                     if self.instances.len() != before + 1 {
                         // A cached scope elided or replaced what it drew.
@@ -354,7 +356,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintKeepCloseCoreExt {
-    fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>);
+    fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) -> bool;
     fn keep_close(&mut self, parent: Option<Option<usize>>, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize);
     fn keep_end(&mut self);
 }

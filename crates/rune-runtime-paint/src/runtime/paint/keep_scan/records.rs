@@ -82,10 +82,25 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
     layer_opacity: f32,
     lifted_anchors: &[u32],
 ) {
+    unmark_after_with_shapes(tree, k, None, owner, start, owner_slot, layer_opacity, lifted_anchors);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn unmark_after_with_shapes(
+    tree: &crate::runtime::types::TreeState,
+    k: &mut PaintKeep,
+    mut shape_slots: Option<&mut rune_core::HashMap<NodeId, crate::runtime::paint::content::shape_patch::VersionedShapeSlot>>,
+    owner: usize,
+    start: usize,
+    owner_slot: u8,
+    layer_opacity: f32,
+    lifted_anchors: &[u32],
+) {
     let hi = k.hi.max(owner + 1);
     let recs_len = k.recs.len();
     let has_lifted = k.has_lifted;
     let has_direct_fills = !k.direct_fill_slots.is_empty();
+    let has_shape_slots = shape_slots.as_deref().is_some_and(|s| !s.is_empty());
     let is_lifted = |j: usize| {
         has_lifted
             && (tree.node(j).vis_flags.raise()
@@ -97,10 +112,15 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
         let Some(rec) = k.recs.get_mut(j) else { return };
         if rec.capture_slot() != owner_slot { return; }
         rec.unmark_inst_after(&mut k.rec_extras, start);
-        if has_direct_fills && !rec.keep() {
+        if (has_direct_fills || has_shape_slots) && !rec.keep() {
             let inst = rec.inst(&k.rec_extras);
             if inst[0] < inst[1] && (inst[1] as usize) > start {
-                k.direct_fill_slots.remove(&rec.id);
+                if has_direct_fills {
+                    k.direct_fill_slots.remove(&rec.id);
+                }
+                if let Some(slots) = shape_slots.as_deref_mut() {
+                    slots.remove(&rec.id);
+                }
             }
         }
     };
