@@ -1,0 +1,344 @@
+//! Shared-state popup hosting ([`PopupHost::open_shared`], [`PopupHost::poll_shared`], and
+//! [`SharedPopupHost`](rune_host::app::SharedPopupHost) for `App::popup_host`).
+//!
+//! Allows a native (or simulated) `PopupHost` popup's view and handlers to borrow the owning
+//! app's single `S` instance directly, without cloning `S`, wrapping it in `Rc<RefCell<_>>`, or
+//! risking `RefCell` re-entrancy panics when `PopupHost` lives inside `S`.
+
+use std::collections::VecDeque;
+
+use crate::runtime::shared_state::catch_unwind_erased;
+use crate::{Cx, El, Tx};
+
+use super::super::machine::PopupState;
+use super::super::types::{PopupAnchorRect, PopupId, PopupNotification, PopupOutcome, PopupSpec};
+use super::backend::BackendEvent;
+use super::content::PopupContent;
+use super::{PendingFrameWait, PopupHost};
+
+mod dispatch;
+mod runtime;
+use dispatch::{dispatch_shared_event, prepare_and_present_shared};
+
+/// Maximum backend events queued for shared-state popups between `&mut S` sync turns.
+const MAX_DEFERRED_SHARED_EVENTS: usize = 1024;
+
+/// Maximum chained sync passes per turn (covers a popup handler mutating `S` or opening a submenu).
+const MAX_SHARED_SYNC_PASSES: usize = 4;
+
+/// Cold per-host coordination state allocated lazily on the first [`PopupHost::open_shared`] call.
+#[derive(Default)]
+pub(super) struct SharedHostState {
+    pub(super) revision: u64,
+    pub(super) last_parent_commit_gen: Option<u64>,
+    pub(super) deferred_events: VecDeque<BackendEvent>,
+    pub(super) syncing: bool,
+}
+
+impl SharedHostState {
+    fn push_event(&mut self, ev: BackendEvent) {
+        if self.deferred_events.len() >= MAX_DEFERRED_SHARED_EVENTS {
+            let _ = self.deferred_events.pop_front();
+        }
+        self.deferred_events.push_back(ev);
+    }
+
+    pub(super) fn drop_events_for(&mut self, target: PopupId) {
+        self.deferred_events
+            .retain(|ev| shared_event_target(ev) != Some(target));
+    }
+
+    pub(super) fn bump_revision(&mut self) -> u64 {
+        self.revision = self.revision.wrapping_add(1);
+        self.revision
+    }
+}
+
+fn shared_event_target(ev: &BackendEvent) -> Option<PopupId> {
+    match ev {
+        BackendEvent::Configured { id, .. }
+        | BackendEvent::PreferredScale { id, .. }
+        | BackendEvent::PreferredFractionalScale { id, .. }
+        | BackendEvent::PointerEnter { id, .. }
+        | BackendEvent::PointerMotion { id, .. }
+        | BackendEvent::PointerLeave { id }
+        | BackendEvent::PointerCancel { id }
+        | BackendEvent::PointerButton { id, .. }
+        | BackendEvent::PointerWheel { id, .. }
+        | BackendEvent::Touch { id, .. }
+        | BackendEvent::KeyboardFocus { id, .. }
+        | BackendEvent::KeyboardModifiers { id, .. } => Some(*id),
+        BackendEvent::KeyboardKey(key) => Some(key.id),
+        _ => None,
+    }
+}
+
+/// Temporarily detaches popup `id`'s [`PopupContent`] from `get_host(state)` so `f` receives both
+/// `&mut S` (with `PopupHost` still intact inside `S`) and `&mut PopupContent`, restoring the
+/// content even on unwind unless the handler dismissed `id` or replaced its content.
+pub(super) fn with_taken_content<S: 'static, R>(
+    state: &mut S,
+    get_host: fn(&mut S) -> &mut PopupHost,
+    id: PopupId,
+    f: impl FnOnce(&mut S, &mut PopupContent) -> R,
+) -> Option<R> {
+    let mut content = get_host(state).entries.get_mut(&id)?.content.take()?;
+    let mut f = Some(f);
+    let mut out = None;
+    let panic = catch_unwind_erased(&mut || {
+        if let Some(run) = f.take() {
+            out = Some(run(state, &mut content));
+        }
+    });
+    if let Some(entry) = get_host(state).entries.get_mut(&id)
+        && entry.content.is_none()
+    {
+        entry.content = Some(content);
+    }
+    if let Some(payload) = panic {
+        std::panic::resume_unwind(payload);
+    }
+    out
+}
+
+impl PopupHost {
+    /// Defers a backend event targeting a shared-state popup until `&mut S` is available.
+    pub(super) fn maybe_defer_shared_event(&mut self, ev: BackendEvent) -> Option<BackendEvent> {
+        let Some(id) = shared_event_target(&ev) else {
+            return Some(ev);
+        };
+        let is_shared = self
+            .entries
+            .get(&id)
+            .and_then(|e| e.content.as_deref())
+            .is_some_and(PopupContent::is_shared);
+        if !is_shared {
+            return Some(ev);
+        }
+        self.shared
+            .get_or_insert_with(Default::default)
+            .push_event(ev);
+        None
+    }
+
+    /// True when at least one open popup was opened with [`Self::open_shared`].
+    pub fn has_shared_popups(&self) -> bool {
+        self.order.iter().any(|id| {
+            self.entries
+                .get(id)
+                .filter(|e| e.state.is_open())
+                .and_then(|e| e.content.as_deref())
+                .is_some_and(PopupContent::is_shared)
+        })
+    }
+
+    /// Opens an anchored popup whose `view` and handlers run directly against the parent app's own
+    /// state instance `S` (no cloned state or `Rc<RefCell<_>>` wrapper required).
+    ///
+    /// Register the host with `App::popup_host(|s| &mut s.host)` so changes on either the window
+    /// or the popup automatically redraw the other, or drive it manually via
+    /// [`PopupHost::poll_shared`].
+    pub fn open_shared<S: 'static>(
+        &mut self,
+        spec: &PopupSpec,
+        view: fn(&S, &mut Cx<S>) -> El,
+    ) -> PopupOutcome {
+        let outcome = self.open(spec);
+        if let PopupOutcome::Native(handle) = outcome {
+            let id = handle.id();
+            let rev = self.shared.get_or_insert_with(Default::default).revision;
+            let dark = self.system_dark;
+            let srgb = self.srgb_blend;
+            let default_scale = self.scale_factor;
+            let bleed = self.effective_shadow_insets(id);
+            let clipboard = &self.clipboard;
+            if let Some(entry) = self.entries.get_mut(&id) {
+                let scale = entry.effective_scale(default_scale);
+                let size = entry.surface_size(bleed);
+                let mut content = PopupContent::new_shared(view, size, scale, dark, srgb, rev);
+                clipboard.configure(&mut content);
+                entry.content = Some(Box::new(content));
+                entry.frame_wait.on_new_work();
+            }
+            self.reset_frame_retry();
+        }
+        outcome
+    }
+
+    /// Drains backend events, runs shared-state popup views and handlers against `state`, presents
+    /// dirty popups, and returns `(notifications, state_mutated)`.
+    ///
+    /// Apps using `App::popup_host(|s| &mut s.host)` are synchronized automatically and can keep
+    /// calling [`Self::poll_events`] (or [`Self::take_notifications`]) to inspect notifications.
+    /// Re-entrant calls from inside a shared popup handler safely return `(Vec::new(), false)`.
+    pub fn poll_shared<S: 'static>(
+        state: &mut S,
+        host: fn(&mut S) -> &mut PopupHost,
+    ) -> (Vec<PopupNotification>, bool) {
+        if host(state).shared.as_deref().is_some_and(|s| s.syncing) {
+            return (Vec::new(), false);
+        }
+        let mutated = Self::sync_shared_inner(state, host, None);
+        let notes = host(state).notifications.drain(..).collect();
+        (notes, mutated)
+    }
+
+    fn sync_shared_inner<S: 'static>(
+        state: &mut S,
+        get_host: fn(&mut S) -> &mut PopupHost,
+        parent_commit_gen: Option<u64>,
+    ) -> bool {
+        {
+            let h = get_host(state);
+            let Some(shared) = h.shared.as_deref_mut() else {
+                // No shared popup has ever opened on this host; still drain ordinary popups only
+                // when called explicitly via `poll_shared`.
+                if parent_commit_gen.is_none() {
+                    let now = h.clock.now();
+                    let deferred = h.drain_backend_events(now);
+                    h.poll_clipboard(now);
+                    h.poll_a11y_receive(now);
+                    h.flush_dirty_popups(&deferred, now);
+                    h.sync_a11y();
+                    if !h.has_retryable_frames() {
+                        h.reset_frame_retry();
+                    }
+                }
+                return false;
+            };
+            if shared.syncing {
+                return false;
+            }
+            if let Some(commit_gen) = parent_commit_gen
+                && shared.last_parent_commit_gen != Some(commit_gen)
+            {
+                shared.last_parent_commit_gen = Some(commit_gen);
+                let _ = shared.bump_revision();
+            }
+            shared.syncing = true;
+        }
+
+        let mut any_mutated = false;
+        let panic = catch_unwind_erased(&mut || {
+            for _ in 0..MAX_SHARED_SYNC_PASSES {
+                let (now, mut deferred, events, rev_before, count_before) = {
+                    let h = get_host(state);
+                    let now = h.clock.now();
+                    let deferred = h.drain_backend_events(now);
+                    h.poll_clipboard(now);
+                    h.poll_a11y_receive(now);
+                    let (events, rev) = match h.shared.as_deref_mut() {
+                        Some(s) => (s.deferred_events.drain(..).collect::<Vec<_>>(), s.revision),
+                        None => (Vec::new(), 0),
+                    };
+                    (now, deferred, events, rev, h.order.len())
+                };
+
+                let mut pass_mutated = false;
+                for ev in events {
+                    pass_mutated |= dispatch_shared_event(state, get_host, ev, &mut deferred, now);
+                }
+
+                let work: Vec<(PopupId, Option<u32>, PopupAnchorRect, f32)> = {
+                    let h = get_host(state);
+                    let cur_rev = h.shared.as_deref().map_or(0, |s| s.revision);
+                    let mut list = Vec::new();
+                    for &id in &h.order {
+                        if deferred.contains(&id) {
+                            continue;
+                        }
+                        let frame_pending = h.backend.as_ref().is_frame_pending(id);
+                        let Some(entry) = h.entries.get_mut(&id) else {
+                            continue;
+                        };
+                        let Some(content) = entry.content.as_deref_mut() else {
+                            continue;
+                        };
+                        if !content.is_shared() {
+                            continue;
+                        }
+                        if content.shared_seen_revision() != cur_rev {
+                            content.mark_dirty();
+                            entry.frame_wait.on_new_work();
+                        }
+                        if let PopupState::PendingCommit {
+                            rect,
+                            scale_factor,
+                            configure_serial,
+                            ..
+                        } = entry.state
+                        {
+                            let scale = entry.effective_scale(scale_factor);
+                            list.push((id, Some(configure_serial), rect, scale));
+                            continue;
+                        }
+                        if !entry.state.is_mapped() {
+                            continue;
+                        }
+                        let is_dirty = content.is_dirty() || content.has_pending_input();
+                        let motion_due = !is_dirty
+                            && entry.frame_wait != PendingFrameWait::AwaitingFrameCallback
+                            && !frame_pending
+                            && content.motion_is_due(now);
+                        if !is_dirty && !motion_due {
+                            continue;
+                        }
+                        if let Some(rect) = entry.state.rect() {
+                            list.push((id, None, rect, entry.effective_scale(h.scale_factor)));
+                        }
+                    }
+                    list
+                };
+
+                for (id, serial, rect, scale) in work {
+                    let (m, was_def) =
+                        prepare_and_present_shared(state, get_host, id, serial, rect, scale, now);
+                    pass_mutated |= m;
+                    if was_def && !deferred.contains(&id) {
+                        deferred.push(id);
+                    }
+                }
+
+                let (more_events, rev_after, count_after) = {
+                    let h = get_host(state);
+                    h.flush_dirty_popups(&deferred, now);
+                    h.sync_a11y();
+                    if !h.has_retryable_frames() {
+                        h.reset_frame_retry();
+                    }
+                    let (more, rev) = h
+                        .shared
+                        .as_deref()
+                        .map_or((false, 0), |s| (!s.deferred_events.is_empty(), s.revision));
+                    (more, rev, h.order.len())
+                };
+
+                any_mutated |= pass_mutated;
+                if !more_events && rev_after == rev_before && count_after <= count_before {
+                    break;
+                }
+            }
+        });
+
+        if let Some(shared) = get_host(state).shared.as_deref_mut() {
+            shared.syncing = false;
+        }
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
+        any_mutated
+    }
+}
+
+impl rune_host::app::SharedPopupHost for PopupHost {
+    fn sync_shared_for<S: 'static>(
+        state: &mut S,
+        host: fn(&mut S) -> &mut Self,
+        parent_commit_gen: u64,
+        tx: &mut Tx,
+    ) -> bool {
+        let mutated = Self::sync_shared_inner(state, host, Some(parent_commit_gen));
+        let _ = host(state).schedule_retry_wake(tx);
+        mutated
+    }
+}

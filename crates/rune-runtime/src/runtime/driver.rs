@@ -181,6 +181,8 @@ use crate::states::{States, StatesRef};
     fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx);
     fn has_on_popup_menu(&self) -> bool;
     fn on_popup_menu(&mut self, req: crate::PopupMenuRequest, tx: &mut Tx);
+    #[cfg(not(target_arch = "wasm32"))] fn has_shared_popup_sync(&self) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))] fn sync_shared_popups(&mut self, _parent_commit_gen: u64, _tx: &mut Tx) -> bool { false }
     #[cfg(feature = "hot")]
     fn has_hot_setup(&self) -> bool;
     #[cfg(feature = "hot")]
@@ -241,6 +243,7 @@ type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
     #[doc(hidden)] pub on_screenshot: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     #[doc(hidden)] pub on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
+    #[cfg(not(target_arch = "wasm32"))] #[doc(hidden)] pub shared_popup_sync: Option<super::api::config::SharedPopupSync<S>>,
     #[doc(hidden)] pub turn_scope: Option<crate::app::TurnScope<S>>,
     #[doc(hidden)] pub turn_scope_open: bool,
     #[cfg(feature = "hot")]
@@ -281,6 +284,7 @@ impl<S: 'static> RuntimeHooks<S> {
             on_screenshot: None,
             on_field_menu: None,
             on_popup_menu: None,
+            #[cfg(not(target_arch = "wasm32"))] shared_popup_sync: None,
             turn_scope: None,
             turn_scope_open: false,
             #[cfg(feature = "hot")]
@@ -423,6 +427,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         {
             return true;
         }
+        #[cfg(not(target_arch = "wasm32"))] if self.hooks.shared_popup_sync.is_some() { return true; }
         self.poll.is_some()
     }
 
@@ -617,9 +622,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         })
     }
 
-    fn has_on_magic_tap(&self) -> bool {
-        self.hooks.on_magic_tap.is_some()
-    }
+    fn has_on_magic_tap(&self) -> bool { self.hooks.on_magic_tap.is_some() }
 
     fn on_magic_tap(&mut self, tx: &mut Tx) -> bool {
         let Some(f) = self.hooks.on_magic_tap else { return false };
@@ -641,24 +644,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn has_on_screenshot(&self) -> bool { self.hooks.on_screenshot.is_some() }
     fn on_screenshot(&mut self, tx: &mut Tx) { if let Some(f) = self.hooks.on_screenshot { app_call!(f, self.state, tx); } }
 
-    fn has_on_field_menu(&self) -> bool {
-        self.hooks.on_field_menu.is_some()
-    }
-
-    fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx) {
-        if let Some(f) = self.hooks.on_field_menu {
-            app_call!(f, self.state, req, tx);
-        }
-    }
-
-    fn has_on_popup_menu(&self) -> bool {
-        self.hooks.on_popup_menu.is_some()
-    }
-
-    fn on_popup_menu(&mut self, req: crate::PopupMenuRequest, tx: &mut Tx) {
-        if let Some(f) = self.hooks.on_popup_menu {
-            app_call!(f, self.state, req, tx);
-        }
+    fn has_on_field_menu(&self) -> bool { self.hooks.on_field_menu.is_some() }
+    fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx) { if let Some(f) = self.hooks.on_field_menu { app_call!(f, self.state, req, tx); } }
+    fn has_on_popup_menu(&self) -> bool { self.hooks.on_popup_menu.is_some() }
+    fn on_popup_menu(&mut self, req: crate::PopupMenuRequest, tx: &mut Tx) { if let Some(f) = self.hooks.on_popup_menu { app_call!(f, self.state, req, tx); } }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn has_shared_popup_sync(&self) -> bool { self.hooks.shared_popup_sync.is_some() }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_shared_popups(&mut self, parent_commit_gen: u64, tx: &mut Tx) -> bool {
+        let Some(f) = self.hooks.shared_popup_sync.clone() else { return false };
+        f(self.state, parent_commit_gen, tx)
     }
 
     #[cfg(feature = "hot")]

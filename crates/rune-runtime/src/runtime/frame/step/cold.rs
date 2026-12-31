@@ -431,4 +431,48 @@ impl RuntimeCore {
         }
         still_pending
     }
+
+    /// Runs any attached shared-state `PopupHost` sync before the app's own `poll` so popup
+    /// handlers mutate `S` and enqueue notifications before the parent window inspects them.
+    #[inline]
+    pub(crate) fn invoke_poll_with_shared_popups(
+        app: &mut dyn AppDriver,
+        commit_gen: u64,
+        clock: f64,
+        one: &mut Tx,
+    ) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let popup_changed = if app.has_shared_popup_sync() {
+            app.sync_shared_popups(commit_gen, one)
+        } else {
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let popup_changed = {
+            let _ = commit_gen;
+            false
+        };
+        let user_changed = app.poll(clock, one);
+        popup_changed || user_changed
+    }
+
+    /// Propagates a parent window commit to any open shared-state popups in the same frame so
+    /// changes made by window handlers redraw open popups without waiting for another wake.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_shared_popups_after_commit_cold(&mut self, app: &mut dyn AppDriver) {
+        let commit_gen = self.commit.commit_gen();
+        let mut one = self.transaction(app);
+        let changed = app.sync_shared_popups(commit_gen, &mut one);
+        if !one.wakes.is_empty() || one.cold().is_some() {
+            crate::runtime::input::action::queue::merge(&mut self.frame.pending, one);
+        }
+        if changed {
+            self.commit.dirty = true;
+            self.commit.note_state_mutated();
+            app.notify_state_changed();
+            self.frame.pending.wakes.push(std::time::Duration::ZERO);
+        }
+    }
 }

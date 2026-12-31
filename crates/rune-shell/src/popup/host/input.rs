@@ -232,6 +232,9 @@ impl PopupHost {
                 continue;
             }
             let ev = std::mem::replace(&mut events[idx], BackendEvent::DisplayLost);
+            let Some(ev) = self.maybe_defer_shared_event(ev) else {
+                continue;
+            };
             match ev {
                 BackendEvent::Configured { id, serial, rect } => {
                     let batch_scale = if has_batch_frac && rect.is_valid() {

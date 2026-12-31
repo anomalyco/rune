@@ -1,0 +1,1 @@
+- Popups: added `PopupHost::open_shared`, `PopupHost::poll_shared`, `PopupHost::has_shared_popups`, and `App::popup_host` so native and simulated popup views and handlers can borrow the app's single state instance `S` directly with automatic bidirectional redraws and no `RefCell` re-entrancy panics (#13725).

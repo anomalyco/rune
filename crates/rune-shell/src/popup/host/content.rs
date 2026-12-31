@@ -37,16 +37,16 @@ use super::{PendingFrameWait, PopupHost, PresentOutcome};
 /// Per-popup retained [`Runtime`] preserving layout nodes, glyph atlas entries, and decoded image
 /// caches across resizes, interactive events, and repaints without exposing raw OS handles.
 #[doc(hidden)] pub struct PopupContent {
-    inner: Box<dyn PopupRuntimeOps>,
-    last_rect: Option<PopupAnchorRect>,
-    last_scale: f32,
-    last_dark: bool,
-    last_srgb: bool,
-    dirty: ContentDirty,
-    motion: PopupMotionState,
-    last_clock: Option<Instant>,
-    autofocus_applied: bool,
-    clipboard: crate::clipboard::Client,
+    pub(super) inner: Box<dyn PopupRuntimeOps>,
+    pub(super) last_rect: Option<PopupAnchorRect>,
+    pub(super) last_scale: f32,
+    pub(super) last_dark: bool,
+    pub(super) last_srgb: bool,
+    pub(super) dirty: ContentDirty,
+    pub(super) motion: PopupMotionState,
+    pub(super) last_clock: Option<Instant>,
+    pub(super) autofocus_applied: bool,
+    pub(super) clipboard: crate::clipboard::Client,
     pub(super) a11y: super::a11y::PopupA11y,
 }
 
@@ -146,7 +146,7 @@ impl PopupContent {
     }
 
     #[doc(hidden)] pub fn update_state<S: 'static>(&mut self, f: impl FnOnce(&mut S)) -> bool {
-        let Some(state) = self.inner.state_any_mut().downcast_mut::<S>() else {
+        let Some(state) = self.inner.state_any_mut().and_then(|a| a.downcast_mut::<S>()) else {
             return false;
         };
         f(state);
@@ -195,6 +195,9 @@ impl PopupContent {
         srgb_blend: bool,
         now: Instant,
     ) {
+        if self.inner.is_shared() {
+            return;
+        }
         let scale = sanitize_scale_factor(scale_factor);
         let env_changed = self.last_rect != Some(rect)
             || (self.last_scale - scale).abs() > f32::EPSILON
@@ -215,6 +218,9 @@ impl PopupContent {
         srgb_blend: bool,
         now: Instant,
     ) {
+        if self.inner.is_shared() {
+            return;
+        }
         let scale = sanitize_scale_factor(scale_factor);
         self.step_frame(rect, scale, system_dark, srgb_blend, false, now);
     }
@@ -277,6 +283,9 @@ impl PopupContent {
         srgb_blend: bool,
         now: Instant,
     ) {
+        if self.inner.is_shared() {
+            return;
+        }
         let scale = sanitize_scale_factor(scale_factor);
         let size = (rect.width().max(1.0), rect.height().max(1.0));
         let rect_changed = self.last_rect != Some(rect);
@@ -504,7 +513,7 @@ impl PopupHost {
             .is_some_and(|c| {
                 c.inner
                     .state_any_mut()
-                    .downcast_mut::<PopupContext>()
+                    .and_then(|a| a.downcast_mut::<PopupContext>())
                     .is_none()
             });
         if !is_non_context {

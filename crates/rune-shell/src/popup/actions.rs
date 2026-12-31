@@ -11,6 +11,8 @@
 //!    `open_interactive`, `set_content`, and `set_content_builder`.
 //! 3. Typed per-popup state `S` via `PopupHost::open_stateful` (with checked, non-panicking
 //!    `PopupHost::update_popup_state`).
+//! 4. Borrowing the parent app's own state instance `S` directly via `PopupHost::open_shared`
+//!    paired with `App::popup_host` (or `PopupHost::poll_shared`).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
