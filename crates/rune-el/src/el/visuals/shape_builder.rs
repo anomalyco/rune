@@ -40,7 +40,9 @@ use crate::shape::{Op, Shape};
         Op::FillDiagram { .. }
         | Op::FillGradient { .. }
         | Op::FillCompoundGradient { .. }
-        | Op::FillAreaGradient { .. } => true,
+        | Op::FillAreaGradient { .. }
+        | Op::BeginGroup { .. }
+        | Op::EndGroup => true,
     })
 }
 

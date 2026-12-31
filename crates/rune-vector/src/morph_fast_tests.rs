@@ -83,9 +83,15 @@ fn ref_morph(from: &Path, to: &Path, t: f32) -> Path {
         match (from.subpaths.get(i), to.subpaths.get(i)) {
             (Some(sa), Some(sb)) if !(sa.points.is_empty() && sb.points.is_empty()) => {
                 let closed = sa.closed || sb.closed;
-                let n = sa.points.len().max(sb.points.len()).clamp(if closed { 3 } else { 2 }, MAX_MORPH_SAMPLES);
-                let ra = if sa.points.is_empty() { vec![centroid(&sb.points); n] } else { ref_resample(&sa.points, sa.closed, n) };
-                let mut rb = if sb.points.is_empty() { vec![centroid(&sa.points); n] } else { ref_resample(&sb.points, sb.closed, n) };
+                let min_pts = if closed { 3 } else { 2 };
+                let (ra, mut rb) = if sa.points.len() == sb.points.len() && sa.closed == sb.closed && sa.points.len() >= min_pts && sa.points.len() <= MAX_MORPH_SAMPLES {
+                    (sa.points.clone(), sb.points.clone())
+                } else {
+                    let n = sa.points.len().max(sb.points.len()).clamp(min_pts, MAX_MORPH_SAMPLES);
+                    let ra = if sa.points.is_empty() { vec![centroid(&sb.points); n] } else { ref_resample(&sa.points, sa.closed, n) };
+                    let rb = if sb.points.is_empty() { vec![centroid(&sa.points); n] } else { ref_resample(&sb.points, sb.closed, n) };
+                    (ra, rb)
+                };
                 if closed {
                     let shift = ref_best_shift(&ra, &rb);
                     rb.rotate_left(shift);

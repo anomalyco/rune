@@ -55,7 +55,7 @@ fn assert_pts_bit_exact(got: &[[f32; 2]], want: &[[f32; 2]], ctx: &str) {
 }
 
 struct Parked {
-    clips: *const Option<Vec<[f32; 2]>>,
+    clips: *const Option<crate::clip::ClipRegion>,
     clip_a: *const [f32; 2], clip_b: *const [f32; 2],
     run_scratch: *const [f32; 2], rect_pts: *const [f32; 2],
     cap_clips: usize, cap_a: usize, cap_b: usize, cap_run: usize, cap_rect: usize,
@@ -295,7 +295,7 @@ fn sink_scratch_lifecycle_reuse_caps_trim_rest_and_epochs() {
     {
         let mut g = SinkScratchGuard::checkout();
         g.scratch.clips.reserve(64);
-        for _ in 0..40 { g.scratch.clips.push(Some(vec![[1.0, 2.0]; 2048])); g.scratch.spare_rings.push(Vec::with_capacity(2048)); }
+        for _ in 0..40 { g.scratch.clips.push(Some(crate::clip::ClipRegion::Convex(vec![[1.0, 2.0]; 2048]))); g.scratch.spare_rings.push(Vec::with_capacity(2048)); }
         g.scratch.clips.push(None); g.scratch.spare_rings.push(Vec::new());
         g.scratch.clip_a.reserve(2048); g.scratch.clip_b.reserve(2048);
         g.scratch.run_scratch.reserve(2048); g.scratch.rect_pts.reserve(2048);

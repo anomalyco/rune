@@ -365,7 +365,7 @@ fn lone_into(
 }
 
 fn align_paths_into(
-    from: &Path, to: &Path, seg_dists: &mut Vec<f32>,
+    from: &Path, to: &Path, paired: bool, seg_dists: &mut Vec<f32>,
     spare: &mut Vec<Vec<[f32; 2]>>, out: &mut Vec<AlignedSubpath>,
 ) {
     recycle_aligned(out, spare);
@@ -376,10 +376,23 @@ fn align_paths_into(
             (Some(sa), Some(sb)) if !(sa.points.is_empty() && sb.points.is_empty()) => {
                 let closed = sa.closed || sb.closed;
                 let min_pts = if closed { 3 } else { 2 };
-                let n = sa.points.len().max(sb.points.len()).clamp(min_pts, MAX_MORPH_SAMPLES);
-                let ra = resample_or_centroid_into(sa, sb, n, seg_dists, spare);
-                let mut rb = resample_or_centroid_into(sb, sa, n, seg_dists, spare);
-                if closed {
+                let exact = sa.points.len() == sb.points.len()
+                    && sa.closed == sb.closed
+                    && sa.points.len() >= min_pts
+                    && (paired || sa.points.len() <= MAX_MORPH_SAMPLES);
+                let (ra, mut rb) = if exact {
+                    let mut ra = take_points(spare, sa.points.len());
+                    ra.extend_from_slice(&sa.points);
+                    let mut rb = take_points(spare, sb.points.len());
+                    rb.extend_from_slice(&sb.points);
+                    (ra, rb)
+                } else {
+                    let n = sa.points.len().max(sb.points.len()).clamp(min_pts, MAX_MORPH_SAMPLES);
+                    let ra = resample_or_centroid_into(sa, sb, n, seg_dists, spare);
+                    let rb = resample_or_centroid_into(sb, sa, n, seg_dists, spare);
+                    (ra, rb)
+                };
+                if closed && !(paired && exact) {
                     let shift = best_cyclic_shift(&ra, &rb);
                     rb.rotate_left(shift);
                 }
@@ -482,7 +495,7 @@ pub fn morph_paths(from: &Path, to: &Path, t: f32) -> Path {
         return to.clone();
     }
     with_morph_scratch(|s| {
-        align_paths_into(from, to, &mut s.seg_dists, &mut s.spare, &mut s.aligned);
+        align_paths_into(from, to, false, &mut s.seg_dists, &mut s.spare, &mut s.aligned);
         let mut out = Path::new();
         blend_aligned_into(&s.aligned, t, &mut s.spare, &mut out);
         recycle_aligned(&mut s.aligned, &mut s.spare);
@@ -520,6 +533,16 @@ fn path_vertices(path: &Path) -> usize {
 impl MorphPath {
     /// Compiles a [`Track<Path>`] into a pre-aligned [`MorphPath`].
     pub fn from_track(track: Track<Path>) -> Self {
+        Self::from_track_inner(track, false)
+    }
+
+    /// Compiles a [`Track<Path>`] pairing equal-count subpaths strictly index-for-index (Lottie).
+    #[cfg(feature = "json")]
+    pub(crate) fn from_track_paired(track: Track<Path>) -> Self {
+        Self::from_track_inner(track, true)
+    }
+
+    fn from_track_inner(track: Track<Path>, paired: bool) -> Self {
         let keys: Vec<_> = track.iter_keys().collect();
         let mut segments = Vec::with_capacity(keys.len().saturating_sub(1));
         if keys.len() >= 2 {
@@ -531,7 +554,7 @@ impl MorphPath {
                     let hold = a == b || matches!(k0.easing, TrackEasing::Hold);
                     let mut aligned = Vec::new();
                     if !hold {
-                        align_paths_into(a, b, &mut s.seg_dists, &mut no_spare, &mut aligned);
+                        align_paths_into(a, b, paired, &mut s.seg_dists, &mut no_spare, &mut aligned);
                     }
                     let (t0, t1, easing) = (k0.time, k1.time, k0.easing);
                     segments.push(MorphSegment { t0, t1, easing, aligned });

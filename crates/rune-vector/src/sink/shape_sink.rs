@@ -1,16 +1,63 @@
 //! [`VectorSink`] lowering for [`ShapeSink`]: evaluated vector primitives become GPU
 //! [`Shape`](rune_shape::Shape) ops.
 
+use super::scratch::GroupFrame;
 use super::{
     ALPHA_EPS, CollectedContours, ResolvedPaint, ShapeSink, VectorMatteMode, VectorSink,
-    clamp_alpha, clip_polygon_with, clip_polyline_into, recycle_ring, transform_points,
+    clamp_alpha, clip_polygon_into, clip_polyline_into, transform_points,
 };
 use rune_core::color::Color;
 use rune_shape::{
-    Area, FillRule, LineCap, LineJoin, Op, Path, StrokeStyle, StyledStrokeOp, rounded_rect_points,
+    Area, FillRule, LineCap, LineJoin, Op, Path, Shape, StrokeStyle, StyledStrokeOp,
+    rounded_rect_points,
 };
-use crate::clip::extract_convex_clip_into;
+use crate::clip::extract_clip_region_into;
 use crate::transform::Affine2;
+
+/// Multiplies a single emitted [`Op`]'s alpha by `factor` so single-op translucent groups fold
+/// away without opening an isolated `Op::BeginGroup` / `Op::EndGroup` layer.
+fn fold_single_op_opacity(out: &mut Shape, idx: usize, factor: f32) -> bool {
+    let grad_idx = match &out.ops[idx] {
+        Op::FillGradient { gradient, .. }
+        | Op::FillCompoundGradient { gradient, .. }
+        | Op::FillAreaGradient { gradient, .. }
+        | Op::RectGradient { gradient, .. } => Some(*gradient),
+        Op::BeginGroup { .. } | Op::EndGroup => return false,
+        _ => None,
+    };
+    if let Some(gid) = grad_idx {
+        let scaled = out.gradient(gid).with_alpha(factor);
+        let new_gid = out.push_gradient(scaled);
+        match &mut out.ops[idx] {
+            Op::FillGradient { gradient, .. }
+            | Op::FillCompoundGradient { gradient, .. }
+            | Op::FillAreaGradient { gradient, .. }
+            | Op::RectGradient { gradient, .. } => *gradient = new_gid,
+            _ => unreachable!(),
+        }
+        return true;
+    }
+    match &mut out.ops[idx] {
+        Op::Stroke { color, .. }
+        | Op::Segment { color, .. }
+        | Op::Fill { color, .. }
+        | Op::FillCompound { color, .. }
+        | Op::FillArea { color, .. }
+        | Op::FillDiagram { color, .. }
+        | Op::Rect { color, .. } => color.a *= factor,
+        Op::StrokeStyled(s) => s.color.a *= factor,
+        Op::RectCorners(rc) => rc.color.a *= factor,
+        Op::Tris(t) => t.colors.iter_mut().for_each(|c| c.a *= factor),
+        Op::Hidden => {}
+        Op::FillGradient { .. }
+        | Op::FillCompoundGradient { .. }
+        | Op::FillAreaGradient { .. }
+        | Op::RectGradient { .. }
+        | Op::BeginGroup { .. }
+        | Op::EndGroup => unreachable!(),
+    }
+    true
+}
 
 /// Matches `rune_shape::TOLERANCE` (`0.1`) so [`rounded_rect_points_into`] is bit-identical to
 /// [`rune_shape::rounded_rect_points`].
@@ -89,16 +136,57 @@ impl VectorSink for ShapeSink<'_> {
         }
     }
 
-    fn push_clip(&mut self, path: &Path, _rule: FillRule, world_transform: Affine2) {
+    fn begin_group(&mut self, _world_transform: Affine2, opacity: f32) {
+        let accum = clamp_alpha(opacity);
+        let (prev_accum, prev_iso) = self
+            .scratch
+            .scratch
+            .groups
+            .last()
+            .map_or((1.0, 1.0), |g| (g.accum, g.isolated_accum));
+        let local = if prev_accum > ALPHA_EPS { (accum / prev_accum).clamp(0.0, 1.0) } else { 0.0 };
+        let isolated = local < 1.0 - ALPHA_EPS && accum > ALPHA_EPS;
+        let op_start = self.out.ops.len();
+        if isolated {
+            self.out.ops.push(Op::BeginGroup { opacity: local });
+        }
+        let isolated_accum = if isolated { prev_iso * local } else { prev_iso };
+        self.scratch.scratch.groups.push(GroupFrame {
+            accum,
+            isolated_accum,
+            local,
+            op_start,
+            isolated,
+        });
+    }
+
+    fn end_group(&mut self) {
+        let Some(frame) = self.scratch.scratch.groups.pop() else {
+            return;
+        };
+        if !frame.isolated {
+            return;
+        }
+        let emitted = self.out.ops.len().saturating_sub(frame.op_start + 1);
+        if emitted == 0 {
+            self.out.ops.truncate(frame.op_start);
+        } else if emitted == 1 && fold_single_op_opacity(self.out, frame.op_start + 1, frame.local) {
+            self.out.ops.remove(frame.op_start);
+        } else {
+            self.out.ops.push(Op::EndGroup);
+        }
+    }
+
+    fn push_clip(&mut self, path: &Path, rule: FillRule, world_transform: Affine2) {
         let s = &mut self.scratch.scratch;
-        let ring = extract_convex_clip_into(path, world_transform, &mut s.spare_rings);
-        s.clips.push(ring);
+        let region = extract_clip_region_into(path, rule, world_transform, false, &mut s.spare_rings);
+        s.clips.push(region);
     }
 
     fn pop_clip(&mut self) {
         let s = &mut self.scratch.scratch;
-        if let Some(ring) = s.clips.pop().flatten() {
-            recycle_ring(ring, &mut s.spare_rings);
+        if let Some(region) = s.clips.pop().flatten() {
+            region.recycle(&mut s.spare_rings);
         }
     }
 
@@ -106,22 +194,26 @@ impl VectorSink for ShapeSink<'_> {
         &mut self,
         mode: VectorMatteMode,
         path: &Path,
-        _rule: FillRule,
+        rule: FillRule,
         world_transform: Affine2,
     ) {
         let s = &mut self.scratch.scratch;
-        let ring = if mode == VectorMatteMode::Alpha {
-            extract_convex_clip_into(path, world_transform, &mut s.spare_rings)
-        } else {
-            None
+        let region = match mode {
+            VectorMatteMode::Alpha => {
+                extract_clip_region_into(path, rule, world_transform, false, &mut s.spare_rings)
+            }
+            VectorMatteMode::AlphaInverted => {
+                extract_clip_region_into(path, rule, world_transform, true, &mut s.spare_rings)
+            }
+            VectorMatteMode::Luma | VectorMatteMode::LumaInverted => None,
         };
-        s.clips.push(ring);
+        s.clips.push(region);
     }
 
     fn pop_matte(&mut self) {
         let s = &mut self.scratch.scratch;
-        if let Some(ring) = s.clips.pop().flatten() {
-            recycle_ring(ring, &mut s.spare_rings);
+        if let Some(region) = s.clips.pop().flatten() {
+            region.recycle(&mut s.spare_rings);
         }
     }
 
@@ -134,7 +226,7 @@ impl VectorSink for ShapeSink<'_> {
         world_transform: Affine2,
         opacity: f32,
     ) {
-        let opacity = clamp_alpha(opacity);
+        let opacity = self.local_opacity(opacity);
         if opacity <= ALPHA_EPS || !world_transform.is_finite() {
             return;
         }
@@ -149,15 +241,11 @@ impl VectorSink for ShapeSink<'_> {
             if sub.points.len() < 3 {
                 continue;
             }
-            let points = if clipped {
-                let Some(points) = self.clip_polygon(&sub.points, transform) else {
-                    continue;
-                };
-                points
+            if clipped {
+                self.clip_polygon_into(&sub.points, transform, &mut contours);
             } else {
-                transform_points(&sub.points, transform)
-            };
-            contours.push(points);
+                contours.push(transform_points(&sub.points, transform));
+            }
         }
         self.emit_contours(contours, rule, anti_alias, paint, world_transform);
     }
@@ -170,8 +258,8 @@ impl VectorSink for ShapeSink<'_> {
         world_transform: Affine2,
         opacity: f32,
     ) {
-        let opacity = clamp_alpha(opacity);
-        if area.is_empty() || opacity <= ALPHA_EPS || !world_transform.is_finite() {
+        let raw_opacity = clamp_alpha(opacity);
+        if area.is_empty() || raw_opacity <= ALPHA_EPS || !world_transform.is_finite() {
             return;
         }
         if let Some((rect, radii)) = area.rounded_rect()
@@ -179,10 +267,10 @@ impl VectorSink for ShapeSink<'_> {
             && anti_alias
             && world_transform.is_axis_aligned_positive()
         {
-            self.fill_rect(rect, radii, anti_alias, paint, world_transform, opacity);
+            self.fill_rect(rect, radii, anti_alias, paint, world_transform, raw_opacity);
             return;
         }
-        let paint = paint.with_opacity(opacity);
+        let paint = paint.with_opacity(self.local_opacity(raw_opacity));
         if paint.is_invisible() {
             return;
         }
@@ -190,9 +278,7 @@ impl VectorSink for ShapeSink<'_> {
             let transform = (!world_transform.is_identity()).then_some(world_transform);
             let mut contours = CollectedContours::Empty;
             area.for_each_contour(|contour| {
-                if let Some(clipped) = self.clip_polygon(contour, transform) {
-                    contours.push(clipped);
-                }
+                self.clip_polygon_into(contour, transform, &mut contours);
             });
             self.emit_contours(contours, area.rule(), anti_alias, paint, world_transform);
             return;
@@ -231,7 +317,7 @@ impl VectorSink for ShapeSink<'_> {
         world_transform: Affine2,
         opacity: f32,
     ) {
-        let opacity = clamp_alpha(opacity);
+        let opacity = self.local_opacity(opacity);
         if opacity <= ALPHA_EPS
             || !world_transform.is_finite()
             || !rect.iter().all(|v| v.is_finite())
@@ -276,33 +362,42 @@ impl VectorSink for ShapeSink<'_> {
             return;
         }
 
-        let points: Vec<[f32; 2]> = if self.has_active_clip() {
-            let s = &mut self.scratch.scratch;
-            rounded_rect_points_into(rect, clean_radii, &mut s.rect_pts);
-            if s.rect_pts.len() < 3 {
-                return;
+        if self.has_active_clip() {
+            let mut contours = CollectedContours::Empty;
+            {
+                let s = &mut self.scratch.scratch;
+                rounded_rect_points_into(rect, clean_radii, &mut s.rect_pts);
+                if s.rect_pts.len() < 3 {
+                    return;
+                }
+                clip_polygon_into(
+                    &s.clips,
+                    &s.rect_pts,
+                    Some(world_transform),
+                    &mut s.clip_a,
+                    &mut s.clip_b,
+                    &mut contours,
+                );
             }
-            let Some(clipped) = clip_polygon_with(
-                &s.clips,
-                &s.rect_pts,
-                Some(world_transform),
-                &mut s.clip_a,
-                &mut s.clip_b,
-            ) else {
-                return;
-            };
-            clipped
-        } else {
-            let mut pts = rounded_rect_points(rect, clean_radii);
-            if pts.len() < 3 {
-                return;
+            match contours {
+                CollectedContours::Empty => {}
+                CollectedContours::One(points) => {
+                    self.emit_simple_fill(points, anti_alias, paint, world_transform);
+                }
+                many @ CollectedContours::Many(_) => {
+                    self.emit_contours(many, FillRule::NonZero, anti_alias, paint, world_transform);
+                }
             }
-            for p in &mut pts {
-                *p = world_transform.transform_point(*p);
-            }
-            pts
-        };
-        self.emit_simple_fill(points, anti_alias, paint, world_transform);
+            return;
+        }
+        let mut pts = rounded_rect_points(rect, clean_radii);
+        if pts.len() < 3 {
+            return;
+        }
+        for p in &mut pts {
+            *p = world_transform.transform_point(*p);
+        }
+        self.emit_simple_fill(pts, anti_alias, paint, world_transform);
     }
 
     fn stroke_path(
@@ -315,7 +410,7 @@ impl VectorSink for ShapeSink<'_> {
         world_transform: Affine2,
         opacity: f32,
     ) {
-        let opacity = clamp_alpha(opacity);
+        let opacity = self.local_opacity(opacity);
         if opacity <= ALPHA_EPS
             || !world_transform.is_finite()
             || !width.is_finite()
@@ -385,7 +480,7 @@ impl VectorSink for ShapeSink<'_> {
             self.stroke_path(path, width, style.cap(), color, scale_width, world_transform, opacity);
             return;
         }
-        let opacity = clamp_alpha(opacity);
+        let opacity = self.local_opacity(opacity);
         if opacity <= ALPHA_EPS
             || !world_transform.is_finite()
             || !width.is_finite()

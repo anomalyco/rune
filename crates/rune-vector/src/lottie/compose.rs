@@ -12,12 +12,13 @@ use super::anim::{
     EPS_T, LowerCtx, TimeMap, check_expression, is_animated_prop, parse_keyframe_easing,
     parse_scalar_track, parse_vec2_track,
 };
-use super::limits::LottieError;
+use super::limits::{LottieError, LottieWarningKind};
+use super::lower::masks::{merge_segment_easings, segment_easing_at};
 use super::parse::{JsonObj, field_f64, field_i64, field_obj, obj_get, val_f32};
 use super::super::track::{Track, TrackEasing, TrackKey, VectorLerp};
 use super::super::transform::Transform2D;
 
-const MERGE_CURVE_SUBDIVS: usize = 8;
+const MERGE_CURVE_SUBDIVS: usize = 64;
 const MAX_GRADIENT_STOPS: usize = 64;
 
 #[inline]
@@ -211,7 +212,17 @@ pub(super) fn parse_gradient_track(
     if times.is_empty() {
         times.push(0.0);
     }
-    let sample_times = dedup_and_subdivide_times(times, ctx.limits.max_keyframes);
+    let grad_non_linear = start_track.iter_keys().any(|k| !matches!(k.easing, TrackEasing::Linear))
+        || end_track.iter_keys().any(|k| !matches!(k.easing, TrackEasing::Linear))
+        || stops_keyframes.iter().any(|&(_, _, e)| !matches!(e, TrackEasing::Linear));
+    let sample_times: Vec<f64> = if grad_non_linear {
+        build_merged_schedule(times, ctx.limits.max_keyframes, ctx, |_, _| None)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+    } else {
+        dedup_times(times)
+    };
     let base_keys = start_track.key_count()
         + end_track.key_count()
         + if animated_stops { stops_keyframes.len() } else { 0 };
@@ -280,7 +291,7 @@ fn collect_track_times<T>(track: &Track<T>, out: &mut Vec<f64>, has_non_linear: 
     }
 }
 
-fn dedup_and_subdivide_times(mut times: Vec<f64>, max_keys: usize) -> Vec<f64> {
+fn dedup_times(mut times: Vec<f64>) -> Vec<f64> {
     rune_core::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
     let mut unique: Vec<f64> = Vec::with_capacity(times.len());
     for t in times {
@@ -289,24 +300,72 @@ fn dedup_and_subdivide_times(mut times: Vec<f64>, max_keys: usize) -> Vec<f64> {
             unique.push(t);
         }
     }
+    unique
+}
+
+/// Builds a merged `(time, outgoing_easing)` schedule across `times`.
+///
+/// Intervals where `interval_easing(t0, t1)` returns `Some(e)` keep their exact easing with zero
+/// extra keyframes. Intervals returning `None` share the remaining `max_keys` budget evenly up to
+/// `MERGE_CURVE_SUBDIVS` steps each, recording [`LottieWarningKind::EasingSubdivisionCapped`] when
+/// `max_keys` truncates the subdivision density.
+fn build_merged_schedule(
+    times: Vec<f64>,
+    max_keys: usize,
+    ctx: &mut LowerCtx<'_>,
+    interval_easing: impl Fn(f64, f64) -> Option<TrackEasing>,
+) -> Vec<(f64, TrackEasing)> {
+    let unique = dedup_times(times);
     if unique.len() <= 1 {
-        return unique;
+        return unique.into_iter().map(|t| (t, TrackEasing::Linear)).collect();
     }
-    let mut out = Vec::with_capacity((unique.len() * MERGE_CURVE_SUBDIVS).min(max_keys));
-    for w in unique.windows(2) {
+    let easings: Vec<Option<TrackEasing>> = unique
+        .windows(2)
+        .map(|w| if w[1] - w[0] <= 1e-4 { Some(TrackEasing::Linear) } else { interval_easing(w[0], w[1]) })
+        .collect();
+    let n_curved = easings.iter().filter(|e| e.is_none()).count();
+    let budget = max_keys.saturating_sub(unique.len());
+    let subdivs = match budget.checked_div(n_curved) {
+        None => 1,
+        Some(per) => {
+            let desired_extra = MERGE_CURVE_SUBDIVS - 1;
+            let extra_per = per.min(desired_extra);
+            if extra_per < desired_extra {
+                ctx.warn(
+                    LottieWarningKind::EasingSubdivisionCapped,
+                    "merged multi-channel easing subdivision was capped by max_keyframes",
+                );
+            }
+            extra_per + 1
+        }
+    };
+    let mut out = Vec::with_capacity(unique.len() + n_curved * (subdivs - 1));
+    for (w, &ease) in unique.windows(2).zip(&easings) {
         let (t0, t1) = (w[0], w[1]);
-        out.push(t0);
-        let span = t1 - t0;
-        if span > 1e-4 && out.len() + MERGE_CURVE_SUBDIVS < max_keys {
-            for s in 1..MERGE_CURVE_SUBDIVS {
-                out.push(t0 + span * (s as f64 / MERGE_CURVE_SUBDIVS as f64));
+        if let Some(e) = ease {
+            out.push((t0, e));
+        } else {
+            out.push((t0, TrackEasing::Linear));
+            let span = t1 - t0;
+            for s in 1..subdivs {
+                out.push((t0 + span * (s as f64 / subdivs as f64), TrackEasing::Linear));
             }
         }
     }
     if let Some(&last) = unique.last() {
-        out.push(last);
+        out.push((last, TrackEasing::Linear));
     }
     out
+}
+
+#[inline]
+fn hold_jumps<T: VectorLerp + PartialEq>(
+    track: &Track<T>,
+    ease: Option<TrackEasing>,
+    t0: f64,
+    t1: f64,
+) -> bool {
+    matches!(ease, Some(TrackEasing::Hold)) && !track.is_constant() && track.sample(t0) != track.sample(t1)
 }
 
 /// Combines two independent `Track<f32>` channels into one `Track<[f32; 2]>`.
@@ -341,20 +400,28 @@ pub(super) fn combine_pair_tracks(
     let mut non_linear = false;
     collect_track_times(tx, &mut times, &mut non_linear);
     collect_track_times(ty, &mut times, &mut non_linear);
-    let sample_times = if non_linear {
-        dedup_and_subdivide_times(times, ctx.limits.max_keyframes)
+    let schedule = if non_linear {
+        build_merged_schedule(times, ctx.limits.max_keyframes, ctx, |t0, t1| {
+            let ex = segment_easing_at(tx, t0, t1);
+            let ey = segment_easing_at(ty, t0, t1);
+            let e = merge_segment_easings([ex, ey])?;
+            if !matches!(e, TrackEasing::Hold)
+                && (hold_jumps(tx, ex, t0, t1) || hold_jumps(ty, ey, t0, t1))
+            {
+                return None;
+            }
+            Some(e)
+        })
     } else {
-        rune_core::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
-        times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
-        times
+        dedup_times(times).into_iter().map(|t| (t, TrackEasing::Linear)).collect()
     };
-    let extra_keys = sample_times.len().saturating_sub(tx.key_count() + ty.key_count());
+    let extra_keys = schedule.len().saturating_sub(tx.key_count() + ty.key_count());
     if extra_keys > 0 {
         ctx.count_keyframes(extra_keys)?;
     }
-    let keys: Vec<TrackKey<[f32; 2]>> = sample_times
+    let keys: Vec<TrackKey<[f32; 2]>> = schedule
         .into_iter()
-        .map(|t| TrackKey::new(t as f32, [tx.sample(t), ty.sample(t)]))
+        .map(|(t, e)| TrackKey::with_easing(t as f32, [tx.sample(t), ty.sample(t)], e))
         .collect();
     Ok(Track::try_from_keys(keys)
         .unwrap_or_else(|| Track::constant([tx.sample(0.0), ty.sample(0.0)])))
@@ -480,12 +547,36 @@ pub(super) fn parse_transform(
     collect_track_times(&skew, &mut times, &mut non_linear);
     collect_track_times(&skew_axis, &mut times, &mut non_linear);
 
-    let sample_times = if non_linear {
-        dedup_and_subdivide_times(times, ctx.limits.max_keyframes)
+    let schedule = if non_linear || (!sa_c && (!sk_c || skew.sample(0.0).abs() > 1e-5)) {
+        build_merged_schedule(times, ctx.limits.max_keyframes, ctx, |t0, t1| {
+            let ea = segment_easing_at(&anchor, t0, t1);
+            let ep = segment_easing_at(&position, t0, t1);
+            let es = segment_easing_at(&scale, t0, t1);
+            let er = segment_easing_at(&rotate, t0, t1);
+            let esk = segment_easing_at(&skew, t0, t1);
+            let esa = segment_easing_at(&skew_axis, t0, t1);
+            if !matches!(esa, Some(TrackEasing::Hold))
+                && (skew.sample(t0).abs() > 1e-5
+                    || skew.sample(t1).abs() > 1e-5
+                    || !matches!(esk, Some(TrackEasing::Hold)))
+            {
+                return None;
+            }
+            let e = merge_segment_easings([ea, ep, es, er, esk, esa])?;
+            if !matches!(e, TrackEasing::Hold)
+                && (hold_jumps(&anchor, ea, t0, t1)
+                    || hold_jumps(&position, ep, t0, t1)
+                    || hold_jumps(&scale, es, t0, t1)
+                    || hold_jumps(&rotate, er, t0, t1)
+                    || hold_jumps(&skew, esk, t0, t1)
+                    || hold_jumps(&skew_axis, esa, t0, t1))
+            {
+                return None;
+            }
+            Some(e)
+        })
     } else {
-        rune_core::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
-        times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
-        times
+        dedup_times(times).into_iter().map(|t| (t, TrackEasing::Linear)).collect()
     };
     let input_keys = anchor.key_count()
         + position.key_count()
@@ -493,12 +584,14 @@ pub(super) fn parse_transform(
         + rotate.key_count()
         + skew.key_count()
         + skew_axis.key_count();
-    let extra_keys = sample_times.len().saturating_sub(input_keys);
+    let extra_keys = schedule.len().saturating_sub(input_keys);
     if extra_keys > 0 {
         ctx.count_keyframes(extra_keys)?;
     }
-    let keys: Vec<TrackKey<Transform2D>> =
-        sample_times.into_iter().map(|t| TrackKey::new(t as f32, eval_at(t))).collect();
+    let keys: Vec<TrackKey<Transform2D>> = schedule
+        .into_iter()
+        .map(|(t, e)| TrackKey::with_easing(t as f32, eval_at(t), e))
+        .collect();
     let track = Track::try_from_keys(keys).unwrap_or_else(|| Track::constant(eval_at(0.0)));
     Ok((track, opacity))
 }

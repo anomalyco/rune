@@ -25,6 +25,7 @@ use super::super::style::{VectorFill, VectorPaint, VectorStroke};
 use super::super::track::{Track, TrackKey};
 use super::super::transform::Transform2D;
 
+mod compound;
 mod repeater;
 mod retained;
 
@@ -182,7 +183,7 @@ pub(super) fn lower_shape_items(
     let mut group_trim: Option<TrimSpec> = inherited_trim.cloned();
     let mut round_radius: Option<Track<f32>> = None;
     let mut repeater: Option<&JsonObj> = None;
-    let mut geoms: Vec<(usize, ShapeGeom, bool)> = Vec::new();
+    let mut geoms: Vec<(usize, ShapeGeom, bool, bool)> = Vec::new();
 
     for (idx, iv) in items.iter().enumerate() {
         let Some(item) = iv.as_object() else { continue };
@@ -201,6 +202,7 @@ pub(super) fn lower_shape_items(
                     idx,
                     ShapeGeom::Path { track, areas: AreaCache::default(), charged },
                     false,
+                    false,
                 ));
             }
             "rc" => {
@@ -208,7 +210,8 @@ pub(super) fn lower_shape_items(
                 let center = parse_vec2_track(obj_get(item, "p"), [0.0, 0.0], 1.0, time, ctx)?;
                 let size = parse_vec2_track(obj_get(item, "s"), [0.0, 0.0], 1.0, time, ctx)?;
                 let radius = parse_scalar_track(obj_get(item, "r"), 0.0, 1.0, time, ctx)?;
-                geoms.push((idx, ShapeGeom::Rect { center, size, radius }, false));
+                let rev = field_i64(item, "d").unwrap_or(1) == 3;
+                geoms.push((idx, ShapeGeom::Rect { center, size, radius }, false, rev));
             }
             "el" => {
                 ctx.count_shape()?;
@@ -225,7 +228,8 @@ pub(super) fn lower_shape_items(
                 } else {
                     ShapeGeom::Ellipse { center, radius }
                 };
-                geoms.push((idx, geom, false));
+                let rev = field_i64(item, "d").unwrap_or(1) == 3;
+                geoms.push((idx, geom, false, rev));
             }
             "sr" => {
                 ctx.count_shape()?;
@@ -257,6 +261,7 @@ pub(super) fn lower_shape_items(
                         vertices,
                     },
                     false,
+                    field_i64(item, "d").unwrap_or(1) == 3,
                 ));
             }
             "tm" => {
@@ -279,7 +284,7 @@ pub(super) fn lower_shape_items(
     }
 
     // Freeze constant `"rc"` entries only after scanning the full group so `"rd"` is resolved.
-    for (_, geom, _) in &mut geoms {
+    for (_, geom, _, _) in &mut geoms {
         if let ShapeGeom::Rect { center, size, radius } = geom
             && center.is_constant()
             && size.is_constant()
@@ -558,7 +563,7 @@ fn stroke_copy_cost(stroke: &VectorStroke) -> usize {
 }
 
 fn emit_painted_geoms(
-    geoms: &mut [(usize, ShapeGeom, bool)],
+    geoms: &mut [(usize, ShapeGeom, bool, bool)],
     paint_idx: usize,
     round_radius: Option<&Track<f32>>,
     fill: Option<VectorFill>,
@@ -566,13 +571,19 @@ fn emit_painted_geoms(
     out: &mut Vec<VectorNode>,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<(), LottieError> {
+    if stroke.is_none()
+        && let Some(ref f) = fill
+        && compound::needs_compound_fill(geoms, paint_idx, f)
+    {
+        return compound::emit_compound_fill(geoms, paint_idx, round_radius, f.clone(), out, ctx);
+    }
     let paint_cost = fill
         .as_ref()
         .map_or(0, fill_copy_cost)
         .saturating_add(stroke.as_ref().map_or(0, stroke_copy_cost));
     let fill_rule = fill.as_ref().map(|f| f.rule);
     let mut paint_used = false;
-    for (g_idx, geom, emitted) in geoms.iter_mut().rev() {
+    for (g_idx, geom, emitted, _) in geoms.iter_mut().rev() {
         if *g_idx >= paint_idx {
             continue;
         }
@@ -606,7 +617,7 @@ fn emit_painted_geoms(
                         VectorShape::path(track.sample(0.0))
                     }
                 } else {
-                    VectorShape::morph(MorphPath::from_track(track.clone()))
+                    VectorShape::morph(MorphPath::from_track_paired(track.clone()))
                 }
             }
             ShapeGeom::Rect { center, size, radius } => {

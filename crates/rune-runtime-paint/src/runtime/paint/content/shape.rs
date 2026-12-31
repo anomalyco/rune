@@ -374,6 +374,16 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                         self.paint.cache_pixels.unready = true;
                     }
                 }
+                if self.paint.spatial.has_open()
+                    && self.instances[shape_start as usize..].iter().any(|q| q.kind() == Some(crate::render::Kind::Layer))
+                {
+                    #[cfg(debug_assertions)]
+                    self.paint.spatial.mark_active_spilled_for(node_id, "shape opacity group");
+                    #[cfg(not(debug_assertions))]
+                    self.paint.spatial.mark_active_spilled();
+                    #[cfg(any(feature = "retained-paint", test, feature = "test-helpers"))]
+                    if self.paint.spatial.needs_retry { self.paint.keep.or_insert().recording = false; }
+                }
                 if flags.unquantized_tri {
                     self.paint.keep.or_insert().node_unquantized_tri = true;
                 }

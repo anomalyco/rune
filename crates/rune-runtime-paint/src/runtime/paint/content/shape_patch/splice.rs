@@ -464,9 +464,10 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None, None)
             });
             let scratch_end = scratch.len();
-            if scratch[scratch_start..scratch_end]
-                .iter()
-                .any(|q| q.kind() == Some(Kind::Glyph) && q.radii[3] > 0.0)
+            if shape_flags.needs_images
+                || scratch[scratch_start..scratch_end]
+                    .iter()
+                    .any(|q| q.kind() == Some(Kind::Glyph) && q.radii[3] > 0.0)
             {
                 ok = false;
                 break;

@@ -388,6 +388,48 @@ fn to_aaa_rule(rule: FillRule) -> (Rule, u8) {
     }
 }
 
+/// Returns `true` when any triangulated boundary triangle is a sub-pixel sliver in device pixels
+/// whose hard shared interior edge(s) would clip away the 1 px AA ramp on its marked boundary edge.
+pub(super) fn has_aa_sliver_triangle(verts: &[[f32; 2]], tris: &[([usize; 3], u32)], k: [f32; 2]) -> bool {
+    const MIN_EDGE_LEN_SQ: f64 = 4.0; // >= 2.0 device px
+    const MAX_ALT_SQ: f64 = 0.25; // < 0.5 device px
+    const MAX_RATIO_SQ: f64 = 0.0025; // h / L < 0.05
+    let (kx, ky) = (f64::from(k[0]), f64::from(k[1]));
+    if !(kx.is_finite() && ky.is_finite() && kx != 0.0 && ky != 0.0) { return false; }
+    let sc = |p: [f32; 2]| [f64::from(p[0]) * kx, f64::from(p[1]) * ky];
+    for &([ia, ib, ic], aa) in tris {
+        if aa == 0 || aa == 0b111 { continue; }
+        let (Some(&pa), Some(&pb), Some(&pc)) = (verts.get(ia), verts.get(ib), verts.get(ic)) else { continue };
+        let (a, b, c) = (sc(pa), sc(pb), sc(pc));
+        let area2 = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+        let area2_sq = area2 * area2;
+        if !area2_sq.is_finite() { continue; }
+        for (bit, u, v) in [(1u32, a, b), (2u32, b, c), (4u32, c, a)] {
+            if aa & bit == 0 { continue; }
+            let (dx, dy) = (v[0] - u[0], v[1] - u[1]);
+            let len_sq = dx * dx + dy * dy;
+            if len_sq >= MIN_EDGE_LEN_SQ && area2_sq < MAX_ALT_SQ * len_sq && area2_sq < MAX_RATIO_SQ * len_sq * len_sq {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Routes an antialiased solid fill with a sub-pixel AA sliver triangle through the cached AAA
+/// coverage mask; sets `*needs_images = true` when `images` is absent so splicing yields.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn try_push_sliver_mask(
+    out: &mut Vec<Instance>, contours: &[Vec<[f32; 2]>], verts: &[[f32; 2]], tris: &[([usize; 3], u32)],
+    rule: FillRule, anti_alias: bool, fill: [f32; 4], ctx: &ShapeCtx,
+    images: Option<&mut ImageAtlas>, needs_images: &mut bool,
+) -> bool {
+    if !anti_alias || !has_aa_sliver_triangle(verts, tris, ctx.k) { return false; }
+    if images.is_none() { *needs_images = true; return false; }
+    try_push_fill_mask_inner(out, contours, [0.0; 2], rule, true, fill, ctx, images, true)
+}
+
 /// Attempts to emit a solid fill for `contours` via a cached `rune-svg::aaa` coverage mask.
 ///
 /// Returns `true` when the fill was completely handled (including when clipped away or reduced to
@@ -403,6 +445,21 @@ pub(super) fn try_push_fill_mask(
     fill: [f32; 4],
     ctx: &ShapeCtx,
     images: Option<&mut ImageAtlas>,
+) -> bool {
+    try_push_fill_mask_inner(out, contours, offset, rule, anti_alias, fill, ctx, images, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_push_fill_mask_inner(
+    out: &mut Vec<Instance>,
+    contours: &[Vec<[f32; 2]>],
+    offset: [f32; 2],
+    rule: FillRule,
+    anti_alias: bool,
+    fill: [f32; 4],
+    ctx: &ShapeCtx,
+    images: Option<&mut ImageAtlas>,
+    force: bool,
 ) -> bool {
     let Some(images) = images else {
         return false;
@@ -440,7 +497,8 @@ pub(super) fn try_push_fill_mask(
             py1 = py1.max(dy);
         }
     }
-    let qualifies = has_huge
+    let qualifies = force
+        || has_huge
         || total_verts >= MASK_FALLBACK_MIN_VERTS
         || active_contours >= MASK_FALLBACK_MIN_CONTOURS
         || (total_verts >= MASK_FALLBACK_SELF_INTERSECT_MIN_VERTS

@@ -10,12 +10,14 @@ use rune_shape::Path;
 use super::compose::combine_pair_tracks;
 use super::limits::{LottieError, LottieLimits, LottieWarning, LottieWarningKind};
 use super::parse::{
-    JsonObj, field_array, field_bool, field_f64, field_obj, obj_get, obj_has, parse_bezier_path,
-    parse_vec2, srgb_array_to_color, val_f32,
+    JsonObj, RawBezier, field_array, field_bool, field_f64, field_obj, flatten_raw_bezier,
+    flatten_raw_bezier_uniform, obj_get, obj_has, parse_bezier_path, parse_raw_bezier, parse_vec2,
+    srgb_array_to_color, val_f32,
 };
 use super::super::track::{Track, TrackEasing, TrackKey, VectorLerp};
 
-const SPATIAL_SUBDIVS: usize = 12;
+const SPATIAL_SUBDIVS: usize = 24;
+const ARC_LEN_SAMPLES: usize = 64;
 pub(super) const EPS_T: f64 = 1e-6;
 
 /// Maps local composition/precomp frames into root scene seconds.
@@ -364,6 +366,48 @@ fn eval_cubic_2d(p0: [f32; 2], c1: [f32; 2], c2: [f32; 2], p1: [f32; 2], u: f32)
     ]
 }
 
+fn build_cubic_arc_table(
+    p0: [f32; 2],
+    c1: [f32; 2],
+    c2: [f32; 2],
+    p1: [f32; 2],
+) -> [f32; ARC_LEN_SAMPLES + 1] {
+    let mut cum = [0.0f32; ARC_LEN_SAMPLES + 1];
+    let mut prev = p0;
+    for (i, slot) in cum.iter_mut().enumerate().skip(1) {
+        let u = i as f32 / ARC_LEN_SAMPLES as f32;
+        let cur = eval_cubic_2d(p0, c1, c2, p1, u);
+        let d = (cur[0] - prev[0]).hypot(cur[1] - prev[1]);
+        *slot = if d.is_finite() { d } else { 0.0 };
+        prev = cur;
+    }
+    for i in 1..=ARC_LEN_SAMPLES {
+        cum[i] += cum[i - 1];
+    }
+    cum
+}
+
+/// Maps normalized arc-length fraction `s` in `0.0..=1.0` to the cubic Bézier parameter `u`,
+/// matching lottie-web's constant-speed spatial motion-path parameterization.
+fn arc_len_to_u(cum: &[f32; ARC_LEN_SAMPLES + 1], s: f32) -> f32 {
+    let total = cum[ARC_LEN_SAMPLES];
+    if !total.is_finite() || total <= 1e-6 {
+        return s.clamp(0.0, 1.0);
+    }
+    if s <= 0.0 {
+        return 0.0;
+    }
+    if s >= 1.0 {
+        return 1.0;
+    }
+    let target = s * total;
+    let hi = cum.partition_point(|&d| d < target).clamp(1, ARC_LEN_SAMPLES);
+    let lo = hi - 1;
+    let seg = cum[hi] - cum[lo];
+    let frac = if seg > 1e-6 { ((target - cum[lo]) / seg).clamp(0.0, 1.0) } else { 0.0 };
+    (lo as f32 + frac) / ARC_LEN_SAMPLES as f32
+}
+
 fn is_nonzero_vec2(v: [f32; 2]) -> bool {
     v[0].abs() > 1e-4 || v[1].abs() > 1e-4
 }
@@ -447,10 +491,12 @@ pub(super) fn parse_vec2_track(
                 ctx.count_keyframes(SPATIAL_SUBDIVS - 1)?;
                 let c1 = [p0[0] + to[0], p0[1] + to[1]];
                 let c2 = [p1[0] + ti[0], p1[1] + ti[1]];
+                let arc = build_cubic_arc_table(p0, c1, c2, p1);
                 raw.push(RawKey { time: t0, value: p0, easing: TrackEasing::Linear });
                 for step in 1..SPATIAL_SUBDIVS {
                     let frac = step as f64 / SPATIAL_SUBDIVS as f64;
-                    let u = easing.eval(frac, span).clamp(0.0, 1.0);
+                    let eased = easing.eval(frac, span).clamp(0.0, 1.0);
+                    let u = arc_len_to_u(&arc, eased);
                     raw.push(RawKey {
                         time: t0 + frac * span,
                         value: eval_cubic_2d(p0, c1, c2, p1, u),
@@ -551,7 +597,7 @@ pub(super) fn parse_path_track(
         return Err(LottieError::KeyframeLimitExceeded { max: ctx.limits.max_keyframes });
     }
     ctx.count_keyframes(arr.len())?;
-    let mut raw: Vec<RawKey<Path>> = Vec::with_capacity(arr.len());
+    let mut parsed: Vec<(f64, Option<RawBezier>, TrackEasing)> = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
         let Some(kf) = item.as_object() else { continue };
         let Some(frame) = field_f64(kf, "t") else { continue };
@@ -561,15 +607,49 @@ pub(super) fn parse_path_track(
                 .and_then(Value::as_object)
                 .and_then(|p| obj_get(p, "e"))
         });
-        let path = match shape_val {
-            Some(v) => parse_bezier_path(v, reverse, ctx)?,
-            None => Path::new(),
+        let bez = match shape_val {
+            Some(v) => parse_raw_bezier(v, reverse, ctx)?,
+            None => None,
         };
-        raw.push(RawKey {
-            time: time.frame_to_raw_secs(frame),
-            value: path,
-            easing: parse_keyframe_easing(kf),
-        });
+        parsed.push((time.frame_to_raw_secs(frame), bez, parse_keyframe_easing(kf)));
+    }
+    // When all keyframes share the same anchor count and closure and at least one segment curves,
+    // flatten every keyframe with identical per-segment uniform parameter steps so vertex blending
+    // reproduces exact Bézier control-point interpolation without chopping corners.
+    let uniform_steps: Option<Vec<usize>> = if parsed.len() >= 2
+        && let Some((_, Some(first), _)) = parsed.first()
+        && first.verts.len() >= 2
+        && parsed.iter().all(|(_, b, _)| {
+            b.as_ref()
+                .is_some_and(|r| r.verts.len() == first.verts.len() && r.closed == first.closed)
+        })
+    {
+        let segs = first.seg_count();
+        let mut steps = vec![1usize; segs];
+        let mut any_curved = false;
+        for (_, b, _) in &parsed {
+            if let Some(r) = b {
+                for (i, slot) in steps.iter_mut().enumerate() {
+                    let s = r.seg_steps(i);
+                    if s > 1 {
+                        any_curved = true;
+                        *slot = (*slot).max(s);
+                    }
+                }
+            }
+        }
+        any_curved.then_some(steps)
+    } else {
+        None
+    };
+    let mut raw: Vec<RawKey<Path>> = Vec::with_capacity(parsed.len());
+    for (t, bez, easing) in parsed {
+        let path = match (bez, uniform_steps.as_deref()) {
+            (Some(r), Some(steps)) => flatten_raw_bezier_uniform(&r, steps, ctx)?,
+            (Some(r), None) => flatten_raw_bezier(&r, ctx)?,
+            (None, _) => Path::new(),
+        };
+        raw.push(RawKey { time: t, value: path, easing });
     }
     Ok(build_track_from_raw(raw, Path::new()))
 }

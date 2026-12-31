@@ -109,6 +109,10 @@ pub enum Op {
     FillCompoundGradient { contours: Vec<Vec<[f32; 2]>>, rule: FillRule, gradient: u32 },
     FillAreaGradient { area: Area, gradient: u32 },
     RectGradient { rect: [f32; 4], radii: [f32; 4], gradient: u32 },
+    /// Opens an isolated opacity group so overlapping child ops blend once at `opacity`.
+    BeginGroup { opacity: f32 },
+    /// Closes the innermost [`Self::BeginGroup`] scope.
+    EndGroup,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -529,7 +533,7 @@ impl Shape {
                 Op::Tris(tris) => std::mem::size_of::<TrisOp>()
                     .saturating_add(vec_bytes(tris.points.capacity(), std::mem::size_of::<[f32; 2]>()))
                     .saturating_add(vec_bytes(tris.colors.capacity(), std::mem::size_of::<Color>())),
-                Op::Segment { .. } | Op::Hidden | Op::Rect { .. } | Op::RectGradient { .. } => 0,
+                Op::Segment { .. } | Op::Hidden | Op::Rect { .. } | Op::RectGradient { .. } | Op::BeginGroup { .. } | Op::EndGroup => 0,
             };
             bytes = bytes.saturating_add(op_bytes);
         }
@@ -542,7 +546,7 @@ impl Shape {
     #[doc(hidden)]
     pub fn overlaps(&self) -> bool {
         let pieces = |op: &Op| match op {
-            Op::Hidden => 0,
+            Op::Hidden | Op::BeginGroup { .. } | Op::EndGroup => 0,
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
             Op::Segment { .. }
             | Op::StrokeStyled(..)
@@ -658,6 +662,8 @@ impl Shape {
                     done += l;
                 }
                 Op::Hidden => ops.push(Op::Hidden),
+                Op::BeginGroup { opacity } => ops.push(Op::BeginGroup { opacity: *opacity }),
+                Op::EndGroup => ops.push(Op::EndGroup),
                 _ => {
                     let a = fill_fade(total, done, at, t);
                     if !a.is_finite() || a <= 0.0 {
@@ -678,7 +684,7 @@ impl Shape {
                         | Op::RectGradient { gradient, .. } => {
                             *gradient = push_gradient_into(&mut gradients, self.gradient(*gradient).with_alpha(a));
                         }
-                        Op::Stroke { .. } | Op::StrokeStyled(..) | Op::Segment { .. } | Op::Hidden => unreachable!(),
+                        Op::Stroke { .. } | Op::StrokeStyled(..) | Op::Segment { .. } | Op::Hidden | Op::BeginGroup { .. } | Op::EndGroup => unreachable!(),
                     }
                     ops.push(next);
                 }

@@ -14,7 +14,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 use rune_core::tls::thread_local;
 
+use crate::clip::ClipRegion;
 use crate::morph::{MAX_POOLED_POINTS, MAX_POOLED_SUBPATHS, clear_and_cap_vec};
+
+/// Active group-opacity frame tracked by [`ShapeSink`](super::ShapeSink).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GroupFrame {
+    /// Accumulated opacity passed to `VectorSink::begin_group`.
+    pub(super) accum: f32,
+    /// Product of `local` opacities of all currently open isolated groups (including this one).
+    pub(super) isolated_accum: f32,
+    /// This group's own local opacity (`accum / parent_accum`).
+    pub(super) local: f32,
+    /// Index of the emitted `Op::BeginGroup` in `Shape::ops` when `isolated` is `true`.
+    pub(super) op_start: usize,
+    /// Whether this group pushed an `Op::BeginGroup`.
+    pub(super) isolated: bool,
+}
 
 /// Maximum clip stack slots and recycled clip rings retained in steady state.
 pub(super) const MAX_POOLED_RINGS: usize = MAX_POOLED_SUBPATHS;
@@ -58,7 +74,8 @@ fn clear_and_cap_ret<T>(vec: &mut Vec<T>, max_cap: usize) -> usize {
 /// Per-thread scratch storage reused across [`ShapeSink`](super::ShapeSink) instances.
 #[derive(Default)]
 pub(super) struct SinkScratch {
-    pub(super) clips: Vec<Option<Vec<[f32; 2]>>>,
+    pub(super) clips: Vec<Option<ClipRegion>>,
+    pub(super) groups: Vec<GroupFrame>,
     pub(super) spare_rings: Vec<Vec<[f32; 2]>>,
     pub(super) clip_a: Vec<[f32; 2]>,
     pub(super) clip_b: Vec<[f32; 2]>,
@@ -67,19 +84,23 @@ pub(super) struct SinkScratch {
 }
 
 impl SinkScratch {
-    /// Clears all buffers, recycles any leftover `Some(ring)` entries from `clips` into
-    /// `spare_rings`, and caps retained allocations to `(max_rings, max_points)`. Returns `true`
-    /// if any capacity remains.
+    /// Clears all buffers, recycles any leftover convex rings from `clips` into `spare_rings`, and
+    /// caps retained allocations to `(max_rings, max_points)`. Returns `true` if any capacity
+    /// remains.
     pub(super) fn clear_and_cap(&mut self, max_rings: usize, max_points: usize) -> bool {
         self.spare_rings
             .retain_mut(|ring| clear_and_cap_ret(ring, max_points) > 0);
         self.spare_rings.truncate(max_rings);
-        for mut ring in self.clips.drain(..).flatten() {
-            if self.spare_rings.len() < max_rings && clear_and_cap_ret(&mut ring, max_points) > 0 {
+        for region in self.clips.drain(..).flatten() {
+            if let Some(mut ring) = region.into_ring()
+                && self.spare_rings.len() < max_rings
+                && clear_and_cap_ret(&mut ring, max_points) > 0
+            {
                 self.spare_rings.push(ring);
             }
         }
         let kept = clear_and_cap_ret(&mut self.clips, max_rings)
+            | clear_and_cap_ret(&mut self.groups, max_rings)
             | clear_and_cap_ret(&mut self.clip_a, max_points)
             | clear_and_cap_ret(&mut self.clip_b, max_points)
             | clear_and_cap_ret(&mut self.run_scratch, max_points)
