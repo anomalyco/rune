@@ -1,0 +1,1 @@
+- Record pointer, touch, and key press serials on X11 parent windows in `rune-window` and read them from `X11PopupBackend`, so the first `PopupHost` popup opened with `PopupGrabPolicy::RequireGrab` or `PopupGrabPolicy::PreferGrab` acquires its grab without a manual `record_input_serial` workaround.

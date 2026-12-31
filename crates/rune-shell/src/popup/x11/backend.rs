@@ -74,6 +74,7 @@ impl X11PopupEntry {
     next_configure_serial: u32,
     next_input_serial: u32,
     last_input_serial: Option<(u32, u32, PopupInputKind)>,
+    last_parent_press: Option<(u32, PopupInputKind)>,
     pending: VecDeque<BackendEvent>,
     #[doc(hidden)] pub display_dead: bool,
 }
@@ -94,6 +95,7 @@ impl X11PopupBackend {
             next_configure_serial: 1,
             next_input_serial: 1,
             last_input_serial: None,
+            last_parent_press: None,
             pending: VecDeque::new(),
             display_dead: false,
         }
@@ -402,6 +404,7 @@ impl PopupBackend for X11PopupBackend {
             return;
         };
         self.parent_xid = Some(xid);
+        self.last_parent_press = super::window::read_parent_press(Some(parent));
         if self.ensure_connection(screen).is_ok()
             && let Some(conn) = self.conn.as_mut()
         {
@@ -417,6 +420,7 @@ impl PopupBackend for X11PopupBackend {
         self.parent_xid = None;
         self.last_parent_origin = None;
         self.last_input_serial = None;
+        self.last_parent_press = None;
     }
 
     fn set_waker(&mut self, parent: Option<&WindowHandle>, waker: Option<Rc<dyn Fn()>>) {
@@ -433,8 +437,14 @@ impl PopupBackend for X11PopupBackend {
 
     fn latest_input_serial(
         &mut self,
-        _parent: Option<&WindowHandle>,
+        parent: Option<&WindowHandle>,
     ) -> Option<(u32, u32, PopupInputKind)> {
+        if let Some(press @ (_, kind)) = super::window::read_parent_press(parent)
+            && self.last_parent_press != Some(press)
+        {
+            self.last_parent_press = Some(press);
+            self.alloc_input_serial(kind);
+        }
         self.last_input_serial
     }
 

@@ -196,6 +196,58 @@ fn as_x11_window(window: &Window) -> Option<&X11Window> {
     window.inner.as_x11()
 }
 
+/// Input device kind of the latest press event observed on an X11 window.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum X11PressKind {
+    Pointer,
+    Touch,
+    Keyboard,
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")),
+            feature = "x11",
+        ),
+    )),
+    allow(dead_code)
+)]
+pub(crate) const fn pack_x11_press_serial(serial: u32, kind: X11PressKind) -> u64 {
+    let tag = match kind {
+        X11PressKind::Pointer => 0u64,
+        X11PressKind::Touch => 1u64,
+        X11PressKind::Keyboard => 2u64,
+    };
+    ((serial as u64) << 2) | tag
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")),
+            feature = "x11",
+        ),
+    )),
+    allow(dead_code)
+)]
+pub(crate) const fn unpack_x11_press_serial(packed: u64) -> Option<(u32, X11PressKind)> {
+    let serial = (packed >> 2) as u32;
+    if serial == 0 {
+        return None;
+    }
+    let kind = match packed & 0b11 {
+        0 => X11PressKind::Pointer,
+        1 => X11PressKind::Touch,
+        2 => X11PressKind::Keyboard,
+        _ => return None,
+    };
+    Some((serial, kind))
+}
 /// X11-specific methods on [`Window`].
 pub trait WindowExtX11 {
     fn x11_window_id(&self) -> Option<XWindow>;
@@ -203,6 +255,11 @@ pub trait WindowExtX11 {
     fn x11_screen_id(&self) -> Option<usize>;
     fn x11_connection_handle(&self) -> Option<X11ConnectionHandle>;
     fn x11_ungrab_pointer(&self);
+    /// Returns the latest non-zero monotonic `(serial, kind)` for a pointer, touch, or key press
+    /// delivered to this X11 window, or `None` if no press has been observed yet.
+    fn x11_last_press_serial(&self) -> Option<(u32, X11PressKind)> {
+        None
+    }
     fn set_x11_aspect_ratio(&self, ratio: Option<(i32, i32)>);
     fn set_x11_transient_for(&self, parent_xid: XWindow, modal: bool) -> Result<(), bool>;
     fn set_x11_skip_taskbar(&self, skip: Option<bool>, level: Option<WindowLevel>, before_remap: bool);
@@ -267,6 +324,16 @@ impl WindowExtX11 for Window {
     }
     fn x11_ungrab_pointer(&self) {
         if_x11!(if let Some(w) = as_x11_window(self) { x11_ops::ungrab_pointer(&w.inner); }, else ())
+    }
+    fn x11_last_press_serial(&self) -> Option<(u32, X11PressKind)> {
+        if_x11!(
+            as_x11_window(self).and_then(|w| {
+                unpack_x11_press_serial(
+                    w.inner.last_press_serial.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            }),
+            else None
+        )
     }
     fn set_x11_aspect_ratio(&self, ratio: Option<(i32, i32)>) {
         if_x11!(if let Some(w) = as_x11_window(self) { x11_ops::set_aspect_ratio(&w.inner, ratio); }, else { let _ = ratio; })

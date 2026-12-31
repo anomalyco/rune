@@ -24,6 +24,25 @@ use super::super::make_window_id;
 use super::super::window::X11WindowInner;
 use super::X11EventProcessor;
 
+fn record_x11_window_press(
+    windows: &FxHashMap<u32, Weak<X11WindowInner>>,
+    xwin: u32,
+    kind: crate::platform::x11::X11PressKind,
+) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_PRESS_SERIAL: AtomicU32 = AtomicU32::new(1);
+    let Some(inner) = windows.get(&xwin).and_then(Weak::upgrade) else {
+        return;
+    };
+    let mut serial = NEXT_PRESS_SERIAL.fetch_add(1, Ordering::Relaxed);
+    if serial == 0 {
+        serial = NEXT_PRESS_SERIAL.fetch_add(1, Ordering::Relaxed);
+    }
+    inner.last_press_serial.store(
+        crate::platform::x11::pack_x11_press_serial(serial, kind),
+        Ordering::Relaxed,
+    );
+}
 impl X11EventProcessor {
     pub(super) fn on_key_event(
         &mut self,
@@ -34,6 +53,9 @@ impl X11EventProcessor {
         self.xconn.set_timestamp(ev.time);
         if !windows.contains_key(&ev.event) {
             return;
+        }
+        if pressed && ev.detail != 0 {
+            record_x11_window_press(windows, ev.event, crate::platform::x11::X11PressKind::Keyboard);
         }
         if self.xim.as_mut().is_some_and(|xim| xim.filter_key_event(ev, pressed)) {
             if pressed {
@@ -70,6 +92,9 @@ impl X11EventProcessor {
             return;
         }
         if let Some(button) = x11_button_to_mouse(ev.detail) {
+            if pressed {
+                record_x11_window_press(windows, ev.event, crate::platform::x11::X11PressKind::Pointer);
+            }
             self.events_sink.push_window_event(
                 WindowEvent::MouseInput {
                     device_id: DeviceId(u64::from(ev.deviceid)),
@@ -244,6 +269,9 @@ impl X11EventProcessor {
         self.xconn.set_timestamp(ev.time);
         if !windows.contains_key(&ev.event) {
             return;
+        }
+        if phase == TouchPhase::Started {
+            record_x11_window_press(windows, ev.event, crate::platform::x11::X11PressKind::Touch);
         }
         self.events_sink.push_window_event(
             WindowEvent::Touch(Touch {
