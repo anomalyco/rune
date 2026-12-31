@@ -374,6 +374,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 }
                 blurred
             };
+            let turned = self.paint.inh_mod_of(&inh).turn != 0;
             if rec_id != n.id
                 || rec_len != 1
                 || slot.epoch != n.epoch
@@ -389,7 +390,10 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                     && (slot.isolate_sensitive
                         || slot.emit.direct_turn.is_some()
                         || !slot.emit.cover_is_none
-                        || self.paint.inh_mod_of(&inh).turn != 0
+                        // A turned ancestor's layer holds its contents upright, so the slot's own
+                        // arguments replay them and `outer_layer_bounds_for_node` marks the whole
+                        // enclosing layer dirty.
+                        || (turned && !slot.in_open_layer)
                         || self.paint.inh_cold_of(&inh).blur != 0.0
                         || in_cached_subtree
                         || ancestor_blurred
@@ -415,7 +419,12 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 ));
                 continue;
             }
-            if !rec_keep {
+            // Nodes inside a turned layer keep `rec.keep() == false` so `PaintKeep` never copies
+            // them across frames; `slot.turned_splice_ok` certifies that `turn_index != 0` was the
+            // sole reason and no enclosing layer folded over this leaf.
+            let splice_keep_ok = rec_keep
+                || (active_pass && turned && slot.in_open_layer && slot.turned_splice_ok);
+            if !splice_keep_ok {
                 ok = false;
                 break;
             }

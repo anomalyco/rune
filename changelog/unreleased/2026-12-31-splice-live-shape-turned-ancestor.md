@@ -1,0 +1,1 @@
+- Paint (`rune-runtime-paint`): splice active live shapes (`canvas_live` / `canvas_with_live`) in place when mounted inside a turned ancestor's open layer (`El::rotate`) instead of rebuilding the full frame, while keeping `PaintRec::keep` cleared for turned subtrees and still failing closed for self-rotated shapes, folded inner layers, and blurred or cached ancestors (#13843).

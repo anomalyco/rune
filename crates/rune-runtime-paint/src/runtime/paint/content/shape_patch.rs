@@ -69,6 +69,10 @@ use super::*;
     #[doc(hidden)] pub had_overlaps: bool,
     #[doc(hidden)] pub isolate_sensitive: bool,
     #[doc(hidden)] pub in_open_layer: bool,
+    /// True when an enclosing `turn_index != 0` was the sole reason `PaintRec::keep` was cleared
+    /// for this leaf (and no enclosing layer later folded over it). Allows active-frame splicing
+    /// inside a turned ancestor's open layer while keeping `PaintRec::keep == false`.
+    #[doc(hidden)] pub turned_splice_ok: bool,
     #[doc(hidden)] pub in_open_cycle: bool,
     #[doc(hidden)] pub in_retained_capture: bool,
     #[doc(hidden)] pub emit: ShapeEmitArgs,
