@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -436,7 +437,10 @@ impl FailingStorage {
 }
 
 enum StorageItem {
-    Real(ComPtr<IStorage>),
+    /// Transfers its sole `IStorage` reference to `STGMEDIUM` on `GetData` so tests can verify
+    /// `ReleaseStgMedium` closes the underlying docfile immediately, even if the shell's
+    /// `IDropTargetHelper` retains a reference to the `IDataObject`.
+    Real(Cell<Option<ComPtr<IStorage>>>),
     Null,
     FailingCopyTo(Arc<AtomicBool>),
 }
@@ -590,7 +594,10 @@ impl StorageDataObject {
         }
         obj.get_contents_calls.fetch_add(1, Ordering::SeqCst);
         let pstg = match &obj.items[fmt.lindex as usize] {
-            StorageItem::Real(stg) => stg.clone().into_raw(),
+            StorageItem::Real(slot) => match slot.take() {
+                Some(stg) => stg.into_raw(),
+                None => return HResult::E_FAIL,
+            },
             StorageItem::Null => ptr::null_mut(),
             StorageItem::FailingCopyTo(dropped) => {
                 FailingStorage::new(Arc::clone(dropped)).into_raw()
@@ -694,7 +701,7 @@ fn istorage_drop_materializes_compound_file_and_sanitizes_name() {
         let src_stg = create_sample_docfile(&src_path, &subject, attachment);
         let data = StorageDataObject::new(
             &["..\\..\\report.msg"],
-            vec![StorageItem::Real(src_stg)],
+            vec![StorageItem::Real(Cell::new(Some(src_stg)))],
             Some("Alice\tQuarterly report"),
             Arc::clone(&calls),
         );
@@ -728,9 +735,6 @@ fn istorage_drop_materializes_compound_file_and_sanitizes_name() {
         "materialized file must stay inside {DROP_STAGING_ROOT_NAME}: {out_path:?}"
     );
 
-    // Source IStorage was opened STGM_SHARE_EXCLUSIVE; deleting it proves ReleaseStgMedium ran.
-    std::fs::remove_file(&src_path).expect("source docfile handle must be released after drop");
-
     let raw_bytes = std::fs::read(out_path).expect("read materialized .msg");
     assert!(raw_bytes.starts_with(&CFBF_MAGIC), "expected OLE2 CFBF header");
 
@@ -756,6 +760,10 @@ fn istorage_drop_materializes_compound_file_and_sanitizes_name() {
     assert_eq!(read_storage_stream(&sub, "payload"), attachment);
     drop(sub);
     drop(reopened);
+
+    // Source IStorage was opened STGM_SHARE_EXCLUSIVE and moved into STGMEDIUM on GetData;
+    // deleting it proves ReleaseStgMedium released the medium immediately after Drop.
+    std::fs::remove_file(&src_path).expect("source docfile handle must be released after drop");
 
     cleanup_parent_dir(&dropped);
     drop(guard);
@@ -814,7 +822,7 @@ fn istorage_null_and_failing_copy_to_clean_up_and_fall_back_to_text() {
         let partial_released = Arc::new(AtomicBool::new(false));
         let partial_data = StorageDataObject::new(
             &["good.msg", "bad.msg"],
-            vec![StorageItem::Real(src_stg), StorageItem::FailingCopyTo(Arc::clone(&partial_released))],
+            vec![StorageItem::Real(Cell::new(Some(src_stg))), StorageItem::FailingCopyTo(Arc::clone(&partial_released))],
             None,
             Arc::new(AtomicUsize::new(0)),
         );
