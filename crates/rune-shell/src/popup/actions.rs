@@ -258,7 +258,9 @@ impl PopupContext {
         self.sender.popup_id()
     }
 
-    /// Latest configured popup rectangle in immediate-parent content-local logical points.
+    /// Latest configured popup rectangle in immediate-parent logical points (for root popups,
+    /// window points including any Rune-drawn title bar; see
+    /// [`PopupPlacement`](super::PopupPlacement)).
     pub const fn rect(&self) -> PopupAnchorRect {
         self.rect
     }

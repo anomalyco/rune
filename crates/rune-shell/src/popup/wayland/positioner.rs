@@ -3,16 +3,19 @@
 //!
 //! Coordinate-space contract:
 //! - Callers specify `PopupPlacement::anchor_rect` and `PopupPlacement::parent_size` in parent
-//!   **content-local** logical points (where `(0, 0)` is the top-left of the client's inner
-//!   `wl_surface`).
+//!   **surface-local** logical points (where `(0, 0)` is the top-left of the client's
+//!   `wl_surface`). On SSD-less compositors where Rune draws its own GPU system headerbar inside
+//!   that `wl_surface`, `(ox, oy)` is `(0, 0)` and these window points **include** the title bar,
+//!   matching `Tx::read_layout`, `Tx::read_presented`, and pointer events (unlike root-view
+//!   `.absolute(x, y)`, which starts below the headerbar).
 //! - Wayland `xdg_positioner.set_anchor_rect`, `xdg_positioner.set_parent_size`, and
 //!   `xdg_popup.configure` are expressed relative to the parent `xdg_surface`'s **window
-//!   geometry** (`xdg_surface.set_window_geometry(ox, oy, w, h)`). Under client-side decorations
-//!   (such as `sctk-adwaita`), `(ox, oy)` is negative (for example `(0, -35)` above the content
-//!   origin) and `(w, h)` includes the CSD header and border insets. Subtracting `(ox, oy)`
-//!   converts content-local anchors to window-geometry coordinates; adding `(ox, oy)` converts
-//!   `xdg_popup.configure` back to content-local coordinates; adding the frame inset converts
-//!   content-local `parent_size` hints to full window-geometry dimensions.
+//!   geometry** (`xdg_surface.set_window_geometry(ox, oy, w, h)`). Under an external subsurface
+//!   CSD frame (such as `sctk-adwaita`), `(ox, oy)` is negative (for example `(0, -35)` above the
+//!   surface origin) and `(w, h)` includes the external CSD header and border insets. Subtracting
+//!   `(ox, oy)` converts surface-local anchors to window-geometry coordinates; adding `(ox, oy)`
+//!   converts `xdg_popup.configure` back to surface-local coordinates; adding the frame inset
+//!   converts surface-local `parent_size` hints to full window-geometry dimensions.
 //! - Fractional HiDPI scales (for example `1.25x` or `1.5x`) cannot be represented directly via
 //!   core `wl_surface.set_buffer_scale` (which accepts positive integers only). When
 //!   `wp_viewporter` is available, Rune keeps `wl_surface.set_buffer_scale(1)` paired with

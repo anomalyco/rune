@@ -226,3 +226,61 @@ fn i32_max_parent_and_anchor_shifts_inward_without_overflow() {
     assert_eq!((p.anchor_width, p.anchor_height), (1, 1));
     assert_eq!((p.offset_x, p.offset_y), (1, 1));
 }
+
+#[test]
+fn read_layout_anchor_matches_wayland_positioner_with_and_without_system_headerbar() {
+    use crate::{Cx, El, Env, Runtime, el};
+    use rune_el::runtime_pods::titlebar::Caption;
+    use rune_el::runtime_pods::titlebar::linux::{
+        ButtonLayout, SYSTEM_HEADERBAR_HEIGHT, Sides, WindowState,
+    };
+
+    #[derive(Default)]
+    struct State {
+        rect: Option<[f32; 4]>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full()
+            .h_full()
+            .child(el().key("box").absolute(20.0, 100.0).size(200.0, 100.0))
+    }
+
+    let floating = WindowState {
+        maximized: false,
+        full_screen: false,
+        resizable: true,
+        minimizable: true,
+        maximizable: true,
+        tiled: Sides::NONE,
+    };
+    let parent = ParentGeometry::zero_origin(420, 260);
+
+    for (with_headerbar, expected_y) in [(false, 100.0), (true, 100.0 + SYSTEM_HEADERBAR_HEIGHT)] {
+        let mut rt = Runtime::new(State::default(), view, (420.0, 260.0), Env::new(true, 1.0));
+        if with_headerbar {
+            rt.set_caption(Some(Caption::system_headerbar(
+                ButtonLayout::default(),
+                floating,
+            )));
+        }
+        rt.frame(0.0);
+        rt.update(|_, tx| {
+            tx.read_layout("box", |s: &mut State, rect, _| s.rect = rect);
+        });
+        rt.frame(0.0);
+
+        let [x, y, w, h] = rt.state.rect.expect("box layout rect");
+        assert_eq!([x, y, w, h], [20.0, expected_y, 200.0, 100.0]);
+
+        let placement = PopupPlacement::at_point(x, y, (w, h));
+        let params = XdgPositionerParams::from_placement(&placement, 1.0, 6, Some(parent))
+            .expect("valid placement");
+        let expected_yi = expected_y.round() as i32;
+        assert_eq!(compositor_anchor_point(&params), (20, expected_yi));
+        assert_eq!(
+            parent.configure_to_content(20, expected_yi),
+            (20, expected_yi)
+        );
+    }
+}

@@ -681,7 +681,9 @@ impl PopupHost {
         self.entries.get(&id).map(|e| &e.state)
     }
 
-    /// Latest committed rectangle in immediate-parent content-local logical points for `id`.
+    /// Latest committed rectangle for `id` in immediate-parent logical points (for root popups,
+    /// window points including any Rune-drawn title bar, matching `Tx::read_layout` and
+    /// `Tx::read_presented`; see [`PopupPlacement`](super::PopupPlacement)).
     pub fn configured_rect(&self, id: PopupId) -> Option<PopupAnchorRect> {
         self.entries.get(&id).and_then(|e| e.state.rect())
     }

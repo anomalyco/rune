@@ -357,8 +357,9 @@ impl PopupHost {
         self.backend.as_ref().effective_shadow_insets(id)
     }
 
-    /// Latest committed rectangle translated into root parent-window content-local logical points
-    /// by accumulating ancestor popup `(x, y)` configure offsets.
+    /// Latest committed rectangle translated into root parent-window logical points (including any
+    /// Rune-drawn title bar, matching `Tx::read_layout` and `Tx::read_presented`) by accumulating
+    /// ancestor popup `(x, y)` configure offsets.
     pub fn root_relative_rect(&self, id: PopupId) -> Option<PopupAnchorRect> {
         let leaf = self.entries.get(&id)?;
         let rect = leaf.state.rect()?;
@@ -397,7 +398,8 @@ impl PopupHost {
         }
     }
 
-    /// Handles a pointer button press at root parent-window content-local coordinates `(x, y)`.
+    /// Handles a pointer button press at root parent-window logical coordinates `(x, y)`
+    /// (including any Rune-drawn title bar, matching `Tx::read_layout` and pointer events).
     pub fn handle_parent_pointer_press(&mut self, x: f32, y: f32) {
         let hit = self.order.iter().copied().rfind(|&id| {
             self.root_relative_rect(id)
