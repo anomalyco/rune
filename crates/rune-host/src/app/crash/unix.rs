@@ -12,9 +12,13 @@
 //! - Frame-pointer chains are read through a pre-opened non-blocking self-pipe (`write` + `read`,
 //!   both POSIX async-signal-safe) so an unmapped or corrupted frame pointer returns `EFAULT`
 //!   instead of triggering a nested `SIGSEGV`.
-//! - The report is formatted into a static buffer (not on the `sigaltstack`) and written with
-//!   `open` / `write` / `close` to a pre-resolved per-launch path, then the prior handler is
-//!   restored and chained.
+//! - The report and captured PC list are stored in static buffers (not on the `sigaltstack`) and
+//!   written with `open` / `write` / `close` to a pre-resolved per-launch path, then the prior
+//!   handler is restored and chained.
+//! - Handlers are installed with `SA_NODEFER | SA_RESETHAND` (and prior handlers are invoked with
+//!   the same guard) so a nested fault inside a handler—such as a stack overflow on a non-Rust
+//!   thread without a `sigaltstack`—terminates immediately instead of leaving the synchronous
+//!   signal blocked and spinning at 100% CPU on macOS.
 
 #![allow(unsafe_code)]
 
@@ -73,6 +77,7 @@ static PROBE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 static REPORT_PATH: SyncCell<[u8; MAX_PATH_LEN]> = SyncCell(UnsafeCell::new([0u8; MAX_PATH_LEN]));
 static REPORT_BUF: SyncCell<[u8; REPORT_BUF_LEN]> =
     SyncCell(UnsafeCell::new([0u8; REPORT_BUF_LEN]));
+static PCS_BUF: SyncCell<[usize; MAX_FRAMES]> = SyncCell(UnsafeCell::new([0usize; MAX_FRAMES]));
 #[cfg(target_os = "linux")]
 static LATE_CACHE: SyncCell<LateModuleCache> = SyncCell(UnsafeCell::new(LateModuleCache::new()));
 static PREV_ACTIONS: SyncCell<[libc::sigaction; SIGNALS.len()]> = SyncCell(UnsafeCell::new(
@@ -134,7 +139,12 @@ pub(super) fn install(report_path: &Path) -> bool {
         unsafe {
             let mut new_act: libc::sigaction = core::mem::zeroed();
             libc::sigemptyset(&mut new_act.sa_mask);
-            new_act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            // `SA_NODEFER | SA_RESETHAND` ensures a nested fault inside `signal_handler` (for
+            // example on a non-Rust thread with no `sigaltstack` whose stack is nearly exhausted)
+            // hits `SIG_DFL` and terminates instead of retrying the faulting instruction forever
+            // while the signal is masked on macOS.
+            new_act.sa_flags =
+                libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER | libc::SA_RESETHAND;
             new_act.sa_sigaction = signal_handler as *const () as usize;
             let prev_ptr = (*PREV_ACTIONS.0.get()).as_mut_ptr().add(idx);
             libc::sigaction(sig, &new_act, prev_ptr);
@@ -247,8 +257,10 @@ unsafe extern "C" fn signal_handler(
             let addr = unsafe { (*info).si_addr() } as usize as u64;
             (addr != 0).then_some(addr)
         };
-        let mut pcs = [0usize; MAX_FRAMES];
-        let pc_count = capture_frames(ucontext, &mut pcs);
+        // SAFETY: `SIGNAL_HANDLED` CAS grants exclusive, non-reentrant access to `PCS_BUF` and
+        // keeps the 512-byte frame array off a potentially exhausted thread stack.
+        let pcs = unsafe { &mut *PCS_BUF.0.get() };
+        let pc_count = capture_frames(ucontext, pcs);
         write_report_file(CrashKind::Signal(sig), fault_address, &pcs[..pc_count]);
     }
 
@@ -377,28 +389,64 @@ unsafe fn chain_previous(
     };
     // SAFETY: `PREV_ACTIONS[idx]` was populated synchronously during `install` and is read-only.
     let prev = unsafe { (*PREV_ACTIONS.0.get())[idx] };
-    // SAFETY: Restores the previous action before forwarding or re-raising.
-    unsafe {
-        libc::sigaction(sig, &prev, ptr::null_mut());
-    }
-
     let handler = prev.sa_sigaction;
-    if (prev.sa_flags & libc::SA_SIGINFO) != 0 {
-        if handler != libc::SIG_DFL && handler != libc::SIG_IGN {
+    if handler != libc::SIG_DFL && handler != libc::SIG_IGN {
+        let prev_resethand = (prev.sa_flags & libc::SA_RESETHAND) != 0;
+        // SAFETY: If `prev` requested `SA_RESETHAND`, leave `SIG_DFL` installed to match kernel
+        // delivery semantics. Otherwise keep `sig` unmasked and one-shot while `prev` runs so a
+        // nested fault inside the chained handler (e.g. on an overflowed stack without a
+        // `sigaltstack`) terminates instead of blocking `sig` and spinning on macOS.
+        unsafe {
+            if prev_resethand {
+                let mut dfl: libc::sigaction = core::mem::zeroed();
+                libc::sigemptyset(&mut dfl.sa_mask);
+                dfl.sa_sigaction = libc::SIG_DFL;
+                libc::sigaction(sig, &dfl, ptr::null_mut());
+            } else {
+                let mut guarded = prev;
+                libc::sigdelset(&mut guarded.sa_mask, sig);
+                guarded.sa_flags |= libc::SA_NODEFER | libc::SA_RESETHAND;
+                libc::sigaction(sig, &guarded, ptr::null_mut());
+            }
+        }
+
+        if (prev.sa_flags & libc::SA_SIGINFO) != 0 {
             // SAFETY: `SA_SIGINFO` was set on `prev`, so `sa_sigaction` is a 3-arg signal handler.
             let f: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut c_void) =
                 unsafe { core::mem::transmute(handler) };
             // SAFETY: Forward the kernel-provided signal arguments to the prior handler.
             unsafe { f(sig, info, ucontext) };
-            return;
+        } else {
+            // SAFETY: Without `SA_SIGINFO`, a non-default/non-ignore `sa_sigaction` is a 1-arg
+            // handler.
+            let f: unsafe extern "C" fn(libc::c_int) = unsafe { core::mem::transmute(handler) };
+            // SAFETY: Forward `sig` to the prior handler.
+            unsafe { f(sig) };
         }
-    } else if handler == libc::SIG_IGN {
+
+        // If a non-one-shot prior handler returned without changing the disposition (such as a
+        // recoverable fault handler), restore its original flags and mask. Handlers like Rust's
+        // stack-overflow handler that reset `sig` to `SIG_DFL` before returning stay untouched.
+        if !prev_resethand {
+            // SAFETY: `sigaction` is async-signal-safe and `current` is a valid local struct.
+            unsafe {
+                let mut current: libc::sigaction = core::mem::zeroed();
+                if libc::sigaction(sig, ptr::null(), &mut current) == 0
+                    && current.sa_sigaction == handler
+                {
+                    libc::sigaction(sig, &prev, ptr::null_mut());
+                }
+            }
+        }
         return;
-    } else if handler != libc::SIG_DFL {
-        // SAFETY: Without `SA_SIGINFO`, a non-default/non-ignore `sa_sigaction` is a 1-arg handler.
-        let f: unsafe extern "C" fn(libc::c_int) = unsafe { core::mem::transmute(handler) };
-        // SAFETY: Forward `sig` to the prior handler.
-        unsafe { f(sig) };
+    }
+
+    // SAFETY: Restores the previous `SIG_DFL` or `SIG_IGN` disposition before returning or
+    // re-raising.
+    unsafe {
+        libc::sigaction(sig, &prev, ptr::null_mut());
+    }
+    if handler == libc::SIG_IGN {
         return;
     }
 

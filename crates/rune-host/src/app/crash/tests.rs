@@ -299,6 +299,46 @@ fn run_crash_child_with_lib(
     cmd.status().expect("spawn crash child")
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_crash_child_timeout(
+    mode: &str,
+    dir: &std::path::Path,
+    stderr_path: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+) -> std::process::ExitStatus {
+    let exe = std::env::current_exe().expect("current_exe");
+    let stderr = match stderr_path {
+        Some(p) => std::process::Stdio::from(std::fs::File::create(p).expect("create stderr file")),
+        None => std::process::Stdio::null(),
+    };
+    let mut child = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("app::crash::tests::crash_subprocess_entry")
+        .arg("--nocapture")
+        .env("RUNE_TEST_CRASH_MODE", mode)
+        .env("RUNE_TEST_CRASH_DIR", dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .expect("spawn crash child");
+    let deadline = rune_core::time::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll crash child") {
+            return status;
+        }
+        if rune_core::time::now() >= deadline {
+            drop(child.kill());
+            drop(child.wait());
+            panic!("crash child ({mode}) timed out after {timeout:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[path = "stack_overflow_tests.rs"]
+mod stack_overflow_tests;
+
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[test]
 #[allow(unsafe_code)]
@@ -341,17 +381,61 @@ fn crash_subprocess_entry() {
             unsafe { libc::_exit(42) };
         }
 
-        if mode == "sigsegv_chain" {
+        unsafe extern "C" fn prior_sigsegv_resethand(
+            sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _uc: *mut std::ffi::c_void,
+        ) {
+            // SAFETY: `sigaction` and `_exit` are async-signal-safe; verify `SIG_DFL` is active.
+            unsafe {
+                let mut cur: libc::sigaction = core::mem::zeroed();
+                let ok = libc::sigaction(sig, std::ptr::null(), &mut cur) == 0
+                    && cur.sa_sigaction == libc::SIG_DFL;
+                libc::_exit(if ok { 43 } else { 99 });
+            }
+        }
+
+        unsafe extern "C" fn prior_sigsegv_return(
+            sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _uc: *mut std::ffi::c_void,
+        ) {
+            // SAFETY: `pthread_sigmask`, `sigismember`, and `_exit` are async-signal-safe; verify
+            // `sig` stays unblocked while the chained handler executes.
+            unsafe {
+                let mut mask: libc::sigset_t = core::mem::zeroed();
+                if libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask) != 0
+                    || libc::sigismember(&mask, sig) != 0
+                {
+                    libc::_exit(97);
+                }
+            }
+        }
+
+        if mode == "sigsegv_chain"
+            || mode == "sigsegv_chain_resethand"
+            || mode == "sigsegv_chain_return"
+        {
             let mut bytes = dir.join("chained.marker").as_os_str().as_bytes().to_vec();
             bytes.push(0);
             let leaked = Box::leak(bytes.into_boxed_slice());
             MARKER_PATH.store(leaked.as_mut_ptr().cast(), Ordering::Release);
+            let (flags, handler) = match mode.as_ref() {
+                "sigsegv_chain_resethand" => (
+                    libc::SA_SIGINFO | libc::SA_RESETHAND,
+                    prior_sigsegv_resethand as *const () as usize,
+                ),
+                "sigsegv_chain_return" => {
+                    (libc::SA_SIGINFO, prior_sigsegv_return as *const () as usize)
+                }
+                _ => (libc::SA_SIGINFO, prior_sigsegv as *const () as usize),
+            };
             // SAFETY: Install a prior `SA_SIGINFO` handler before Rune's crash capture.
             unsafe {
                 let mut act: libc::sigaction = core::mem::zeroed();
                 libc::sigemptyset(&mut act.sa_mask);
-                act.sa_flags = libc::SA_SIGINFO;
-                act.sa_sigaction = prior_sigsegv as *const () as usize;
+                act.sa_flags = flags;
+                act.sa_sigaction = handler;
                 libc::sigaction(libc::SIGSEGV, &act, std::ptr::null_mut());
             }
         }
@@ -368,10 +452,24 @@ fn crash_subprocess_entry() {
                 // SAFETY: Intentionally abort the dedicated test subprocess.
                 unsafe { libc::abort() };
             }
-            "sigsegv_chain" => {
+            "sigsegv_chain" | "sigsegv_chain_resethand" => {
                 // SAFETY: Intentionally raise `SIGSEGV` in the dedicated test subprocess.
                 unsafe { libc::raise(libc::SIGSEGV) };
             }
+            "sigsegv_chain_return" => {
+                // SAFETY: Raise a software `SIGSEGV` handled by `prior_sigsegv_return`, then check
+                // that its original handler and flags (without our guard flags) were restored.
+                unsafe {
+                    libc::raise(libc::SIGSEGV);
+                    let mut cur: libc::sigaction = core::mem::zeroed();
+                    let ok = libc::sigaction(libc::SIGSEGV, std::ptr::null(), &mut cur) == 0
+                        && cur.sa_sigaction == prior_sigsegv_return as *const () as usize
+                        && (cur.sa_flags & (libc::SA_NODEFER | libc::SA_RESETHAND)) == 0;
+                    libc::_exit(if ok { 44 } else { 98 });
+                }
+            }
+            #[cfg(target_os = "macos")]
+            m if stack_overflow_tests::run_subprocess_mode(m) => {}
             "late_library" => {
                 let lib_path =
                     PathBuf::from(std::env::var_os("RUNE_TEST_LATE_LIB").expect("late lib"));
@@ -579,7 +677,31 @@ fn forced_unix_sigabrt_and_chained_sigsegv_produce_reports() {
     let reports2 = take_crash_reports_in(&dir2.0);
     assert_eq!(reports2.len(), 1);
     assert_eq!(reports2[0].kind, CrashKind::Signal(libc::SIGSEGV));
+
+    // macOS XNU honors `SA_RESETHAND` on delivery but omits it from `sigaction`'s `oact.sa_flags`,
+    // so only Linux exposes a prior handler's `SA_RESETHAND` bit to `install`.
+    #[cfg(target_os = "linux")]
+    {
+        let dir3 = TempDir::new("unix-chain-reset");
+        let status3 = run_crash_child_timeout(
+            "sigsegv_chain_resethand",
+            &dir3.0,
+            None,
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(status3.code(), Some(43), "SA_RESETHAND prior handler must see SIG_DFL");
+    }
+
+    let dir4 = TempDir::new("unix-chain-ret");
+    let status4 = run_crash_child_timeout(
+        "sigsegv_chain_return",
+        &dir4.0,
+        None,
+        std::time::Duration::from_secs(5),
+    );
+    assert_eq!(status4.code(), Some(44), "returning prior handler must keep original flags");
 }
+
 
 #[cfg(target_os = "macos")]
 #[test]
