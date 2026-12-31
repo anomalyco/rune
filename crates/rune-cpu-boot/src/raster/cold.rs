@@ -91,7 +91,11 @@ impl Painter<'_, '_> {
                     radii: i.radii,
                     inset: i.params[2].max(shader_consts::SOFT_MIN),
                 });
-                self.shaded(i, Kind::Radial, r, clip, solid);
+                if i.uv[2] == 0.0 {
+                    self.linear_gradient(i, r, clip, solid);
+                } else {
+                    self.shaded(i, Kind::Radial, r, clip, solid);
+                }
             }
             Kind::Segment => self.segment(i, r, clip),
             Kind::Triangle => self.triangle(i, r, clip),

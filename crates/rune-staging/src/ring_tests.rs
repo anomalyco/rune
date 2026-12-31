@@ -7,23 +7,23 @@ fn normal_ring_state_machine_transition_table() {
     let last = ACTIVE_SMALL_FLUSHES - 1;
     let cases = [
         // Burst
-        (State::Burst, Event::Flush { uploaded_bytes: 0 }, State::QuietCounting { small_flushes: 1 }, None),
-        (State::Burst, Event::Flush { uploaded_bytes: small }, State::QuietCounting { small_flushes: 1 }, None),
-        (State::Burst, Event::Flush { uploaded_bytes: large }, State::Burst, None),
+        (State::Burst, Event::Flush { uploaded_bytes: 0, normal_live_bytes: 0 }, State::QuietCounting { small_flushes: 1 }, None),
+        (State::Burst, Event::Flush { uploaded_bytes: small, normal_live_bytes: small }, State::QuietCounting { small_flushes: 1 }, None),
+        (State::Burst, Event::Flush { uploaded_bytes: large, normal_live_bytes: large }, State::Burst, None),
         (State::Burst, Event::LargeWrite, State::Burst, None),
         (State::Burst, Event::TrimAll, State::SmallActive, Some(Effect::InvalidateAboveIdle)),
         (State::Burst, Event::SoftTrim, State::SmallActive, Some(Effect::InvalidateAboveIdle)),
         // QuietCounting
-        (State::QuietCounting { small_flushes: 1 }, Event::Flush { uploaded_bytes: small }, State::QuietCounting { small_flushes: 2 }, None),
-        (State::QuietCounting { small_flushes: last }, Event::Flush { uploaded_bytes: small }, State::SmallActive, Some(Effect::TrimToSmallActive)),
-        (State::QuietCounting { small_flushes: last }, Event::Flush { uploaded_bytes: large }, State::Burst, None),
+        (State::QuietCounting { small_flushes: 1 }, Event::Flush { uploaded_bytes: small, normal_live_bytes: small }, State::QuietCounting { small_flushes: 2 }, None),
+        (State::QuietCounting { small_flushes: last }, Event::Flush { uploaded_bytes: small, normal_live_bytes: small }, State::SmallActive, Some(Effect::TrimToSmallActive)),
+        (State::QuietCounting { small_flushes: last }, Event::Flush { uploaded_bytes: large, normal_live_bytes: large }, State::Burst, None),
         (State::QuietCounting { small_flushes: last }, Event::LargeWrite, State::Burst, None),
         (State::QuietCounting { small_flushes: last }, Event::TrimAll, State::SmallActive, Some(Effect::InvalidateAboveIdle)),
         (State::QuietCounting { small_flushes: last }, Event::SoftTrim, State::SmallActive, Some(Effect::InvalidateAboveIdle)),
         // SmallActive
-        (State::SmallActive, Event::Flush { uploaded_bytes: 0 }, State::SmallActive, None),
-        (State::SmallActive, Event::Flush { uploaded_bytes: small }, State::SmallActive, None),
-        (State::SmallActive, Event::Flush { uploaded_bytes: large }, State::Burst, None),
+        (State::SmallActive, Event::Flush { uploaded_bytes: 0, normal_live_bytes: 0 }, State::SmallActive, None),
+        (State::SmallActive, Event::Flush { uploaded_bytes: small, normal_live_bytes: small }, State::SmallActive, None),
+        (State::SmallActive, Event::Flush { uploaded_bytes: large, normal_live_bytes: large }, State::Burst, None),
         (State::SmallActive, Event::LargeWrite, State::Burst, None),
         (State::SmallActive, Event::TrimAll, State::SmallActive, Some(Effect::InvalidateAboveIdle)),
         (State::SmallActive, Event::SoftTrim, State::SmallActive, Some(Effect::InvalidateAboveIdle)),
@@ -60,11 +60,11 @@ fn normal_ring_state_limits_and_predicates() {
 fn small_flush_hysteresis_requires_full_600_consecutive_flushes() {
     let mut state = State::Burst;
     for flush in 1..ACTIVE_SMALL_FLUSHES {
-        let effect = step(&mut state, Event::Flush { uploaded_bytes: ACTIVE_SMALL_FLUSH_BYTES });
+        let effect = step(&mut state, Event::Flush { uploaded_bytes: ACTIVE_SMALL_FLUSH_BYTES, normal_live_bytes: ACTIVE_SMALL_FLUSH_BYTES });
         assert_eq!(effect, None, "flush {flush} must not trim early");
         assert_eq!(state, State::QuietCounting { small_flushes: flush });
     }
-    let effect = step(&mut state, Event::Flush { uploaded_bytes: ACTIVE_SMALL_FLUSH_BYTES });
+    let effect = step(&mut state, Event::Flush { uploaded_bytes: ACTIVE_SMALL_FLUSH_BYTES, normal_live_bytes: ACTIVE_SMALL_FLUSH_BYTES });
     assert_eq!(effect, Some(Effect::TrimToSmallActive));
     assert_eq!(state, State::SmallActive);
 }
