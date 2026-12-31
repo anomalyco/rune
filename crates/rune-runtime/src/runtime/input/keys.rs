@@ -5,7 +5,7 @@
 use super::*;
 #[doc(hidden)] pub mod focused;
 #[doc(hidden)] pub mod scroll;
-#[doc(hidden)] pub mod smart_period;
+#[doc(hidden)] pub mod smart_period; mod ime_hints;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommandDispatch {

@@ -212,6 +212,8 @@ pub(crate) struct WaylandWindowState {
     #[cfg(feature = "wayland-full")]
     pub(crate) ime_purpose: ImePurpose,
     #[cfg(feature = "wayland-full")]
+    pub(crate) ime_private: bool,
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_cursor_area: Option<(LogicalPosition<i32>, LogicalSize<i32>)>,
     #[cfg(feature = "wayland-full")]
     pub(crate) ime_config_dirty: bool,

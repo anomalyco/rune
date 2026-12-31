@@ -134,6 +134,7 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
     #[inline(always)] #[doc(hidden)] pub const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
     #[inline(always)] #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose { self.cold.ime_purpose }
+    #[inline(always)] #[doc(hidden)] pub fn private_input(&self) -> bool { self.cold.private_input }
     #[inline] #[doc(hidden)] pub fn large_content(&self) -> Option<&crate::el::LargeContentSpec> {
         self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.large_content.as_deref())
     }

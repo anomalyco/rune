@@ -61,6 +61,7 @@ impl Clone for ElRare {
             contents: self.contents,
             option_as_alt: self.option_as_alt,
             ime_purpose: self.ime_purpose,
+            private_input: self.private_input,
             window_drag_cold: self.window_drag_cold,
             transition_motion: self.transition_motion.clone(),
             transition_opacity_motion: self.transition_opacity_motion.clone(),

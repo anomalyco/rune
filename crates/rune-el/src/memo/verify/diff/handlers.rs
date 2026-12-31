@@ -205,6 +205,7 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
         || ia.autofill != ib.autofill
         || ia.autocapitalize != ib.autocapitalize
         || ia.autocorrect != ib.autocorrect
+        || ia.private_input != ib.private_input
         || ia.writing_tools != ib.writing_tools
         || ia.adaptive_glyph.is_some() != ib.adaptive_glyph.is_some()
     {

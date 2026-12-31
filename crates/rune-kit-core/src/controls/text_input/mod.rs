@@ -437,6 +437,9 @@ macro_rules! rich_forwarders {
             /// Override virtual keyboard autocorrection, suggestions, and smart punctuation
             /// ([`El::autocorrect`](rune::El::autocorrect), HTML `autocorrect`).
             [vis] autocorrect(on: bool);
+            /// Ask the platform input method not to learn from text typed into this field without
+            /// masking it ([`El::private_input`](rune::El::private_input)).
+            [vis] private_input(on: bool);
             /// The most characters this field takes ([`El::max_len`](rune::El::max_len), Unicode
             /// scalar values): typing past it does nothing, and a paste or IME commit is cut to fit
             /// at a grapheme's edge.

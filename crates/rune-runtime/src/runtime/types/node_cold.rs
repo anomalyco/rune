@@ -164,6 +164,8 @@ impl NodeCold {
     #[doc(hidden)] pub window_drag: crate::el::WindowDrag,
     /// `El::ime_purpose` content purpose hint (default `ImePurpose::Normal`).
     #[doc(hidden)] pub ime_purpose: crate::ImePurpose,
+    /// `El::private_input` no-personalized-learning hint (default `false`).
+    #[doc(hidden)] pub private_input: bool,
     /// Overflow layout spring when `Node::motion_idx == NodeTables::OVERFLOW`.
     #[doc(hidden)] pub motion_overflow: Option<Spring>,
     /// Overflow `hover_motion_within` pair when `Node::hover_within_idx == NodeTables::OVERFLOW`.
@@ -434,6 +436,7 @@ impl crate::cold::Empty for NodeRare {
         data: Vec::new(),
         window_drag: crate::el::WindowDrag::None,
         ime_purpose: crate::ImePurpose::Normal,
+        private_input: false,
         motion_overflow: None,
         hover_within_overflow: None,
         lang_overflow: None,

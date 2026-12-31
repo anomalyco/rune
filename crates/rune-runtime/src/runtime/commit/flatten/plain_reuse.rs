@@ -260,7 +260,7 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && !r.modal_exempt
         && !r.contents
         && r.option_as_alt == crate::el::OptionAsAlt::None
-        && r.ime_purpose == crate::ImePurpose::Normal
+        && r.ime_purpose == crate::ImePurpose::Normal && !r.private_input
         && r.window_drag_cold == crate::el::WindowDrag::None
         && r.transition_motion.is_none()
         && r.transition_opacity_motion.is_none()

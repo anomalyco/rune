@@ -449,6 +449,8 @@ impl Window {
     #[inline]
     pub fn set_ime_purpose(&self, purpose: ImePurpose) { self.inner.set_ime_purpose(purpose); }
     #[inline]
+    pub fn set_ime_private(&self, private: bool) { self.inner.set_ime_private(private); }
+    #[inline]
     pub fn focus_window(&self) { self.inner.focus_window(); }
     #[inline]
     pub fn has_focus(&self) -> bool { self.inner.has_focus() }

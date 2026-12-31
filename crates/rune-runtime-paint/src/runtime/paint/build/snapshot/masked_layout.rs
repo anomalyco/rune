@@ -141,7 +141,7 @@ struct MaskedSnapshotGuard<'a> {
     saved_stuck: Vec<[f32; 2]>,
     saved_sticky_frame: inh::StickyFrameTable,
     saved_sticky_bands: Vec<crate::runtime::scroll::edge::StickyBand>,
-    saved_ime: (Option<[f32; 4]>, crate::OptionAsAlt, crate::ImePurpose),
+    saved_ime: (Option<[f32; 4]>, crate::OptionAsAlt, crate::ImePurpose, bool),
     saved_input_scroll: HashMap<String, f32>,
 }
 
@@ -190,7 +190,7 @@ impl<'a> MaskedSnapshotGuard<'a> {
         let saved_stuck = std::mem::take(&mut rt.scroll.stuck);
         let saved_sticky_frame = std::mem::take(&mut rt.scroll.sticky_frame);
         let saved_sticky_bands = std::mem::take(&mut rt.scroll.sticky_bands);
-        let saved_ime = (rt.ime_area, rt.edit.ime_option_as_alt, rt.edit.ime_purpose);
+        let saved_ime = (rt.ime_area, rt.edit.ime_option_as_alt, rt.edit.ime_purpose, rt.edit.ime_private);
         let saved_input_scroll = rt.edit.input_scroll.clone();
         Self {
             core: rt, saved_geom, saved_layout, saved_overrides, saved_hidden,
@@ -420,7 +420,7 @@ impl Drop for MaskedSnapshotGuard<'_> {
         self.core.scroll.stuck = std::mem::take(&mut self.saved_stuck);
         self.core.scroll.sticky_frame = std::mem::take(&mut self.saved_sticky_frame);
         self.core.scroll.sticky_bands = std::mem::take(&mut self.saved_sticky_bands);
-        (self.core.ime_area, self.core.edit.ime_option_as_alt, self.core.edit.ime_purpose) = self.saved_ime;
+        (self.core.ime_area, self.core.edit.ime_option_as_alt, self.core.edit.ime_purpose, self.core.edit.ime_private) = self.saved_ime;
         self.core.edit.input_scroll = std::mem::take(&mut self.saved_input_scroll);
     }
 }

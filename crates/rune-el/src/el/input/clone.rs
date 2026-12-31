@@ -112,6 +112,7 @@ impl InputSpec {
             autofill,
             autocapitalize,
             autocorrect,
+            private_input,
             writing_tools,
             substitutions_override,
             text_replacements,
@@ -205,6 +206,7 @@ impl InputSpec {
             autofill: *autofill,
             autocapitalize: *autocapitalize,
             autocorrect: *autocorrect,
+            private_input: *private_input,
             writing_tools: if is_secure {
                 WritingTools::None
             } else {

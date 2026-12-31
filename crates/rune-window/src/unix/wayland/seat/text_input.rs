@@ -30,15 +30,32 @@ fn area_to_rect(
     cursor_area.map(|(pos, sz)| (pos.x, pos.y, sz.width, sz.height))
 }
 
+/// Maps an [`ImePurpose`] and private-input hint to `zwp_text_input_v3` `content_hint` and
+/// `content_purpose`. Setting `private` adds `SensitiveData` without masking visible text or
+/// changing `content_purpose` to `Password`.
+#[inline]
+pub(crate) fn content_type_for(purpose: ImePurpose, private: bool) -> (ContentHint, ContentPurpose) {
+    let (hint, ct_purpose) = match purpose {
+        ImePurpose::Normal => (ContentHint::None, ContentPurpose::Normal),
+        ImePurpose::Password => {
+            (ContentHint::HiddenText | ContentHint::SensitiveData, ContentPurpose::Password)
+        }
+        ImePurpose::Terminal => (ContentHint::None, ContentPurpose::Terminal),
+    };
+    let hint = if private { hint | ContentHint::SensitiveData } else { hint };
+    (hint, ct_purpose)
+}
+
 /// Per-seat `zwp_text_input_v3` double-buffered state (kept alive across capability changes).
 pub(crate) struct TextInputState {
     pub(crate) proxy: ZwpTextInputV3,
     machine: WaylandTextInputMachine,
+    private: bool,
 }
 
 impl TextInputState {
     pub(crate) fn new(proxy: ZwpTextInputV3) -> Self {
-        Self { proxy, machine: WaylandTextInputMachine::new() }
+        Self { proxy, machine: WaylandTextInputMachine::new(), private: false }
     }
 
     #[inline]
@@ -54,13 +71,7 @@ impl TextInputState {
             self.proxy.disable();
         }
         if let Some(purpose) = req.content_type {
-            let (hint, ct_purpose) = match purpose {
-                ImePurpose::Normal => (ContentHint::None, ContentPurpose::Normal),
-                ImePurpose::Password => {
-                    (ContentHint::HiddenText | ContentHint::SensitiveData, ContentPurpose::Password)
-                }
-                ImePurpose::Terminal => (ContentHint::None, ContentPurpose::Terminal),
-            };
+            let (hint, ct_purpose) = content_type_for(purpose, self.private);
             self.proxy.set_content_type(hint, ct_purpose);
         }
         if let Some((x, y, w, h)) = req.cursor_rectangle {
@@ -82,8 +93,10 @@ impl TextInputState {
         window_id: WindowId,
         allowed: bool,
         purpose: ImePurpose,
+        private: bool,
         cursor_area: Option<(LogicalPosition<i32>, LogicalSize<i32>)>,
     ) -> Vec<(WindowId, Ime)> {
+        self.private = private;
         let step = self.machine.on_enter(window_id, allowed, purpose, area_to_rect(cursor_area));
         self.apply_requests(&step.requests);
         step.events
@@ -115,8 +128,10 @@ impl TextInputState {
         allowed: bool,
         reset_pending: bool,
         purpose: ImePurpose,
+        private: bool,
         cursor_area: Option<(LogicalPosition<i32>, LogicalSize<i32>)>,
     ) -> Vec<(WindowId, Ime)> {
+        self.private = private;
         let step = self.machine.sync_for_window(
             allowed,
             reset_pending,
@@ -188,14 +203,14 @@ impl Dispatch<ZwpTextInputV3, TextInputData> for WaylandState {
             zwp_text_input_v3::Event::Enter { surface } => {
                 let window_id = make_window_id(&surface);
                 let events = if let Some(win) = state.windows.get(&window_id) {
-                    let (allowed, purpose, area) = {
+                    let (allowed, purpose, private, area) = {
                         let mut st = win.lock().unwrap();
                         st.ime_config_dirty = false;
                         st.ime_reset_pending = false;
                         st.ime_cursor_dirty = false;
-                        (st.ime_allowed, st.ime_purpose, st.ime_cursor_area)
+                        (st.ime_allowed, st.ime_purpose, st.ime_private, st.ime_cursor_area)
                     };
-                    ti.on_enter(window_id, allowed, purpose, area)
+                    ti.on_enter(window_id, allowed, purpose, private, area)
                 } else {
                     ti.on_enter_unknown()
                 };

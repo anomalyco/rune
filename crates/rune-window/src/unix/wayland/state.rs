@@ -315,6 +315,7 @@ impl WaylandState {
                 ime_cursor_dirty,
                 ime_allowed,
                 ime_purpose,
+                ime_private,
                 ime_area,
             ) = {
                 let mut st = win.lock().unwrap();
@@ -332,6 +333,7 @@ impl WaylandState {
                     ird,
                     st.ime_allowed,
                     st.ime_purpose,
+                    st.ime_private,
                     st.ime_cursor_area,
                 )
             };
@@ -387,6 +389,7 @@ impl WaylandState {
                                 ime_allowed,
                                 ime_reset_pending,
                                 ime_purpose,
+                                ime_private,
                                 ime_area,
                             ) {
                                 self.events_sink.push_window_event(WindowEvent::Ime(ime), target);

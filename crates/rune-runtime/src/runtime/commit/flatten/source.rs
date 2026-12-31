@@ -308,6 +308,7 @@ impl Place {
     #[doc(hidden)] pub memo: Option<(Rc<str>, u64)>,
     #[doc(hidden)] pub window_drag: crate::el::WindowDrag,
     #[doc(hidden)] pub ime_purpose: crate::ImePurpose,
+    #[doc(hidden)] pub private_input: bool,
     #[doc(hidden)] pub motion_overflow: Option<Spring>,
     #[doc(hidden)] pub hover_within_overflow: Option<Box<(Anim, Anim)>>,
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,

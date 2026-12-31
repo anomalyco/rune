@@ -447,6 +447,8 @@ pub struct InputSpec {
     #[doc(hidden)] pub autocapitalize: Option<Autocapitalize>,
     /// [`El::autocorrect`]: virtual keyboard autocorrection, suggestions, and smart punctuation override.
     #[doc(hidden)] pub autocorrect: Option<bool>,
+    /// [`El::private_input`]: ask the input method not to learn from typed text (mirrored for offscreen virtual inputs).
+    #[doc(hidden)] pub private_input: bool,
     /// [`El::writing_tools`]: system Writing Tools (proofread, rewrite, summarize) behavior.
     #[doc(hidden)] pub writing_tools: WritingTools,
     /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
@@ -695,6 +697,7 @@ impl InputSpec {
             autofill: None,
             autocapitalize: None,
             autocorrect: None,
+            private_input: false,
             writing_tools,
             substitutions_override: None,
             text_replacements: None,

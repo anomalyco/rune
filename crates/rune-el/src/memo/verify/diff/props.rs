@@ -81,6 +81,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         contents,
         option_as_alt,
         ime_purpose,
+        private_input,
         window_drag_cold,
         transition_motion,
         transition_opacity_motion,
@@ -171,6 +172,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     cmp_eq!(a.contents, contents, "contents");
     cmp_eq!(a.option_as_alt, option_as_alt, "option_as_alt");
     cmp_eq!(a.ime_purpose, ime_purpose, "ime_purpose");
+    cmp_eq!(a.private_input, private_input, "private_input");
     cmp_eq!(a.window_drag_cold, window_drag_cold, "window_drag_cold");
     cmp_opt_box!(a.transition_motion, transition_motion, "transition_motion");
     cmp_opt_box!(

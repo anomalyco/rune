@@ -406,6 +406,8 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                 });
                 self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
                 self.edit.ime_purpose = crate::ImePurpose::Normal;
+                self.edit.ime_private = n.private_input()
+                    || n.input.as_ref().is_some_and(|input| input.private_input);
             }
         } else if n.ime_cursor()
             && self.ime_area.is_none()
@@ -446,6 +448,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                 });
                 self.edit.ime_option_as_alt = n.ime_option_as_alt();
                 self.edit.ime_purpose = n.ime_purpose();
+                self.edit.ime_private = n.private_input();
             }
         }
         caret

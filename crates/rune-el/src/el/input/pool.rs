@@ -358,6 +358,7 @@ impl InputSpec {
         self.autofill = None;
         self.autocapitalize = None;
         self.autocorrect = None;
+        self.private_input = false;
         self.writing_tools = WritingTools::Default;
         self.substitutions_override = None;
         self.text_replacements = None;
