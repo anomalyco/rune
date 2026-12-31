@@ -301,3 +301,157 @@ fn subpixel_mask_with_many_row_edges_matches_fresh_scratch() {
         assert_eq!(a, b);
     }
 }
+
+#[test]
+fn sparse_row_spans_overwrite_dirty_buffer_and_match_reference() {
+    let width = 320usize; // > STACK_ROW_ACCUM (256) so heap row_accum reuse is exercised.
+    let mut cases: Vec<Vec<[f32; 4]>> = Vec::new();
+
+    // Narrow span in the middle of a wide row.
+    let mut narrow = Vec::new();
+    push_rect_segs(&mut narrow, 150.25, 0.0, 152.75, 1.0);
+    cases.push(narrow);
+
+    // Wide filled span and wide hollow outline (large constant interior gaps).
+    let mut wide_fill = Vec::new();
+    push_rect_segs(&mut wide_fill, 5.5, 0.0, 314.25, 1.0);
+    cases.push(wide_fill);
+
+    let mut wide_outline = Vec::new();
+    push_rect_segs(&mut wide_outline, 5.5, 0.0, 7.5, 1.0);
+    push_rect_segs(&mut wide_outline, 312.25, 0.0, 314.75, 1.0);
+    cases.push(wide_outline);
+
+    // Exact gap boundaries around SPAN_FLUSH_GAP (8).
+    let mut gaps = Vec::new();
+    let mut x = 10.25f32;
+    for gap in [0.0f32, 1.0, 7.0, 8.0, 9.0, 10.0, 16.0, 64.0] {
+        push_rect_segs(&mut gaps, x, 0.0, x + 1.5, 1.0);
+        x += 1.5 + gap;
+    }
+    cases.push(gaps);
+
+    // Left-clipped, right-clipped, full-spanning, and completely off-screen spans.
+    let mut left_clip = Vec::new();
+    push_rect_segs(&mut left_clip, -20.0, 0.0, 12.5, 1.0);
+    cases.push(left_clip);
+
+    let mut right_clip = Vec::new();
+    push_rect_segs(&mut right_clip, 300.25, 0.0, 360.0, 1.0);
+    cases.push(right_clip);
+
+    let mut full_span = Vec::new();
+    push_rect_segs(&mut full_span, -10.0, 0.25, 340.0, 0.75);
+    cases.push(full_span);
+
+    let mut offscreen = Vec::new();
+    push_rect_segs(&mut offscreen, -30.0, 0.0, -5.0, 1.0);
+    push_rect_segs(&mut offscreen, 330.0, 0.0, 350.0, 1.0);
+    cases.push(offscreen);
+
+    // Edge sitting right inside the last pixel (touches sentinel accum[grid_w]).
+    let mut right_edge = Vec::new();
+    push_rect_segs(&mut right_edge, 319.25, 0.0, 320.0, 1.0);
+    cases.push(right_edge);
+
+    let mut scan = ScanScratch::default();
+    for (ci, segs) in cases.iter().enumerate() {
+        let expected = supersample_row(segs, width, Fill::NonZero, 256);
+        for cell_acc in [false, true] {
+            for crisp in [false, true] {
+                let mut plan = row_plan(width as u32, Fill::NonZero);
+                plan.cell_accumulation = cell_acc;
+                plan.crisp_edges = crisp;
+                let mut out = vec![0xA5u8; width];
+                rasterize_segments(segs, &plan, &mut scan, &mut out, None);
+                for (px, (&got, &exp)) in out.iter().zip(&expected).enumerate() {
+                    if crisp {
+                        let exp_c = if exp >= 128 { 255 } else { 0 };
+                        if exp.abs_diff(128) > 1 {
+                            assert_eq!(got, exp_c, "case={ci} cell={cell_acc} crisp x={px}");
+                        }
+                    } else {
+                        assert!(
+                            got.abs_diff(exp) <= 1,
+                            "case={ci} cell={cell_acc} x={px}: got {got}, expected {exp}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_subpixel_row_matches_full_fir_and_handles_padding_edges() {
+    let width = 120usize; // 360 subpixels + 4 pad > STACK_ROW_ACCUM.
+    let mut segs = Vec::new();
+    // Touch left FIR pad, leave a wide filled gap, leave a wide empty gap, and touch right pad.
+    push_rect_segs(&mut segs, -0.5, 0.0, 40.0, 1.0);
+    push_rect_segs(&mut segs, 60.0, 0.0, 62.0, 1.0);
+    push_rect_segs(&mut segs, 65.0, 0.0, 66.0, 1.0); // 9 subpixels after 62.0 (right at gap)
+    push_rect_segs(&mut segs, 119.5, 0.0, 120.5, 1.0);
+
+    let mut scan = ScanScratch::default();
+    for crisp in [false, true] {
+        let mut plan = row_plan(width as u32, Fill::NonZero);
+        plan.format = Format::Subpixel;
+        plan.crisp_edges = crisp;
+        let mut out = vec![0xA5u8; width * 3];
+        rasterize_segments(&segs, &plan, &mut scan, &mut out, None);
+        // Solid interior of first span [2..38] px must be 255; empty gap [42..58] px must be 0.
+        assert!(out[6..114].iter().all(|&v| v == 255), "crisp={crisp} solid interior");
+        assert!(out[126..174].iter().all(|&v| v == 0), "crisp={crisp} empty gap");
+        assert!(out[204..354].iter().all(|&v| v == 0), "crisp={crisp} second empty gap");
+        assert!(out[359] > 0, "crisp={crisp} right edge covered");
+        // Verify reuse with a fresh empty-on-screen row leaves no residue from sentinel slot.
+        let mut empty_out = vec![0x5Au8; width * 3];
+        rasterize_segments(&[[200.0, 0.0, 200.0, 1.0], [201.0, 1.0, 201.0, 0.0]], &plan, &mut scan, &mut empty_out, None);
+        assert!(empty_out.iter().all(|&v| v == 0), "crisp={crisp} offscreen residue");
+    }
+}
+
+#[test]
+fn thin_diagonal_line_and_wide_outline_on_4k_mask() {
+    let (w, h) = (3840u32, 2160u32);
+    let line = [
+        Command::MoveTo(Point::new(4.0, 4.0)),
+        Command::LineTo(Point::new(w as f32 - 4.0, h as f32 - 4.0)),
+    ];
+    let stroke = Stroke {
+        width: 2.0,
+        cap: Cap::Round,
+        join: Join::Round,
+        ..Default::default()
+    };
+    let mut scratch = Scratch::new();
+    let mut out = vec![0xA5u8; (w * h) as usize];
+    let p = Mask::with_scratch(&line, &mut scratch)
+        .style(stroke)
+        .size(w, h)
+        .render_into(&mut out, None);
+    assert_eq!((p.width, p.height), (w, h));
+    // Opposite corners and far-off-diagonal pixels are strictly cleared to 0.
+    assert_eq!(out[0], 0);
+    assert_eq!(out[(w - 1) as usize], 0);
+    assert_eq!(out[((h - 1) * w) as usize], 0);
+    assert_eq!(out[(1080 * w + 100) as usize], 0);
+    assert_eq!(out[(1080 * w + 3700) as usize], 0);
+    // Center of the diagonal is covered.
+    let mid = (1080 * w + 1920) as usize;
+    assert!(out[mid - 2..=mid + 2].contains(&255));
+
+    // Wide stroked rectangle outline reuses the same scratch and clears the huge interior.
+    let rect = rect_cmds(10.0, 10.0, w as f32 - 10.0, 54.0);
+    let mut rect_out = vec![0xA5u8; (w * 64) as usize];
+    Mask::with_scratch(&rect, &mut scratch)
+        .style(stroke)
+        .size(w, 64)
+        .render_into(&mut rect_out, None);
+    let row = &rect_out[(32 * w) as usize..(33 * w) as usize];
+    assert!(row[..8].iter().all(|&v| v == 0));
+    assert_eq!(row[10], 255);
+    assert!(row[12..3828].iter().all(|&v| v == 0));
+    assert_eq!(row[3830], 255);
+    assert!(row[3832..].iter().all(|&v| v == 0));
+}

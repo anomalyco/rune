@@ -1,0 +1,1 @@
+- Speed up `rune_svg::Mask` on sparse and wide-span rows (such as thin lines or large rectangle outlines across 4K masks) by tracking dirty row-accumulator spans, clearing only touched slots, and filling untouched gaps and margins with constant-coverage fills across alpha, crisp-edge, `cell_accumulation`, and subpixel paths.
