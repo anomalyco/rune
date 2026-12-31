@@ -625,7 +625,7 @@ fn windows_active_layout_uses_ime() -> bool {
     #[cfg(target_os = "windows")]
     let keep_warm = was_associated
         && focused
-        && rt.ime_area.is_none()
+        && rt.window_ime_area().is_none()
         && !rt.focused_ime_is_secure()
         && crate::platform::ime::install(window)
         && !windows_active_layout_uses_ime();

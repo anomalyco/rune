@@ -578,6 +578,9 @@ pub(crate) fn sanitize_ime_area_override(area: Option<[f32; 4]>) -> Option<[f32;
 impl RuntimeCore {
     #[inline]
     pub(crate) fn resolve_ime_area(&self) -> Option<[f32; 4]> {
+        if let Some(area) = self.shared_popup_ime_area() {
+            return area;
+        }
         if self.focused_ime_is_secure() {
             return None;
         }

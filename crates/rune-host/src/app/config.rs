@@ -74,8 +74,8 @@ impl<S: 'static> crate::App<S> {
     pub fn popup_host<H: SharedPopupHost>(mut self, host: fn(&mut S) -> &mut H) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.runtime.shared_popup_sync = Some(std::sync::Arc::new(move |state, commit_gen, tx| {
-                H::sync_shared_for(state, host, commit_gen, tx)
+            self.runtime.shared_popup_sync = Some(std::sync::Arc::new(move |state, op, tx| {
+                H::shared_popup_op_for(state, host, op, tx)
             }));
         }
         #[cfg(target_arch = "wasm32")]
@@ -523,4 +523,22 @@ pub trait SharedPopupHost: 'static {
         parent_commit_gen: u64,
         tx: &mut Tx,
     ) -> bool;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    fn shared_popup_op_for<S: 'static>(
+        state: &mut S,
+        host: fn(&mut S) -> &mut Self,
+        op: crate::runtime::api::shared_popup::SharedPopupOp,
+        tx: &mut Tx,
+    ) -> crate::runtime::api::shared_popup::SharedPopupOutcome {
+        use crate::runtime::api::shared_popup::{SharedPopupOp, SharedPopupOutcome};
+        match op {
+            SharedPopupOp::Sync(req) => SharedPopupOutcome {
+                mutated: Self::sync_shared_for(state, host, req.parent_commit_gen, tx),
+                ..Default::default()
+            },
+            SharedPopupOp::ForwardInput(_) | SharedPopupOp::BlurAll => SharedPopupOutcome::default(),
+        }
+    }
 }

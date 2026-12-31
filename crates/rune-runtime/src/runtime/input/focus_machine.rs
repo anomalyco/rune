@@ -581,6 +581,8 @@ impl FocusPass {
     /// Reusable scratch topology buffer for `sync_requested_focus`'s temporary node swap.
     #[doc(hidden)] pub swap_topo: Vec<crate::runtime::types::SlotTopo>,
     pub(crate) focus_index: crate::runtime::input::focus::FocusIndexCache,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub shared_popup: Option<Box<crate::runtime::api::shared_popup::SharedPopupFocus>>,
 }
 
 impl KeyboardState {
@@ -634,6 +636,8 @@ impl KeyboardState {
             modal_scope: None,
             swap_topo: Vec::new(),
             focus_index: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_popup: None,
         }
     }
 

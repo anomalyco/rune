@@ -59,7 +59,11 @@ impl<S> TurnScope<S> {
 /// together instead of drifting across bootstrap sites.
 /// Callback synchronizing an app-owned `PopupHost`'s shared-state popups against `&mut S`.
 #[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)] pub type SharedPopupSync<S> = std::sync::Arc<dyn Fn(&mut S, u64, &mut Tx) -> bool + Send + Sync>;
+#[doc(hidden)] pub type SharedPopupSync<S> = std::sync::Arc<
+    dyn Fn(&mut S, super::shared_popup::SharedPopupOp, &mut Tx) -> super::shared_popup::SharedPopupOutcome
+        + Send
+        + Sync,
+>;
 
 #[doc(hidden)] pub struct RuntimeConfig<S: 'static> {
     #[doc(hidden)] pub map_pointer: Option<crate::runtime::PointerMap<S>>,
@@ -296,6 +300,9 @@ pub(crate) fn configure_parts<S: 'static>(
     hooks.on_popup_menu = on_popup_menu;
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if shared_popup_sync.is_some() {
+            core.enable_shared_popup_focus();
+        }
         hooks.shared_popup_sync = shared_popup_sync;
     }
     hooks.turn_scope = turn_scope;

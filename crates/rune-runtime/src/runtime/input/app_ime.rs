@@ -655,7 +655,7 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn has_visible_or_queued_ime_composition(&self) -> bool {
         let visible = self.edit.app_ime_composing()
-            || self.focused_input().is_some_and(|i| i.edit.is_composing());
+            || self.focused_input().is_some_and(|i| i.edit.is_composing()) || self.shared_popup_ime_composing();
         self.queued_ime_composition_state(visible, self.edit.ime_empty_preedit).0
     }
 
@@ -664,7 +664,7 @@ impl RuntimeCore {
     /// accounting for any IME actions already queued ahead of this event in the same turn.
     #[doc(hidden)] pub fn has_active_or_queued_ime_composition(&self) -> bool {
         let visible = self.edit.app_ime_composing()
-            || self.focused_input().is_some_and(|i| i.edit.is_composing());
+            || self.focused_input().is_some_and(|i| i.edit.is_composing()) || self.shared_popup_ime_composing();
         let (visible, empty_start) =
             self.queued_ime_composition_state(visible, self.edit.ime_empty_preedit);
         visible || empty_start
@@ -673,7 +673,7 @@ impl RuntimeCore {
     /// Like [`Self::has_active_or_queued_ime_composition`], also checking bound `text_input`
     /// fields via `app` state accessors so pre-commit edits to a bound `TextEdit` are observed.
     #[doc(hidden)] pub fn has_active_or_queued_ime_composition_for(&mut self, app: &mut dyn AppDriver) -> bool {
-        let visible = self.app_ime_composing(app) || self.composing(app);
+        let visible = self.app_ime_composing(app) || self.composing(app) || self.shared_popup_ime_composing();
         let (visible, empty_start) =
             self.queued_ime_composition_state(visible, self.edit.ime_empty_preedit);
         visible || empty_start

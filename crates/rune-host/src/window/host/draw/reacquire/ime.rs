@@ -59,7 +59,7 @@ impl WindowFrame<'_> {
         let rt = self.host.app.rt_mut();
         let window_id = rt.residency_window_id();
         let steady_disabled = !self.host.ime.is_os_associated()
-            && rt.ime_area.is_none()
+            && rt.window_ime_area().is_none()
             && !rt.has_secure_focus()
             && rt.edit.ime_purpose == crate::ImePurpose::Normal;
         if steady_disabled && win32_ime_disabled_cached(window_id) {
@@ -72,7 +72,7 @@ impl WindowFrame<'_> {
             l.window.has_focus(),
         );
         let after_disabled = !self.host.ime.is_os_associated()
-            && rt.ime_area.is_none()
+            && rt.window_ime_area().is_none()
             && !rt.has_secure_focus()
             && rt.edit.ime_purpose == crate::ImePurpose::Normal;
         set_win32_ime_disabled_cached(window_id, after_disabled);

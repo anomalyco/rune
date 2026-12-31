@@ -16,7 +16,7 @@ use super::super::runtime::PopupKeyDispatch;
 use super::super::{PopupHost, ScaleAuthority, expand_surface_rect};
 use super::with_taken_content;
 
-fn mapped_surface_geom(host: &PopupHost, id: PopupId) -> Option<(PopupAnchorRect, f32)> {
+pub(super) fn mapped_surface_geom(host: &PopupHost, id: PopupId) -> Option<(PopupAnchorRect, f32)> {
     let entry = host.entries.get(&id)?;
     if !entry.state.is_mapped() {
         return None;
@@ -39,7 +39,7 @@ fn dismiss_outside_click_descendants(host: &mut PopupHost, ancestor: PopupId) {
     }
 }
 
-fn finish_shared_input<S: 'static>(
+pub(super) fn finish_shared_input<S: 'static>(
     state: &mut S,
     get_host: fn(&mut S) -> &mut PopupHost,
     id: PopupId,
@@ -83,9 +83,13 @@ fn finish_shared_input<S: 'static>(
     }
     if shell_close {
         h.dismiss(id, PopupDismissReason::Programmatic);
+        return mutated;
     } else if user_close {
         h.dismiss(id, PopupDismissReason::Escape);
+        return mutated;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let mutated = mutated | super::focus::observe_popup_focus(state, get_host, id, now);
     mutated
 }
 
@@ -220,6 +224,8 @@ pub(super) fn prepare_and_present_shared<S: 'static>(
         }
         Err(reason) => h.fail_popup_surface(id, reason),
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let mutated = mutated | super::focus::observe_popup_focus(state, get_host, id, now);
     (mutated, deferred)
 }
 
@@ -512,6 +518,38 @@ pub(super) fn dispatch_shared_event<S: 'static>(
                 && logical
                     .as_ref()
                     .is_some_and(|ev| ev.key == Key::Escape && ev.mods == Mods::default());
+            #[cfg(not(target_arch = "wasm32"))]
+            let id = {
+                let h = get_host(state);
+                let esc = h.entries.get(&id).is_some_and(|e| e.state.is_open() && e.dismiss_on_escape);
+                if super::focus::should_forward_popup_key_to_parent(h, id, is_plain_escape && esc) {
+                    if pressed && !repeat {
+                        let _ = h.serials.record(seat, serial, PopupInputKind::Keyboard);
+                    }
+                    let phys = physical.map(|code| crate::PhysicalInput::Key {
+                        key: code,
+                        mods,
+                        pressed,
+                        repeat,
+                        text,
+                        consumed_mods,
+                    });
+                    if let Some(shared) = h.shared.as_deref_mut() {
+                        shared.focus.keys_to_parent.push(
+                            crate::runtime::api::shared_popup::ForwardedParentKey {
+                                physical: phys,
+                                logical,
+                                logical_modifier,
+                                modifier_state,
+                                pressed,
+                                repeat,
+                            },
+                        );
+                    }
+                    return false;
+                }
+                super::focus::redirect_popup_key_target(h, id)
+            };
             let (dismiss_on_escape, mapped, dark, srgb) = {
                 let h = get_host(state);
                 if pressed && !repeat {

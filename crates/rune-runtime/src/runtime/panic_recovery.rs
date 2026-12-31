@@ -708,13 +708,12 @@ impl RuntimeCore {
             return Some(false);
         }
         let _wd_phase = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Poll);
-        let commit_gen = self.commit.commit_gen();
         let res = if !self.panic_recovery_enabled() {
-            let changed = crate::runtime::tooling_hooks::timed("poll", || Self::invoke_poll_with_shared_popups(app, commit_gen, clock, one));
+            let changed = crate::runtime::tooling_hooks::timed("poll", || self.invoke_poll_with_shared_popups(app, clock, one));
             Some(self.frame.record_poll(changed))
         } else {
             let _loc = LocationScopeGuard::enter(self.panic_location_capture_enabled());
-            match catch_unwind(AssertUnwindSafe(|| crate::runtime::tooling_hooks::timed("poll", || Self::invoke_poll_with_shared_popups(app, commit_gen, clock, one)))) {
+            match catch_unwind(AssertUnwindSafe(|| crate::runtime::tooling_hooks::timed("poll", || self.invoke_poll_with_shared_popups(app, clock, one)))) {
                 Ok(changed) => Some(self.frame.record_poll(changed)),
                 Err(payload) => {
                     self.handle_caught_panic(app, PanicPhase::Poll, payload);

@@ -33,8 +33,8 @@ pub(crate) fn is_modifier_key(code: PhysicalKeyCode) -> bool {
     #[doc(hidden)] pub key: Option<KeyEvent>,
     #[doc(hidden)] pub base: Option<char>,
     #[doc(hidden)] pub unhandled: Option<Unhandled>,
-    commands: crate::edit::KeyCommands,
-    dead_preedit: Option<Box<crate::Ime>>,
+    pub(crate) commands: crate::edit::KeyCommands,
+    pub(crate) dead_preedit: Option<Box<crate::Ime>>,
 }
 
 impl Fallback {
