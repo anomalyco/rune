@@ -440,3 +440,48 @@ fn live_hwnd_inactive_fullscreen_enter_style_diff_and_restore_preserve_active_wi
         assert_ne!(GetActiveWindow(), target.0);
     }
 }
+
+#[test]
+fn fullscreen_rejects_os_drag_and_cancels_pending_caption_drag() {
+    use crate::window::{Theme, WindowAttributes};
+    use super::os_drag::begin_os_drag;
+    use super::state::{PendingOsDrag, WindowState};
+
+    let mut state = WindowState::new(&WindowAttributes::default(), 1.0, Theme::Light, None);
+    state.mouse.left_down_position = Some((50, 20));
+    state.mouse.left_move_position = Some((50, 20));
+
+    // Arm a deferred caption drag before entering fullscreen; entering fullscreen cancels it on move.
+    assert!(!begin_os_drag(&mut state, true, true, (4, 4)));
+    assert_eq!(state.pending_drag, Some(PendingOsDrag { origin: (50, 20), threshold: (4, 4) }));
+    state.fullscreen = Some(Fullscreen::Borderless(None));
+    assert!(state.is_fullscreen());
+    assert!(!state.advance_pending_drag((80, 60), true));
+    assert_eq!(state.pending_drag, None);
+    assert!(!state.dragging);
+
+    // Both caption and resize drags (including inside WM_POINTERDOWN) are rejected while fullscreen.
+    state.active_pointer_down = Some((7, (50, 20)));
+    assert!(!begin_os_drag(&mut state, true, true, (4, 4)));
+    assert!(!begin_os_drag(&mut state, false, true, (0, 0)));
+    assert_eq!(state.promoted_drag_pointer, None);
+    assert_eq!(state.pending_drag, None);
+    assert!(!state.dragging);
+    state.active_pointer_down = None;
+
+    // Style marker flags alone also block OS drags while a fullscreen transition is in flight.
+    state.fullscreen = None;
+    for marker in [WindowFlags::MARKER_BORDERLESS_FULLSCREEN, WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN] {
+        state.set_window_flags_in_place(|f| f.insert(marker));
+        assert!(state.is_fullscreen());
+        assert!(!begin_os_drag(&mut state, true, false, (4, 4)));
+        assert!(!begin_os_drag(&mut state, false, false, (0, 0)));
+        assert!(!state.dragging);
+        state.set_window_flags_in_place(|f| f.remove(marker));
+    }
+
+    // Leaving fullscreen restores normal OS drag initiation.
+    assert!(!state.is_fullscreen());
+    assert!(begin_os_drag(&mut state, false, false, (0, 0)));
+    assert!(state.dragging);
+}

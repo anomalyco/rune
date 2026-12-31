@@ -1,0 +1,1 @@
+- Ignore programmatic and client-area titlebar window drags, resize drags, and titlebar double-click maximize requests while a Windows window is fullscreen, preventing borderless fullscreen windows from being dragged off their monitor into a floating unresizable state.

@@ -425,6 +425,9 @@ impl WindowBackend for Win32Window {
         if let (Some(Fullscreen::Borderless(Some(mon))), Some(cur)) = (&guard.fullscreen, cur_mon.as_ref()) {
             if mon == cur { return; }
         }
+        if fullscreen.is_some() {
+            guard.pending_drag = None;
+        }
         let old = mem::replace(&mut guard.fullscreen, fullscreen.clone());
         drop(guard);
         self.thread_executor.execute_in_thread(move || {
@@ -548,10 +551,18 @@ impl WindowBackend for Win32Window {
         );
     }
     fn drag_window(&self) -> Result<(), ExternalError> {
+        let is_fullscreen = self.window_state_lock().is_fullscreen();
+        if is_fullscreen {
+            return Err(ExternalError::Ignored);
+        }
         self.start_os_drag(HTCAPTION as usize, true);
         Ok(())
     }
     fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
+        let is_fullscreen = self.window_state_lock().is_fullscreen();
+        if is_fullscreen {
+            return Err(ExternalError::Ignored);
+        }
         let ht = match direction {
             ResizeDirection::East => HTRIGHT,
             ResizeDirection::North => HTTOP,

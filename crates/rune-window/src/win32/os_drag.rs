@@ -54,6 +54,10 @@ pub(crate) fn begin_os_drag(
     left_held: bool,
     threshold: (u32, u32),
 ) -> bool {
+    if state.is_fullscreen() {
+        state.pending_drag = None;
+        return false;
+    }
     if let Some((pointer_id, origin)) = state.active_pointer_down {
         if state.dragging
             || state.pending_drag.is_some()

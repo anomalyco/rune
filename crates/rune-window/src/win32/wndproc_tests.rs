@@ -622,6 +622,48 @@ fn live_win32_caption_drag_defers_until_system_threshold_and_cancels_cleanly() {
 }
 
 #[test]
+fn live_win32_fullscreen_ignores_drag_and_clears_pending_drag() {
+    let mut lp = WndProcTestLoop::new();
+    let win = lp.create_window(
+        WindowAttributes::default()
+            .with_visible(false)
+            .with_active(false)
+            .with_inner_size(LogicalSize::new(200.0, 80.0)),
+    );
+    let hwnd = win.hwnd();
+    let take_nc_down = || {
+        let mut msg = MSG::default();
+        // SAFETY: drains any queued `WM_NCLBUTTONDOWN` so the test never enters a modal drag loop.
+        (unsafe {
+            PeekMessageW(&mut msg, hwnd, WM_NCLBUTTONDOWN, WM_NCLBUTTONDOWN, PM_REMOVE)
+        } != 0)
+            .then_some(msg.wParam)
+    };
+
+    // Entering borderless fullscreen clears any armed deferred caption drag.
+    win.window_state_lock().pending_drag =
+        Some(PendingOsDrag { origin: (50, 20), threshold: (4, 4) });
+    win.set_fullscreen(Some(Fullscreen::Borderless(None)));
+    assert_eq!(win.window_state_lock().pending_drag, None);
+
+    // Move and resize drags return `Ignored` without posting `WM_NCLBUTTONDOWN`.
+    assert!(matches!(win.drag_window(), Err(crate::event_loop::ExternalError::Ignored)));
+    assert!(matches!(
+        win.drag_resize_window(ResizeDirection::East),
+        Err(crate::event_loop::ExternalError::Ignored),
+    ));
+    assert_eq!(win.window_state_lock().pending_drag, None);
+    assert!(!win.window_state_lock().dragging);
+    assert_eq!(take_nc_down(), None);
+
+    // Leaving fullscreen allows OS drags again.
+    win.set_fullscreen(None);
+    assert!(win.drag_resize_window(ResizeDirection::East).is_ok());
+    assert_eq!(take_nc_down(), Some(HTRIGHT as usize));
+    win.window_state_lock().dragging = false;
+}
+
+#[test]
 fn external_hide_syncs_visibility_and_allows_set_visible_restore() {
     const SW_OTHERZOOM: isize = 2;
 
