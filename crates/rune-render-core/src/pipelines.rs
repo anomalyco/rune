@@ -721,12 +721,17 @@ impl Renderer {
         match self.pinned_extra.iter().position(|(f, _)| *f == format) {
             Some(i) => {
                 self.pinned_building.cancel_active();
-                self.pinned = Some(self.pinned_extra.swap_remove(i).1);
+                let restored = self.pinned_extra.swap_remove(i).1;
+                #[cfg(any(target_os = "android", target_os = "linux"))]
+                self.pinned_building.demand.reset_format(variant::demand::present_mask(&restored));
+                self.pinned = Some(restored);
             }
             None if self.first_frame_submitted() => self.start_pinned(device),
             None => {
                 self.pinned = None;
                 self.pinned_building.cancel_active();
+                #[cfg(any(target_os = "android", target_os = "linux"))]
+                self.pinned_building.demand.reset_format(0);
             }
         }
         self.srgb_blend = default_srgb_blend(format);

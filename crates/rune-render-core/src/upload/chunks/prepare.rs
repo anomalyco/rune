@@ -166,6 +166,10 @@ impl Renderer {
         let compact_mode = self.ensure_compact_glyphs_for_chunks(device, any_cand, any_lcd_cand);
 
         let mut fallback_after_preamble = false;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let mut chunk_pinned_seen = 0u16;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let track_pinned = !self.pinned_building.demand.is_saturated();
         let heap_changed = {
             let Uploads {
                 chunks: arena_slot,
@@ -456,6 +460,10 @@ impl Renderer {
                                 &mut first_layer,
                                 c.instances,
                             );
+                            #[cfg(any(target_os = "android", target_os = "linux"))]
+                            if track_pinned {
+                                chunk_pinned_seen |= variant::demand::slots_for_kinds(&slot.kinds, false);
+                            }
                             slot.bounds = compute_chunk_bounds(c.instances, &mut slot.block_bounds);
                             if let Some(entry_idx) = d.pending_idx {
                                 let entry = &pending.entries[entry_idx as usize];
@@ -559,6 +567,13 @@ impl Renderer {
         if fallback_after_preamble {
             self.prepare_chunks_fallback(device, queue, atlas, spatial_nodes, chunks, viewport);
             return;
+        }
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if chunk_pinned_seen != 0
+            && self.pinned_building.demand.observe(chunk_pinned_seen)
+            && self.first_frame_submitted()
+        {
+            self.sync_vulkan_pinned_demand(device);
         }
         let mode = (
             self.srgb_blend,

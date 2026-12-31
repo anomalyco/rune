@@ -10,6 +10,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod coord;
+pub(crate) mod demand;
 #[doc(hidden)]
 pub mod lcd;
 pub mod pinned;
@@ -771,6 +772,8 @@ impl Renderer {
         } else {
             self.pinned = None;
             self.pinned_building.cancel_active();
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            self.pinned_building.demand.reset_uber();
         }
     }
 }

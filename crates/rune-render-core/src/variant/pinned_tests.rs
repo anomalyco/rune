@@ -285,7 +285,7 @@ fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
     }
 
     let coord = Arc::new(PinnedCoordinator::<Vec<Option<rune_gpu::RenderPipeline>>>::new());
-    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false, windfoil: true };
+    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false, windfoil: true, mask: super::super::demand::ALL_SLOTS_MASK };
     let (started_tx, started_rx) = mpsc::channel();
     let exited = Arc::new(AtomicBool::new(false));
     let exited_w = Arc::clone(&exited);
@@ -338,7 +338,99 @@ fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
 #[test]
 fn pinned_key_separates_classic_and_windfoil_layouts() {
     use super::super::coord::PinnedKey;
-    let classic = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: true, windfoil: false };
-    let windfoil = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: true, windfoil: true };
+    let mask = super::super::demand::ALL_SLOTS_MASK;
+    let classic = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: true, windfoil: false, mask };
+    let windfoil = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: true, windfoil: true, mask };
     assert_ne!(classic, windfoil);
+}
+
+#[test]
+fn pinned_key_separates_slot_masks() {
+    use super::super::coord::PinnedKey;
+    use super::super::{PINNED_SLOT_RECT_FAST, PINNED_SLOT_TRIANGLE};
+    let rect = PinnedKey {
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        precompiled: false,
+        windfoil: true,
+        mask: 1 << PINNED_SLOT_RECT_FAST,
+    };
+    let tri = PinnedKey { mask: 1 << PINNED_SLOT_TRIANGLE, ..rect };
+    assert_ne!(rect, tri);
+}
+
+#[test]
+fn pinned_demand_tracks_only_seen_slots_and_never_retries_finished() {
+    use super::super::demand::{ALL_SLOTS_MASK, PinnedDemand, slots_for_kinds};
+    use super::super::{
+        PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_GRADIENT, PINNED_SLOT_LAYER,
+        PINNED_SLOT_LAYER_OPAQUE, PINNED_SLOT_RECT_FAST, PINNED_SLOT_TRIANGLE,
+    };
+    use crate::draw::RunKind;
+
+    let mut d = PinnedDemand::default();
+    assert_eq!(d.eligible(), None);
+    assert_eq!(d.missing(false), 0);
+    assert_eq!(d.missing(true), ALL_SLOTS_MASK);
+
+    d.set_eligible(true);
+    let bar_mask = (1 << PINNED_SLOT_RECT_FAST) | (1 << PINNED_SLOT_GLYPH_ATLAS);
+    assert!(d.observe_kinds(&[RunKind::RectFast, RunKind::AtlasGlyph, RunKind::Other], false));
+    assert!(!d.observe_kinds(&[RunKind::RectFast, RunKind::AtlasGlyph], false));
+    assert_eq!(d.missing(false), bar_mask);
+    assert_eq!(d.missing(false) & (1 << PINNED_SLOT_TRIANGLE), 0);
+    assert_eq!(d.missing(false) & (1 << PINNED_SLOT_GRADIENT), 0);
+    assert_eq!(d.missing(false) & (1 << PINNED_SLOT_LAYER), 0);
+
+    // Cancel returns in-flight slots to missing; finish marks them attempted (even on failure).
+    d.begin(bar_mask);
+    assert_eq!(d.missing(false), 0);
+    d.cancel();
+    assert_eq!(d.missing(false), bar_mask);
+    d.begin(bar_mask);
+    assert!(d.observe(1 << PINNED_SLOT_TRIANGLE));
+    assert_eq!(d.missing(false), 1 << PINNED_SLOT_TRIANGLE);
+    d.finish(true);
+    assert_eq!(d.missing(false), 1 << PINNED_SLOT_TRIANGLE);
+
+    // Cache hit marks a slot attempted without building it.
+    d.note_present(1 << PINNED_SLOT_TRIANGLE);
+    assert_eq!(d.missing(false), 0);
+
+    // Switching formats keeps seen demand and seeds attempted from restored slots.
+    d.reset_format(1 << PINNED_SLOT_RECT_FAST);
+    assert_eq!(d.missing(false), (1 << PINNED_SLOT_GLYPH_ATLAS) | (1 << PINNED_SLOT_TRIANGLE));
+
+    // In-flight completion for a stale format must not mark the new format attempted.
+    d.begin(1 << PINNED_SLOT_GLYPH_ATLAS);
+    d.finish(false);
+    assert_eq!(d.missing(false), (1 << PINNED_SLOT_GLYPH_ATLAS) | (1 << PINNED_SLOT_TRIANGLE));
+
+    // Layers demand both layer composite slots; ineligible adapters saturate immediately.
+    let layer_bits = slots_for_kinds(&[], true);
+    assert_eq!(layer_bits, (1 << PINNED_SLOT_LAYER) | (1 << PINNED_SLOT_LAYER_OPAQUE));
+    d.set_eligible(false);
+    assert!(d.is_saturated());
+    assert_eq!(d.missing(true), 0);
+    assert!(!d.observe(layer_bits));
+
+    // Uber change clears eligibility and per-format progress while preserving seen slots.
+    d.reset_uber();
+    assert_eq!(d.eligible(), None);
+    assert_eq!(d.missing(false), bar_mask | (1 << PINNED_SLOT_TRIANGLE));
+}
+
+#[test]
+fn merge_pinned_slots_preserves_existing_and_returns_duplicates() {
+    use super::super::demand::{merge_into_option, merge_pinned_slots, present_mask};
+
+    let mut dst = vec![Some("r0"), None, None];
+    let displaced = merge_pinned_slots(&mut dst, vec![Some("r0_dup"), None, Some("g2"), Some("i3")]);
+    assert_eq!(dst, vec![Some("r0"), None, Some("g2"), Some("i3")]);
+    assert_eq!(displaced, vec![Some("r0_dup")]);
+    assert_eq!(present_mask(&dst), 0b1101);
+
+    let mut opt = None;
+    merge_into_option(&mut opt, vec![None, Some("s1")]);
+    merge_into_option(&mut opt, vec![Some("r0"), Some("s1_dup")]);
+    assert_eq!(opt, Some(vec![Some("r0"), Some("s1")]));
 }

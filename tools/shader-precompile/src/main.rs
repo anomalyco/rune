@@ -12,6 +12,7 @@ mod blake3;
 mod dxbc_fxc;
 mod dxbc_gen;
 mod inventory;
+mod prune;
 mod spirv_fix;
 #[cfg(test)]
 mod spv_tests;
@@ -681,19 +682,19 @@ fn compile_shader_spec(
         };
 
         let specialized = specialize_overrides(&spv_source, &constants);
-        let module = naga::front::wgsl::parse_str(&specialized).map_err(|e| {
+        let mut module = naga::front::wgsl::parse_str(&specialized).map_err(|e| {
             format!(
                 "{label}: WGSL parse failed:\n{}",
                 e.emit_to_string(&specialized)
             )
         })?;
+        let expected_entries = collect_entry_points(&module);
+        let expected_bindings = collect_bindings(&module);
+        prune::prune_pinned_kind(&mut module);
         let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
         let info = validator
             .validate(&module)
             .map_err(|e| format!("{label}: WGSL validation failed: {e}"))?;
-
-        let expected_entries = collect_entry_points(&module);
-        let expected_bindings = collect_bindings(&module);
 
         let mut words = spv::write_vec(&module, &info, options, None)
             .map_err(|e| format!("{label}: spv::write_vec failed: {e:?}"))?;
