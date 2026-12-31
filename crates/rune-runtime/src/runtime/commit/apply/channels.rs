@@ -46,6 +46,97 @@ fn set_or_anim_scene<T: rune_motion::Animatable>(
     }
 }
 
+/// Returns the pre-commit fill visible through any `group_fill`, `hover_fill`, or `press_fill`
+/// replacement layer that this commit drops while changing the node's base `fill`.
+///
+/// Only dropped layers are folded in so replacement layers that stay authored on the new node are
+/// not blended twice. Returns `None` when no dropped layer had a non-zero active weight.
+#[cold]
+#[inline(never)]
+fn dropped_replacement_fill(
+    scene: &Scene,
+    old_view: &types::OldTreeView<'_>,
+    old_slot: usize,
+    old_node: &Node,
+    new_node: &Node,
+    focus_keyboard: bool,
+    focus_path: Option<&str>,
+) -> Option<Color> {
+    if old_node.material.is_some() || new_node.material.is_some() {
+        return None;
+    }
+    let old_cold = old_node.vis.cold.get()?;
+    let new_cold = new_node.vis.cold.get();
+    let within = |path: &str| {
+        focus_path.is_some_and(|f| {
+            f.strip_prefix(path)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
+    let old_focus_flat = old_node.focus.flat_within && within(old_node.path.as_str());
+    let new_focus_flat = new_node.focus.flat_within && within(new_node.path.as_str());
+
+    let dropped_group = old_cold
+        .group_fill
+        .filter(|_| new_cold.is_none_or(|c| c.group_fill.is_none()));
+    let dropped_hover = (!old_focus_flat)
+        .then_some(old_cold.hover_fill)
+        .flatten()
+        .filter(|_| new_focus_flat || new_cold.is_none_or(|c| c.hover_fill.is_none()));
+    let dropped_press = old_cold
+        .press_fill
+        .filter(|_| new_cold.is_none_or(|c| c.press_fill.is_none()));
+    if dropped_group.is_none() && dropped_hover.is_none() && dropped_press.is_none() {
+        return None;
+    }
+
+    let id = old_node.id;
+    let grp_v = if dropped_group.is_some() {
+        let parent_group = if old_cold.group_motion.is_some() {
+            0.0
+        } else {
+            let mut cur = old_view.old_parent_of(old_slot);
+            let mut g = 0.0;
+            while let Some(p) = cur {
+                let Some(an) = old_view.old_node(p) else { break };
+                if an.vis.tracks_hover_paint() || an.vis_flags.hover_group() {
+                    g = scene_access::get_custom(scene, an.id, P_HOVER)
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    break;
+                }
+                cur = an.parent();
+            }
+            g
+        };
+        group_paint_lit(scene, focus_keyboard, focus_path, old_node, parent_group)
+    } else {
+        0.0
+    };
+    let hov_v = if dropped_hover.is_some() {
+        scene_access::get_custom(scene, id, P_HOVER)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let prs_v = if dropped_press.is_some() {
+        scene_access::get_custom(scene, id, P_PRESS)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let rest = scene_access::get_custom(scene, id, P_FILL).unwrap_or(old_node.vis.fill);
+    let (resolved, weight) = paint_tracks::replace_color(
+        rest,
+        (dropped_group, grp_v),
+        (dropped_hover, hov_v),
+        (dropped_press, prs_v),
+    );
+    (weight > 0.0).then_some(resolved)
+}
+
 impl RuntimeCore {
     /// Commits blur, fill/border/text/hover/press/cold paint tracks, and streaming word-reveal
     /// frontiers for node `ctx.i`.
@@ -90,7 +181,7 @@ impl RuntimeCore {
                 old,
             );
         let (live_colors, prev_cold, vis_cold_non_empty) = {
-            let Self { tree, scene, .. } = self;
+            let Self { tree, scene, kbd, .. } = self;
             let node = tree.node(i);
             let vis = &node.vis;
             if !node.live.iter().any(|b| b.property == crate::live::Property::Blur)
@@ -107,8 +198,9 @@ impl RuntimeCore {
                 }
             }
             let old_view = tree.old_tree_view(old_scratch, undo);
+            let old_node = old.and_then(|o| old_view.old_node(o));
             let (prev_fill, prev_border, prev_text, prev_hover, prev_press, prev_cold) =
-                match old.and_then(|o| old_view.old_node(o)) {
+                match old_node {
                     Some(o) => (
                         Some(o.vis.fill),
                         Some(o.vis.border()),
@@ -121,7 +213,35 @@ impl RuntimeCore {
                 };
             let live_colors = paint_tracks::live_colors(node);
             if !live_colors.fill {
-                paint_tracks::commit_paint(scene, id, P_FILL, prev_fill, vis.fill, spring_c, instant);
+                let seeded = if !instant
+                    && prev_cold
+                    && prev_fill != Some(vis.fill)
+                    && let (Some(old_slot), Some(o)) = (old, old_node)
+                {
+                    dropped_replacement_fill(
+                        scene,
+                        &old_view,
+                        old_slot,
+                        o,
+                        node,
+                        kbd.focus.keyboard(),
+                        kbd.focus.path(),
+                    )
+                } else {
+                    None
+                };
+                if let Some(from) = seeded {
+                    if from == vis.fill {
+                        if scene.store().has(id, P_FILL) {
+                            scene_access::snap_mounted(scene, id, P_FILL, vis.fill);
+                        }
+                    } else {
+                        scene_access::snap_mounted(scene, id, P_FILL, from);
+                        scene_access::animate_mounted(scene, id, P_FILL, vis.fill, spring_c);
+                    }
+                } else {
+                    paint_tracks::commit_paint(scene, id, P_FILL, prev_fill, vis.fill, spring_c, instant);
+                }
             }
             if vis.border_width() > 0.0 {
                 let had_bottom = was_present && scene.store().has(id, P_BORDER_BOTTOM);

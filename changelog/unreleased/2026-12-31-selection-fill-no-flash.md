@@ -1,0 +1,1 @@
+- Seed base `fill` transitions from any active `hover_fill`, `press_fill`, or `group_fill` removed in the same commit so selecting a hovered or pressed element no longer flashes through its previous base fill.
