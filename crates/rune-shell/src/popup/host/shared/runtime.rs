@@ -229,6 +229,7 @@ impl PopupContent {
             autofocus_applied: false,
             clipboard: crate::clipboard::Client::default(),
             a11y: super::super::a11y::PopupA11y::default(),
+            drop_target: super::super::drop_target::PopupDropState::default(),
         }
     }
 

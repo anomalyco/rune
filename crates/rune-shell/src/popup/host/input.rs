@@ -446,6 +446,10 @@ impl PopupHost {
                         now,
                     );
                 }
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                BackendEvent::FileDrop { id, step } => {
+                    self.route_file_drop(id, *step, now);
+                }
                 BackendEvent::SeatRemoved { seat } => {
                     self.serials.invalidate_seat(seat);
                 }

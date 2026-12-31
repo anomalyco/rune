@@ -31,7 +31,7 @@ const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions = NSAutoresizingMaskOpt
         AnyObject, BOOL, Class, Imp, NO, NSPoint, NSRect, Retained, Sel, YES, class,
         msg_send_super, objc_bool, register_once, sel,
     };
-    use winit::platform::macos::{MacosA11yQuery, MacosA11yViewHandler};
+    use winit::platform::macos::{MacosA11yQuery, MacosA11yViewHandler, MacosDragDestination};
 
     use super::{NSEvent, NSScreen, NSView};
 
@@ -47,6 +47,8 @@ const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions = NSAutoresizingMaskOpt
 
     const OBJ_RET: &CStr = c"@@:";
     const OBJ_RET_PT: &CStr = c"@@:{CGPoint=dd}";
+    const USIZE_RET_OBJ: &CStr = c"Q@:@";
+    const VOID_RET_OBJ: &CStr = c"v@:@";
 
     const CONSTRAIN_FRAME_ENC: &CStr =
         c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}@";
@@ -55,6 +57,123 @@ const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions = NSAutoresizingMaskOpt
         static VIEW_A11Y: RefCell<FxHashMap<usize, (u64, Rc<dyn MacosA11yViewHandler>)>> =
             RefCell::new(FxHashMap::default());
         static NEXT_A11Y_TOKEN: Cell<u64> = const { Cell::new(1) };
+        static VIEW_DRAG: RefCell<FxHashMap<usize, Rc<dyn MacosDragDestination>>> =
+            RefCell::new(FxHashMap::default());
+    }
+
+    pub(super) fn install_drag_handler(
+        view: &Retained<NSView>,
+        handler: Rc<dyn MacosDragDestination>,
+    ) {
+        if !NSThread::is_main_thread() {
+            return;
+        }
+        let addr = view.as_ptr().addr();
+        let prev = VIEW_DRAG.with(|map| map.borrow_mut().insert(addr, handler));
+        drop(prev);
+    }
+
+    /// Removes the `NSDraggingDestination` handler registered for `addr`, returning `true` when
+    /// one was present.
+    pub(super) fn clear_drag_handler(addr: usize) -> bool {
+        if !NSThread::is_main_thread() {
+            return false;
+        }
+        let removed = VIEW_DRAG.with(|map| map.try_borrow_mut().ok()?.remove(&addr));
+        let had = removed.is_some();
+        drop(removed);
+        had
+    }
+
+    fn cloned_drag_handler(this: *mut AnyObject) -> Option<Rc<dyn MacosDragDestination>> {
+        if this.is_null() || !NSThread::is_main_thread() {
+            return None;
+        }
+        let addr = this.addr();
+        VIEW_DRAG.with(|map| map.try_borrow().ok()?.get(&addr).cloned())
+    }
+
+    unsafe extern "C-unwind" fn drag_entered(
+        this: *mut AnyObject,
+        _cmd: Sel,
+        info: *const AnyObject,
+    ) -> usize {
+        if info.is_null() {
+            return 0;
+        }
+        let Some(handler) = cloned_drag_handler(this) else {
+            return 0;
+        };
+        // SAFETY: `this` is a live `RunePopupView` and `info` is a live `NSDraggingInfo` on main.
+        let (view, info) = unsafe { (&*this.cast::<NSView>(), &*info) };
+        catch_unwind(AssertUnwindSafe(|| handler.dragging_entered(view, info))).unwrap_or(0)
+    }
+
+    unsafe extern "C-unwind" fn drag_updated(
+        this: *mut AnyObject,
+        _cmd: Sel,
+        info: *const AnyObject,
+    ) -> usize {
+        if info.is_null() {
+            return 0;
+        }
+        let Some(handler) = cloned_drag_handler(this) else {
+            return 0;
+        };
+        // SAFETY: `this` is a live `RunePopupView` and `info` is a live `NSDraggingInfo` on main.
+        let (view, info) = unsafe { (&*this.cast::<NSView>(), &*info) };
+        catch_unwind(AssertUnwindSafe(|| handler.dragging_updated(view, info))).unwrap_or(0)
+    }
+
+    unsafe extern "C-unwind" fn drag_exited(
+        this: *mut AnyObject,
+        _cmd: Sel,
+        info: *const AnyObject,
+    ) {
+        let Some(handler) = cloned_drag_handler(this) else {
+            return;
+        };
+        // SAFETY: `this` is a live `RunePopupView`; `info` may be null per `NSDraggingDestination`.
+        let (view, info) = unsafe { (&*this.cast::<NSView>(), (!info.is_null()).then(|| &*info)) };
+        drop(catch_unwind(AssertUnwindSafe(|| handler.dragging_exited(view, info))));
+    }
+
+    unsafe extern "C-unwind" fn drag_prepare(
+        this: *mut AnyObject,
+        _cmd: Sel,
+        info: *const AnyObject,
+    ) -> BOOL {
+        if info.is_null() {
+            return NO;
+        }
+        let Some(handler) = cloned_drag_handler(this) else {
+            return NO;
+        };
+        // SAFETY: `this` is a live `RunePopupView` and `info` is a live `NSDraggingInfo` on main.
+        let (view, info) = unsafe { (&*this.cast::<NSView>(), &*info) };
+        objc_bool(
+            catch_unwind(AssertUnwindSafe(|| handler.prepare_for_drag_operation(view, info)))
+                .unwrap_or(false),
+        )
+    }
+
+    unsafe extern "C-unwind" fn drag_perform(
+        this: *mut AnyObject,
+        _cmd: Sel,
+        info: *const AnyObject,
+    ) -> BOOL {
+        if info.is_null() {
+            return NO;
+        }
+        let Some(handler) = cloned_drag_handler(this) else {
+            return NO;
+        };
+        // SAFETY: `this` is a live `RunePopupView` and `info` is a live `NSDraggingInfo` on main.
+        let (view, info) = unsafe { (&*this.cast::<NSView>(), &*info) };
+        objc_bool(
+            catch_unwind(AssertUnwindSafe(|| handler.perform_drag_operation(view, info)))
+                .unwrap_or(false),
+        )
     }
 
     /// Installs `handler` for a live `RunePopupView` on the AppKit main thread and returns a
@@ -269,8 +388,21 @@ const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions = NSAutoresizingMaskOpt
                     Imp,
                 >(a11y_hit_test)
             };
-            // SAFETY: Selectors, IMPs, and Objective-C type encodings match AppKit's `NSView` and
-            // public `NSAccessibility` protocol APIs.
+            type DragOpFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject) -> usize;
+            type DragVoidFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject);
+            type DragBoolFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject) -> BOOL;
+            // SAFETY: Each IMP matches its public `NSDraggingDestination` selector signature.
+            let (entered_imp, updated_imp, exited_imp, prepare_imp, perform_imp) = unsafe {
+                (
+                    std::mem::transmute::<DragOpFn, Imp>(drag_entered),
+                    std::mem::transmute::<DragOpFn, Imp>(drag_updated),
+                    std::mem::transmute::<DragVoidFn, Imp>(drag_exited),
+                    std::mem::transmute::<DragBoolFn, Imp>(drag_prepare),
+                    std::mem::transmute::<DragBoolFn, Imp>(drag_perform),
+                )
+            };
+            // SAFETY: Selectors, IMPs, and Objective-C type encodings match AppKit's `NSView`,
+            // public `NSAccessibility`, and public `NSDraggingDestination` protocol APIs.
             unsafe {
                 builder.add_method(sel!(acceptsFirstMouse:), first_mouse_imp, BOOL_RET_OBJ);
                 builder.add_method(sel!(mouseDownCanMoveWindow), no_imp, BOOL_RET);
@@ -278,6 +410,11 @@ const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions = NSAutoresizingMaskOpt
                 builder.add_method(sel!(accessibilityChildren), children_imp, OBJ_RET);
                 builder.add_method(sel!(accessibilityFocusedUIElement), focused_imp, OBJ_RET);
                 builder.add_method(sel!(accessibilityHitTest:), hit_test_imp, OBJ_RET_PT);
+                builder.add_method(sel!(draggingEntered:), entered_imp, USIZE_RET_OBJ);
+                builder.add_method(sel!(draggingUpdated:), updated_imp, USIZE_RET_OBJ);
+                builder.add_method(sel!(draggingExited:), exited_imp, VOID_RET_OBJ);
+                builder.add_method(sel!(prepareForDragOperation:), prepare_imp, BOOL_RET_OBJ);
+                builder.add_method(sel!(performDragOperation:), perform_imp, BOOL_RET_OBJ);
             }
         })
     }
@@ -427,6 +564,26 @@ impl NativePopupPanel {
         })
     }
 
+    /// Registers this popup panel's `RunePopupView` as a native AppKit drag destination.
+    #[doc(hidden)] pub fn install_drag_destination(
+        &self,
+        on_step: Option<std::rc::Rc<dyn Fn()>>,
+    ) -> Option<crate::platform::macos::drop::DropTarget> {
+        if !rune_objc::foundation::NSThread::is_main_thread() {
+            return None;
+        }
+        let (guard, handler) = crate::platform::macos::drop::install_for_view(&self.view, on_step);
+        classes::install_drag_handler(&self.view, handler);
+        Some(guard)
+    }
+
+    /// Unregisters this popup panel's `RunePopupView` as a drag destination if installed.
+    #[doc(hidden)] pub fn clear_drag_destination(&self) {
+        if classes::clear_drag_handler(self.view.as_ptr().addr()) {
+            self.view.unregister_dragged_types();
+        }
+    }
+
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn retained_ns_window(&self) -> Retained<NSWindow> {
         // SAFETY: `NSPanel` is an Objective-C subclass of `NSWindow`; `cast` preserves `+1` count.
@@ -490,6 +647,7 @@ impl NativePopupPanel {
     /// the backing `wgpu::Surface` has already been dropped.
     #[doc(hidden)] pub fn order_out_and_close(&self) {
         classes::clear_a11y_handler(self.view.as_ptr().addr(), None);
+        self.clear_drag_destination();
         self.panel.order_out(None);
         self.panel.close();
         self.panel.set_content_view(None);

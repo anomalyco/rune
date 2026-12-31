@@ -48,6 +48,7 @@ use super::{PendingFrameWait, PopupHost, PresentOutcome};
     pub(super) autofocus_applied: bool,
     pub(super) clipboard: crate::clipboard::Client,
     pub(super) a11y: super::a11y::PopupA11y,
+    pub(super) drop_target: super::drop_target::PopupDropState,
 }
 
 impl PopupContent {
@@ -109,6 +110,7 @@ impl PopupContent {
             autofocus_applied: false,
             clipboard: crate::clipboard::Client::default(),
             a11y: super::a11y::PopupA11y::default(),
+            drop_target: super::drop_target::PopupDropState::default(),
         }
     }
 

@@ -163,6 +163,10 @@ use crate::{
         modifier_state: KeyModifierState,
     },
     KeyboardKey(Box<WireKeyEvent>),
+    FileDrop {
+        id: PopupId,
+        step: Box<crate::window::FileStep>,
+    },
     SeatRemoved {
         seat: u32,
     },
@@ -218,6 +222,17 @@ impl WirePopupEvent {
                 ..
             }
             | Self::KeyboardFocus { focused: true, .. } => EvictionTier::EnterOrPress,
+            Self::FileDrop { step, .. } => match **step {
+                crate::window::FileStep::Move(_) | crate::window::FileStep::MoveWith { .. } => {
+                    EvictionTier::Noisy
+                }
+                crate::window::FileStep::Enter(..)
+                | crate::window::FileStep::EnterWith { .. }
+                | crate::window::FileStep::EnterTextWith { .. }
+                | crate::window::FileStep::EnterFilesAndTextWith { .. }
+                | crate::window::FileStep::EnterOfferWith { .. } => EvictionTier::EnterOrPress,
+                _ => EvictionTier::Critical,
+            },
             Self::KeyboardKey(key) => {
                 if !key.pressed
                     || (!key.repeat

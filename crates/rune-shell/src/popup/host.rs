@@ -15,6 +15,7 @@ use crate::WindowHandle;
 #[doc(hidden)] pub mod backend;
 mod clipboard;
 #[doc(hidden)] pub mod content;
+mod drop_target;
 #[doc(hidden)] pub mod effects;
 #[doc(hidden)] pub mod input;
 #[doc(hidden)] pub mod motion;
@@ -102,6 +103,7 @@ struct PopupEntry {
     dismiss_on_escape: bool,
     dismiss_on_parent_deactivate: bool,
     return_focus_on_dismiss: bool,
+    passive: bool,
     subtree_focus: SubtreeFocus,
     scale_authority: ScaleAuthority,
     frame_wait: PendingFrameWait,
@@ -512,6 +514,7 @@ impl PopupHost {
                 dismiss_on_escape: spec.dismisses_on_escape(),
                 dismiss_on_parent_deactivate: spec.dismisses_on_parent_deactivate(),
                 return_focus_on_dismiss: spec.restores_parent_focus(),
+                passive: spec.is_passive(),
                 subtree_focus: SubtreeFocus::None,
                 scale_authority: ScaleAuthority::Parent,
                 frame_wait: PendingFrameWait::None,
@@ -662,6 +665,7 @@ impl PopupHost {
         self.poll_clipboard(now);
         self.poll_a11y_receive(now);
         self.flush_dirty_popups(&deferred, now);
+        self.sync_drop_targets();
         self.sync_a11y();
         if !self.has_retryable_frames() {
             self.reset_frame_retry();

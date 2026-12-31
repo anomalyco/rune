@@ -18,6 +18,7 @@ use winit::window::Window;
 
 #[doc(hidden)] pub mod controller;
 #[doc(hidden)] pub mod dispatch;
+#[doc(hidden)] pub mod drop;
 #[doc(hidden)] pub mod input;
 #[doc(hidden)] pub mod keymap;
 #[doc(hidden)] pub mod present;

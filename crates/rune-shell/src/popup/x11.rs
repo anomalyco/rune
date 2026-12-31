@@ -10,6 +10,8 @@
 #[doc(hidden)] pub mod backend;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[doc(hidden)] pub mod events;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub mod dnd;
 #[doc(hidden)] pub mod geometry;
 #[doc(hidden)] pub mod keys;
 #[doc(hidden)] pub mod machine;

@@ -69,6 +69,8 @@ type FileFeedback = (DragOperations, Option<DragOperation>);
     file_feedback: Option<FileFeedback>,
     /// Latest `NSDragOperation` answered for an active file drag.
     last_file_op: usize,
+    /// Optional main-thread callback invoked (outside `DESTS`'s borrow) when a step is queued.
+    on_step: Option<Rc<dyn Fn()>>,
 }
 
 impl Dest {
@@ -106,6 +108,10 @@ impl Drop for DropTarget {
 }
 
 #[doc(hidden)] pub fn register(key: usize) -> DropTarget {
+    register_with_waker(key, None)
+}
+
+fn register_with_waker(key: usize, on_step: Option<Rc<dyn Fn()>>) -> DropTarget {
     let token = NEXT_TOKEN.with(|n| {
         let next = n.get();
         n.set(next.wrapping_add(1).max(1));
@@ -115,6 +121,7 @@ impl Drop for DropTarget {
         d.borrow_mut().insert(key, Dest {
             token, steps: Vec::new(), over: false, over_text: false, text_accepted: None,
             file_ephemeral: false, file_feedback: None, last_file_op: NS_DRAG_OP_NONE,
+            on_step,
         });
     });
     DropTarget { key, token }
@@ -181,6 +188,28 @@ impl MacosDragDestination for MacDropDestination {
     Some(register(key))
 }
 
+/// Registers a standalone `NSView` (such as a native popup panel's `RunePopupView`) for the same
+/// dragged pasteboard types as a Rune window and returns its `DESTS` guard and
+/// [`MacosDragDestination`] delegate. Caller must be on the AppKit main thread and forward the
+/// `NSDraggingDestination` selectors to the returned delegate.
+#[doc(hidden)] pub fn install_for_view(
+    view: &Retained<NSView>,
+    on_step: Option<Rc<dyn Fn()>>,
+) -> (DropTarget, Rc<dyn MacosDragDestination>) {
+    let key = view.as_ptr().addr();
+    let ns_types = registered_types();
+    if !ns_types.is_empty() {
+        let ptrs: Vec<*const AnyObject> = ns_types.iter().map(NSString::as_objc_ptr).collect();
+        // SAFETY: `ns_types` keeps every `NSString` alive across `NSArray::from_ptrs`.
+        let arr = unsafe { NSArray::from_ptrs(&ptrs) };
+        // SAFETY: Main-thread AppKit `-[NSView registerForDraggedTypes:]` with `NSString`s.
+        unsafe { view.register_for_dragged_types(&arr) };
+    }
+    let guard = register_with_waker(key, on_step);
+    let handler: Rc<dyn MacosDragDestination> = Rc::new(MacDropDestination { key });
+    (guard, handler)
+}
+
 /// Unregisters `window`'s content view as a drag destination so drags pass through to windows
 /// below it.
 #[doc(hidden)] pub fn uninstall(window: &winit::window::Window) {
@@ -245,10 +274,21 @@ fn push_into(dest: &mut Dest, step: FileStep) {
     dest.steps.push(step);
 }
 
-#[doc(hidden)] pub fn push(key: usize, step: FileStep) { with_dest_mut(key, None, |dest| push_into(dest, step)); }
+fn push_and_wake(key: usize, token: Option<u64>, step: FileStep) {
+    let mut wake = None;
+    with_dest_mut(key, token, |dest| {
+        push_into(dest, step);
+        wake = dest.on_step.clone();
+    });
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+#[doc(hidden)] pub fn push(key: usize, step: FileStep) { push_and_wake(key, None, step); }
 
 #[doc(hidden)] pub fn push_for(key: usize, token: u64, step: FileStep) {
-    with_dest_mut(key, Some(token), |dest| push_into(dest, step));
+    push_and_wake(key, Some(token), step);
 }
 
 #[doc(hidden)] pub fn token(key: usize) -> Option<u64> { DESTS.with(|d| d.borrow().get(&key).map(|d| d.token)) }

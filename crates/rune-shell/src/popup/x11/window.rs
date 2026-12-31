@@ -104,7 +104,7 @@ impl X11KeyboardMapping {
     // Declared FIRST so `Watch::drop` stops and joins its `poll(2)` thread strictly BEFORE
     // `conn` closes the underlying XCB socket FD.
     watch: Option<Watch>,
-    conn: XcbConn,
+    pub(super) conn: XcbConn,
     screen: usize,
     root: u32,
     visual: u32,
@@ -116,6 +116,7 @@ impl X11KeyboardMapping {
     atoms: X11PopupAtoms,
     keymap: X11KeyboardMapping,
     observed_parent: Option<u32>,
+    pub(super) dnd: Option<Box<super::dnd::X11PopupDnd>>,
 }
 
 impl X11PopupConnection {
@@ -188,6 +189,7 @@ impl X11PopupConnection {
             atoms,
             keymap,
             observed_parent: None,
+            dnd: None,
         })
     }
 
