@@ -193,7 +193,18 @@ pub(crate) fn build(
             if rich.is_some() {
                 rich_default_color = Some(p.resolved_text_color(env));
             }
-            p.finish(arena.get_mut(slot), env, is_text, press, attach);
+            let had_key = p.key.is_some();
+            let el = arena.get_mut(slot);
+            if let Some(axes) = p.finish_unwrapped(el, env, is_text, press, attach)
+                && !is_text
+                && env.scroll_wrap.is_some()
+            {
+                if !had_key {
+                    el.set_key(env.next_scroll_key());
+                }
+                let taken = std::mem::replace(el, rune::el());
+                *el = env.wrap_scroll(taken, axes);
+            }
         }
         if let Some(rich) = rich {
             rich.apply(

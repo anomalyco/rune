@@ -108,6 +108,25 @@ impl Props {
         press: Option<Rc<Callback>>,
         attach: &'static Attach,
     ) {
+        if let Some(axes) = self.finish_unwrapped(e, env, is_text, press, attach)
+            && !is_text
+            && env.scroll_wrap.is_some()
+        {
+            with(e, |el| env.wrap_scroll(el, axes));
+        }
+    }
+
+    /// Applies deferred props without invoking [`Env::wrap_scroll`], returning the enabled
+    /// `(scroll_x, scroll_y)` axes so callers that attach viewport children afterward (or assign a
+    /// fallback key without altering `event.key`) can wrap the completed viewport.
+    pub(crate) fn finish_unwrapped(
+        self,
+        e: &mut El,
+        env: &Env,
+        is_text: bool,
+        press: Option<Rc<Callback>>,
+        attach: &'static Attach,
+    ) -> Option<(bool, bool)> {
         let press = press.filter(|_| !self.disabled);
         let middle = self.on_middle_press.filter(|_| !self.disabled);
         let drag = self.on_drag.filter(|_| !self.disabled);
@@ -221,22 +240,32 @@ impl Props {
             },
             Clip::Rounded(r) => with(e, |e| e.clip_rounded(r)),
         }
-        match self.scroll {
-            Some((true, true)) => e.set_scroll_xy(),
-            Some((true, false)) => e.set_scroll_x(),
-            Some((false, _)) => e.set_scroll(ScrollSpec {
-                stick_bottom: self.stick_bottom,
-            }),
-            None => e,
+        let scroll = match self.scroll {
+            Some((true, true)) => {
+                e.set_scroll_xy();
+                Some((true, true))
+            }
+            Some((true, false)) => {
+                e.set_scroll_x();
+                Some((true, false))
+            }
+            Some((false, _)) => {
+                e.set_scroll(ScrollSpec {
+                    stick_bottom: self.stick_bottom,
+                });
+                Some((false, true))
+            }
+            None => None,
         };
         if let Some(cb) = self.on_scroll
-            && self.scroll.is_some()
+            && scroll.is_some()
         {
             with(e, |e| (attach.scroll)(e, cb, key));
         }
         if let Some(k) = self.key {
             e.set_key(k);
         }
+        scroll
     }
 }
 

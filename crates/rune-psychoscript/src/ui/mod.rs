@@ -135,12 +135,14 @@ pub(crate) struct Env {
     pub(crate) memo_failed: Cell<bool>,
     pub(crate) palette: Palette,
     pub(crate) shadows: Option<crate::options::Shadows>,
+    pub(crate) scroll_wrap: Option<crate::options::ScrollWrap>,
     pub(crate) text: rune::TextStyle,
     pub(crate) weights: [f32; 4],
     pub(crate) prefix: Rc<str>,
     pub(crate) surface: Rc<str>,
     pub(crate) list_seq: Cell<u32>,
     pub(crate) each_seq: Cell<u32>,
+    pub(crate) scroll_seq: Cell<u32>,
     pub(crate) nodes: Rc<[host::HostNode]>,
     pub(crate) warned: Rc<RefCell<FxHashSet<String>>>,
     pub(crate) colors: Rc<RefCell<ColorCache>>,
@@ -579,6 +581,20 @@ impl Env {
         };
         if inserted && let Some(script) = self.script.upgrade() {
             script.log(crate::LogLevel::Warn, &message);
+        }
+    }
+
+    pub(crate) fn next_scroll_key(&self) -> String {
+        let seq = self.scroll_seq.get();
+        self.scroll_seq.set(seq.wrapping_add(1));
+        format!("{}:scroll:{seq}", self.surface)
+    }
+
+    #[inline]
+    pub(crate) fn wrap_scroll(&self, el: El, axes: (bool, bool)) -> El {
+        match &self.scroll_wrap {
+            Some(wrap) => wrap(el, axes, self.dark),
+            None => el,
         }
     }
 
