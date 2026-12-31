@@ -2,6 +2,8 @@
 
 crate::link::link!("ole32.dll" "system" {
     pub fn PropVariantClear(pvar: *mut PROPVARIANT) -> crate::core::HRESULT;
+    pub fn StgCreateDocfile(pwcsname: crate::core::PCWSTR, grfmode: super::STGM, reserved: u32, ppstgopen: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT;
+    pub fn StgOpenStorage(pwcsname: crate::core::PCWSTR, pstgpriority: *mut ::core::ffi::c_void, grfmode: super::STGM, snbexclude: *const *const u16, reserved: u32, ppstgopen: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT;
 });
 
 #[repr(C)]

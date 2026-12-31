@@ -4,22 +4,25 @@
 //! Hover queries (`read_descriptors`) inspect only `FileGroupDescriptorW` metadata and probe
 //! `FileContents` with `QueryGetData`, so promise writers never execute during hover, move, or
 //! cancelled drags. On an accepted drop, `materialize_contents` copies each offered file's
-//! `IStream` (or `HGLOBAL`) into a fresh receiver-owned directory under `temp_dir()/rune-drops/`
+//! `IStream`, `IStorage`, or `HGLOBAL` into a fresh receiver-owned directory under `temp_dir()/rune-drops/`
 //! and releases each `STGMEDIUM` immediately so the source's own staging cleanup (including
 //! in-process `DragItem::within_app` drags) succeeds without deleting the delivered files.
 
 #![allow(unsafe_code)]
 
 use std::io::{self, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use rune_core::com::ole::{IDataObject, IStream};
+use rune_core::com::ole::{IDataObject, IStorage, IStream};
 use rune_core::com::{ComPtr, HResult};
 use rune_win32::Win32::Foundation::{DV_E_FORMATETC, DV_E_LINDEX};
+use rune_win32::Win32::System::Com::StructuredStorage::StgCreateDocfile;
 use rune_win32::Win32::System::Com::{
-    DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL, TYMED_ISTREAM,
+    DVASPECT_CONTENT, FORMATETC, STGC_DEFAULT, STGM_FAILIFTHERE, STGM_READWRITE,
+    STGM_SHARE_EXCLUSIVE, TYMED_HGLOBAL, TYMED_ISTORAGE, TYMED_ISTREAM,
 };
 use rune_win32::Win32::UI::Shell::{FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW};
 
@@ -50,7 +53,8 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Stale receiver drop directories older than this are swept best-effort on first drop.
 const STALE_DROP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-const CONTENTS_TYMED: u32 = (TYMED_ISTREAM as u32) | (TYMED_HGLOBAL as u32);
+const CONTENTS_TYMED: u32 =
+    (TYMED_ISTREAM as u32) | (TYMED_HGLOBAL as u32) | (TYMED_ISTORAGE as u32);
 
 /// One sanitized, collision-free file entry parsed from `FILEGROUPDESCRIPTORW`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,7 +289,7 @@ fn has_file_contents(data: &ComPtr<IDataObject>, contents_fmt: u16, first_lindex
         if write_entry_to_path(data, contents_fmt, entry, group.total_descriptors, &dest).is_ok() {
             paths.push(dest);
         } else {
-            // `write_entry_to_path` closes its `File` before returning so deletion succeeds.
+            // `write_entry_to_path` closes its `File` or `IStorage` before returning so deletion succeeds.
             std::fs::remove_file(&dest).ok();
         }
     }
@@ -350,6 +354,15 @@ fn write_entry_to_path(
         };
         let mut file = open_new_file(dest)?;
         copy_stream(stream, &mut file)
+    } else if tymed == TYMED_ISTORAGE as u32 {
+        // SAFETY: `medium.0.tymed` was verified to be `TYMED_ISTORAGE`; `MediumGuard` keeps `pstg`
+        // alive until this function returns.
+        let raw_storage = unsafe { medium.0.u.pstg };
+        // SAFETY: `raw_storage` is a non-owning `IStorage` pointer kept alive by `medium` for this call.
+        let Some(storage) = (unsafe { ComPtr::<IStorage>::from_raw_borrowed(&raw_storage) }) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "null FileContents IStorage"));
+        };
+        copy_storage_to_path(storage, dest)
     } else if tymed == TYMED_HGLOBAL as u32 {
         // SAFETY: `medium.0.tymed` was verified to be `TYMED_HGLOBAL`.
         let h = unsafe { medium.0.u.hGlobal };
@@ -406,6 +419,63 @@ fn copy_stream(stream: &ComPtr<IStream>, file: &mut std::fs::File) -> io::Result
     Ok(())
 }
 
+/// Materializes an OLE `IStorage` (such as a Classic Outlook `.msg` item) directly into a new
+/// compound file at `dest` without buffering the storage in memory. Drops the destination
+/// `IStorage` before returning so callers can delete partial files on error.
+fn copy_storage_to_path(src: &ComPtr<IStorage>, dest: &Path) -> io::Result<()> {
+    let mut wide_dest: Vec<u16> = dest.as_os_str().encode_wide().collect();
+    if wide_dest.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path contains interior NUL",
+        ));
+    }
+    wide_dest.push(0);
+
+    let mut raw_dst = std::ptr::null_mut();
+    // SAFETY: `wide_dest` is NUL-terminated UTF-16 and `raw_dst` is a valid writable out-pointer.
+    // `STGM_FAILIFTHERE` refuses to overwrite an existing entry inside the staging directory.
+    let hr = HResult(unsafe {
+        StgCreateDocfile(
+            wide_dest.as_ptr(),
+            STGM_FAILIFTHERE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE,
+            0,
+            &mut raw_dst,
+        )
+    });
+    // SAFETY: `raw_dst` starts null and `StgCreateDocfile` writes either null or an owned
+    // `IStorage` pointer; adopt it immediately so it is always released on exit.
+    let dst = unsafe { ComPtr::<IStorage>::from_raw(raw_dst) };
+    if hr.is_err() {
+        return Err(io::Error::other(format!("StgCreateDocfile failed: {hr:?}")));
+    }
+    let Some(dst) = dst else {
+        return Err(io::Error::other("StgCreateDocfile returned null IStorage"));
+    };
+
+    // SAFETY: `src` and `dst` are live `IStorage` pointers on the calling STA thread;
+    // `ciidExclude = 0` with null exclusion lists copies every stream, substorage, and metadata.
+    let copy_hr = unsafe {
+        (src.vtbl().CopyTo)(
+            src.as_raw(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            dst.as_raw(),
+        )
+    };
+    if copy_hr.is_err() {
+        return Err(io::Error::other(format!("IStorage::CopyTo failed: {copy_hr:?}")));
+    }
+
+    // SAFETY: `dst` is a live `IStorage` pointer owned exclusively by this function.
+    let commit_hr = unsafe { (dst.vtbl().Commit)(dst.as_raw(), STGC_DEFAULT as u32) };
+    if commit_hr.is_err() {
+        return Err(io::Error::other(format!("IStorage::Commit failed: {commit_hr:?}")));
+    }
+    Ok(())
+}
+
 fn create_drop_staging_dir() -> io::Result<PathBuf> {
     static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
     static SWEPT: AtomicBool = AtomicBool::new(false);
@@ -424,3 +494,7 @@ fn create_drop_staging_dir() -> io::Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
+
+#[cfg(test)]
+#[path = "promise_storage_tests.rs"]
+mod storage_tests;

@@ -227,10 +227,14 @@ fn consts0() {
     check_val!(Win32::System::Com::COINIT_MULTITHREADED);
     check_val!(Win32::System::Com::DATADIR_GET);
     check_val!(Win32::System::Com::DVASPECT_CONTENT);
+    check_val!(Win32::System::Com::STGC_DEFAULT);
+    check_val!(Win32::System::Com::STGM_FAILIFTHERE);
     check_val!(Win32::System::Com::STGM_READ);
     check_val!(Win32::System::Com::STGM_READWRITE);
     check_val!(Win32::System::Com::STGM_SHARE_DENY_WRITE);
+    check_val!(Win32::System::Com::STGM_SHARE_EXCLUSIVE);
     check_val!(Win32::System::Com::TYMED_HGLOBAL);
+    check_val!(Win32::System::Com::TYMED_ISTORAGE);
     check_val!(Win32::System::Com::TYMED_ISTREAM);
     check_val!(Win32::System::Diagnostics::Debug::FORMAT_MESSAGE_FROM_SYSTEM);
     check_val!(Win32::System::Diagnostics::Debug::FORMAT_MESSAGE_IGNORE_INSERTS);
