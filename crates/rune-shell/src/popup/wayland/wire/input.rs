@@ -1,5 +1,5 @@
-//! Explicit per-seat Wayland `wl_pointer` and `wl_keyboard` focus machines and wire event routing
-//! for `xdg_popup` surfaces.
+//! Explicit per-seat Wayland `wl_pointer`, `wl_keyboard`, and `wl_touch` focus machines and wire
+//! event routing for `xdg_popup` surfaces.
 //!
 //! Reuses `layer_shell_machine::pointer` for button mapping, coordinate sanitization, and
 //! per-frame scroll-axis accumulation (`value120`, `discrete`, continuous/finger, `axis_stop`),
@@ -7,9 +7,14 @@
 
 #[doc(hidden)] pub mod keyboard;
 #[doc(hidden)] pub mod pointer;
+#[doc(hidden)] pub mod touch;
 
 #[doc(hidden)] pub use keyboard::{apply_keyboard_focus_event, handle_keyboard_event};
 #[doc(hidden)] pub use pointer::{apply_pointer_focus_event, handle_pointer_event};
+#[doc(hidden)] pub use touch::{
+    ActiveTouchPoint, MAX_ACTIVE_TOUCH_POINTS, SeatTouchPoints, apply_touch_reset,
+    clear_touch_for_popup, handle_touch_event, seat_touch_id,
+};
 
 use rune_core::fx::FxHashMap;
 
@@ -580,13 +585,14 @@ impl SeatPressedButtons {
     }
 }
 
-/// Per-seat pointer/keyboard focus, held-button capture, wheel axis accumulator, deduplicated
+/// Per-seat pointer/keyboard/touch focus, held-button capture, wheel axis accumulator, deduplicated
 /// delivered modifier snapshots, and lazy XKB translation state.
 #[derive(Default)]
 #[doc(hidden)] pub struct SeatInputState {
     #[doc(hidden)] pub pointer_focus: SeatPointerFocus,
     #[doc(hidden)] pub pressed_buttons: SeatPressedButtons,
     #[doc(hidden)] pub pointer_axis: PointerAxisState,
+    #[doc(hidden)] pub touch_points: SeatTouchPoints,
     #[doc(hidden)] pub keyboard_focus: SeatKeyboardFocus,
     #[doc(hidden)] pub keymap: SeatKeymap,
     /// Last `(Mods, KeyModifierState)` delivered to the currently focused keyboard popup.

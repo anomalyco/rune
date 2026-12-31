@@ -1,0 +1,1 @@
+- Forward Wayland `wl_touch` events (`down`, `motion`, `up`, `cancel`) on native `xdg_popup` surfaces into each popup's retained runtime, binding and releasing `wl_touch` lazily with open popups and dismissing popups on outside taps.

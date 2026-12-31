@@ -9,6 +9,7 @@ use rune_wayland::protocol::wl_keyboard::WlKeyboard;
 use rune_wayland::protocol::wl_pointer::WlPointer;
 use rune_wayland::protocol::wl_seat::WlSeat;
 use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::protocol::wl_touch::WlTouch;
 use rune_wayland::{Proxy, QueueHandle};
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
@@ -30,6 +31,7 @@ use crate::platform::layer_shell_machine::frame_callback;
 use crate::popup::{
     PopupAnchorEdge, PopupConstraintAdjustment, PopupFallbackReason, PopupGravity, PopupId,
 };
+use crate::runtime::TouchPhase;
 use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton};
 
 /// Upper bound on queued wire events per host instance to keep memory strictly bounded.
@@ -138,7 +140,17 @@ use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, Po
         y: f32,
         wheel: WheelInput,
     },
-    /// Pointer button pressed on a surface not owned by the receiving host while popups are open.
+    Touch {
+        id: PopupId,
+        seat: u32,
+        serial: u32,
+        touch_id: u64,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+    },
+    /// Pointer button or touch pressed on a surface not owned by the receiving host while popups
+    /// are open.
     OutsidePointerPress,
     KeyboardFocus {
         id: PopupId,
@@ -178,6 +190,50 @@ use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, Po
 const _: () = assert!(std::mem::size_of::<WirePopupEvent>() <= 56);
 
 impl WirePopupEvent {
+    /// Coalesces consecutive high-rate motion samples (`PointerMotion` or `Touch(Moved)`) in
+    /// place, returning `true` when `incoming` was merged into `self`.
+    #[doc(hidden)] pub fn coalesce_from(&mut self, incoming: &Self) -> bool {
+        match (self, incoming) {
+            (
+                Self::PointerMotion { id, x, y },
+                Self::PointerMotion {
+                    id: nid,
+                    x: nx,
+                    y: ny,
+                },
+            ) if *id == *nid => {
+                *x = *nx;
+                *y = *ny;
+                true
+            }
+            (
+                Self::Touch {
+                    id,
+                    seat,
+                    touch_id,
+                    phase: TouchPhase::Moved,
+                    x,
+                    y,
+                    ..
+                },
+                Self::Touch {
+                    id: nid,
+                    seat: nseat,
+                    touch_id: ntid,
+                    phase: TouchPhase::Moved,
+                    x: nx,
+                    y: ny,
+                    ..
+                },
+            ) if *id == *nid && *seat == *nseat && *touch_id == *ntid => {
+                *x = *nx;
+                *y = *ny;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Explicit mailbox eviction tier when a host queue reaches [`MAX_PENDING_EVENTS_PER_HOST`].
     ///
     /// - [`EvictionTier::Noisy`]: high-rate / coalescable events evicted first.
@@ -190,12 +246,20 @@ impl WirePopupEvent {
         match self {
             Self::PointerMotion { .. }
             | Self::PointerWheel { .. }
+            | Self::Touch {
+                phase: TouchPhase::Moved,
+                ..
+            }
             | Self::FrameReady { .. }
             | Self::PreferredScale { .. }
             | Self::PreferredFractionalScale { .. }
             | Self::KeyboardModifiers { .. } => EvictionTier::Noisy,
             Self::PointerEnter { .. }
             | Self::PointerButton { pressed: true, .. }
+            | Self::Touch {
+                phase: TouchPhase::Started,
+                ..
+            }
             | Self::KeyboardFocus { focused: true, .. } => EvictionTier::EnterOrPress,
             Self::KeyboardKey(key) => {
                 if !key.pressed
@@ -219,6 +283,10 @@ impl WirePopupEvent {
             | Self::PointerLeave { .. }
             | Self::PointerCancel { .. }
             | Self::PointerButton { pressed: false, .. }
+            | Self::Touch {
+                phase: TouchPhase::Ended | TouchPhase::Cancelled,
+                ..
+            }
             | Self::OutsidePointerPress
             | Self::KeyboardFocus { focused: false, .. }
             | Self::SeatRemoved { .. }
@@ -336,8 +404,10 @@ impl WireScaleState {
     #[doc(hidden)] pub seat: WlSeat,
     #[doc(hidden)] pub has_pointer: bool,
     #[doc(hidden)] pub has_keyboard: bool,
+    #[doc(hidden)] pub has_touch: bool,
     #[doc(hidden)] pub pointer: Option<WlPointer>,
     #[doc(hidden)] pub keyboard: Option<WlKeyboard>,
+    #[doc(hidden)] pub touch: Option<WlTouch>,
     #[doc(hidden)] pub input: SeatInputState,
 }
 

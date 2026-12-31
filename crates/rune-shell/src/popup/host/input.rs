@@ -334,6 +334,17 @@ impl PopupHost {
                 BackendEvent::PointerWheel { id, x, y, wheel } => {
                     self.route_pointer_wheel(id, x, y, wheel, now);
                 }
+                BackendEvent::Touch {
+                    id,
+                    seat,
+                    serial,
+                    touch_id,
+                    phase,
+                    x,
+                    y,
+                } => {
+                    self.route_touch(id, seat, serial, touch_id, phase, x, y, now);
+                }
                 BackendEvent::OutsidePointerPress => {
                     self.handle_outside_click();
                 }
@@ -477,6 +488,14 @@ impl PopupHost {
             .get(&id)
             .and_then(|e| e.content.as_deref())
             .is_some_and(|c| c.core().pressing())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn content_touching(&self, id: PopupId) -> bool {
+        self.entries
+            .get(&id)
+            .and_then(|e| e.content.as_deref())
+            .is_some_and(|c| c.core().touching())
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

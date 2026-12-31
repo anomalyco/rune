@@ -850,6 +850,9 @@ fn host_threads_native_shadow_and_syncs_content_viewport_to_effective_shadow_ins
 #[path = "host_input_tests.rs"]
 mod host_input_tests;
 
+#[path = "host_touch_tests.rs"]
+mod host_touch_tests;
+
 #[path = "host_surface_tests.rs"]
 mod host_surface_tests;
 

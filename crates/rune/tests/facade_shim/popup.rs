@@ -154,6 +154,8 @@ pub mod wayland {
         mod grab_focus_tests;
         #[path = "wayland/wire/input_wire_tests.rs"]
         mod input_wire_tests;
+        #[path = "wayland/wire/touch_wire_tests.rs"]
+        mod touch_wire_tests;
         #[doc(hidden)]
         #[path = "."]
         pub mod input {

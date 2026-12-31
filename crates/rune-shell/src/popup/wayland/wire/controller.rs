@@ -358,8 +358,9 @@ impl DisplayPopups {
             }
         };
 
-        // Bind `wl_pointer` and `wl_keyboard` strictly BEFORE `get_popup`, `xdg_popup.grab`, and
-        // initial `wl_surface.commit()` so focus-enter events emitted on map/grab are not missed.
+        // Bind `wl_pointer`, `wl_keyboard`, and `wl_touch` strictly BEFORE `get_popup`,
+        // `xdg_popup.grab`, and initial `wl_surface.commit()` so focus/touch events emitted on map
+        // or grab are not missed.
         self.state.sync_seat_input(&self.conn, &qh, true);
 
         let viewport = self

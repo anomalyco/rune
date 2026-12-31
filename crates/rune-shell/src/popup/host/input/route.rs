@@ -1,13 +1,13 @@
 use super::super::runtime::PopupKeyDispatch;
 use super::super::expand_surface_rect;
-use super::{HostPointerEffect, HostPointerEvent, PopupHost, step_host_pointer};
+use super::{HostPointerEffect, HostPointerEvent, HostPointerFocus, PopupHost, step_host_pointer};
 use crate::input::host_events::WheelInput;
 use crate::machine::Effects;
 use crate::popup::machine::PopupEvent;
 use crate::popup::types::{
     PopupAnchorRect, PopupDismissReason, PopupId, PopupInputKind, PopupNotification,
 };
-use crate::runtime::Unhandled;
+use crate::runtime::{TouchPhase, Unhandled};
 use crate::time::Instant;
 use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton};
 
@@ -234,6 +234,55 @@ impl PopupHost {
                 content.ensure_laid_out(rect, scale, dark, srgb, now);
                 content.sync_idle_clock(now);
                 content.pointer_wheel(x, y, wheel)
+            });
+        if delivered {
+            self.finish_content_input(id, rect, scale, now);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn route_touch(
+        &mut self,
+        id: PopupId,
+        seat: u32,
+        serial: u32,
+        touch_id: u64,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+        now: Instant,
+    ) {
+        if phase == TouchPhase::Started {
+            let _ = self.serials.record(seat, serial, PopupInputKind::Touch);
+        }
+        if !self.entries.get(&id).is_some_and(|e| e.state.is_open()) {
+            return;
+        }
+        if phase == TouchPhase::Started {
+            self.dismiss_outside_click_descendants(id);
+            if let HostPointerFocus::OnPopup(prev_id) = self.pointer_focus
+                && prev_id != id
+            {
+                let effects = step_host_pointer(
+                    &mut self.pointer_focus,
+                    HostPointerEvent::Leave { id: prev_id },
+                );
+                self.apply_host_pointer_effects(effects, now);
+            }
+        }
+        let Some((rect, scale)) = self.mapped_geometry(id) else {
+            return;
+        };
+        let dark = self.system_dark;
+        let srgb = self.srgb_blend;
+        let delivered = self
+            .entries
+            .get_mut(&id)
+            .and_then(|e| e.content.as_deref_mut())
+            .is_some_and(|content| {
+                content.ensure_laid_out(rect, scale, dark, srgb, now);
+                content.sync_idle_clock(now);
+                content.touch(touch_id, phase, x, y, now)
             });
         if delivered {
             self.finish_content_input(id, rect, scale, now);

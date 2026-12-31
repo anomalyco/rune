@@ -4,7 +4,7 @@
 use std::any::Any;
 
 use crate::input::host_events::{WheelInput, WheelOutcome, wheel_core};
-use crate::runtime::{RuntimeCore, Unhandled};
+use crate::runtime::{RuntimeCore, TouchPhase, Unhandled};
 use crate::{
     Cx, El, Env, Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalInput, PhysicalKeyCode,
     PointerButton, Runtime, el,
@@ -111,6 +111,7 @@ fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f32)> {
     fn pointer_leave(&mut self);
     fn pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) -> bool;
     fn pointer_wheel(&mut self, x: f32, y: f32, wheel: WheelInput) -> bool;
+    fn touch(&mut self, touch_id: u64, phase: TouchPhase, x: f32, y: f32, time: f64) -> bool;
     fn set_modifiers(&mut self, mods: Mods, state: KeyModifierState) -> bool;
     fn keyboard_key(&mut self, input: PopupKeyDispatch) -> bool;
 }
@@ -268,6 +269,22 @@ impl<S: 'static> PopupRuntimeOps for TypedPopupRuntime<S> {
             self.rt.wheel_line(),
         );
         wheel_core(self.rt.core_mut(), wheel) != WheelOutcome::Ignored
+    }
+
+    fn touch(&mut self, touch_id: u64, phase: TouchPhase, x: f32, y: f32, time: f64) -> bool {
+        let mapped = to_view_point(self.rt.core(), x, y);
+        let telemetry = crate::el::PointerTelemetry::touch(touch_id, None);
+        let (core, mut driver) = self.rt.split_mut();
+        core.with_pointer_telemetry(telemetry, |core| {
+            core.dispatch_mapped_touch(
+                &mut driver,
+                touch_id,
+                phase,
+                mapped,
+                time,
+                crate::runtime::PrimaryPointer::Touch,
+            )
+        })
     }
 
     fn set_modifiers(&mut self, mods: Mods, state: KeyModifierState) -> bool {

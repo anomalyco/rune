@@ -413,6 +413,23 @@ impl PopupBackend for WaylandBackend {
                 WirePopupEvent::PointerWheel { id, x, y, wheel } => {
                     BackendEvent::PointerWheel { id, x, y, wheel }
                 }
+                WirePopupEvent::Touch {
+                    id,
+                    seat,
+                    serial,
+                    touch_id,
+                    phase,
+                    x,
+                    y,
+                } => BackendEvent::Touch {
+                    id,
+                    seat,
+                    serial,
+                    touch_id,
+                    phase,
+                    x,
+                    y,
+                },
                 WirePopupEvent::OutsidePointerPress => BackendEvent::OutsidePointerPress,
                 WirePopupEvent::KeyboardFocus { id, focused } => {
                     BackendEvent::KeyboardFocus { id, focused }

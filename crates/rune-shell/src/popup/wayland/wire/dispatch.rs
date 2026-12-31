@@ -13,6 +13,7 @@ use rune_wayland::protocol::wl_region::WlRegion;
 use rune_wayland::protocol::wl_registry::{self, WlRegistry};
 use rune_wayland::protocol::wl_seat::{self, Capability, WlSeat};
 use rune_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_wayland::protocol::wl_touch::{self, WlTouch};
 use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
@@ -28,8 +29,8 @@ use rune_wayland::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 use super::super::positioner::FRACTIONAL_SCALE_DENOMINATOR;
 use super::input::{
     KeyboardFocusEvent, ParentKeySuppressor, PointerFocusEvent, SeatInputState, SeatKeyboardFocus,
-    apply_keyboard_focus_event, apply_pointer_focus_event, handle_keyboard_event,
-    handle_pointer_event,
+    apply_keyboard_focus_event, apply_pointer_focus_event, apply_touch_reset,
+    clear_touch_for_popup, handle_keyboard_event, handle_pointer_event, handle_touch_event,
 };
 use super::types::{
     EvictionTier, FractionalSource, GrabEntry, MAX_PENDING_EVENTS_PER_HOST, SeatEntry,
@@ -64,18 +65,9 @@ fn push_event_into(
     event: WirePopupEvent,
 ) {
     let queue = events_by_host.entry(host_id).or_default();
-    // Coalesce consecutive `PointerMotion` samples for the same popup in place so high-rate
-    // pointer motion never evicts lifecycle signals or allocates intermediate frames.
-    if let WirePopupEvent::PointerMotion { id, x, y } = event
-        && let Some(WirePopupEvent::PointerMotion {
-            id: prev_id,
-            x: prev_x,
-            y: prev_y,
-        }) = queue.back_mut()
-        && *prev_id == id
-    {
-        *prev_x = x;
-        *prev_y = y;
+    // Coalesce consecutive `PointerMotion` or `Touch(Moved)` samples for the same popup/contact
+    // in place so high-rate motion never evicts lifecycle signals or allocates intermediate frames.
+    if queue.back_mut().is_some_and(|back| back.coalesce_from(&event)) {
         if !dirty_hosts.contains(&host_id) {
             dirty_hosts.push(host_id);
         }
@@ -204,8 +196,10 @@ impl QueueState {
                 seat,
                 has_pointer: false,
                 has_keyboard: false,
+                has_touch: false,
                 pointer: None,
                 keyboard: None,
+                touch: None,
                 input: SeatInputState::default(),
             },
         );
@@ -251,8 +245,7 @@ impl QueueState {
         self.input_attached = want_attached && !self.tearing_down;
         let seat_names: Vec<u32> = self.seats.keys().copied().collect();
         for seat_name in seat_names {
-            let mut drop_ptr = false;
-            let mut drop_kb = false;
+            let (mut drop_ptr, mut drop_kb, mut drop_touch) = (false, false, false);
             if let Some(entry) = self.seats.get_mut(&seat_name) {
                 let need_ptr = self.input_attached && entry.has_pointer;
                 if need_ptr && entry.pointer.is_none() {
@@ -274,24 +267,33 @@ impl QueueState {
                     drop_kb = true;
                     self.needs_flush = true;
                 }
+
+                let need_touch = self.input_attached && entry.has_touch;
+                if need_touch && entry.touch.is_none() {
+                    entry.touch = Some(entry.seat.get_touch(qh, seat_name));
+                    self.needs_flush = true;
+                } else if !need_touch && let Some(touch) = entry.touch.take() {
+                    release_input(conn, &touch, WlTouch::release);
+                    drop_touch = true;
+                    self.needs_flush = true;
+                }
             }
             if drop_ptr {
                 apply_pointer_focus_event(
                     self,
                     seat_name,
-                    PointerFocusEvent::Reset {
-                        emit_leave: self.input_attached,
-                    },
+                    PointerFocusEvent::Reset { emit_leave: self.input_attached },
                 );
             }
             if drop_kb {
                 apply_keyboard_focus_event(
                     self,
                     seat_name,
-                    KeyboardFocusEvent::Reset {
-                        emit_leave: self.input_attached,
-                    },
+                    KeyboardFocusEvent::Reset { emit_leave: self.input_attached },
                 );
+            }
+            if drop_touch {
+                apply_touch_reset(self, seat_name, self.input_attached);
             }
         }
     }
@@ -303,6 +305,7 @@ impl QueueState {
         self.grab_stack.retain(|e| e.seat != name);
         apply_pointer_focus_event(self, name, PointerFocusEvent::Reset { emit_leave: true });
         apply_keyboard_focus_event(self, name, KeyboardFocusEvent::Reset { emit_leave: true });
+        apply_touch_reset(self, name, true);
         let Some(entry) = self.seats.remove(&name) else {
             return;
         };
@@ -312,6 +315,9 @@ impl QueueState {
         }
         if let Some(kb) = entry.keyboard {
             release_input(conn, &kb, WlKeyboard::release);
+        }
+        if let Some(touch) = entry.touch {
+            release_input(conn, &touch, WlTouch::release);
         }
         if entry.seat.version() >= 5 {
             entry.seat.release();
@@ -327,6 +333,7 @@ impl QueueState {
         for seat_name in seat_names {
             apply_pointer_focus_event(self, seat_name, PointerFocusEvent::PopupDestroyed { key });
             apply_keyboard_focus_event(self, seat_name, KeyboardFocusEvent::PopupDestroyed(key));
+            clear_touch_for_popup(self, seat_name, key);
         }
     }
 
@@ -724,6 +731,7 @@ impl Dispatch<WlSeat, u32> for QueueState {
         {
             entry.has_pointer = caps.contains(Capability::Pointer);
             entry.has_keyboard = caps.contains(Capability::Keyboard);
+            entry.has_touch = caps.contains(Capability::Touch);
             let want = state.input_attached;
             state.sync_seat_input(conn, qh, want);
         }
@@ -759,5 +767,20 @@ impl Dispatch<WlKeyboard, u32> for QueueState {
             return;
         }
         handle_keyboard_event(state, wl_keyboard, *seat_name, event);
+    }
+}
+
+impl Dispatch<WlTouch, u32> for QueueState {
+    fn event(
+        state: &mut Self,
+        wl_touch: &WlTouch,
+        event: wl_touch::Event,
+        seat_name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if !state.tearing_down {
+            handle_touch_event(state, wl_touch, *seat_name, event);
+        }
     }
 }
