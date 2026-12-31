@@ -460,6 +460,16 @@ impl PopupHost {
         if self.owns_keyboard_focus() {
             return;
         }
+        // On Wayland, `xdg_popup.grab` causes compositors (such as GNOME/Mutter) to send
+        // `wl_keyboard.leave` to the parent toplevel before `wl_keyboard.enter` arrives on the
+        // popup (often before its initial configure/buffer commit). Keep the popup open while an
+        // explicit grab is live; the compositor sends `xdg_popup.popup_done` if the grab is
+        // rejected or dismissed by switching windows or clicking outside.
+        if self.backend.as_ref().compositor_manages_grab_dismiss()
+            && self.topmost_grabbed().is_some()
+        {
+            return;
+        }
         self.serials.invalidate_all();
         self.dismiss_open_where(PopupDismissReason::ParentDeactivated, |e| {
             e.dismiss_on_parent_deactivate

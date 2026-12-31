@@ -292,6 +292,13 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
         id: PopupId,
         scale_factor: f32,
     ) -> Result<(), PopupFallbackReason>;
+    /// True when the compositor owns explicit popup grabs and dismisses them via
+    /// [`BackendEvent::PopupDone`] (such as Wayland `xdg_popup.grab`), so a parent-window
+    /// focus-loss event while a grabbing popup is open may simply be focus moving into the popup
+    /// before its own `KeyboardFocus(true)` arrives.
+    fn compositor_manages_grab_dismiss(&self) -> bool {
+        false
+    }
     /// True when the backend currently has an in-flight `wl_surface.frame` callback for `id`
     /// (so `wl_callback.done` will wake the host automatically when the next frame can present).
     fn is_frame_pending(&self, _id: PopupId) -> bool {
