@@ -413,3 +413,60 @@ fn crop_strided_rgba8_clamps_out_of_bounds_empty_and_truncated_inputs() {
     assert_eq!(crop_strided_rgba8(&strided[..exact_last - 1], 100, 50, 512, [0, 0, 100, 50]), None);
     assert_eq!(crop_strided_rgba8(&[0u8; 3], 1, 1, 4, [0, 0, 1, 1]), None);
 }
+
+#[cfg(feature = "desktop-shell")]
+#[test]
+fn snap_composites_open_simulated_popup() {
+    use crate::popup::{PopupHost, PopupPlacement, PopupSpec};
+    use crate::Tx;
+
+    const BG: Color = Color { r: 0.1, g: 0.15, b: 0.4, a: 1.0 };
+    const POPUP_GREEN: Color = Color { r: 0.0, g: 0.85, b: 0.2, a: 1.0 };
+
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+    }
+
+    fn popup_view(_: &(), _: &mut Cx<()>) -> El {
+        el().w_full().h_full().fill(POPUP_GREEN)
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().fill(BG)
+    }
+
+    fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+        if !s.host.has_live_popups() {
+            let spec = PopupSpec::new(PopupPlacement::at_point(20.0, 30.0, (80.0, 50.0)));
+            let _ = s.host.open_stateful(&spec, |_| (), popup_view);
+        }
+        let _ = s.host.poll_events();
+        let _ = s.host.schedule_retry_wake(tx);
+        false
+    }
+
+    let _turn = headless_run::test_turn();
+    let dir = tmp_dir("popup-snap");
+    let snap = dir.join("out.png");
+    let app = App::new(AppSpec {
+        poll: Some(poll),
+        ..AppSpec::new("popup-snap", (200.0, 120.0), State::default, view)
+    });
+    headless(
+        app,
+        parse_args(&[
+            "--size", "200x120",
+            "--scale", "1",
+            "--snap", snap.to_str().unwrap(),
+        ]),
+    );
+    let img = crate::tooling::test_png::open(&snap).unwrap();
+    assert_eq!(img.dimensions(), (200, 120));
+    let outside = img.get_pixel(5, 5).0;
+    assert!(outside[2] > outside[1] && outside[3] == 255, "background pixel outside popup: {outside:?}");
+    let inside = img.get_pixel(60, 55).0;
+    assert!(inside[1] > 170 && inside[0] < 30 && inside[3] == 255, "popup pixel should be green: {inside:?}");
+    assert!(!rune_host::app::headless_run::has_headless_popup_snapshots());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

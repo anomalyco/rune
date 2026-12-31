@@ -864,3 +864,6 @@ mod host_a11y_tests;
 
 #[path = "host_touch_tests.rs"]
 mod host_touch_tests;
+
+#[path = "host_simulated_tests.rs"]
+mod host_simulated_tests;

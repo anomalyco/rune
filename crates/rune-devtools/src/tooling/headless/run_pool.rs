@@ -133,6 +133,7 @@ fn run_headless_pool_dyn(
     publish_run(&args, &script, &timeline, scale, fallback_size);
 
     let desktop = try_desktop(&args, source.as_ref()).map_err(StartError::Headless)?;
+    let _popup_capture = rune_host::app::headless_run::HeadlessPopupCaptureGuard::enter(args.snap.is_some());
     let wake = HeadlessWake::default();
     let initial = build_initial(&args, scale, dark, wake.clone())?;
     let state_ms = launched.elapsed().as_secs_f64() * 1000.0;

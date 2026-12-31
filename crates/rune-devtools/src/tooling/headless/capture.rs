@@ -61,6 +61,9 @@ impl OutputSink<'_> {
             }
         }
         if shot.snap {
+            if let Some(px) = rgba8.as_mut() {
+                rune_host::app::headless_run::composite_headless_popups_rgba8(px, wp, hp, self.scale);
+            }
             let px = rgba8.as_deref().expect("snap frame requires RGBA8 pixels");
             if let (Some(path), Some(r)) = (&self.args.snap, self.snap_crop.get()) {
                 let cropped = (r != [0, 0, wp, hp]).then(|| crate::tooling::crop::crop(px, wp, r));
@@ -294,6 +297,7 @@ fn try_deliver_mapped_snap(
         || mapped.height != shot.hp
         || (shot.wp as usize).checked_mul(4) != Some(mapped.row_bytes)
         || ctx.cpu_boot.borrow().is_some()
+        || rune_host::app::headless_run::has_headless_popup_snapshots()
         || shot.chrome.is_some_and(|c| c.traffic_light_rects_in(shot.size.0, crate::labels::rtl()).is_some())
     {
         return None;
