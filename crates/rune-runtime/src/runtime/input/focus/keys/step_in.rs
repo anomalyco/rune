@@ -61,6 +61,25 @@ impl RuntimeCore {
             .or_else(|| self.tree.walk_present().find(|&j| live_match(j)))
     }
 
+    /// Returns `true` when `scope` resolves to a live container in this tree with at least one
+    /// reachable Tab stop, used for cross-surface shared-popup routing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn can_resolve_focus_step(&self, scope: &str, ring: bool) -> bool {
+        let Some(scope_idx) = self.resolve_focus_step_scope(scope, None) else {
+            return false;
+        };
+        let trap_modal = self.modal_tab_scope();
+        let layer_scope = self.active_key_layer().filter(|&l| self.focus_inside_layer(l));
+        let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
+            trap_modal_path: trap_modal.map(|m| self.tree.node(m).path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.node(l).path.to_string()),
+            clamp_scope_path: Some(self.tree.node(scope_idx).path.to_string()),
+            option_tab: false,
+            ring,
+        };
+        !self.filtered_tab_order(&tab_ctx).is_empty()
+    }
+
     /// Executes a pending `Tx::focus_next_in` / `Tx::focus_previous_in` against the newly
     /// committed tree (after `refresh_modal_index` and `sync_modals`). Returns `true` when focus
     /// callbacks dirtied app state so `commit` can reflect it in the same frame.
@@ -71,6 +90,7 @@ impl RuntimeCore {
             return false;
         };
         let Some(scope) = self.resolve_focus_step_scope(&scope_key, lost_from.as_deref()) else {
+            self.finish_shared_focus_step(&scope_key, backward, ring, false);
             if self.focused_index().is_none()
                 && let Some(m) = lost_modal
                     .as_deref()
@@ -82,6 +102,7 @@ impl RuntimeCore {
             }
             return false;
         };
+        self.finish_shared_focus_step(&scope_key, backward, ring, true);
         let scope_path = self.tree.node(scope).path.to_string();
         let focused = self.focused_index();
         let focused_strictly_inside = focused

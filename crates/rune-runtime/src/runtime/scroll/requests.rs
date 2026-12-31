@@ -645,6 +645,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn finish_scroll_requests(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, follow: bool) {
         self.take_pending_reveals(tx);
         let snaps = tx.commit.snaps();
+        self.capture_unresolved_shared_scrolls(app, tx, snaps);
         if !tx.cold().is_some_and(|cold| cold.scrolls()) {
             self.finish_caret_scroll(app, follow, None);
             return;

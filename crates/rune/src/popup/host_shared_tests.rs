@@ -551,3 +551,334 @@ mod unified_focus {
         assert_eq!(rt.state.window_text.text.as_str(), "w");
     }
 }
+
+mod focus_step_and_scroll {
+    use super::*;
+    use crate::{Runtime, ScrollSpec, col};
+
+    #[derive(Default)]
+    struct ReachState {
+        host: PopupHost,
+        popup: Option<PopupId>,
+        second: Option<PopupId>,
+    }
+
+    fn action_btn(key: &'static str, x: f32, y: f32, on_press: fn(&mut ReachState, &mut Tx)) -> El {
+        el().key(key)
+            .role("button")
+            .label(key)
+            .absolute(x, y)
+            .size(100.0, 24.0)
+            .focusable(true)
+            .child(text(key))
+            .on_press(on_press)
+    }
+
+    fn popup_view(_: &ReachState, _: &mut Cx<ReachState>) -> El {
+        el().key("popup-scope")
+            .w_full()
+            .h_full()
+            .fill(GREEN)
+            .child(
+                col()
+                    .key("popup-list")
+                    .absolute(0.0, 0.0)
+                    .size(120.0, 60.0)
+                    .scroll(ScrollSpec::default())
+                    .children((0..20).map(|i| el().key(format!("p-row-{i}")).w_full().h(20.0))),
+            )
+            .child(
+                el().key("item-a")
+                    .role("button")
+                    .label("item-a")
+                    .absolute(0.0, 64.0)
+                    .size(50.0, 20.0)
+                    .focusable(true),
+            )
+            .child(
+                el().key("item-b")
+                    .role("button")
+                    .label("item-b")
+                    .absolute(56.0, 64.0)
+                    .size(50.0, 20.0)
+                    .focusable(true),
+            )
+            .child(action_btn("scroll-parent", 0.0, 88.0, |_, tx| {
+                tx.scroll_to_y("win-list", 80.0);
+            }))
+            .child(action_btn("step-parent", 0.0, 114.0, |_, tx| {
+                tx.focus_next_in("win-scope", true);
+            }))
+            .child(action_btn("scroll-second", 0.0, 140.0, |_, tx| {
+                tx.scroll_to_y("second-list", 40.0);
+            }))
+            .child(el().key("empty-scope").absolute(110.0, 64.0).size(10.0, 10.0))
+    }
+
+    fn second_view(_: &ReachState, _: &mut Cx<ReachState>) -> El {
+        el().w_full().h_full().fill(GREEN).child(
+            col()
+                .key("second-list")
+                .absolute(0.0, 0.0)
+                .size(100.0, 50.0)
+                .scroll(ScrollSpec::default())
+                .children((0..15).map(|i| el().key(format!("s-row-{i}")).w_full().h(20.0))),
+        )
+    }
+
+    fn open_main_popup(s: &mut ReachState) {
+        let spec = PopupSpec::new(PopupPlacement::at_point(240.0, 10.0, (140.0, 170.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec, popup_view) {
+            s.popup = Some(h.id());
+        }
+    }
+
+    fn window_view(_: &ReachState, _: &mut Cx<ReachState>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(action_btn("open", 10.0, 10.0, |s, _| open_main_popup(s)))
+            .child(action_btn("open-and-act", 120.0, 10.0, |s, tx| {
+                open_main_popup(s);
+                tx.scroll_to_y("popup-list", 120.0);
+                tx.focus_next_in("popup-scope", true);
+            }))
+            .child(action_btn("open-second", 120.0, 40.0, |s, _| {
+                let spec = PopupSpec::new(PopupPlacement::at_point(240.0, 190.0, (120.0, 60.0)))
+                    .dismiss_on_outside_click(false);
+                if let PopupOutcome::Native(h) = s.host.open_shared(&spec, second_view) {
+                    s.second = Some(h.id());
+                }
+            }))
+            .child(action_btn("step-next", 10.0, 40.0, |_, tx| {
+                tx.focus_next_in("popup-scope", true);
+            }))
+            .child(action_btn("step-prev", 10.0, 70.0, |_, tx| {
+                tx.focus_previous_in("popup-scope", true);
+            }))
+            .child(action_btn("step-empty", 120.0, 70.0, |_, tx| {
+                tx.focus_next_in("empty-scope", true);
+            }))
+            .child(action_btn("scroll-y", 10.0, 100.0, |_, tx| {
+                tx.scroll_to_y("popup-list", 100.0);
+            }))
+            .child(action_btn("scroll-bottom", 10.0, 130.0, |_, tx| {
+                tx.scroll_to_bottom_instant("popup-list");
+            }))
+            .child(action_btn("scroll-reveal", 10.0, 160.0, |_, tx| {
+                tx.scroll_into_view("p-row-10");
+            }))
+            .child(action_btn("scroll-page", 120.0, 100.0, |_, tx| {
+                tx.instant();
+                tx.scroll_page("popup-list", 1);
+            }))
+            .child(action_btn("scroll-stop", 120.0, 130.0, |_, tx| {
+                tx.stop_scroll("popup-list");
+            }))
+            .child(
+                el().key("win-scope")
+                    .absolute(10.0, 195.0)
+                    .size(100.0, 30.0)
+                    .child(
+                        el().key("win-item")
+                            .role("button")
+                            .label("win-item")
+                            .size(80.0, 20.0)
+                            .focusable(true),
+                    ),
+            )
+            .child(
+                col()
+                    .key("win-list")
+                    .absolute(120.0, 165.0)
+                    .size(100.0, 60.0)
+                    .scroll(ScrollSpec::default())
+                    .children((0..20).map(|i| el().key(format!("w-row-{i}")).w_full().h(20.0))),
+            )
+    }
+
+    fn boot(open_btn: &str) -> Runtime<ReachState> {
+        let app = App::new(AppSpec::new("reach", (420.0, 280.0), ReachState::default, window_view))
+            .popup_host(|s| &mut s.host);
+        let mut rt = app.headless_runtime((420.0, 280.0), Env::default());
+        for _ in 0..2 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.click(open_btn);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt
+    }
+
+    fn popup_el(rt: &Runtime<ReachState>, id: PopupId, key: &str) -> crate::ElementInfo {
+        rt.state
+            .host
+            .popup_elements(id)
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing popup element {key}"))
+    }
+
+    fn win_el(rt: &Runtime<ReachState>, key: &str) -> crate::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing window element {key}"))
+    }
+
+    fn popup_scroll_y(rt: &Runtime<ReachState>, id: PopupId, key: &str) -> f64 {
+        rt.state
+            .host
+            .content_scroll_offset_f64(id, key)
+            .unwrap_or_else(|| panic!("missing popup scroll viewport {key}"))
+            .1
+    }
+
+    fn win_scroll_y(rt: &Runtime<ReachState>, key: &str) -> f64 {
+        rt.scroll_offset_f64(key)
+            .unwrap_or_else(|| panic!("missing window scroll viewport {key}"))
+            .1
+    }
+
+    #[test]
+    fn focus_next_and_previous_in_reach_shared_popup() {
+        let mut rt = boot("open");
+        let id = rt.state.popup.expect("popup");
+
+        rt.click("step-next");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(popup_el(&rt, id, "item-a").focused);
+        assert!(!rt.has_focus(), "parent window blurs when popup takes focus");
+
+        // Stepping again from the parent without clicking a parent button advances inside scope.
+        rt.update(|_, tx| tx.focus_next_in("popup-scope", true));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(popup_el(&rt, id, "item-b").focused);
+
+        rt.update(|_, tx| tx.focus_previous_in("popup-scope", true));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(popup_el(&rt, id, "item-a").focused);
+
+        // Entering from outside with `focus_previous_in` lands on the last stop in the scope.
+        rt.click("step-prev");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(popup_el(&rt, id, "scroll-second").focused);
+        assert!(!rt.has_focus());
+
+        // A popup scope with no focusable stops leaves parent focus untouched.
+        rt.click("step-empty");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(win_el(&rt, "step-empty").focused);
+        assert!(!popup_el(&rt, id, "scroll-second").focused);
+
+        // Empty and missing scopes are no-ops.
+        rt.update(|_, tx| tx.focus_next_in("", true));
+        rt.update(|_, tx| tx.focus_next_in("no-such-scope", true));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(win_el(&rt, "step-empty").focused);
+    }
+
+    #[test]
+    fn scroll_commands_reach_shared_popup_without_stealing_focus() {
+        let mut rt = boot("open");
+        let id = rt.state.popup.expect("popup");
+
+        rt.click("scroll-y");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(popup_scroll_y(&rt, id, "popup-list"), 100.0);
+        assert_eq!(popup_el(&rt, id, "p-row-0").scrolled[1], 100.0);
+        assert_eq!(win_scroll_y(&rt, "win-list"), 0.0);
+        assert!(win_el(&rt, "scroll-y").focused, "scrolling a popup must keep parent focus");
+
+        rt.click("scroll-bottom");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        // 20 rows * 20pt = 400pt content in a 60pt viewport -> max 340pt.
+        assert_eq!(popup_scroll_y(&rt, id, "popup-list"), 340.0);
+
+        rt.update(|_, tx| tx.scroll_to_y("popup-list", 0.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(popup_scroll_y(&rt, id, "popup-list"), 0.0);
+
+        rt.click("scroll-reveal");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let after_reveal = popup_scroll_y(&rt, id, "popup-list");
+        assert!(after_reveal >= 160.0, "expected p-row-10 revealed, got {after_reveal}");
+
+        rt.update(|_, tx| tx.scroll_to_y("popup-list", 0.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.click("scroll-page");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(popup_scroll_y(&rt, id, "popup-list") > 0.0);
+
+        rt.click("scroll-stop");
+        for _ in 0..2 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(win_scroll_y(&rt, "win-list"), 0.0);
+    }
+
+    #[test]
+    fn open_shared_with_same_handler_scroll_and_focus_step() {
+        let rt = boot("open-and-act");
+        let id = rt.state.popup.expect("popup");
+        assert_eq!(popup_scroll_y(&rt, id, "popup-list"), 120.0);
+        assert!(popup_el(&rt, id, "item-a").focused);
+        assert!(!rt.has_focus());
+    }
+
+    #[test]
+    fn popup_scroll_and_focus_step_reach_parent_and_sibling_popup() {
+        let mut rt = boot("open");
+        let first = rt.state.popup.expect("first popup");
+        rt.click("open-second");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let second = rt.state.second.expect("second popup");
+
+        rt.state.host.simulate_click_key(first, "scroll-parent").expect("click scroll-parent");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(win_scroll_y(&rt, "win-list"), 80.0);
+
+        rt.state.host.simulate_click_key(first, "scroll-second").expect("click scroll-second");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(popup_scroll_y(&rt, second, "second-list"), 40.0);
+
+        rt.state.host.simulate_click_key(first, "step-parent").expect("click step-parent");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(win_el(&rt, "win-item").focused);
+        assert!(!popup_el(&rt, first, "step-parent").focused);
+    }
+}

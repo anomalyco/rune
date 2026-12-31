@@ -324,7 +324,7 @@ impl RuntimeCore {
         if !keep_pending_step {
             self.kbd.pending_focus_step = if !has_newly_requested && let Some(step) = step_in {
                 Some(self.build_pending_focus_step(step, next.is_none().then(|| old_path.clone()).flatten()))
-            } else { None };
+            } else { if step_in.is_some() { self.finish_shared_focus_step("", false, false, true); } None };
         }
         let old_link = self.edit.link_focus();
         let moved = old_path.as_deref() != next.as_deref();
