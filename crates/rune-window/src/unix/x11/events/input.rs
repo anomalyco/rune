@@ -57,6 +57,15 @@ impl X11EventProcessor {
         if pressed && ev.detail != 0 {
             record_x11_window_press(windows, ev.event, crate::platform::x11::X11PressKind::Keyboard);
         }
+        // Drain XIM replies/fabricated events queued during an earlier synchronous Xlib call (such
+        // as `XSetICValues` in `process_ime_requests`) before passing a real key to
+        // `XFilterEvent`; on `libX11 <= 1.8.7`, a real key would otherwise consume the single-bit
+        // `IS_FABRICATED` flag and cause a queued `keycode == 0` commit to be filtered out.
+        if self.xim_needs_poll
+            || self.xim.as_ref().is_some_and(super::super::xim::XimManager::has_queued_events)
+        {
+            self.collect_xim_queue();
+        }
         if self.xim.as_mut().is_some_and(|xim| xim.filter_key_event(ev, pressed)) {
             if pressed {
                 self.ime_spots.on_filtered_key_press(ev.event, rune_core::time::now());

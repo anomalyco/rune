@@ -32,6 +32,7 @@ pub(crate) const XIMStatusNone: XIMStyle = 0x0800;
 
 pub(crate) const QUEUED_ALREADY: c_int = 0;
 
+pub(crate) const XBufferOverflow: Status = -1;
 pub(crate) const XLookupChars: Status = 2;
 pub(crate) const XLookupBoth: Status = 4;
 
@@ -226,5 +227,45 @@ impl XlibFfi {
             XUnregisterIMInstantiateCallback: sym!(c"XUnregisterIMInstantiateCallback"),
             _lib: lib,
         })
+    }
+}
+
+/// Applies the environment's `LC_CTYPE` locale for XIM, restoring the prior locale when
+/// `XSupportsLocale` rejects it and logging under `RUNE_WINDOW_LOG` when setup fails.
+///
+/// # Safety
+///
+/// Must be called after `XInitThreads` and before `XOpenDisplay` / `XOpenIM` while no concurrent
+/// thread reads or mutates the process-global C locale.
+pub(super) unsafe fn configure_locale(xlib: &XlibFfi) {
+    // SAFETY: Caller ensures `setlocale` is not raced; returned pointers are copied before later
+    // `setlocale` / `XSupportsLocale` calls can overwrite libc's static buffer.
+    unsafe {
+        let prev_ptr = libc::setlocale(libc::LC_CTYPE, std::ptr::null());
+        let prev_locale =
+            (!prev_ptr.is_null()).then(|| std::ffi::CStr::from_ptr(prev_ptr).to_owned());
+        let applied_ptr = libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+        if applied_ptr.is_null() {
+            crate::diag_log!(
+                warn,
+                "X11 XIM: setlocale(LC_CTYPE, \"\") failed; keeping {:?}",
+                prev_locale
+            );
+            return;
+        }
+        let applied = std::ffi::CStr::from_ptr(applied_ptr).to_owned();
+        if (xlib.XSupportsLocale)() == 0 {
+            crate::diag_log!(
+                warn,
+                "X11 XIM: LC_CTYPE {:?} is unsupported by libX11; restoring {:?}",
+                applied,
+                prev_locale
+            );
+            if let Some(ref prev) = prev_locale {
+                libc::setlocale(libc::LC_CTYPE, prev.as_ptr());
+            }
+        } else {
+            crate::diag_log!(info, "X11 XIM: using LC_CTYPE {:?}", applied);
+        }
     }
 }

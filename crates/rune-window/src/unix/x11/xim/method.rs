@@ -97,6 +97,39 @@ pub(crate) const fn should_reconnect_on_instantiate(
     !has_im || is_destroyed || is_fallback
 }
 
+/// Action for a `KeyPress`/`KeyRelease` drained from the dedicated XIM `Display*` after passing
+/// it through `XFilterEvent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrainedKeyAction {
+    /// Consumed by Xlib (or a synthetic `KeyRelease` with `keycode == 0`).
+    Ignore,
+    /// Synthetic `KeyPress` (`keycode == 0`) signaling a pending `XIM_COMMIT` to read via
+    /// `Xutf8LookupString`. X11 hardware keycodes are always `8..=255`, so `keycode == 0` is still
+    /// looked up even when `XFilterEvent` returned `true` (for example, when `libX11 <= 1.8.7`'s
+    /// single-bit `IS_FABRICATED` flag was cleared by an intervening key or collapsed across two
+    /// fabricated events in one read).
+    LookupCommit,
+    /// Unfiltered non-zero key event replayed by the IM server (`XIM_FORWARD_EVENT`).
+    Replay,
+}
+
+/// Classifies a drained XIM `KeyPress`/`KeyRelease` event (using the `keycode` captured before
+/// `XFilterEvent`) after `XFilterEvent` has run.
+#[inline]
+pub(crate) const fn classify_drained_key(
+    pressed: bool,
+    keycode: u32,
+    filtered: bool,
+) -> DrainedKeyAction {
+    if pressed && keycode == 0 {
+        DrainedKeyAction::LookupCommit
+    } else if !filtered && keycode != 0 {
+        DrainedKeyAction::Replay
+    } else {
+        DrainedKeyAction::Ignore
+    }
+}
+
 #[cfg(test)]
 #[path = "method_tests.rs"]
 mod tests;

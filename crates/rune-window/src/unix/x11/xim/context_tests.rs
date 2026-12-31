@@ -6,12 +6,13 @@ use rune_core::FxHashMap;
 
 use super::super::ImeEvent;
 use super::super::ffi::{
-    XIMPreeditCallbacks, XIMPreeditDrawCallbackStruct, XIMPreeditNone, XIMPreeditNothing,
-    XIMStatusNone, XIMStatusNothing, XIMText, XPointer,
+    XBufferOverflow, XIMPreeditCallbacks, XIMPreeditDrawCallbackStruct, XIMPreeditNone,
+    XIMPreeditNothing, XIMStatusNone, XIMStatusNothing, XIMText, XLookupBoth, XLookupChars,
+    XPointer,
 };
 use super::{
-    AllowTransition, ImeContext, OwnedClientData, PreeditClientData, decode_xim_multibyte,
-    preedit_done_cb, preedit_draw_cb, preedit_start_cb,
+    AllowTransition, ImeContext, MAX_XIM_COMMIT_BYTES, OwnedClientData, PreeditClientData,
+    decode_xim_multibyte, lookup_utf8_with, preedit_done_cb, preedit_draw_cb, preedit_start_cb,
 };
 
 /// Two-page anonymous mapping whose second page is `PROT_NONE`, so placing bytes flush against
@@ -507,4 +508,56 @@ fn allow_transition_preserves_ime_capable_xic_and_upgrades_disabled_only() {
     assert_eq!(cb_fallback.allow_transition(false), AllowTransition::Reuse);
     cb_fallback.set_allowed(false);
     assert_eq!(cb_fallback.allow_transition(true), AllowTransition::Reuse);
+}
+
+#[test]
+fn lookup_utf8_with_handles_chars_both_overflow_and_empty_statuses() {
+    let sample = "你好";
+    for status in [XLookupChars, XLookupBoth] {
+        let got = lookup_utf8_with(|buf| {
+            buf[..sample.len()].copy_from_slice(sample.as_bytes());
+            (sample.len() as c_int, status)
+        });
+        assert_eq!(got, sample);
+    }
+
+    // Retry once with the exact reported byte length on XBufferOverflow (> 256 bytes).
+    let long = "你好世界".repeat(32); // 384 bytes
+    let mut calls = 0usize;
+    let got_long = lookup_utf8_with(|buf| {
+        calls += 1;
+        if buf.len() < long.len() {
+            (long.len() as c_int, XBufferOverflow)
+        } else {
+            buf[..long.len()].copy_from_slice(long.as_bytes());
+            (long.len() as c_int, XLookupChars)
+        }
+    });
+    assert_eq!(calls, 2);
+    assert_eq!(got_long, long);
+
+    // Non-positive or oversized XBufferOverflow does not retry.
+    for bad_len in [0, -4, (MAX_XIM_COMMIT_BYTES + 1) as c_int] {
+        let mut bad_calls = 0usize;
+        let got = lookup_utf8_with(|_| {
+            bad_calls += 1;
+            (bad_len, XBufferOverflow)
+        });
+        assert_eq!(bad_calls, 1);
+        assert!(got.is_empty());
+    }
+
+    // XLookupNone (1), XLookupKeySym (3), and zero/negative lengths yield empty strings.
+    assert!(lookup_utf8_with(|_| (0, 1)).is_empty());
+    assert!(lookup_utf8_with(|_| (0, 3)).is_empty());
+    assert!(lookup_utf8_with(|_| (0, XLookupChars)).is_empty());
+    assert!(lookup_utf8_with(|_| (-1, XLookupChars)).is_empty());
+
+    // Reported length exceeding the buffer is clamped safely.
+    let clamped = lookup_utf8_with(|buf| {
+        buf.fill(b'a');
+        ((buf.len() + 64) as c_int, XLookupChars)
+    });
+    assert_eq!(clamped.len(), 256);
+    assert!(clamped.bytes().all(|b| b == b'a'));
 }

@@ -7,7 +7,7 @@ pub(crate) mod context;
 pub(crate) mod ffi;
 pub(crate) mod method;
 
-use std::ffi::{CStr, CString, c_int, c_short, c_void};
+use std::ffi::{CString, c_int, c_short, c_void};
 use std::os::fd::RawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
@@ -23,7 +23,8 @@ use self::ffi::{
     XIMStatusNone, XIMStatusNothing, XIMStyle, XIMStyles, XKeyEvent, XPointer, XlibFfi,
 };
 use self::method::{
-    ModifierCandidate, env_candidates, instantiate_modifier, should_reconnect_on_instantiate,
+    DrainedKeyAction, ModifierCandidate, classify_drained_key, env_candidates,
+    instantiate_modifier, should_reconnect_on_instantiate,
 };
 
 /// IME lifecycle / composition event emitted from XIM callbacks.
@@ -436,24 +437,11 @@ impl XimManager {
             crate::diag_log!(warn, "X11 XIM disabled: failed to load libX11.so.6");
             return None;
         };
-        // SAFETY: `XInitThreads` initializes Xlib locking before any other Xlib call; `setlocale`
-        // reads and copies the prior `LC_CTYPE` string before applying `""`, and restores the
-        // saved string if `XSupportsLocale` reports the locale unsupported.
+        // SAFETY: `XInitThreads` initializes Xlib locking before any other Xlib call, and
+        // `configure_locale` sets `LC_CTYPE` once before `XOpenDisplay` / `XOpenIM`.
         let display = unsafe {
             (xlib.XInitThreads)();
-            let prev_ptr = libc::setlocale(libc::LC_CTYPE, ptr::null());
-            let prev_locale =
-                if prev_ptr.is_null() { None } else { Some(CStr::from_ptr(prev_ptr).to_owned()) };
-            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
-            if (xlib.XSupportsLocale)() == 0 {
-                crate::diag_log!(
-                    warn,
-                    "X11 XIM: current LC_CTYPE locale is unsupported by libX11; restoring previous locale"
-                );
-                if let Some(ref prev) = prev_locale {
-                    libc::setlocale(libc::LC_CTYPE, prev.as_ptr());
-                }
-            }
+            ffi::configure_locale(&xlib);
             (xlib.XSetErrorHandler)(Some(silent_x_error_handler));
             // Serialize with `XcbConn::connect`: Xlib connects through `libxcb` and `libXau`'s
             // unsynchronized `XauFileName` buffer when `XAUTHORITY` is unset.
@@ -724,43 +712,54 @@ impl XimManager {
             let mut xev = XEvent::default();
             // SAFETY: `XPending > 0` guarantees `XNextEvent` reads without blocking.
             unsafe { (self.inner.xlib.XNextEvent)(self.inner.display, &mut xev) };
-            // SAFETY: `xev` was populated by `XNextEvent` on `self.inner.display`; passing `0`
-            // tells Xlib to route against `xev.xany.window`. Every event (including replayed
-            // `KeyPress`/`KeyRelease` from `XPutBackEvent`) must pass through `XFilterEvent` so
-            // Xlib clears `IS_FABRICATED`/`fabricated_serial` and queues `XIM_SYNC_REPLY`.
-            let filtered = unsafe { (self.inner.xlib.XFilterEvent)(&mut xev, 0) != 0 };
-            if filtered {
-                self.inner.sync_im_lifecycle();
-                out.extend(self.event_rx.try_iter().map(|(w, ev)| XimDrainedEvent::Ime(w, ev)));
-                continue;
-            }
-            out.extend(self.event_rx.try_iter().map(|(w, ev)| XimDrainedEvent::Ime(w, ev)));
-            // SAFETY: Reading `xev.type_` is always valid for any `XEvent` union variant.
-            let ty = unsafe { xev.type_ };
-            if ty == ffi::KeyPress || ty == ffi::KeyRelease {
-                // SAFETY: `ty` is `KeyPress` or `KeyRelease`, so `xev.key` is active.
-                let mut key = unsafe { xev.key };
-                let win = key.window as u32;
-                if ty == ffi::KeyPress && key.keycode == 0 {
-                    if let Some(Some(ctx)) = self.inner.contexts.get(&win) {
-                        if ctx.is_allowed() {
-                            let text = ctx.lookup_utf8(&self.inner.xlib, &mut key);
-                            if !text.is_empty() {
-                                out.push(XimDrainedEvent::Commit(win, text));
-                            }
-                        }
-                    }
-                } else if key.keycode != 0 {
-                    out.push(XimDrainedEvent::ReplayedKey {
-                        window: win,
-                        keycode: key.keycode,
-                        pressed: ty == ffi::KeyPress,
-                        state: x11_key_state_from_xlib(key.state), time: key.time as u32,
-                    });
+            // SAFETY: Reading `xev.type_` is valid for any `XEvent`, and `xev.key` is read only
+            // for `KeyPress`/`KeyRelease`. Capture before `XFilterEvent` so an IM clearing
+            // `keycode` on a real key is never mistaken for a synthetic `keycode == 0` commit.
+            let pre_key = unsafe {
+                if xev.type_ == ffi::KeyPress || xev.type_ == ffi::KeyRelease {
+                    Some(xev.key)
+                } else {
+                    None
                 }
-            }
+            };
+            // SAFETY: `xev` came from `XNextEvent` on `self.inner.display`; `0` routes against
+            // `xev.xany.window` so Xlib clears `IS_FABRICATED` and queues `XIM_SYNC_REPLY`.
+            let filtered = unsafe { (self.inner.xlib.XFilterEvent)(&mut xev, 0) != 0 };
             self.inner.sync_im_lifecycle();
             out.extend(self.event_rx.try_iter().map(|(w, ev)| XimDrainedEvent::Ime(w, ev)));
+            if let Some(mut key) = pre_key {
+                let win = key.window as u32;
+                let pressed = key.type_ == ffi::KeyPress;
+                match classify_drained_key(pressed, key.keycode, filtered) {
+                    DrainedKeyAction::LookupCommit => {
+                        if filtered {
+                            crate::diag_log!(warn, "X11 XIM: commit keycode=0 filtered for {win:#x}; looking up");
+                        }
+                        match self.inner.contexts.get(&win) {
+                            Some(Some(ctx)) if ctx.is_allowed() => {
+                                let text = ctx.lookup_utf8(&self.inner.xlib, &mut key);
+                                if !text.is_empty() {
+                                    out.push(XimDrainedEvent::Commit(win, text));
+                                }
+                            }
+                            other => crate::diag_log!(
+                                warn,
+                                "X11 XIM: skipped commit for {win:#x} (has_ic={})",
+                                matches!(other, Some(Some(_)))
+                            ),
+                        }
+                        self.inner.sync_im_lifecycle();
+                        out.extend(self.event_rx.try_iter().map(|(w, ev)| XimDrainedEvent::Ime(w, ev)));
+                    }
+                    DrainedKeyAction::Replay => out.push(XimDrainedEvent::ReplayedKey {
+                        window: win,
+                        keycode: key.keycode,
+                        pressed,
+                        state: x11_key_state_from_xlib(key.state), time: key.time as u32,
+                    }),
+                    DrainedKeyAction::Ignore => {}
+                }
+            }
         }
         if processed {
             // SAFETY: `self.inner.display` is a live `Display*`; flush any queued `XIM_SYNC_REPLY`
