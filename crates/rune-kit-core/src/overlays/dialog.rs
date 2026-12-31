@@ -196,6 +196,7 @@ pub struct Dialog {
     layer_margin: f32,
     body_padded: bool,
     body_scrollable: bool,
+    body_scroll_edge_fade: f32,
     header: bool,
     header_actions: Vec<El>,
     close_label: Option<String>,
@@ -237,16 +238,31 @@ impl Dialog {
             let el = el.px(dm.padding).pb(dm.padding);
             if self.header { el } else { el.pt(dm.padding) }
         };
+        let body_scroll_edge_fade = if self.body_scroll_edge_fade.is_finite()
+            && self.body_scroll_edge_fade > 0.0
+        {
+            self.body_scroll_edge_fade
+        } else {
+            0.0
+        };
+        let scroll_body = |el: El| {
+            let el = el.scroll(ScrollSpec { stick_bottom: false });
+            if body_scroll_edge_fade > 0.0 {
+                // Pair with scroll_margin (matching popover::fit_scroll) so focused controls,
+                // carets, and scroll_into_view targets stop clear of the faded edge.
+                el.scroll_edge_fade(body_scroll_edge_fade).scroll_margin(body_scroll_edge_fade)
+            } else {
+                el
+            }
+        };
         let body = col().key("body").w_full().shrink().min_h(0.0);
         let body = match (self.body_padded, self.body_scrollable) {
             (false, false) => body.children(self.body),
             (true, false) => pad_body(body).children(self.body),
-            (false, true) => body.scroll(ScrollSpec { stick_bottom: false }).children(self.body),
+            (false, true) => scroll_body(body).children(self.body),
             // Keep padding on an inner column so bottom padding is included in the scroll extent
             // and reachable at max scroll, while wheel events over the side gutters still scroll.
-            (true, true) => body
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(pad_body(col().w_full()).children(self.body)),
+            (true, true) => scroll_body(body).child(pad_body(col().w_full()).children(self.body)),
         };
         let (mut panel, body) = match height {
             DialogHeight::Fit => (col(), body),
