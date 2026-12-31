@@ -300,6 +300,62 @@ impl<R: Send + 'static> RetireSlot<R> {
         }
     }
 
+    /// Like [`shutdown_with_timeout`](Self::shutdown_with_timeout), invoking `pump` between short
+    /// wait slices so a main-thread caller can service queued worker callbacks (such as macOS
+    /// `NSPasteboard` teardown/secret-wipe jobs) without deadlocking until `timeout`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn shutdown_with_pump(
+        &self,
+        shutdown_msg: R,
+        timeout: Duration,
+        mut pump: impl FnMut(),
+    ) {
+        const SLICE: Duration = Duration::from_millis(2);
+        let timeout = timeout.min(Duration::from_secs(3600));
+        let running = lock(&self.inner.state).worker.take();
+        let now = rune_core::time::now();
+        let deadline = now.checked_add(timeout).unwrap_or(now);
+        if let Some(worker) = running {
+            worker.sender.send(shutdown_msg).ok();
+            loop {
+                pump();
+                let remaining = deadline.saturating_duration_since(rune_core::time::now());
+                if remaining.is_zero() {
+                    if worker.completed.try_recv().is_ok() {
+                        worker.handle.join().ok();
+                    }
+                    break;
+                }
+                match worker.completed.recv_timeout(remaining.min(SLICE)) {
+                    Ok(()) => {
+                        worker.handle.join().ok();
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            return;
+        }
+        loop {
+            pump();
+            let state = lock(&self.inner.state);
+            if state.active_threads == 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(rune_core::time::now());
+            if remaining.is_zero() {
+                break;
+            }
+            drop(
+                self.inner
+                    .exited
+                    .wait_timeout(state, remaining.min(SLICE))
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+    }
+
     /// Whether a worker thread is currently registered in this slot.
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android"))))), allow(dead_code))]
     pub fn is_running(&self) -> bool {

@@ -293,7 +293,7 @@ fn mac_clipboard_watch_polls_counter_dedups_and_stops_immediately() {
 #[cfg(target_os = "macos")]
 #[test]
 fn mac_clipboard_watch_live_pasteboard_probe_does_not_start_worker() {
-    let has_pb = crate::clipboard::native::general_pasteboard().is_some();
+    let has_pb = crate::clipboard::native::with_general_pasteboard(|_| ()).is_some();
     let rev = crate::clipboard::revision();
     assert_eq!(rev.is_some(), has_pb);
     assert!(!crate::clipboard::native::worker_started());

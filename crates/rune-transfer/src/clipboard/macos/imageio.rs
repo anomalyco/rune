@@ -23,6 +23,12 @@ pub(super) fn png_to_tiff(png: &[u8]) -> Option<Retained<NSData>> {
     NSBitmapImageRep::with_data(&NSData::with_bytes(png))?.tiff_representation()
 }
 
+/// Owned TIFF bytes for PNG bytes, converted inside an `autoreleasepool` so callers can prepare
+/// image writes off the main thread before touching `NSPasteboard`.
+pub(super) fn png_to_tiff_bytes(png: &[u8]) -> Option<Vec<u8>> {
+    autoreleasepool(|| png_to_tiff(png).map(|data| data.to_vec()))
+}
+
 const MAX_TIFF_BYTES: usize = 8 * MAX_IMAGE_BYTES;
 
 /// Pasteboard UTIs decoded through ImageIO after checking for raw PNG, in priority order.
@@ -330,47 +336,120 @@ pub(super) fn decode_png_slot(bytes: &[u8]) -> Option<ClipboardImage> {
     image_to_png(bytes, MAX_IMAGE_BYTES)
 }
 
-/// The pasteboard's PNG as is (or non-PNG raster bytes placed under `public.png` decoded through
-/// ImageIO), else its JPEG, HEIC, GIF or TIFF decoded to upright PNG through ImageIO.
-pub(super) fn read_image(pb: &NSPasteboard) -> Option<ClipboardImage> {
+/// Raw image payload copied from `NSPasteboard` without decoding pixels, so ImageIO decoding can
+/// run on the background clipboard worker after the main-thread pasteboard read finishes.
+pub(crate) enum RawImageSlot {
+    /// Header-validated PNG bytes (no pixel decode needed).
+    Ready(ClipboardImage),
+    /// Encoded raster bytes to decode through ImageIO off the main thread.
+    Encoded {
+        next_slot: usize,
+        bytes: Vec<u8>,
+        max_bytes: usize,
+        is_png_slot: bool,
+    },
+}
+
+/// Copies the first present, size-bounded image slot at or after `start_slot` from `pb` without
+/// decoding pixels. Slot `0` is `public.png`, `1..=3` are JPEG/HEIC/GIF, and `4` is TIFF.
+pub(crate) fn read_raw_image_from(pb: &NSPasteboard, start_slot: usize) -> Option<RawImageSlot> {
     let fits = |d: &Retained<NSData>, max: usize| !d.is_empty() && d.len() <= max;
     autoreleasepool(|| {
-        // SAFETY: `NSPasteboardTypePNG` and `NSPasteboardTypeTIFF` are immutable AppKit statics.
-        let (ty_png, ty_tiff) = unsafe {
-            (
-                static_nsstring(NSPasteboardTypePNG),
-                static_nsstring(NSPasteboardTypeTIFF),
-            )
-        };
-        if let Some(png) = pb
-            .data_for_type(&ty_png)
-            .filter(|d| fits(d, MAX_IMAGE_BYTES))
-            .and_then(|d| {
-                // SAFETY: `d` is alive and unmutated while `decode_png_slot` reads it.
-                decode_png_slot(unsafe { d.as_bytes() })
-            })
-        {
-            return Some(png);
-        }
-        for &(uti, max_bytes) in &IMAGEIO_PASTEBOARD_TYPES {
-            let pb_type = NSString::from_str(uti);
-            if let Some(img) = pb
-                .data_for_type(&pb_type)
-                .filter(|d| fits(d, max_bytes))
-                .and_then(|d| {
-                    // SAFETY: `d` is alive and unmutated while `image_to_png` reads it.
-                    image_to_png(unsafe { d.as_bytes() }, max_bytes)
-                })
-            {
-                return Some(img);
+        if start_slot == 0 {
+            // SAFETY: `NSPasteboardTypePNG` is an immutable AppKit static.
+            let ty_png = unsafe { static_nsstring(NSPasteboardTypePNG) };
+            if let Some(data) = pb.data_for_type(&ty_png).filter(|d| fits(d, MAX_IMAGE_BYTES)) {
+                // SAFETY: `data` is alive and unmutated while inspecting/copying its bytes.
+                let bytes = unsafe { data.as_bytes() };
+                if bytes.starts_with(PNG_SIGNATURE) {
+                    if let Some(img) = ClipboardImage::from_png(bytes) {
+                        return Some(RawImageSlot::Ready(img));
+                    }
+                } else {
+                    return Some(RawImageSlot::Encoded {
+                        next_slot: 1,
+                        bytes: bytes.to_vec(),
+                        max_bytes: MAX_IMAGE_BYTES,
+                        is_png_slot: true,
+                    });
+                }
             }
         }
-        // TIFF is uncompressed more often than not: allow it more room than the PNG it becomes.
-        let tiff = pb
-            .data_for_type(&ty_tiff)
-            .filter(|d| fits(d, MAX_TIFF_BYTES))?;
-        // SAFETY: `tiff` is alive and unmutated while `image_to_png` reads it.
-        image_to_png(unsafe { tiff.as_bytes() }, MAX_TIFF_BYTES)
+        for (idx, &(uti, max_bytes)) in IMAGEIO_PASTEBOARD_TYPES.iter().enumerate() {
+            let slot = idx + 1;
+            if slot < start_slot {
+                continue;
+            }
+            let pb_type = NSString::from_str(uti);
+            if let Some(data) = pb.data_for_type(&pb_type).filter(|d| fits(d, max_bytes)) {
+                return Some(RawImageSlot::Encoded {
+                    next_slot: slot + 1,
+                    bytes: data.to_vec(),
+                    max_bytes,
+                    is_png_slot: false,
+                });
+            }
+        }
+        let tiff_slot = IMAGEIO_PASTEBOARD_TYPES.len() + 1;
+        if start_slot <= tiff_slot {
+            // SAFETY: `NSPasteboardTypeTIFF` is an immutable AppKit static.
+            let ty_tiff = unsafe { static_nsstring(NSPasteboardTypeTIFF) };
+            // TIFF is uncompressed more often than not: allow it more room than the PNG it becomes.
+            if let Some(tiff) = pb.data_for_type(&ty_tiff).filter(|d| fits(d, MAX_TIFF_BYTES)) {
+                return Some(RawImageSlot::Encoded {
+                    next_slot: tiff_slot + 1,
+                    bytes: tiff.to_vec(),
+                    max_bytes: MAX_TIFF_BYTES,
+                    is_png_slot: false,
+                });
+            }
+        }
+        None
+    })
+}
+
+/// Decodes a [`RawImageSlot`] into a [`ClipboardImage`], returning the next slot index to try when
+/// decoding fails.
+pub(crate) fn decode_raw_image(slot: RawImageSlot) -> Result<ClipboardImage, usize> {
+    match slot {
+        RawImageSlot::Ready(img) => Ok(img),
+        RawImageSlot::Encoded {
+            next_slot,
+            bytes,
+            max_bytes,
+            is_png_slot,
+        } => {
+            let decoded = if is_png_slot {
+                decode_png_slot(&bytes)
+            } else {
+                image_to_png(&bytes, max_bytes)
+            };
+            decoded.ok_or(next_slot)
+        }
+    }
+}
+
+/// Decodes `first`, lazily fetching subsequent slots via `fetch_next` only when decoding fails.
+pub(crate) fn decode_raw_image_chain(
+    first: Option<RawImageSlot>,
+    mut fetch_next: impl FnMut(usize) -> Option<RawImageSlot>,
+) -> Option<ClipboardImage> {
+    let mut current = first;
+    while let Some(slot) = current {
+        match decode_raw_image(slot) {
+            Ok(img) => return Some(img),
+            Err(next) => current = fetch_next(next),
+        }
+    }
+    None
+}
+
+/// The pasteboard's PNG as is (or non-PNG raster bytes placed under `public.png` decoded through
+/// ImageIO), else its JPEG, HEIC, GIF or TIFF decoded to upright PNG through ImageIO.
+#[cfg(test)]
+pub(super) fn read_image(pb: &NSPasteboard) -> Option<ClipboardImage> {
+    decode_raw_image_chain(read_raw_image_from(pb, 0), |next| {
+        read_raw_image_from(pb, next)
     })
 }
 

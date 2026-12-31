@@ -1,18 +1,28 @@
 //! The macOS pasteboard's rich forms. Every form is written after one `clearContents`, so the
 //! change count moves once; RTF from apps that offer nothing richer (TextEdit, Notes, Pages)
-//! is converted to HTML. Runs on the clipboard worker: AppKit's RTF reader and HTML writer
-//! don't need the main thread (its HTML *reader* does, and isn't used). JPEG, HEIC, GIF and
-//! TIFF images are decoded to upright PNG there too, through ImageIO, and a copied PNG to
-//! TIFF through `NSBitmapImageRep`.
+//! is converted to HTML. Raw `NSPasteboard` reads and writes are confined to the main thread via
+//! [`dispatch`]; AppKit's RTF reader and HTML writer (its HTML *reader* isn't used), ImageIO
+//! JPEG/HEIC/GIF/TIFF decoding, and `NSBitmapImageRep` PNG-to-TIFF conversion stay on the
+//! background clipboard worker.
 
 #![allow(unsafe_code)]
 
+mod dispatch;
+#[cfg(test)]
+mod dispatch_tests;
 mod imageio;
+mod offer;
 #[cfg(test)]
 mod tests;
 mod uti;
 
+pub(crate) use dispatch::{
+    drain_pending, enter_main_waiter, is_main_thread, join_pumping, notify_main_waiters,
+    recv_pumping, with_pasteboard,
+};
+pub(crate) use imageio::{RawImageSlot, decode_raw_image_chain, read_raw_image_from};
 pub use imageio::tiff_to_png;
+pub(crate) use offer::{prepare_offer, write_prepared_offer};
 
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -31,13 +41,14 @@ use rune_objc::{
     AnyObject, BOOL, NSRange, NSString, Retained, autoreleasepool, class, from_objc_bool, msg_send,
 };
 
-use self::imageio::{png_to_tiff, read_image};
+use self::imageio::png_to_tiff_bytes;
 use super::html::{MAX_RICH_BYTES, declare_utf8};
-use super::mime::{UTI_URL_NAME, charset, media_type};
+use super::mime::{UTI_URL_NAME, media_type};
+#[cfg(test)]
+use super::offer::ClipboardOffer;
 use super::offer::{
-    ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN,
-    MIME_TEXT_UTF8, MIME_URI_LIST, normalize_offered_types, parse_uri_list_paths,
-    uri_list_from_paths,
+    MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN, MIME_TEXT_UTF8,
+    MIME_URI_LIST, normalize_offered_types, uri_list_from_paths,
 };
 use super::uri_list;
 use super::{ClipboardContent, ReadForms};
@@ -226,11 +237,27 @@ pub(super) fn clear(pb: &NSPasteboard) {
     });
 }
 
+/// Pre-converts `content`'s PNG image (if any) to TIFF bytes off the main thread.
+pub(super) fn prepare_content_tiff(content: &ClipboardContent) -> Option<Vec<u8>> {
+    content.image().and_then(|img| png_to_tiff_bytes(img.png()))
+}
+
 /// Replaces the pasteboard's contents with every form `content` carries. The first pasteboard
 /// item holds the text (unless it's empty and another form isn't), HTML, RTF and the image as
 /// PNG and TIFF (for apps that take only TIFF); each file is an item of its own with its file
 /// URL, as Finder writes a copy of several files, so a file manager pastes them all.
+#[cfg(test)]
 pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(), String> {
+    let tiff = prepare_content_tiff(content);
+    write_prepared(pb, content, tiff.as_deref())
+}
+
+/// Writes `content` using optional TIFF bytes already encoded by [`prepare_content_tiff`].
+pub(super) fn write_prepared(
+    pb: &NSPasteboard,
+    content: &ClipboardContent,
+    prepared_tiff: Option<&[u8]>,
+) -> Result<(), String> {
     autoreleasepool(|| {
         // SAFETY: every `NSPasteboardType*` is an immutable AppKit `NSString *` static.
         let (ty_string, ty_html, ty_rtf, ty_png, ty_tiff, ty_file_url, ty_url) = unsafe {
@@ -285,11 +312,11 @@ pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(),
             }
         }
         if let Some(image) = content.image() {
-            match png_to_tiff(image.png()) {
+            match prepared_tiff {
                 Some(tiff) => {
                     let png_ok =
                         first.set_data_for_type(&NSData::with_bytes(image.png()), &ty_png);
-                    let tiff_ok = first.set_data_for_type(&tiff, &ty_tiff);
+                    let tiff_ok = first.set_data_for_type(&NSData::with_bytes(tiff), &ty_tiff);
                     if png_ok || tiff_ok {
                         wrote_any = true;
                     } else {
@@ -347,133 +374,16 @@ pub(super) fn write_offer(pb: &NSPasteboard, offer: &ClipboardOffer) -> Result<(
 /// Unmappable or refused custom formats are skipped while other formats succeed, failing only
 /// when zero writable formats succeed. Attaches concealed pasteboard-manager markers and fails
 /// closed when `secret` is true.
+#[cfg(test)]
 pub(super) fn write_offer_secret(
     pb: &NSPasteboard,
     offer: &ClipboardOffer,
     secret: bool,
 ) -> Result<(), String> {
-    autoreleasepool(|| {
-        // SAFETY: every `NSPasteboardType*` is an immutable AppKit `NSString *` static.
-        let (ty_string, ty_html, ty_rtf, ty_png, ty_tiff, ty_file_url, ty_url) = unsafe {
-            (
-                static_nsstring(NSPasteboardTypeString),
-                static_nsstring(NSPasteboardTypeHTML),
-                static_nsstring(NSPasteboardTypeRTF),
-                static_nsstring(NSPasteboardTypePNG),
-                static_nsstring(NSPasteboardTypeTIFF),
-                static_nsstring(NSPasteboardTypeFileURL),
-                static_nsstring(NSPasteboardTypeURL),
-            )
-        };
-        let file_paths = offer
-            .resolve(MIME_URI_LIST)
-            .map(|b| parse_uri_list_paths(&b))
-            .unwrap_or_default();
-        let items: Vec<Retained<NSPasteboardItem>> = (0..file_paths.len().max(1))
-            .map(|_| NSPasteboardItem::new())
-            .collect();
-        let first = &items[0];
-        let mut wrote_text = false;
-        let mut wrote_any = false;
-        let mut first_err: Option<String> = None;
-        let mut record_err = |err: String| {
-            if first_err.is_none() {
-                first_err = Some(err);
-            }
-        };
-        let mut fallback_url: Option<String> = None;
-        for mime in offer.formats() {
-            let Some(bytes) = offer.resolve(mime) else {
-                continue;
-            };
-            let base = media_type(mime);
-            let utf8_plain = base.eq_ignore_ascii_case(MIME_TEXT_PLAIN)
-                && charset(mime).is_none_or(|cs| cs.eq_ignore_ascii_case("utf-8"));
-            if utf8_plain {
-                if !wrote_text {
-                    match std::str::from_utf8(&bytes) {
-                        Ok(text) => match set_pb_str(first, text, &ty_string, "text") {
-                            Ok(()) => {
-                                wrote_text = true;
-                                wrote_any = true;
-                            }
-                            Err(err) => record_err(err),
-                        },
-                        Err(_) => record_err("the text was not valid UTF-8".into()),
-                    }
-                }
-            } else if base.eq_ignore_ascii_case(MIME_HTML) {
-                match std::str::from_utf8(&bytes) {
-                    Ok(html) => match set_pb_str(first, &declare_utf8(html), &ty_html, "HTML") {
-                        Ok(()) => wrote_any = true,
-                        Err(err) => record_err(err),
-                    },
-                    Err(_) => record_err("the HTML was not valid UTF-8".into()),
-                }
-            } else if base.eq_ignore_ascii_case(MIME_RTF)
-                || base.eq_ignore_ascii_case("application/rtf")
-            {
-                match set_pb_data(first, &bytes, &ty_rtf, "RTF") {
-                    Ok(()) => wrote_any = true,
-                    Err(err) => record_err(err),
-                }
-            } else if base.eq_ignore_ascii_case(MIME_PNG) {
-                let png_ok = first.set_data_for_type(&NSData::with_bytes(&bytes), &ty_png);
-                let tiff_ok = png_to_tiff(&bytes)
-                    .is_some_and(|tiff| first.set_data_for_type(&tiff, &ty_tiff));
-                if png_ok || tiff_ok {
-                    wrote_any = true;
-                } else {
-                    record_err("the pasteboard refused PNG".into());
-                }
-            } else if base.eq_ignore_ascii_case(MIME_URI_LIST) {
-                if !file_paths.is_empty() {
-                    for (item, path) in items.iter().zip(&file_paths) {
-                        if file_url_string(path)
-                            .is_some_and(|url| item.set_string_for_type(&url, &ty_file_url))
-                        {
-                            wrote_any = true;
-                        } else {
-                            record_err("the pasteboard refused the file".into());
-                        }
-                    }
-                } else if let Some(url) = uri_list::parse_first_url(&bytes)
-                    && let Some(ns_url) = validated_web_url_string(&url)
-                {
-                    if first.set_string_for_type(&ns_url, &ty_url) {
-                        wrote_any = true;
-                        if let Some(title) = offer.url_title() {
-                            let url_name = NSString::from_str(UTI_URL_NAME);
-                            first.set_string_for_type(&NSString::from_str(title), &url_name);
-                        }
-                        fallback_url = Some(url);
-                    } else {
-                        record_err("the pasteboard refused the URL".into());
-                    }
-                }
-            } else if write_custom_format(first, mime, &bytes) {
-                wrote_any = true;
-            } else {
-                record_err(format!("the pasteboard refused {mime}"));
-            }
-        }
-        if !wrote_text
-            && let Some(url) = &fallback_url
-            && let Err(err) = set_pb_str(first, url, &ty_string, "text")
-        {
-            record_err(err);
-        }
-        if !wrote_any {
-            return Err(first_err
-                .unwrap_or_else(|| "clipboard offer contained no writable formats".into()));
-        }
-        if secret && let Err(err) = attach_concealed_markers(first) {
-            pb.clear_contents();
-            return Err(err);
-        }
-        commit_items(pb, items, "content")
-    })
+    let prepared = prepare_offer(offer);
+    write_prepared_offer(pb, &prepared, secret)
 }
+
 
 /// Lists all pasteboard types currently offered on `pb`, mapping standard AppKit UTIs and
 /// MIME-tagged UTIs (including `dyn.*`) to canonical MIME names while passing reverse-DNS UTIs
@@ -491,17 +401,24 @@ pub(super) fn available_formats(pb: &NSPasteboard) -> Vec<String> {
     })
 }
 
-/// Reads raw bytes for `mime` from `pb`, supporting direct UTI lookup, standard mapped UTIs,
-/// custom MIME-to-UTI lookup, and scanning `pb.types()` for external `dyn.*` UTIs with a
-/// different supertype.
-pub(super) fn read_format(pb: &NSPasteboard, mime: &str) -> Option<Vec<u8>> {
+/// Outcome of the main-thread phase of [`read_format_raw`].
+pub(super) enum RawFormat {
+    Bytes(Vec<u8>),
+    Image(RawImageSlot),
+    None,
+}
+
+/// Reads raw bytes for `mime` from `pb` without running ImageIO decoding, supporting direct UTI
+/// lookup, standard mapped UTIs, custom MIME-to-UTI lookup, and scanning `pb.types()` for external
+/// `dyn.*` UTIs with a different supertype.
+pub(super) fn read_format_raw(pb: &NSPasteboard, mime: &str) -> RawFormat {
     autoreleasepool(|| {
         let pb_type = NSString::from_str(mime);
         if let Some(data) = pb
             .data_for_type(&pb_type)
             .filter(|d| d.len() <= MAX_FORMAT_BYTES)
         {
-            return Some(data.to_vec());
+            return RawFormat::Bytes(data.to_vec());
         }
         // SAFETY: `NSPasteboardType{String,HTML,RTF}` are immutable AppKit `NSString *` statics.
         let (ty_string, ty_html, ty_rtf) = unsafe {
@@ -513,11 +430,11 @@ pub(super) fn read_format(pb: &NSPasteboard, mime: &str) -> Option<Vec<u8>> {
         };
         if mime.eq_ignore_ascii_case(MIME_TEXT_UTF8) || mime.eq_ignore_ascii_case(MIME_TEXT_PLAIN) {
             if let Some(s) = pb.string_for_type(&ty_string) {
-                return Some(s.to_string().into_bytes());
+                return RawFormat::Bytes(s.to_string().into_bytes());
             }
         } else if mime.eq_ignore_ascii_case(MIME_HTML) {
             if let Some(s) = pb.string_for_type(&ty_html) {
-                return Some(s.to_string().into_bytes());
+                return RawFormat::Bytes(s.to_string().into_bytes());
             }
         } else if mime.eq_ignore_ascii_case(MIME_RTF)
             || mime.eq_ignore_ascii_case("application/rtf")
@@ -526,23 +443,30 @@ pub(super) fn read_format(pb: &NSPasteboard, mime: &str) -> Option<Vec<u8>> {
                 .data_for_type(&ty_rtf)
                 .filter(|d| d.len() <= MAX_FORMAT_BYTES)
             {
-                return Some(d.to_vec());
+                return RawFormat::Bytes(d.to_vec());
             }
         } else if mime.eq_ignore_ascii_case(MIME_PNG) {
-            if let Some(img) = read_image(pb) {
-                return Some(img.png().to_vec());
+            if let Some(slot) = read_raw_image_from(pb, 0) {
+                return RawFormat::Image(slot);
             }
         } else if mime.eq_ignore_ascii_case(MIME_URI_LIST) {
-            let paths = read_files(pb);
+            let paths = resolve_file_urls(&read_file_urls(pb));
             if !paths.is_empty() {
-                return Some(uri_list_from_paths(&paths));
+                return RawFormat::Bytes(uri_list_from_paths(&paths));
             }
             if let (Some(url), _) = read_url(pb)
                 && let Some(encoded) = uri_list::encode_url(&url)
             {
-                return Some(encoded);
+                return RawFormat::Bytes(encoded);
             }
         }
+        read_format_custom(pb, mime).map_or(RawFormat::None, RawFormat::Bytes)
+    })
+}
+
+/// Custom MIME-to-UTI and `dyn.*` fallback lookup for [`read_format_raw`].
+pub(super) fn read_format_custom(pb: &NSPasteboard, mime: &str) -> Option<Vec<u8>> {
+    autoreleasepool(|| {
         if uti::is_non_utf8_text_plain(mime) {
             return None;
         }
@@ -575,10 +499,34 @@ pub(super) fn read_format(pb: &NSPasteboard, mime: &str) -> Option<Vec<u8>> {
     })
 }
 
-/// Plain text, HTML and RTF, with HTML made from the RTF when the pasteboard has no HTML, and
-/// with `all`, the pasteboard's image (PNG as is, or JPEG, HEIC, GIF or TIFF decoded to upright
-/// PNG through ImageIO), its file URLs, and any non-file URL (`public.url`) too.
-pub(super) fn read(pb: &NSPasteboard, all: bool) -> Option<ClipboardContent> {
+#[cfg(test)]
+pub(super) fn read_format(pb: &NSPasteboard, mime: &str) -> Option<Vec<u8>> {
+    match read_format_raw(pb, mime) {
+        RawFormat::Bytes(bytes) => Some(bytes),
+        RawFormat::Image(first) => {
+            decode_raw_image_chain(Some(first), |next| read_raw_image_from(pb, next))
+                .map(|img| img.png().to_vec())
+                .or_else(|| read_format_custom(pb, mime))
+        }
+        RawFormat::None => None,
+    }
+}
+
+/// Raw pasteboard snapshot copied on the main thread before off-thread RTF/ImageIO conversion.
+pub(super) struct RawRead {
+    text: Option<Zeroizing<String>>,
+    html: Option<String>,
+    rtf: Option<Zeroizing<Vec<u8>>>,
+    image: Option<RawImageSlot>,
+    file_urls: Vec<String>,
+    url: Option<String>,
+    url_title: Option<String>,
+    offered_types: Vec<String>,
+}
+
+/// Copies raw pasteboard representations from `pb` without running RTF-to-HTML conversion,
+/// ImageIO pixel decoding, or file-reference URL resolution.
+pub(super) fn read_raw(pb: &NSPasteboard, all: bool) -> RawRead {
     autoreleasepool(|| {
         // SAFETY: `NSPasteboardType{String,HTML,RTF}` are immutable AppKit `NSString *` statics.
         let (ty_string, ty_html, ty_rtf) = unsafe {
@@ -599,48 +547,79 @@ pub(super) fn read(pb: &NSPasteboard, all: bool) -> Option<ClipboardContent> {
             .data_for_type(&ty_rtf)
             .filter(|d| !d.is_empty() && d.len() <= MAX_RICH_BYTES)
             .map(|d| Zeroizing::new(d.to_vec()));
-        let image = if all { read_image(pb) } else { None };
-        let files = if all { read_files(pb) } else { Vec::new() };
-        let (url, url_title) = if all && files.is_empty() {
+        let image = if all { read_raw_image_from(pb, 0) } else { None };
+        let file_urls = if all { read_file_urls(pb) } else { Vec::new() };
+        let (url, url_title) = if all && file_urls.is_empty() {
             read_url(pb)
         } else {
             (None, None)
         };
-        let html = html.or_else(|| rtf.as_deref().and_then(|rtf| rtf_to_html(rtf)));
-        ClipboardContent::from_read_forms(ReadForms {
-            text,
-            html,
-            rtf: rtf.map(|rtf| String::from_utf8_lossy(&rtf).into_owned()),
-            image,
-            files,
-            url,
-            url_title,
-            offered_types: if all {
-                available_formats(pb)
-            } else {
-                Vec::new()
-            },
-            ..ReadForms::default()
-        })
+        let offered_types = if all { available_formats(pb) } else { Vec::new() };
+        RawRead { text, html, rtf, image, file_urls, url, url_title, offered_types }
     })
 }
 
-/// The path of each pasteboard item's file URL, in order.
-fn read_files(pb: &NSPasteboard) -> Vec<PathBuf> {
+/// Finishes a [`RawRead`] snapshot off the main thread (ImageIO decoding, RTF-to-HTML conversion,
+/// and `file://` URL resolution).
+pub(super) fn finish_read(
+    raw: RawRead,
+    next_image: impl FnMut(usize) -> Option<RawImageSlot>,
+    fallback_url: impl FnOnce() -> (Option<String>, Option<String>),
+) -> Option<ClipboardContent> {
+    let image = decode_raw_image_chain(raw.image, next_image);
+    let had_file_urls = !raw.file_urls.is_empty();
+    let files = resolve_file_urls(&raw.file_urls);
+    let (url, url_title) = if had_file_urls && files.is_empty() {
+        fallback_url()
+    } else {
+        (raw.url, raw.url_title)
+    };
+    let html = raw.html.or_else(|| raw.rtf.as_deref().and_then(|rtf| rtf_to_html(rtf)));
+    ClipboardContent::from_read_forms(ReadForms {
+        text: raw.text,
+        html,
+        rtf: raw.rtf.map(|rtf| String::from_utf8_lossy(&rtf).into_owned()),
+        image,
+        files,
+        url,
+        url_title,
+        offered_types: raw.offered_types,
+        ..ReadForms::default()
+    })
+}
+
+/// Plain text, HTML and RTF, with HTML made from the RTF when the pasteboard has no HTML, and
+/// with `all`, the pasteboard's image, file URLs, and any non-file URL (`public.url`) too.
+#[cfg(test)]
+pub(super) fn read(pb: &NSPasteboard, all: bool) -> Option<ClipboardContent> {
+    let raw = read_raw(pb, all);
+    finish_read(raw, |next| read_raw_image_from(pb, next), || read_url(pb))
+}
+
+/// Raw `NSPasteboardTypeFileURL` strings of each pasteboard item, in order.
+fn read_file_urls(pb: &NSPasteboard) -> Vec<String> {
     // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit `NSString *` static.
     let ty_file_url = unsafe { static_nsstring(NSPasteboardTypeFileURL) };
     array_pasteboard_items(pb)
         .into_iter()
-        .filter_map(|item| {
-            item.string_for_type(&ty_file_url)
-                .and_then(|url| file_path(&url))
-        })
+        .filter_map(|item| item.string_for_type(&ty_file_url).map(|s| s.to_string()))
         .collect()
+}
+
+fn resolve_file_urls(urls: &[String]) -> Vec<PathBuf> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    autoreleasepool(|| {
+        urls.iter()
+            .filter_map(|url| file_path(&NSString::from_str(url)))
+            .collect()
+    })
 }
 
 /// Reads a non-file URL (`public.url`) and optional display title (`public.url-name`) from `pb`.
 /// Local `file://` URLs written beside file copies are ignored.
-fn read_url(pb: &NSPasteboard) -> (Option<String>, Option<String>) {
+pub(super) fn read_url(pb: &NSPasteboard) -> (Option<String>, Option<String>) {
     // SAFETY: `NSPasteboardTypeURL` is an immutable AppKit `NSString *` static.
     let ty_url = unsafe { static_nsstring(NSPasteboardTypeURL) };
     let Some(raw) = pb.string_for_type(&ty_url) else {
