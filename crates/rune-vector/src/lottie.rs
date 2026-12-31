@@ -80,3 +80,7 @@ mod deflate_tests;
 #[cfg(all(test, feature = "json"))]
 #[path = "lottie/budget_tests.rs"]
 mod budget_tests;
+
+#[cfg(all(test, feature = "json"))]
+#[path = "lottie/parity_tests.rs"]
+mod parity_tests;

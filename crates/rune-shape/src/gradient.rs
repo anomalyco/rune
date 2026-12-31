@@ -680,6 +680,8 @@ impl super::Shape {
                 points: rounded_rect_points(*rect, *radii).into_iter().map(rot).collect(),
                 gradient: *gradient,
             },
+            super::Op::BeginGroup { opacity } => super::Op::BeginGroup { opacity: *opacity },
+            super::Op::EndGroup => super::Op::EndGroup,
         }).collect();
         super::Shape { ops, gradients, view_box: self.view_box, fixed_arity: self.fixed_arity }
     }

@@ -159,7 +159,7 @@ pub enum LottieWarningKind {
     UnsupportedBlendMode,
     /// Mask mode other than additive non-inverted degraded.
     UnsupportedMaskMode,
-    /// Track matte mode other than alpha matte degraded on the shape backend.
+    /// Luma track matte mode (`tt = 3` / `4`) degraded on the shape backend.
     UnsupportedMatteMode,
     /// Layer effects (`ef`) ignored.
     UnsupportedEffect,
@@ -173,6 +173,8 @@ pub enum LottieWarningKind {
     ParentCycleBroken,
     /// Missing precomp asset `refId` skipped.
     MissingPrecompAsset,
+    /// Merged multi-channel easing subdivision was capped by [`LottieLimits::max_keyframes`].
+    EasingSubdivisionCapped,
 }
 
 /// Deduplicated diagnostic recorded once per unsupported feature kind during Lottie lowering.

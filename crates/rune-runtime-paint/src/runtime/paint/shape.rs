@@ -4,6 +4,7 @@
 #[doc(hidden)] pub mod mask;
 #[doc(hidden)] pub mod rotate_box;
 #[doc(hidden)] pub mod stroke;
+mod group;
 mod tris;
 use mask::inverse_fill_local_bounds;
 
@@ -55,6 +56,8 @@ use super::*;
     /// when zero instances were emitted), so the recorded instances cannot be shift- or
     /// reclip-reused across clip/viewport changes.
     #[doc(hidden)] pub clip_culled: bool,
+    /// A solid fill needed `ImageAtlas` for an AA sliver mask while `images` was `None`.
+    #[doc(hidden)] pub needs_images: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -134,16 +137,17 @@ impl ShapeCtx {
         let (sin, cos) = angle.sin_cos();
         (sin, cos, pivot)
     });
-    let ctx = ShapeCtx { origin, k, k_px, stroke_k_px, rect_snap, direct_turn, turn_sc, quantize, opacity, srgb, clip, cull_clip, fade };
+    let mut ctx = ShapeCtx { origin, k, k_px, stroke_k_px, rect_snap, direct_turn, turn_sc, quantize, opacity, srgb, clip, cull_clip, fade };
     let fixed = shape.fixed_arity;
-    let mut unquantized = false;
+    let (mut unquantized, mut needs_images) = (false, false);
+    let mut groups: Vec<group::OpenGroup> = Vec::new();
     for op in &shape.ops {
         let before = out.len();
         let mut op_unquantized = false;
         'op: {
             match op {
                 Op::Stroke { points, closed, width, cap, color } => {
-                    let fill = premul(*color, opacity, srgb);
+                    let fill = premul(*color, ctx.opacity, srgb);
                     if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 || points.len() < 2 {
                         break 'op;
                     }
@@ -163,7 +167,7 @@ impl ShapeCtx {
                     }
                 }
                 Op::Segment { a, b, width, cap, color } => {
-                    let fill = premul(*color, opacity, srgb);
+                    let fill = premul(*color, ctx.opacity, srgb);
                     if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 {
                         break 'op;
                     }
@@ -180,19 +184,26 @@ impl ShapeCtx {
                     }
                 }
                 Op::Hidden => push_hidden_instance(out, origin),
+                Op::BeginGroup { opacity: g } => {
+                    unshiftable = true; clip_culled = true;
+                    group::begin_group(out, &mut groups, &mut ctx, *g);
+                }
+                Op::EndGroup => {
+                    unshiftable = true; clip_culled = true;
+                    group::end_group(out, &mut groups, &mut ctx);
+                }
                 Op::Fill { points, color, anti_alias } => {
-                    let fill = premul(*color, opacity, srgb);
-                    if fill[3] <= 0.0005 {
-                        break 'op;
+                    let fill = premul(*color, ctx.opacity, srgb);
+                    if fill[3] <= 0.0005 { break 'op; }
+                    let c = std::slice::from_ref(points);
+                    if mask::try_push_fill_mask(out, c, [0.0; 2], crate::shape::FillRule::NonZero, *anti_alias, fill, &ctx, images.as_deref_mut()) {
+                        unshiftable = true; clip_culled = true; op_unquantized = true; break 'op;
                     }
-                    if mask::try_push_fill_mask(out, std::slice::from_ref(points), [0.0; 2], crate::shape::FillRule::NonZero, *anti_alias, fill, &ctx, images.as_deref_mut()) {
-                        unshiftable = true;
-                        clip_culled = true;
-                        op_unquantized = true;
-                        break 'op;
+                    let tris = crate::shape::triangulate(points);
+                    if mask::try_push_sliver_mask(out, c, points, &tris, crate::shape::FillRule::NonZero, *anti_alias, fill, &ctx, images.as_deref_mut(), &mut needs_images) {
+                        unshiftable = true; clip_culled = true; op_unquantized = true; break 'op;
                     }
                     unshiftable |= !pts_local_on_grid(points, k, quantize);
-                    let tris = crate::shape::triangulate(points);
                     push_flat_triangles(out, points, &tris, *anti_alias, fill, &ctx);
                 }
                 Op::Rect { .. } | Op::RectCorners(..) => {
@@ -201,7 +212,7 @@ impl ShapeCtx {
                         Op::RectCorners(rc) => (rc.rect, rc.radii, rc.color),
                         _ => unreachable!(),
                     };
-                    let fill = premul(color, opacity, srgb);
+                    let fill = premul(color, ctx.opacity, srgb);
                     let [_, _, rw, rh] = rect;
                     if fill[3] <= 0.0005 || rw <= 0.0 || rh <= 0.0 {
                         break 'op;
@@ -223,8 +234,8 @@ impl ShapeCtx {
                         border: [0.0; 4],
                         params: [0.0, KIND_RECT, 0.0, 1.0],
                         uv: [0.0; 4],
-                        clip,
-                        fade: crate::render::pack_fade(fade, clip, clip),
+                        clip: ctx.clip,
+                        fade: crate::render::pack_fade(ctx.fade, ctx.clip, ctx.clip),
                     });
                 }
                 Op::StrokeStyled(_)
@@ -236,7 +247,7 @@ impl ShapeCtx {
                 | Op::FillCompoundGradient { .. }
                 | Op::FillAreaGradient { .. }
                 | Op::RectGradient { .. } => {
-                    op_unquantized = push_cold_op(out, shape, op, &ctx, outlines.as_deref_mut(), images.as_deref_mut(), &mut unshiftable, &mut clip_culled);
+                    op_unquantized = push_cold_op(out, shape, op, &ctx, outlines.as_deref_mut(), images.as_deref_mut(), &mut unshiftable, &mut clip_culled, &mut needs_images);
                 }
             }
         }
@@ -247,7 +258,8 @@ impl ShapeCtx {
             push_hidden_instance(out, origin);
         }
     }
-    ShapeEmitFlags { unquantized_tri: unquantized, unshiftable, clip_culled }
+    group::close_all(out, &mut groups, &mut ctx);
+    ShapeEmitFlags { unquantized_tri: unquantized, unshiftable, clip_culled, needs_images }
 }
 
 /// Emits a zero-extent placeholder slot keeping `clip: [0.0; 4]` so `Instance::pixel_bounds` stays
@@ -363,8 +375,8 @@ fn push_fill_diagram_cold(
 fn push_cold_op(
     out: &mut Vec<Instance>, shape: &Shape, op: &Op, ctx: &ShapeCtx,
     outlines: Option<&mut crate::text::outline::OutlineStore>,
-    images: Option<&mut crate::pixels::ImageAtlas>,
-    unshiftable: &mut bool, clip_culled: &mut bool,
+    mut images: Option<&mut crate::pixels::ImageAtlas>,
+    unshiftable: &mut bool, clip_culled: &mut bool, needs_images: &mut bool,
 ) -> bool {
     match op {
         Op::StrokeStyled(styled) => {
@@ -402,10 +414,8 @@ fn push_cold_op(
         Op::FillCompound { contours, rule, color, anti_alias } => {
             let fill = premul(*color, ctx.opacity, ctx.srgb);
             if fill[3] <= 0.0005 { return false; }
-            if mask::try_push_fill_mask(out, contours, [0.0; 2], *rule, *anti_alias, fill, ctx, images) {
-                *unshiftable = true;
-                *clip_culled = true;
-                return true;
+            if mask::try_push_fill_mask(out, contours, [0.0; 2], *rule, *anti_alias, fill, ctx, images.as_deref_mut()) {
+                *unshiftable = true; *clip_culled = true; return true;
             }
             let (verts, tris) = if rule.is_inverse() {
                 *unshiftable = true;
@@ -415,6 +425,9 @@ fn push_cold_op(
             } else {
                 crate::shape::triangulate_compound(contours, *rule)
             };
+            if mask::try_push_sliver_mask(out, contours, &verts, &tris, *rule, *anti_alias, fill, ctx, images, needs_images) {
+                *unshiftable = true; *clip_culled = true; return true;
+            }
             *unshiftable |= !pts_local_on_grid(&verts, ctx.k, ctx.quantize);
             push_flat_triangles(out, &verts, &tris, *anti_alias, fill, ctx);
             rule.is_inverse()
@@ -422,10 +435,8 @@ fn push_cold_op(
         Op::FillArea { area, color, anti_alias } => {
             let fill = premul(*color, ctx.opacity, ctx.srgb);
             if fill[3] <= 0.0005 { return false; }
-            if mask::try_push_fill_mask(out, area.contours(), [0.0; 2], area.rule(), *anti_alias, fill, ctx, images) {
-                *unshiftable = true;
-                *clip_culled = true;
-                return true;
+            if mask::try_push_fill_mask(out, area.contours(), [0.0; 2], area.rule(), *anti_alias, fill, ctx, images.as_deref_mut()) {
+                *unshiftable = true; *clip_culled = true; return true;
             }
             if area.rule().is_inverse() {
                 *unshiftable = true;
@@ -436,6 +447,9 @@ fn push_cold_op(
                 return true;
             }
             let (verts, tris) = area.triangles();
+            if mask::try_push_sliver_mask(out, area.contours(), verts, tris, area.rule(), *anti_alias, fill, ctx, images, needs_images) {
+                *unshiftable = true; *clip_culled = true; return true;
+            }
             *unshiftable |= !pts_local_on_grid(verts, ctx.k, ctx.quantize);
             push_flat_triangles(out, verts, tris, *anti_alias, fill, ctx);
             false

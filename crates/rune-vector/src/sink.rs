@@ -7,8 +7,8 @@ use rune_shape::{
 };
 
 use super::clip::{
-    clip_poly_against_convex_in_place, clip_poly_against_convex_with, clip_segment_against_convex,
-    dist_sq,
+    ClipRegion, clip_poly_against_convex_in_place, clip_poly_against_convex_with,
+    clip_poly_against_region, clip_segment_against_convex, clip_segment_against_region, dist_sq,
 };
 use super::transform::Affine2;
 
@@ -125,44 +125,96 @@ fn is_strictly_convex_simple(points: &[[f32; 2]]) -> bool {
     lex_mins == 1 && area2.is_finite() && area2.abs() > eps2
 }
 
-/// Clips `points` (optionally transformed by `transform`) against all active `clips`, reusing
-/// `clip_a` and `clip_b` as ping-pong scratch.
-fn clip_polygon_with(
-    clips: &[Option<Vec<[f32; 2]>>],
+#[inline]
+fn all_clips_convex(clips: &[Option<ClipRegion>]) -> bool {
+    clips.iter().flatten().all(|c| matches!(c, ClipRegion::Convex(_)))
+}
+
+/// Clips `points` (optionally transformed by `transform`) against all active `clips`, appending
+/// surviving polygons to `out` and reusing `clip_a` and `clip_b` as ping-pong scratch.
+fn clip_polygon_into(
+    clips: &[Option<ClipRegion>],
     points: &[[f32; 2]],
     transform: Option<Affine2>,
     clip_a: &mut Vec<[f32; 2]>,
     clip_b: &mut Vec<[f32; 2]>,
-) -> Option<Vec<[f32; 2]>> {
+    out: &mut CollectedContours,
+) {
     if points.len() < 3 {
-        return None;
+        return;
     }
-    let mut rings = clips.iter().flatten();
-    match transform {
-        Some(t) => {
-            clip_a.clear();
-            clip_a.extend(points.iter().map(|&p| t.transform_point(p)));
+    if all_clips_convex(clips) {
+        let mut rings = clips.iter().flatten().filter_map(|c| match c {
+            ClipRegion::Convex(r) => Some(r.as_slice()),
+            _ => None,
+        });
+        match transform {
+            Some(t) => {
+                clip_a.clear();
+                clip_a.extend(points.iter().map(|&p| t.transform_point(p)));
+            }
+            None => {
+                let Some(first) = rings.next() else {
+                    out.push(points.to_vec());
+                    return;
+                };
+                clip_poly_against_convex_with(points, first, clip_a, clip_b);
+            }
         }
-        None => {
-            let Some(first) = rings.next() else {
-                return Some(points.to_vec());
-            };
-            clip_poly_against_convex_with(points, first, clip_a, clip_b);
+        for ring in rings {
+            if clip_a.len() < 3 {
+                return;
+            }
+            clip_poly_against_convex_in_place(clip_a, ring, clip_b);
+        }
+        if clip_a.len() >= 3 {
+            out.push(clip_a.clone());
+        }
+        return;
+    }
+    let mut cur = vec![transform_points(points, transform)];
+    let mut next = Vec::new();
+    for region in clips.iter().flatten() {
+        next.clear();
+        for poly in &cur {
+            clip_poly_against_region(poly, region, &mut next, clip_a, clip_b);
+        }
+        if next.is_empty() {
+            return;
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    for poly in cur {
+        if poly.len() >= 3 {
+            out.push(poly);
         }
     }
-    for ring in rings {
-        if clip_a.len() < 3 {
-            return None;
+}
+
+#[inline]
+fn push_run_segment(
+    seg: ([f32; 2], [f32; 2]),
+    run: &mut Vec<[f32; 2]>,
+    emit: &mut impl FnMut(&[[f32; 2]]),
+) {
+    if let Some(&end) = run.last()
+        && dist_sq(end, seg.0) <= 1e-6
+    {
+        run.push(seg.1);
+    } else {
+        if !run.is_empty() {
+            emit(run.as_slice());
+            run.clear();
         }
-        clip_poly_against_convex_in_place(clip_a, ring, clip_b);
+        run.push(seg.0);
+        run.push(seg.1);
     }
-    (clip_a.len() >= 3).then(|| clip_a.clone())
 }
 
 /// Streams contiguous clipped polyline runs through `emit` while reusing `run` across segments
 /// and transforming each input vertex on the fly.
 fn clip_polyline_into(
-    clips: &[Option<Vec<[f32; 2]>>],
+    clips: &[Option<ClipRegion>],
     points: &[[f32; 2]],
     closed: bool,
     transform: Option<Affine2>,
@@ -176,33 +228,48 @@ fn clip_polyline_into(
     let seg_count = if closed && points.len() >= 3 { points.len() } else { points.len() - 1 };
     let first = map_point(points[0], transform);
     let mut p0 = first;
-    for next in 1..=seg_count {
-        let p1 = if next < points.len() { map_point(points[next], transform) } else { first };
-        let mut seg = (p0, p1);
-        p0 = p1;
-        let mut alive = true;
-        for ring in clips.iter().flatten() {
-            if let Some(clipped) = clip_segment_against_convex(seg.0, seg.1, ring) {
-                seg = clipped;
-            } else {
-                alive = false;
-                break;
+    if all_clips_convex(clips) {
+        for next in 1..=seg_count {
+            let p1 = if next < points.len() { map_point(points[next], transform) } else { first };
+            let mut seg = (p0, p1);
+            p0 = p1;
+            let mut alive = true;
+            for region in clips.iter().flatten() {
+                if let ClipRegion::Convex(ring) = region {
+                    if let Some(clipped) = clip_segment_against_convex(seg.0, seg.1, ring) {
+                        seg = clipped;
+                    } else {
+                        alive = false;
+                        break;
+                    }
+                }
+            }
+            if alive {
+                push_run_segment(seg, run, &mut emit);
             }
         }
-        if !alive {
-            continue;
-        }
-        if let Some(&end) = run.last()
-            && dist_sq(end, seg.0) <= 1e-6
-        {
-            run.push(seg.1);
-        } else {
-            if !run.is_empty() {
-                emit(run.as_slice());
-                run.clear();
+    } else {
+        let mut cur = Vec::new();
+        let mut scratch = Vec::new();
+        for next in 1..=seg_count {
+            let p1 = if next < points.len() { map_point(points[next], transform) } else { first };
+            cur.clear();
+            cur.push((p0, p1));
+            p0 = p1;
+            for region in clips.iter().flatten() {
+                scratch.clear();
+                for &(a, b) in &cur {
+                    clip_segment_against_region(a, b, region, &mut scratch);
+                }
+                if scratch.is_empty() {
+                    cur.clear();
+                    break;
+                }
+                std::mem::swap(&mut cur, &mut scratch);
             }
-            run.push(seg.0);
-            run.push(seg.1);
+            for &seg in &cur {
+                push_run_segment(seg, run, &mut emit);
+            }
         }
     }
     if !run.is_empty() {
@@ -396,13 +463,25 @@ impl<'a> ShapeSink<'a> {
         self.scratch.scratch.clips.iter().any(Option::is_some)
     }
 
-    fn clip_polygon(
+    #[inline]
+    fn local_opacity(&self, accum_opacity: f32) -> f32 {
+        let o = clamp_alpha(accum_opacity);
+        let div = self.scratch.scratch.groups.last().map_or(1.0, |g| g.isolated_accum);
+        if div >= 1.0 - ALPHA_EPS || div <= ALPHA_EPS {
+            o
+        } else {
+            (o / div).clamp(0.0, 1.0)
+        }
+    }
+
+    fn clip_polygon_into(
         &mut self,
         points: &[[f32; 2]],
         transform: Option<Affine2>,
-    ) -> Option<Vec<[f32; 2]>> {
+        out: &mut CollectedContours,
+    ) {
         let s = &mut self.scratch.scratch;
-        clip_polygon_with(&s.clips, points, transform, &mut s.clip_a, &mut s.clip_b)
+        clip_polygon_into(&s.clips, points, transform, &mut s.clip_a, &mut s.clip_b, out);
     }
 
     fn emit_simple_fill(

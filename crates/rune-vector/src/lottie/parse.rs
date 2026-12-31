@@ -137,28 +137,73 @@ pub(super) fn parse_vec2(v: &Value) -> Option<[f32; 2]> {
     Some([x, y])
 }
 
-/// Converts a Bodymovin Bézier shape object (`{ v, i, o, c }`) into a flattened Rune [`Path`].
-pub(super) fn parse_bezier_path(
+/// Unflattened Bodymovin Bézier contour (`{ v, i, o, c }`) used to keep matching animated path
+/// keyframes sampled at identical per-segment parameter values.
+pub(super) struct RawBezier {
+    pub(super) verts: Vec<[f32; 2]>,
+    pub(super) ins: Vec<[f32; 2]>,
+    pub(super) outs: Vec<[f32; 2]>,
+    pub(super) closed: bool,
+}
+
+impl RawBezier {
+    #[inline]
+    pub(super) fn seg_count(&self) -> usize {
+        let n = self.verts.len();
+        if self.closed && n > 1 { n } else { n.saturating_sub(1) }
+    }
+
+    #[inline]
+    pub(super) fn seg_is_line(&self, idx: usize) -> bool {
+        let next = (idx + 1) % self.verts.len();
+        let (o, i) = (self.outs[idx], self.ins[next]);
+        o[0].abs() <= 1e-6 && o[1].abs() <= 1e-6 && i[0].abs() <= 1e-6 && i[1].abs() <= 1e-6
+    }
+
+    /// Suggested uniform subdivision count for segment `idx` (1 for straight lines, `4..=32` for
+    /// curved cubics based on control-point deviation from the chord).
+    pub(super) fn seg_steps(&self, idx: usize) -> usize {
+        if self.seg_is_line(idx) {
+            return 1;
+        }
+        let next = (idx + 1) % self.verts.len();
+        let (p0, p1) = (self.verts[idx], self.verts[next]);
+        let c1 = [p0[0] + self.outs[idx][0], p0[1] + self.outs[idx][1]];
+        let c2 = [p1[0] + self.ins[next][0], p1[1] + self.ins[next][1]];
+        let d1 = (c1[0] - p0[0]).hypot(c1[1] - p0[1]);
+        let d2 = (c2[0] - p1[0]).hypot(c2[1] - p1[1]);
+        let d3 = (c2[0] - c1[0]).hypot(c2[1] - c1[1]);
+        let poly_len = d1 + d2 + d3;
+        if !poly_len.is_finite() {
+            return 8;
+        }
+        ((poly_len / 0.4).sqrt().ceil() as usize).clamp(4, 32)
+    }
+}
+
+/// Decodes a Bodymovin Bézier shape object (`{ v, i, o, c }`) without flattening, charging its
+/// anchor vertices against `ctx`.
+pub(super) fn parse_raw_bezier(
     val: &Value,
     reverse: bool,
     ctx: &mut LowerCtx<'_>,
-) -> Result<Path, LottieError> {
+) -> Result<Option<RawBezier>, LottieError> {
     let obj = match val {
         Value::Object(m) => m.as_slice(),
         Value::Array(arr) => match arr.first().and_then(Value::as_object) {
             Some(m) => m,
-            None => return Ok(Path::new()),
+            None => return Ok(None),
         },
-        _ => return Ok(Path::new()),
+        _ => return Ok(None),
     };
     let Some(verts_raw) = field_array(obj, "v") else {
-        return Ok(Path::new());
+        return Ok(None);
     };
     if verts_raw.len() > ctx.limits.max_vertices {
         return Err(LottieError::VertexLimitExceeded { max: ctx.limits.max_vertices });
     }
     if verts_raw.is_empty() {
-        return Ok(Path::new());
+        return Ok(None);
     }
     ctx.count_vertices(verts_raw.len())?;
     let closed = field_bool(obj, "c");
@@ -170,7 +215,7 @@ pub(super) fn parse_bezier_path(
     let mut outs: Vec<[f32; 2]> = Vec::with_capacity(verts_raw.len());
     for idx in 0..verts_raw.len() {
         let Some(v) = parse_vec2(&verts_raw[idx]) else {
-            return Ok(Path::new());
+            return Ok(None);
         };
         let ti = ins_raw.get(idx).and_then(parse_vec2).unwrap_or([0.0, 0.0]);
         let to = outs_raw.get(idx).and_then(parse_vec2).unwrap_or([0.0, 0.0]);
@@ -185,25 +230,26 @@ pub(super) fn parse_bezier_path(
         outs.reverse();
         std::mem::swap(&mut ins, &mut outs);
     }
+    Ok(Some(RawBezier { verts, ins, outs, closed }))
+}
 
-    let n = verts.len();
-    let mut path = Path::new().move_to(verts[0]);
-    let seg_count = if closed && n > 1 { n } else { n.saturating_sub(1) };
+/// Adaptively flattens a [`RawBezier`] into a Rune [`Path`].
+pub(super) fn flatten_raw_bezier(
+    raw: &RawBezier,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Path, LottieError> {
+    let n = raw.verts.len();
+    let mut path = Path::new().move_to(raw.verts[0]);
+    let seg_count = raw.seg_count();
     for idx in 0..seg_count {
         let next = (idx + 1) % n;
-        let p0 = verts[idx];
-        let p1 = verts[next];
-        let o = outs[idx];
-        let i = ins[next];
-        let is_line = o[0].abs() <= 1e-6
-            && o[1].abs() <= 1e-6
-            && i[0].abs() <= 1e-6
-            && i[1].abs() <= 1e-6;
-        if is_line {
+        let p0 = raw.verts[idx];
+        let p1 = raw.verts[next];
+        if raw.seg_is_line(idx) {
             path = path.line_to(p1);
         } else {
-            let c1 = [p0[0] + o[0], p0[1] + o[1]];
-            let c2 = [p1[0] + i[0], p1[1] + i[1]];
+            let c1 = [p0[0] + raw.outs[idx][0], p0[1] + raw.outs[idx][1]];
+            let c2 = [p1[0] + raw.ins[next][0], p1[1] + raw.ins[next][1]];
             let before = path.subpaths.last().map_or(0, |s| s.points.len());
             path = path.cubic_to(c1, c2, p1);
             let after = path.subpaths.last().map_or(0, |s| s.points.len());
@@ -213,8 +259,65 @@ pub(super) fn parse_bezier_path(
             }
         }
     }
-    if closed {
+    if raw.closed {
         path = path.close();
     }
     Ok(path)
+}
+
+/// Flattens a [`RawBezier`] using fixed per-segment uniform parameter steps so linear vertex
+/// blending between keyframes matches exact Bézier control-point interpolation.
+pub(super) fn flatten_raw_bezier_uniform(
+    raw: &RawBezier,
+    steps: &[usize],
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Path, LottieError> {
+    let n = raw.verts.len();
+    let seg_count = raw.seg_count();
+    let total_extra: usize = steps.iter().map(|&s| s.saturating_sub(1)).sum();
+    if total_extra > 0 {
+        ctx.count_vertices(total_extra)?;
+    }
+    let mut points = Vec::with_capacity(n + total_extra);
+    points.push(raw.verts[0]);
+    for (idx, &st) in steps.iter().enumerate().take(seg_count) {
+        let next = (idx + 1) % n;
+        let (p0, p1) = (raw.verts[idx], raw.verts[next]);
+        let c1 = [p0[0] + raw.outs[idx][0], p0[1] + raw.outs[idx][1]];
+        let c2 = [p1[0] + raw.ins[next][0], p1[1] + raw.ins[next][1]];
+        let st = st.max(1);
+        let is_closing_seg = raw.closed && idx + 1 == seg_count;
+        let last_k = if is_closing_seg { st - 1 } else { st };
+        for k in 1..=last_k {
+            if k == st {
+                points.push(p1);
+            } else {
+                let u = k as f32 / st as f32;
+                let inv = 1.0 - u;
+                let (b0, b1, b2, b3) = (
+                    inv * inv * inv,
+                    3.0 * inv * inv * u,
+                    3.0 * inv * u * u,
+                    u * u * u,
+                );
+                points.push([
+                    b0 * p0[0] + b1 * c1[0] + b2 * c2[0] + b3 * p1[0],
+                    b0 * p0[1] + b1 * c1[1] + b2 * c2[1] + b3 * p1[1],
+                ]);
+            }
+        }
+    }
+    Ok(Path { subpaths: vec![rune_shape::Subpath { points, closed: raw.closed }] })
+}
+
+/// Converts a Bodymovin Bézier shape object (`{ v, i, o, c }`) into a flattened Rune [`Path`].
+pub(super) fn parse_bezier_path(
+    val: &Value,
+    reverse: bool,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Path, LottieError> {
+    match parse_raw_bezier(val, reverse, ctx)? {
+        Some(raw) => flatten_raw_bezier(&raw, ctx),
+        None => Ok(Path::new()),
+    }
 }

@@ -17,7 +17,7 @@ use crate::lottie::limits::{LottieError, LottieWarningKind};
 use crate::lottie::parse::{JsonObj, field_array, field_bool, field_f32, field_f64, field_i64, field_str, obj_get, parse_hex_color};
 use crate::lottie::shapes::lower_shape_items;
 
-use super::masks::{extract_layer_mask, extract_matte_path};
+use super::masks::{extract_layer_mask, extract_matte_path, transform_path_track};
 
 const MAX_PARENT_HOPS: usize = MAX_GROUP_DEPTH / 2;
 
@@ -193,8 +193,11 @@ pub(super) fn lower_layers<'a>(
             group.push(child);
         }
 
-        // Track matte operates in the layer's parent coordinate space.
-        let mut wrapped = group;
+        // Apply ancestor parent transform chain first (transforms only, matching After Effects) so
+        // both the layer and its track matte meet in composition space with independent parents.
+        let mut wrapped =
+            wrap_with_parents(layer, group, layers, &by_ind, time, &mut parent_cache, ctx)?;
+
         let tt = field_i64(layer, "tt").unwrap_or(0);
         if (1..=4).contains(&tt) {
             let mode = match tt {
@@ -203,10 +206,10 @@ pub(super) fn lower_layers<'a>(
                 3 => VectorMatteMode::Luma,
                 _ => VectorMatteMode::LumaInverted,
             };
-            if mode != VectorMatteMode::Alpha {
+            if matches!(mode, VectorMatteMode::Luma | VectorMatteMode::LumaInverted) {
                 ctx.warn(
                     LottieWarningKind::UnsupportedMatteMode,
-                    "inverted and luma track mattes degrade on the shape backend",
+                    "luma track mattes degrade on the shape backend",
                 );
             }
             let src_idx = if let Some(tp) = field_i64(layer, "tp") {
@@ -229,7 +232,24 @@ pub(super) fn lower_layers<'a>(
                     cached.clone()
                 } else {
                     let extracted = match layers[s_idx].as_object() {
-                        Some(src_layer) => extract_matte_path(src_layer, time, ctx)?,
+                        Some(src_layer) => match extract_matte_path(src_layer, time, ctx)? {
+                            Some(mut path) => {
+                                for_each_parent_transform(
+                                    src_layer,
+                                    layers,
+                                    &by_ind,
+                                    time,
+                                    &mut parent_cache,
+                                    ctx,
+                                    |p_xform, ctx| {
+                                        path = transform_path_track(&path, &p_xform, ctx)?;
+                                        Ok(())
+                                    },
+                                )?;
+                                Some(path)
+                            }
+                            None => None,
+                        },
                         None => None,
                     };
                     matte_cache.insert(s_idx, extracted.clone());
@@ -243,27 +263,24 @@ pub(super) fn lower_layers<'a>(
             }
         }
 
-        // Apply ancestor parent transform chain (transforms only, matching After Effects).
-        let final_group =
-            wrap_with_parents(layer, wrapped, layers, &by_ind, time, &mut parent_cache, ctx)?;
-        out.push(VectorNode::Group(final_group));
+        out.push(VectorNode::Group(wrapped));
     }
 
     Ok(out)
 }
 
-fn wrap_with_parents(
+fn for_each_parent_transform(
     layer: &JsonObj,
-    mut group: VectorGroup,
     layers: &[Value],
     by_ind: &FxHashMap<i64, usize>,
     time: TimeMap,
     parent_cache: &mut FxHashMap<usize, (Track<Transform2D>, usize)>,
     ctx: &mut LowerCtx<'_>,
-) -> Result<VectorGroup, LottieError> {
+    mut visit: impl FnMut(Track<Transform2D>, &mut LowerCtx<'_>) -> Result<(), LottieError>,
+) -> Result<(), LottieError> {
     let mut cur_parent = field_i64(layer, "parent");
     if cur_parent.is_none() {
-        return Ok(group);
+        return Ok(());
     }
     // Capacity accounts for the layer's own `ind` plus up to `MAX_PARENT_HOPS` ancestor `ind`s.
     let mut visited = [0i64; MAX_PARENT_HOPS + 1];
@@ -295,8 +312,25 @@ fn wrap_with_parents(
             parent_cache.insert(p_idx, (xform.clone(), charged));
             xform
         };
-        group = VectorGroup::new().transform(p_xform).group(group);
+        visit(p_xform, ctx)?;
         cur_parent = field_i64(p_layer, "parent");
     }
+    Ok(())
+}
+
+fn wrap_with_parents(
+    layer: &JsonObj,
+    mut group: VectorGroup,
+    layers: &[Value],
+    by_ind: &FxHashMap<i64, usize>,
+    time: TimeMap,
+    parent_cache: &mut FxHashMap<usize, (Track<Transform2D>, usize)>,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<VectorGroup, LottieError> {
+    for_each_parent_transform(layer, layers, by_ind, time, parent_cache, ctx, |p_xform, _| {
+        let inner = std::mem::take(&mut group);
+        group = VectorGroup::new().transform(p_xform).group(inner);
+        Ok(())
+    })?;
     Ok(group)
 }

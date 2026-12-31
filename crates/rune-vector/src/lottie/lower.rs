@@ -1,7 +1,7 @@
 //! Lowering a bounded Bodymovin / Lottie JSON AST into a retained [`VectorScene`].
 
 mod layers;
-mod masks;
+pub(super) mod masks;
 
 use std::collections::HashMap;
 use std::sync::Arc;
