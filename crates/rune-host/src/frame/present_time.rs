@@ -388,10 +388,10 @@ fn notify_present_waiters() {
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-hooks", target_os = "macos")))]
 #[doc(hidden)] pub mod metal_log;
 
-/// Pure-Rust `VK_GOOGLE_display_timing` correlation tracker for opt-in
-/// `FrameObservation::PresentedTime` delivery (shared by Android and cross-platform tests).
+/// Pure-Rust `VK_GOOGLE_display_timing` tracker for opt-in `FrameObservation::PresentedTime`.
 #[doc(hidden)] pub mod display_timing;
 #[doc(hidden)] pub use display_timing::DisplayTimingTracker;
+pub(crate) mod slot;
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -526,7 +526,7 @@ fn notify_present_waiters() {
         }
     }
 
-    fn media_clock() -> (Instant, f64) {
+    pub(super) fn media_clock() -> (Instant, f64) {
         // SAFETY: CACurrentMediaTime has no preconditions.
         (crate::time::now(), unsafe { CACurrentMediaTime() })
     }

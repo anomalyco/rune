@@ -19,12 +19,14 @@
     allow(dead_code)
 )]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::frame::present_time::slot::PresentedTimeSlot;
 use crate::time::Instant;
 
+pub(crate) mod hit;
 #[cfg(all(target_os = "macos", feature = "metal-backend", not(feature = "test-gpu-noop")))]
 mod macos;
 pub(crate) mod quads;
@@ -146,14 +148,19 @@ impl StallGate {
     }
 }
 
-/// One frame presented by the helper thread, drained on the main thread into `FrameReports` and
-/// `FramePresentReports`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One frame presented by the helper thread, drained on the main thread into `FrameReports`,
+/// `FramePresentReports`, and [`hit::StallHitHistory`].
+#[derive(Clone, Debug)]
 pub(crate) struct StallFrameRecord {
-    pub drawable_seq: u64,
+    /// Swizzled `CAMetalLayer` sequence number when the layer present hook is installed.
+    pub drawable_seq: Option<u64>,
     pub started: Instant,
     pub encoded: Instant,
     pub present_returned: Instant,
+    /// Analytic sample instant used to flatten the spatial snapshot for this frame.
+    pub sample_at: Instant,
+    /// Optional lock-free `MTLDrawable.presentedTime` slot populated when Metal scans out or skips.
+    pub presented_slot: Option<Arc<PresentedTimeSlot>>,
 }
 
 /// Outcome returned by [`StallLeaseCore::revoke`].
@@ -166,7 +173,7 @@ pub(crate) struct RevokeOutcome {
 }
 
 /// Next action reported by a worker iteration to [`StallLeaseCore::finish_turn`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum TurnOutcome {
     /// Continue pacing; wake again at `next_due`.
     Continue {
@@ -215,6 +222,7 @@ struct LeaseState<T> {
 )]
 pub(crate) struct StallLeaseCore<T> {
     epoch: AtomicU64,
+    has_records: AtomicBool,
     state: Mutex<LeaseState<T>>,
     wake_cv: Condvar,
     done_cv: Condvar,
@@ -231,6 +239,7 @@ impl<T> StallLeaseCore<T> {
     pub(crate) fn new() -> Self {
         Self {
             epoch: AtomicU64::new(0),
+            has_records: AtomicBool::new(false),
             state: Mutex::new(LeaseState {
                 armed: None,
                 in_flight: false,
@@ -247,6 +256,12 @@ impl<T> StallLeaseCore<T> {
     #[inline]
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Lock-free hint whether buffered [`StallFrameRecord`]s are waiting to be drained.
+    #[inline]
+    pub(crate) fn has_pending_records(&self) -> bool {
+        self.has_records.load(Ordering::Acquire)
     }
 
     /// Arms `payload` to fire at `first_due`, replacing any prior armed payload.
@@ -286,6 +301,7 @@ impl<T> StallLeaseCore<T> {
             }
             let drew_any = std::mem::replace(&mut st.drew_any, false);
             let records = std::mem::take(&mut st.records);
+            self.has_records.store(false, Ordering::Release);
             (
                 RevokeOutcome {
                     was_armed,
@@ -305,6 +321,7 @@ impl<T> StallLeaseCore<T> {
         if !st.records.is_empty() {
             out.append(&mut st.records);
         }
+        self.has_records.store(false, Ordering::Release);
     }
 
     /// Marks the core shut down, revokes any armed payload, and wakes the worker to exit.
@@ -321,6 +338,7 @@ impl<T> StallLeaseCore<T> {
             }
             let drew_any = std::mem::replace(&mut st.drew_any, false);
             let records = std::mem::take(&mut st.records);
+            self.has_records.store(false, Ordering::Release);
             (
                 RevokeOutcome {
                     was_armed,
@@ -389,6 +407,7 @@ impl<T> StallLeaseCore<T> {
                 && st.records.len() < MAX_STALL_RECORDS
             {
                 st.records.push(rec);
+                self.has_records.store(true, Ordering::Release);
             }
             let full = st.records.len() >= MAX_STALL_RECORDS;
             let mut retired = None;
@@ -427,6 +446,13 @@ impl super::Host {
     #[inline(always)]
     #[allow(dead_code)]
     pub(crate) fn drain_stall_present_records(&mut self) {}
+
+    #[inline(always)]
+    pub(crate) fn enter_stall_hit_pose(
+        &mut self,
+    ) -> Option<crate::runtime::paint::spatial::pose::SavedSpatialPose> {
+        None
+    }
 
     #[inline(always)]
     #[allow(dead_code)]

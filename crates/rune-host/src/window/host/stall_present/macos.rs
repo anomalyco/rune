@@ -11,13 +11,16 @@ use rune_paint::{Instance, SpatialNode};
 use rune_present::FrameExecPath;
 use rune_render_core::draw::replay::SpatialFrameReplay;
 
+use super::hit::{StallHitHistory, StallPresentedPose};
 use super::snapshot::{CommittedSpatialSnapshot, capture_pending_snapshot};
 use super::{
     StallFrameRecord, StallGate, StallLeaseCore, TIMEOUT_RETRY, TurnOutcome, WorkerWake,
     off_thread_redraw_enabled, stall_grace,
 };
 use crate::frame::present_time::metal::Log as PresentLog;
+use crate::frame::present_time::slot::{self as present_slot, PresentedTimeSlot};
 use crate::render::Gpu;
+use crate::runtime::paint::spatial::pose::SavedSpatialPose;
 use crate::time::Instant;
 use crate::window::host::Host;
 use crate::window::surface::Presented;
@@ -26,7 +29,7 @@ struct ArmedFrame {
     lease: MetalSurfaceLease,
     gpu: Arc<Gpu>,
     replay: SpatialFrameReplay,
-    snapshot: CommittedSpatialSnapshot,
+    snapshot: Arc<CommittedSpatialSnapshot>,
     present_log: Option<Arc<PresentLog>>,
     has_layer_hook: bool,
     period: Duration,
@@ -43,6 +46,7 @@ pub(crate) struct StallPresent {
     lease_active: bool,
     revision: u64,
     drain_scratch: Vec<StallFrameRecord>,
+    hit_history: Option<StallHitHistory>,
 }
 
 impl StallPresent {
@@ -76,6 +80,7 @@ impl StallPresent {
 
     fn shutdown(&mut self) -> super::RevokeOutcome {
         self.lease_active = false;
+        self.hit_history = None;
         let outcome = self
             .core
             .take()
@@ -235,17 +240,20 @@ fn run_one_frame(
             record: None,
         };
     }
+    let presented_slot = (armed.snapshot.rows.len() > 1).then(|| {
+        let slot = Arc::new(PresentedTimeSlot::default());
+        present_slot::attach(&frame, Arc::clone(&slot)).then_some(slot)
+    }).flatten();
     let presented = armed.lease.present_scheduled(frame);
     let present_returned = crate::time::now();
-    let record = presented
-        .then_some(drawable_seq)
-        .flatten()
-        .map(|drawable_seq| StallFrameRecord {
-            drawable_seq,
-            started,
-            encoded,
-            present_returned,
-        });
+    let record = presented.then_some(StallFrameRecord {
+        drawable_seq,
+        started,
+        encoded,
+        present_returned,
+        sample_at,
+        presented_slot,
+    });
 
     if done || !presented || core.epoch() != epoch {
         TurnOutcome::Disarm {
@@ -285,6 +293,8 @@ impl Host {
         if self.stall_present.lease_active {
             self.revoke_stall_present();
         }
+        // A new main-thread frame just finished presenting, superseding any prior stall poses.
+        self.stall_present.hit_history = None;
         let enabled = off_thread_redraw_enabled();
         if !enabled {
             return;
@@ -348,6 +358,11 @@ impl Host {
         let Some(snapshot) = pending.bind_replay_quads(&replay.quad_slots) else {
             return;
         };
+        let snapshot = Arc::new(snapshot);
+        let hit_history = (snapshot.rows.len() > 1)
+            .then(|| rt.spatial_pose_stamp())
+            .flatten()
+            .map(|stamp| StallHitHistory::new(stamp, Arc::clone(&snapshot)));
         let period = l
             .native
             .pacing
@@ -374,7 +389,9 @@ impl Host {
             },
             first_due,
         );
-        if !armed {
+        if armed {
+            self.stall_present.hit_history = hit_history;
+        } else {
             let _ = rune_gpu::set_metal_surface_off_main_lease(surface, false);
         }
     }
@@ -405,6 +422,11 @@ impl Host {
         }
         if !outcome.records.is_empty() {
             self.apply_stall_present_records(&outcome.records);
+        }
+        // Drop the snapshot immediately on the common unstalled path; keep it only when the worker
+        // actually presented a frame so queued pointer events hit-test against what was on screen.
+        if self.stall_present.hit_history.as_ref().is_some_and(StallHitHistory::is_empty) {
+            self.stall_present.hit_history = None;
         }
     }
 
@@ -445,19 +467,53 @@ impl Host {
         self.stall_present.drain_scratch = scratch;
     }
 
+    /// Temporarily applies the off-thread stall-frame spatial pose that was visible at the current
+    /// input event's arrival timestamp, returning the saved committed pose to restore immediately
+    /// after hit-testing. Zero locks and zero allocations when no stall frame was presented.
+    pub(crate) fn enter_stall_hit_pose(&mut self) -> Option<SavedSpatialPose> {
+        self.stall_present.hit_history.as_ref()?;
+        if self
+            .stall_present
+            .core
+            .as_ref()
+            .is_some_and(|core| core.has_pending_records())
+        {
+            self.drain_stall_present_records();
+        }
+        let history = self.stall_present.hit_history.as_mut()?;
+        if history.is_empty() {
+            return None;
+        }
+        let rt = self.app.rt_mut();
+        if rt.spatial_pose_stamp() != Some(history.stamp) {
+            self.stall_present.hit_history = None;
+            return None;
+        }
+        history.apply_to(rt, crate::input::time::current(), present_slot::media_clock)
+    }
+
     fn apply_stall_present_records(&mut self, records: &[StallFrameRecord]) {
         for rec in records {
-            let frame_seq = self.frame_reports.drawn_buffered(
-                rec.started,
-                rec.encoded,
-                rec.present_returned,
-                FrameExecPath::PoseOnly,
-                0,
-                (None, Some(rec.drawable_seq), None),
-            );
-            if let Some(frame_seq) = frame_seq {
-                self.frame_presented
-                    .push_pending(rec.drawable_seq, frame_seq);
+            if let Some(drawable_seq) = rec.drawable_seq {
+                let frame_seq = self.frame_reports.drawn_buffered(
+                    rec.started,
+                    rec.encoded,
+                    rec.present_returned,
+                    FrameExecPath::PoseOnly,
+                    0,
+                    (None, Some(drawable_seq), None),
+                );
+                if let Some(frame_seq) = frame_seq {
+                    self.frame_presented
+                        .push_pending(drawable_seq, frame_seq);
+                }
+            }
+            if let Some(history) = self.stall_present.hit_history.as_mut() {
+                history.push(StallPresentedPose {
+                    sample_at: rec.sample_at,
+                    fallback_visible_at: rec.present_returned.max(rec.sample_at),
+                    presented_slot: rec.presented_slot.clone(),
+                });
             }
         }
     }
