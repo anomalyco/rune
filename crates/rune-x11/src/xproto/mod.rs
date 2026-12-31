@@ -523,4 +523,23 @@ impl XcbConn {
         self.send_void_checked(&hdr, &[])
     }
 
+    /// Opcode 35: `AllowEvents`.
+    pub fn allow_events(
+        &self,
+        mode: Allow,
+        time: Timestamp,
+    ) -> Result<VoidCookie<'_>, ConnectionError> {
+        let hdr = encode_allow_events(mode, time);
+        self.send_void_checked(&hdr, &[])
+    }
+}
+
+/// Encodes the 8-byte fixed header for core X11 opcode 35 (`AllowEvents`).
+#[inline]
+pub(crate) fn encode_allow_events(mode: Allow, time: Timestamp) -> [u8; 8] {
+    let mut hdr = [0u8; 8];
+    hdr[0] = 35;
+    hdr[1] = mode.0;
+    wr_u32(&mut hdr, 4, time);
+    hdr
 }

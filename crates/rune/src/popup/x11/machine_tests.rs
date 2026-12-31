@@ -935,3 +935,19 @@ fn x11_capture_preserves_across_reposition_and_clears_on_close_and_release_all()
     let _ = step_grab(&mut grab, X11GrabEvent::Acquire { id: root, window: 1 });
     assert_eq!(grab.held_mod_sides_mut().copied(), Some(0));
 }
+
+#[test]
+fn x11_sync_pointer_allow_replays_outside_press_and_never_leaves_grab_frozen() {
+    let ungrabbed = X11GrabState::Ungrabbed;
+    assert_eq!(decide_x11_pointer_allow(ungrabbed, true, true), X11PointerAllow::None);
+    assert_eq!(decide_x11_pointer_allow(ungrabbed, false, true), X11PointerAllow::None);
+
+    let mut grabbed = X11GrabState::Ungrabbed;
+    let _ = step_grab(&mut grabbed, X11GrabEvent::Acquire { id: PopupId::from_raw(1), window: 0x10 });
+    // Outside press replays and ungrabs only when every grabbed popup dismisses on outside click.
+    assert_eq!(decide_x11_pointer_allow(grabbed, true, true), X11PointerAllow::ReplayAndUngrab);
+    assert_eq!(decide_x11_pointer_allow(grabbed, true, false), X11PointerAllow::SyncPointer);
+    // Inside presses, releases, wheel buttons, and undecoded button codes always re-arm SyncPointer.
+    assert_eq!(decide_x11_pointer_allow(grabbed, false, true), X11PointerAllow::SyncPointer);
+    assert_eq!(decide_x11_pointer_allow(grabbed, false, false), X11PointerAllow::SyncPointer);
+}

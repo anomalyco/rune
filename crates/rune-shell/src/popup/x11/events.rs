@@ -170,7 +170,8 @@ impl X11PopupBackend {
         &mut self,
         effects: Effects<X11PointerEffect>,
         press_mods: Option<(Mods, KeyModifierState)>,
-    ) {
+    ) -> bool {
+        let mut saw_outside_press = false;
         for effect in effects {
             match effect {
                 X11PointerEffect::Enter { id, x, y } => {
@@ -221,10 +222,19 @@ impl X11PopupBackend {
                     self.push_event(BackendEvent::PointerWheel { id, x, y, wheel });
                 }
                 X11PointerEffect::OutsidePress => {
+                    saw_outside_press = true;
                     self.push_event(BackendEvent::OutsidePointerPress);
                 }
             }
         }
+        saw_outside_press
+    }
+
+    fn all_grabbed_dismiss_on_outside_click(&self) -> bool {
+        self.popups
+            .values()
+            .filter(|e| e.state.is_open() && e.state.grab_attached())
+            .all(|e| e.dismiss_on_outside_click)
     }
 
     fn handle_button_event(
@@ -235,26 +245,47 @@ impl X11PopupBackend {
         state: KeyButMask,
         pressed: bool,
     ) {
+        use super::machine::{X11GrabState, X11PointerAllow, decide_x11_pointer_allow};
+
         let mask_bits = key_but_mask_bits(state);
         if let Some(held_mod_sides) = self.grab.held_mod_sides_mut() {
             reconcile_x11_held_mod_sides(held_mod_sides, mask_bits);
         }
         let (mods, modifier_state) = decode_x11_modifiers(mask_bits);
-        let Some(action) = decode_x11_button(detail, mods) else {
-            return;
+        let is_outside_press = if let Some(action) = decode_x11_button(detail, mods) {
+            let windows = self.hit_windows_snapshot();
+            let capture = self.active_pointer_capture();
+            let effects = route_x11_pointer_button(
+                action,
+                pressed,
+                i32::from(root_x),
+                i32::from(root_y),
+                &windows,
+                capture.as_ref(),
+                &mut self.hovered,
+            );
+            self.apply_pointer_effects(effects, pressed.then_some((mods, modifier_state)))
+        } else {
+            false
         };
-        let windows = self.hit_windows_snapshot();
-        let capture = self.active_pointer_capture();
-        let effects = route_x11_pointer_button(
-            action,
-            pressed,
-            i32::from(root_x),
-            i32::from(root_y),
-            &windows,
-            capture.as_ref(),
-            &mut self.hovered,
-        );
-        self.apply_pointer_effects(effects, pressed.then_some((mods, modifier_state)));
+        let all_dismiss = self.all_grabbed_dismiss_on_outside_click();
+        match decide_x11_pointer_allow(self.grab, is_outside_press, all_dismiss) {
+            X11PointerAllow::None => {}
+            X11PointerAllow::SyncPointer => {
+                if let Some(conn) = self.conn.as_ref() {
+                    conn.allow_sync_pointer();
+                }
+            }
+            X11PointerAllow::ReplayAndUngrab => {
+                // Transition to Ungrabbed without emitting a premature blur so `PopupHost` keeps
+                // parent focus-restore semantics and tearing down nested popups does not briefly
+                // re-grab an ancestor that is also about to dismiss.
+                self.grab = X11GrabState::Ungrabbed;
+                if let Some(conn) = self.conn.as_ref() {
+                    conn.replay_pointer_and_ungrab();
+                }
+            }
+        }
     }
 
     fn handle_key_event(&mut self, keycode: u8, state: KeyButMask, pressed: bool) {

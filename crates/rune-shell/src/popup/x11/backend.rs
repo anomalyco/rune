@@ -41,6 +41,7 @@ const MAX_X11_EVENTS: usize = 512;
     #[doc(hidden)] pub requested_shadow_insets: f32,
     #[doc(hidden)] pub effective_shadow_insets: f32,
     #[doc(hidden)] pub dismiss_on_escape: bool,
+    #[doc(hidden)] pub dismiss_on_outside_click: bool,
 }
 
 impl X11PopupEntry {
@@ -530,6 +531,7 @@ impl PopupBackend for X11PopupBackend {
                 requested_shadow_insets: req.shadow_insets,
                 effective_shadow_insets,
                 dismiss_on_escape: req.dismiss_on_escape,
+                dismiss_on_outside_click: req.dismiss_on_outside_click,
             },
         );
         self.window_to_id.insert(xwindow, req.id);

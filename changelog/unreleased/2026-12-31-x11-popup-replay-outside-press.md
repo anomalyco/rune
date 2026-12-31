@@ -1,0 +1,1 @@
+- Replay outside pointer presses that dismiss a grabbing X11 native popup to the window underneath using a synchronous pointer grab (`GrabMode::SYNC`) with `AllowEvents(ReplayPointer)` (re-arming `AllowEvents(SyncPointer)` on all other button events so the pointer never stays frozen), matching Wayland, macOS, and Windows.

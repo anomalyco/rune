@@ -209,6 +209,11 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
         allow(dead_code)
     )]
     pub dismiss_on_escape: bool,
+    #[cfg_attr(
+        not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")),
+        allow(dead_code)
+    )]
+    pub dismiss_on_outside_click: bool,
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "macos")), allow(dead_code))]
     pub native_shadow: bool,
     pub shadow_insets: f32,

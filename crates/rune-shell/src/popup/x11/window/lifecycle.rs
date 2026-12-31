@@ -4,7 +4,7 @@ use rune_x11::{
     self as x11,
     shape::{SK, SO},
     xproto::{
-        AtomEnum, ClipOrdering, ConfigureWindowAux, CreateWindowAux, EventMask, GrabMode,
+        Allow, AtomEnum, ClipOrdering, ConfigureWindowAux, CreateWindowAux, EventMask, GrabMode,
         GrabStatus, PropMode, StackMode, WindowClass,
     },
 };
@@ -179,7 +179,7 @@ impl X11PopupConnection {
                 true,
                 xwindow,
                 ptr_mask,
-                GrabMode::ASYNC,
+                GrabMode::SYNC,
                 GrabMode::ASYNC,
                 x11::NONE,
                 x11::NONE,
@@ -188,6 +188,13 @@ impl X11PopupConnection {
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some_and(|r| r.status == GrabStatus::SUCCESS);
+        if ptr_ok {
+            // `GrabMode::SYNC` starts frozen; immediately thaw until the next button press or
+            // release so motion/hover flow normally and an outside press can be replayed.
+            self.conn
+                .allow_events(Allow::SYNC_POINTER, x11::CURRENT_TIME)
+                .ok();
+        }
         let kbd_ok = self
             .conn
             .grab_keyboard(
@@ -204,6 +211,29 @@ impl X11PopupConnection {
         ptr_ok || kbd_ok
     }
 
+    /// Releases a `GrabMode::SYNC` pointer freeze until the next `ButtonPress` or `ButtonRelease`
+    /// event is reported to this client.
+    #[doc(hidden)] pub fn allow_sync_pointer(&self) {
+        self.conn
+            .allow_events(Allow::SYNC_POINTER, x11::CURRENT_TIME)
+            .ok();
+        self.conn.flush().ok();
+    }
+
+    /// Replays the frozen outside `ButtonPress` to the window underneath while releasing the
+    /// active pointer and keyboard grabs.
+    ///
+    /// Follows `AllowEvents(ReplayPointer)` with explicit `UngrabPointer` and `UngrabKeyboard` so
+    /// the pointer can never remain frozen even if `ReplayPointer` is a no-op (for example, if the
+    /// grab was not frozen on a button event).
+    #[doc(hidden)] pub fn replay_pointer_and_ungrab(&self) {
+        self.conn
+            .allow_events(Allow::REPLAY_POINTER, x11::CURRENT_TIME)
+            .ok();
+        self.conn.ungrab_pointer(x11::CURRENT_TIME).ok();
+        self.conn.ungrab_keyboard(x11::CURRENT_TIME).ok();
+        self.conn.flush().ok();
+    }
     #[doc(hidden)] pub fn ungrab_input(&self) {
         self.conn.ungrab_pointer(x11::CURRENT_TIME).ok();
         self.conn.ungrab_keyboard(x11::CURRENT_TIME).ok();
