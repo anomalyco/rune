@@ -173,6 +173,8 @@ pub mod wayland {
             use crate::{KeyModifierState, Mods};
             #[path = "wayland/wire/input/tests.rs"]
             mod tests;
+            #[path = "wayland/wire/input/touch_tests.rs"]
+            mod touch_tests;
         }
         #[doc(hidden)]
         #[path = "."]
