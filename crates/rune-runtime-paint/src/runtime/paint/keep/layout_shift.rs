@@ -422,6 +422,7 @@ fn plan_layout_shift(
             _ => return None,
         }
     }
+    if shift::layers::rounded_layer_keeps_outer_mask(sr.flags, pcold.rounded, vis_clip) { return None; }
     let mode = if !is_visible {
         if !offscreen_still_hidden_xy(rt, i, r, sr, vis_clip, cur_vp, vp_edges, fade_changed, ddx_px, ddy_px) { return None; }
         shift::ShiftMode::Offscreen
@@ -433,7 +434,7 @@ fn plan_layout_shift(
             || ((sr.flags & shift::HAS_OUTLINE_GLYPH) != 0 && (ddy != 0.0 || !any_gliding || !rt.text.draws_outline_glides() || common_outline_rebase.is_none()))
             || ((sr.flags & shift::INNER_ROUND) != 0 && (sr.flags & shift::HAS_TEXT_FADE) != 0)
             || ((clip_changed || fade_changed) && blocked_by_mask_or_fade_cold(pcold, ((old_outer_clip, pinh_clip), (old_outer_paint_clip, vis_clip)), (old_fo, old_pfo), sr.flags, clip_changed))
-            || ((sr.flags & shift::INNER_CLIP) != 0 && ((pcold.rounded.is_some() && ((sr.flags & shift::HAS_LAYER) != 0 || clip_changed)) || ((sr.flags & shift::CLIP_HIT) != 0 && (shift_x != ddx_px || shift_y != ddy_px))))
+            || ((sr.flags & shift::INNER_CLIP) != 0 && ((pcold.rounded.is_some() && clip_changed) || ((sr.flags & shift::CLIP_HIT) != 0 && (shift_x != ddx_px || shift_y != ddy_px))))
             || !visible_safe_bounds_xy(sr, pcold, (prev_vp, cur_vp), (old_outer_clip, old_outer_paint_clip), (pinh_clip, vis_clip), (old_fo, old_pfo), (clip_changed, fade_changed, clip_edges | fade_edges | vp_edges), (ddx_px, ddy_px, shift_x, shift_y), slack_text)
         { return None; }
         shift::ShiftMode::Visible

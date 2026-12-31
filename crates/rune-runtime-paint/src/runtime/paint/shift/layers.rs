@@ -180,8 +180,9 @@ rune_core::tls::thread_local! {
 
 /// Updates a visible shifted descendant's stored `clip` and `paint_clip`. When `in_layer` is true
 /// (at or inside a node that opened an isolated `KIND_LAYER` within this shifted subtree),
-/// `paint_clip` was reset to `NO_CLIP` on layer open and never references the outer paint clip,
-/// so every finite edge shifts unconditionally via `shift_open_clip`.
+/// `paint_clip` was reset to `NO_CLIP` on layer open and never references the outer paint clip
+/// (callers reject [`rounded_layer_keeps_outer_mask`]), so every finite edge shifts
+/// unconditionally via `shift_open_clip`.
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn patch_visible_inh_clips(
     clip: &mut [f32; 4],
@@ -410,6 +411,24 @@ rune_core::tls::thread_local! {
         }
     }
     false
+}
+
+/// True when a `HAS_LAYER` subtree enters under an inherited rounded mask that can stay active
+/// inside a `Kind::Layer` opened by `open_rounded_clip_layers_cold` — either because an inner clip
+/// can split it, or because the entering `paint_clip` already cuts `mask`
+/// (`intersect(paint_clip, mask) != mask`). That wrapper layer resets `clip` to `NO_CLIP` and then
+/// re-applies the stationary ancestor `mask` inside the layer, so `shift_open_clip` would wrongly
+/// translate the ancestor's finite clip edges.
+#[inline]
+#[doc(hidden)] pub fn rounded_layer_keeps_outer_mask(
+    flags: u16,
+    rounded: Option<([f32; 4], [f32; 4])>,
+    paint_clip: [f32; 4],
+) -> bool {
+    (flags & super::HAS_LAYER) != 0
+        && rounded.is_some_and(|(mask, _)| {
+            (flags & INNER_CLIP) != 0 || crate::runtime::rect::intersect(paint_clip, mask) != mask
+        })
 }
 
 /// True when any edge in `clip` is an open `NO_CLIP` sentinel (`|edge| >= OPEN_EDGE`).

@@ -1,0 +1,1 @@
+- Paint (`rune-runtime-paint`): decline `PaintKeep` scroll-shift, sibling-coalesced shift, and layout-shift reuse on `HAS_LAYER` subtrees entered with a rectangular clip narrower than an inherited `clip_rounded` mask, preventing the wrapper layer's stationary ancestor clip from being translated during horizontal or vertical scrolling (#13875).
