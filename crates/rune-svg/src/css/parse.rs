@@ -91,9 +91,39 @@ pub(crate) struct SheetBudget {
 }
 
 /// Parses a CSS `<style>` block and appends rules to `out`, enforcing all CSS DoS budgets.
+#[cfg_attr(feature = "animated", allow(dead_code))]
 pub(crate) fn parse_stylesheet(
     css: &str,
     out: &mut Vec<StyleRule>,
+    budget: &mut SheetBudget,
+) -> Result<(), SvgError> {
+    #[cfg(feature = "animated")]
+    {
+        parse_stylesheet_inner(css, out, None, budget)
+    }
+    #[cfg(not(feature = "animated"))]
+    {
+        parse_stylesheet_inner(css, out, budget)
+    }
+}
+
+/// Parses a CSS `<style>` block, also capturing `@keyframes` / `@-webkit-keyframes` rules.
+#[cfg(feature = "animated")]
+pub(crate) fn parse_stylesheet_with_keyframes(
+    css: &str,
+    out: &mut Vec<StyleRule>,
+    keyframes: &mut std::collections::HashMap<Box<str>, crate::anim::css::KeyframesRule>,
+    budget: &mut SheetBudget,
+) -> Result<(), SvgError> {
+    parse_stylesheet_inner(css, out, Some(keyframes), budget)
+}
+
+fn parse_stylesheet_inner(
+    css: &str,
+    out: &mut Vec<StyleRule>,
+    #[cfg(feature = "animated")] mut keyframes: Option<
+        &mut std::collections::HashMap<Box<str>, crate::anim::css::KeyframesRule>,
+    >,
     budget: &mut SheetBudget,
 ) -> Result<(), SvgError> {
     budget.bytes = budget.bytes.saturating_add(css.len());
@@ -120,7 +150,14 @@ pub(crate) fn parse_stylesheet(
                     "SVG CSS exceeds maximum rule count of {MAX_CSS_RULES}"
                 )));
             }
+            let at_start = i;
             i = skip_at_rule(bytes, i);
+            #[cfg(feature = "animated")]
+            if let Some(ref mut kf) = keyframes {
+                crate::anim::css::try_parse_keyframes_at_rule(&clean[at_start..i], kf, budget)?;
+            }
+            #[cfg(not(feature = "animated"))]
+            let _ = at_start;
             continue;
         }
         let sel_start = i;

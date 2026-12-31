@@ -109,7 +109,7 @@ fn cap_vec_retained<T>(vec: &mut Vec<T>, max_cap: usize) -> usize {
 
 /// Per-thread `'static` scratch buffers reused across SVG compilations.
 #[derive(Default)]
-pub(super) struct SvgCompileScratch {
+pub(crate) struct SvgCompileScratch {
     pub(super) xml: XmlParseScratch,
     pub(super) spare_id_keys: Vec<String>,
     pub(super) docs: Vec<OwnedDoc>,
@@ -225,13 +225,13 @@ fn register_hooks() {
 
 /// RAII checkout guard carrying `rest_epoch` so buffers checked out before a trim or rest hook
 /// (or during panic unwind) are discarded instead of repopulating TLS.
-pub(super) struct SvgCompileScratchGuard {
-    pub(super) scratch: SvgCompileScratch,
+pub(crate) struct SvgCompileScratchGuard {
+    pub(crate) scratch: SvgCompileScratch,
     rest_epoch: u64,
 }
 
 impl SvgCompileScratchGuard {
-    pub(super) fn checkout() -> Self {
+    pub(crate) fn checkout() -> Self {
         if !COMPILE_HOOKS_REGISTERED.try_with(|f| f.replace(true)).unwrap_or(true) {
             register_hooks();
         }
@@ -273,12 +273,19 @@ pub(super) fn compile_doc(
     };
     let root_vb_tf = vb.map_or(Transform::IDENTITY, |v| view_box_transform(v, 0.0, 0.0, intrinsic[0], intrinsic[1], par));
     let viewport_size = vb.map_or(intrinsic, |v| [v.w, v.h]);
+    #[cfg(feature = "animated")]
+    let anim = match crate::anim::maybe_build_animated_doc(&owned, viewport_size, options, budget) {
+        Ok(a) => a,
+        Err(err) => { scratch.recycle_doc(owned); return Err(err); }
+    };
     let (cmds, dropped_text) = compile_tree_with(owned, scratch, Transform::IDENTITY, viewport_size, options, budget)?;
     let default_stroke_scale = if options.stroke_scale.is_finite() && options.stroke_scale > 0.0 { options.stroke_scale } else { 1.0 };
     Ok(CompiledSvg {
         intrinsic, viewport_size, root_vb_tf, root_view_box: vb, root_par: par,
         default_current_color: options.current_color, default_stroke_scale,
         cmds, budget_snapshot: budget.clone(), dropped_text,
+        #[cfg(feature = "animated")]
+        anim,
     })
 }
 

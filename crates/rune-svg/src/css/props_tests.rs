@@ -25,7 +25,7 @@ fn find_by_id(doc: &XmlDoc, want: &str) -> NodeId {
 
 #[test]
 fn prop_id_round_trip_count_and_ordering() {
-    assert_eq!(PropId::COUNT, 43);
+    assert_eq!(PropId::COUNT, if cfg!(feature = "animated") { 55 } else { 43 });
     assert!(PropId::COUNT <= 64);
 
     let mut seen_bits = 0u64;
@@ -60,6 +60,7 @@ fn prop_id_round_trip_count_and_ordering() {
         "class",
         "style",
         "d",
+        #[cfg(not(feature = "animated"))]
         "transform",
         "width",
         "height",

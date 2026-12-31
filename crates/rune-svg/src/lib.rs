@@ -6,8 +6,12 @@
 //! solely on `rune-core`). Enabling the `svg` feature adds the full sandboxed SVG/SVGZ compiler,
 //! CSS cascade, gradients, patterns, clips, masks, markers, filters, and iterative rasterizer.
 //! Enabling `text` adds isolated SFNT/TTC `<text>` shaping via `rune-font`.
+//! Enabling `animated` adds opt-in declarative SMIL and CSS `@keyframes` animation sampling on
+//! [`CompiledSvg`] with zero overhead for static SVGs.
 
 pub mod aaa;
+#[cfg(feature = "animated")]
+pub mod anim;
 pub mod blit;
 #[cfg(feature = "svg")]
 pub mod compile;
@@ -48,6 +52,8 @@ pub use compile::{
 };
 #[cfg(feature = "svg")]
 pub use css::color::{display_p3_to_srgb, parse_color};
+#[cfg(feature = "animated")]
+pub use anim::{SampleOptions, SvgTimeline};
 #[cfg(feature = "text")]
 pub use text::{FontFallbackFn, FontSet, MAX_SVG_FONT_BLOBS, MAX_SVG_FONT_BYTES, SharedFontBytes};
 
@@ -128,6 +134,22 @@ pub fn render_compiled_svg_pixmap(
         &mut budget,
     )?;
     Ok((w, h, [iw, ih], pm))
+}
+
+/// Renders an already-compiled SVG sampled deterministically at timestamp `t`, fitted inside `px`
+/// (or 2× intrinsic when `px == 0`), returning `(width, height, intrinsic_size, premul_pixmap)`.
+#[cfg(feature = "animated")]
+pub fn render_compiled_svg_pixmap_at(
+    compiled: &CompiledSvg,
+    t: std::time::Duration,
+    px: u32,
+    options: &SvgOptions,
+) -> Result<(u32, u32, [f32; 2], Pixmap), SvgError> {
+    if !compiled.is_animated() {
+        return render_compiled_svg_pixmap(compiled, px, options);
+    }
+    let sampled = compiled.sample_at(t)?;
+    render_compiled_svg_pixmap(&sampled, px, options)
 }
 
 /// Renders an already-compiled SVG center-cropped (`object-fit: cover`) into a `px × px`
