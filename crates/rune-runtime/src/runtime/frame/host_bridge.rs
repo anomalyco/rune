@@ -36,6 +36,22 @@ impl window_requests::HostState {
         &mut self.open_url_pending
     }
 
+    #[cfg(all(feature = "desktop-shell", not(target_arch = "wasm32")))]
+    #[inline]
+    #[doc(hidden)] pub fn push_pending_open_paths(&mut self, requests: Vec<crate::open_path::PathRequest>) {
+        self.pending_open_paths.extend(requests);
+    }
+
+    #[cfg(all(feature = "desktop-shell", not(target_arch = "wasm32")))]
+    #[cfg_attr(
+        not(any(any(test, feature = "test-helpers"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))),
+        allow(dead_code)
+    )]
+    #[inline]
+    #[doc(hidden)] pub fn take_pending_open_paths(&mut self) -> Vec<crate::open_path::PathRequest> {
+        std::mem::take(&mut self.pending_open_paths)
+    }
+
     /// Handles URL scheme status, claim, register, and restore requests natively in a live window,
     /// or against the headless in-memory handler map in headless runs and tests.
     #[doc(hidden)] pub fn handle_url_scheme_requests(
@@ -103,6 +119,31 @@ impl RuntimeCore {
             token,
             crate::runtime::host_hooks::open_url_system_with_token,
         )
+    }
+
+    /// Launches a local path request off the UI thread on Unix desktop with an optional Wayland
+    /// `xdg_activation_v1` token, or records it in headless runs.
+    #[cfg(all(
+        feature = "desktop-shell",
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn open_path_with_token(
+        &mut self,
+        request: crate::open_path::PathRequest,
+        token: Option<&str>,
+    ) {
+        if !self.host.open_urls_natively {
+            self.host.push_path_request(request);
+            return;
+        }
+        let verb = request.action.verb();
+        let display = request.path.display().to_string();
+        if let Err(e) = crate::runtime::host_hooks::open_path_native_with_token(request, token) {
+            eprintln!("rune: {verb}({display}): {e}");
+        }
     }
 
     /// Dispatches an outgoing link through an asynchronous launcher with a drop-safe

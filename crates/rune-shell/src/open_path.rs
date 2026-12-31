@@ -227,6 +227,18 @@ pub fn open_paths_with(
     dispatch_native(request)
 }
 
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[inline]
+#[doc(hidden)] pub fn dispatch_path_native_with_token(
+    request: PathRequest,
+    activation_token: Option<&str>,
+) -> Result<(), OpenPathError> {
+    freedesktop::dispatch_native_with_token(
+        request,
+        activation_token.filter(|t| !t.is_empty()).map(str::to_owned),
+    )
+}
+
 #[inline]
 #[doc(hidden)] pub fn dispatch_open_with_path_native(
     request: OpenWithRequest,
@@ -328,6 +340,36 @@ pub fn trash_paths(
     } else {
         path.as_os_str().to_os_string()
     }
+}
+
+/// Builds the `xdg-open` child command for `path`, guarding a leading `-` and forwarding an
+/// optional Wayland `XDG_ACTIVATION_TOKEN` solely on the child process environment.
+#[cfg(any(
+    all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
+    all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")),
+))]
+#[doc(hidden)] pub fn build_xdg_open_path_command(
+    path: &Path,
+    activation_token: Option<&str>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(xdg_open_arg(path))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::open_url::wayland::apply_xdg_activation_env(&mut cmd, activation_token);
+    cmd
+}
+
+/// Returns the `StartupId` argument passed to `org.freedesktop.FileManager1.ShowItems`: the
+/// non-empty Wayland `xdg_activation_v1` token when present, or `""` otherwise.
+#[cfg(any(
+    all(target_os = "linux", feature = "dbus"),
+    all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")),
+))]
+#[inline]
+#[doc(hidden)] pub fn file_manager_startup_id(activation_token: Option<&str>) -> &str {
+    activation_token.filter(|t| !t.is_empty()).unwrap_or("")
 }
 
 /// Explicit NUL-terminated UTF-16 `"open"` verb passed to `ShellExecuteExW` (matching downstream

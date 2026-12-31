@@ -254,6 +254,7 @@ fn offscreen_guard_suppresses_links_paths_message_dialogs_print_and_window_menu(
         assert!(rt.take_path_requests().is_empty());
         // Refused immediately instead of remaining in deferred Wayland queue.
         assert!(rt.core_mut().host.take_pending_open_urls().is_empty());
+        assert!(rt.core_mut().host.take_pending_open_paths().is_empty());
         assert!(rt.refuse_offscreen_dialogs());
 
         // Callback-less open_url still reports refusal from refuse_offscreen_dialogs().

@@ -134,6 +134,12 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     url_scheme_dispatch_headless: |_, _| {},
     #[cfg(feature = "desktop-shell")]
     open_path_native: |_| Err(OpenPathError::Unsupported),
+    #[cfg(all(
+        feature = "desktop-shell",
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+    ))]
+    open_path_native_with_token: |_, _| Err(OpenPathError::Unsupported),
     #[cfg(feature = "desktop-shell")]
     open_with_path_native: |_, _| Err(OpenPathError::Unsupported),
     #[cfg(feature = "desktop-shell")]

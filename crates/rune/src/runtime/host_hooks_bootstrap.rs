@@ -206,6 +206,12 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         open_path_native: crate::open_path::dispatch_path_native,
         #[cfg(all(feature = "desktop-shell", target_arch = "wasm32", target_os = "unknown", not(test)))]
         open_path_native: |_| Err(rune_el::open_path::OpenPathError::Unsupported),
+        #[cfg(all(
+            feature = "desktop-shell",
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        ))]
+        open_path_native_with_token: crate::open_path::dispatch_path_native_with_token,
         #[cfg(all(feature = "desktop-shell", not(all(target_arch = "wasm32", target_os = "unknown", not(test)))))]
         open_with_path_native: crate::open_path::dispatch_open_with_path_native,
         #[cfg(all(feature = "desktop-shell", target_arch = "wasm32", target_os = "unknown", not(test)))]

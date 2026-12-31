@@ -1,17 +1,27 @@
 use std::path::Path;
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-use super::file_uri_from_bytes;
-use super::{OpenPathError, OpenWithReply, OpenWithRequest, PathAction, PathRequest, resolve_path, reveal_fallback_target, spawn_application, xdg_open_arg};
+use super::{file_manager_startup_id, file_uri_from_bytes};
+use super::{
+    OpenPathError, OpenWithReply, OpenWithRequest, PathAction, PathRequest,
+    build_xdg_open_path_command, resolve_path, reveal_fallback_target, spawn_application,
+};
+
+#[doc(hidden)] pub fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
+    dispatch_native_with_token(request, None)
+}
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-#[doc(hidden)] pub fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
-    crate::platform::portal::spawn(move || run_linux_portal(request))
+#[doc(hidden)] pub fn dispatch_native_with_token(
+    request: PathRequest,
+    activation_token: Option<String>,
+) -> Result<(), OpenPathError> {
+    crate::platform::portal::spawn(move || run_linux_portal(request, activation_token))
         .map_err(OpenPathError::Failed)
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-fn run_linux_portal(request: PathRequest) {
+fn run_linux_portal(request: PathRequest, activation_token: Option<String>) {
     use std::os::unix::ffi::OsStrExt;
     use std::time::Duration;
     use rune_dbus::Connection;
@@ -20,6 +30,7 @@ fn run_linux_portal(request: PathRequest) {
     let verb = request.action.verb();
     let resolved = resolve_path(&request.path);
     let display = resolved.display().to_string();
+    let token = activation_token.as_deref().filter(|t| !t.is_empty());
 
     let conn = Connection::session_timeout(RPC_TIMEOUT).ok();
 
@@ -27,7 +38,7 @@ fn run_linux_portal(request: PathRequest) {
         PathAction::Open => {
             if let Some(conn) = conn {
                 crate::platform::portal::register_app_id(&conn);
-                match open_uri_portal(&conn, &resolved, "OpenFile", RPC_TIMEOUT) {
+                match open_uri_portal(&conn, &resolved, "OpenFile", token, RPC_TIMEOUT) {
                     PortalStep::Done => { conn.close(); return; }
                     PortalStep::Failed(msg) => {
                         conn.close();
@@ -37,7 +48,7 @@ fn run_linux_portal(request: PathRequest) {
                     PortalStep::Fallback => { conn.close(); }
                 }
             }
-            if let Err(e) = spawn_xdg_open(&resolved) {
+            if let Err(e) = spawn_xdg_open(&resolved, token) {
                 eprintln!("rune: {verb}({display}): {e}");
             }
         }
@@ -45,12 +56,13 @@ fn run_linux_portal(request: PathRequest) {
             if let Some(conn) = conn {
                 if let Some(uri) = file_uri_from_bytes(resolved.as_os_str().as_bytes()) {
                     let uris = [uri.as_str()];
+                    let startup_id = file_manager_startup_id(token);
                     let showed = conn.call::<_, ()>(
                         Some("org.freedesktop.FileManager1"),
                         "/org/freedesktop/FileManager1",
                         Some("org.freedesktop.FileManager1"),
                         "ShowItems",
-                        &(&uris[..], ""),
+                        &(&uris[..], startup_id),
                         RPC_TIMEOUT,
                     );
                     if showed.is_ok() {
@@ -59,7 +71,7 @@ fn run_linux_portal(request: PathRequest) {
                     }
                 }
                 crate::platform::portal::register_app_id(&conn);
-                match open_uri_portal(&conn, &resolved, "OpenDirectory", RPC_TIMEOUT) {
+                match open_uri_portal(&conn, &resolved, "OpenDirectory", token, RPC_TIMEOUT) {
                     PortalStep::Done => { conn.close(); return; }
                     PortalStep::Failed(msg) => {
                         conn.close();
@@ -70,7 +82,7 @@ fn run_linux_portal(request: PathRequest) {
                 }
             }
             let target = reveal_fallback_target(&resolved);
-            if let Err(e) = spawn_xdg_open(&target) {
+            if let Err(e) = spawn_xdg_open(&target, token) {
                 eprintln!("rune: {verb}({display}): {e}");
             }
         }
@@ -84,16 +96,32 @@ enum PortalStep {
     Failed(String),
 }
 
+/// Builds the `options` dictionary for `org.freedesktop.portal.OpenURI.OpenFile` and
+/// `OpenDirectory`, attaching `activation_token` when a non-empty Wayland token is present.
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[doc(hidden)] pub fn open_uri_portal_options(
+    handle_token: &str,
+    activation_token: Option<&str>,
+) -> std::collections::HashMap<&'static str, rune_dbus::Value> {
+    use std::collections::HashMap;
+    use rune_dbus::Value;
+
+    let mut options = HashMap::from([("handle_token", Value::from(handle_token))]);
+    if let Some(tok) = activation_token.filter(|t| !t.is_empty()) {
+        options.insert("activation_token", Value::from(tok));
+    }
+    options
+}
+
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 fn open_uri_portal(
     conn: &rune_dbus::Connection,
     path: &Path,
     method: &str,
+    activation_token: Option<&str>,
     rpc_timeout: std::time::Duration,
 ) -> PortalStep {
-    use std::collections::HashMap;
     use std::os::fd::AsFd;
-    use rune_dbus::Value;
     use crate::platform::portal::{self, RequestError, RequestTimeouts};
 
     let file = match std::fs::File::open(path) {
@@ -102,7 +130,7 @@ fn open_uri_portal(
         Err(_) => return PortalStep::Fallback,
     };
     let token = portal::next_token("open_path");
-    let options = HashMap::from([("handle_token", Value::from(token.as_str()))]);
+    let options = open_uri_portal_options(&token, activation_token);
     let body = ("", file.as_fd(), options);
     match portal::request(
         conn,
@@ -126,23 +154,27 @@ fn open_uri_portal(
 }
 
 #[cfg(not(all(target_os = "linux", feature = "dbus")))]
-#[doc(hidden)] pub fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
+#[doc(hidden)] pub fn dispatch_native_with_token(
+    request: PathRequest,
+    activation_token: Option<String>,
+) -> Result<(), OpenPathError> {
     use std::sync::{OnceLock, mpsc};
-    static WORKER: OnceLock<Result<mpsc::Sender<PathRequest>, String>> = OnceLock::new();
+    type PathJob = (PathRequest, Option<String>);
+    static WORKER: OnceLock<Result<mpsc::Sender<PathJob>, String>> = OnceLock::new();
     let tx = WORKER
         .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<PathRequest>();
+            let (tx, rx) = mpsc::channel::<PathJob>();
             std::thread::Builder::new()
                 .name("rune-open-path".into())
                 .spawn(move || {
-                    while let Ok(req) = rx.recv() {
+                    while let Ok((req, activation_token)) = rx.recv() {
                         let verb = req.action.verb();
                         let resolved = resolve_path(&req.path);
                         let target = match req.action {
                             PathAction::Open => resolved.clone(),
                             PathAction::Reveal => reveal_fallback_target(&resolved),
                         };
-                        if let Err(e) = spawn_xdg_open(&target) {
+                        if let Err(e) = spawn_xdg_open(&target, activation_token.as_deref()) {
                             eprintln!("rune: {verb}({}): {e}", resolved.display());
                         }
                     }
@@ -152,7 +184,8 @@ fn open_uri_portal(
         })
         .as_ref()
         .map_err(|e| OpenPathError::Failed(e.clone()))?;
-    tx.send(request).map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
+    tx.send((request, activation_token))
+        .map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
 }
 
 #[doc(hidden)] pub fn dispatch_open_with_native(
@@ -188,13 +221,8 @@ fn open_uri_portal(
         .map_err(|_| OpenPathError::Failed("open_paths_with worker stopped".into()))
 }
 
-fn spawn_xdg_open(path: &Path) -> Result<(), OpenPathError> {
-    let arg = xdg_open_arg(path);
-    let mut child = std::process::Command::new("xdg-open")
-        .arg(arg)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+fn spawn_xdg_open(path: &Path, activation_token: Option<&str>) -> Result<(), OpenPathError> {
+    let mut child = build_xdg_open_path_command(path, activation_token)
         .spawn()
         .map_err(|e| OpenPathError::Failed(e.to_string()))?;
     // Reap the child so it does not linger as a zombie.
