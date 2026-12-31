@@ -1,0 +1,1 @@
+- **Input (`on_any_press` on autoscroll end):** A new mouse or touch press that ends a latched middle-click autoscroll now notifies passive `El::on_any_press` observers with its button, position, and `Tx::press_activation()`, while still consuming the press and its release so underlying targets do not activate.

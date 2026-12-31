@@ -164,12 +164,8 @@ impl RuntimeCore {
         }
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_primary_down(touch);
-        // A press ends a middle-click autoscroll, and does nothing else.
-        if self.pointer.autoscroll_press(crate::PointerButton::Primary) {
-            let _ = self.disarm_space_for_pointer(None);
-            if !touch { self.queue_press_finish_ime(); }
-            self.pointer.clear_press_clicks();
-            self.pointer.pos = Some((x, y));
+        // A press ends a middle-click autoscroll and notifies passive observers, nothing else.
+        if self.finish_autoscroll_press(crate::PointerButton::Primary, x, y, touch, starts_gesture) {
             if can_catch_scroll_drag {
                 self.interrupt_scroll_coast(None);
             }

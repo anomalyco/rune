@@ -314,7 +314,7 @@ impl RuntimeCore {
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         self.queue_press_finish_ime();
-        if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
+        if self.finish_autoscroll_press(crate::PointerButton::Secondary, x, y, touch, starts_gesture) { return; }
         let activation = (!touch).then(|| self.classify_mouse_press());
         if starts_gesture { self.queue_any_press(crate::PointerButton::Secondary, x, y, touch, activation); }
         self.release_hover_hold();

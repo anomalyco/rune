@@ -283,8 +283,8 @@ impl El {
     /// another button or pointer capture is held is ignored. Observers run before that press's
     /// normal target actions in reverse tree order (topmost live, allowed, non-exiting observer
     /// first), cannot cancel or redirect the press, and are skipped when inert, exiting, or
-    /// behind an open modal (observers inside an active modal still run). Windows with no
-    /// observer pay one cached boolean check per press.
+    /// behind an open modal (observers inside an active modal still run). A press that ends
+    /// middle-click autoscroll still fires them. With none, each press pays one cached bool check.
     ///
     /// ```
     /// # use rune::{Cx, El, Env, PointerButton, PointerEvent, Runtime, col, el};

@@ -6,7 +6,8 @@
 //! then `RATE · d^EXPONENT` points a second (measured on Desktop at a 1x raster: 29 at 20 px, 616
 //! at 80, 4,632 at 200, 11,290 at 300). Released after the pointer has left the radius, it stops;
 //! released before, it keeps scrolling until the next press of any button or any key, which it
-//! takes and nothing else hears. Wheel scrolls go on as usual meanwhile, and a pointer that leaves
+//! takes (only passive `El::on_any_press` observers still hear a press that starts a new gesture).
+//! Wheel scrolls go on as usual meanwhile, and a pointer that leaves
 //! the window keeps the speed its last position gave, as Chromium's does. The pointer shows
 //! Chromium's pan cursors. A step asks for the next frame only while it moves something, so a
 //! pointer resting inside the radius, or a viewport at its end, wakes nothing until the pointer
@@ -297,6 +298,47 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn autoscroll_held(&self) -> bool {
         self.pointer.autoscroll_held()
+    }
+
+    /// Ends an active middle-click autoscroll on a press of `button` at `(x, y)` while still
+    /// notifying passive `El::on_any_press` observers when the press starts a new gesture.
+    /// Returns `true` when autoscroll consumed the press.
+    #[inline]
+    pub(crate) fn finish_autoscroll_press(
+        &mut self,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+        touch: bool,
+        starts_gesture: bool,
+    ) -> bool {
+        if !self.pointer.autoscroll_press(button) {
+            return false;
+        }
+        self.finish_autoscroll_press_cold(button, x, y, touch, starts_gesture);
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_autoscroll_press_cold(
+        &mut self,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+        touch: bool,
+        starts_gesture: bool,
+    ) {
+        let _ = self.disarm_space_for_pointer(None);
+        if button == PointerButton::Primary && !touch {
+            self.queue_press_finish_ime();
+        }
+        self.pointer.clear_press_clicks();
+        self.pointer.pos = Some((x, y));
+        if starts_gesture {
+            let activation = (!touch).then(|| self.classify_mouse_press());
+            self.queue_any_press(button, x, y, touch, activation);
+        }
     }
 
     /// A middle press at (x, y) that no element took: autoscroll the viewports there, if one can

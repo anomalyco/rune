@@ -608,3 +608,178 @@ fn autoscroll_guards_non_finite_coords_dt_speed_and_bounds() {
     assert!(!rt.core().autoscroll_has_room((Some(id), Some(id)), (-100.0, -100.0)));
     assert!(rt.core().autoscroll_has_room((Some(id), Some(id)), (100.0, 100.0)));
 }
+
+#[test]
+fn press_ending_autoscroll_notifies_on_any_press_without_activating_target() {
+    #[derive(Default)]
+    struct St {
+        seen: Vec<(PointerButton, (f32, f32), bool, bool)>,
+        target_hits: u32,
+    }
+    fn view(_: &St, _: &mut Cx<St>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_any_press(|s: &mut St, btn, p, _| {
+                s.seen.push((btn, (p.window_x, p.window_y), p.pressing, p.touch()));
+            })
+            .child(el().key("blank").w_full().h(100.0))
+            .child(
+                el().key("target")
+                    .w_full()
+                    .h(500.0)
+                    .on_press(|s: &mut St| s.target_hits += 1)
+                    .on_secondary_press(|s: &mut St, _, _| s.target_hits += 1)
+                    .on_middle_press(|s: &mut St| s.target_hits += 1)
+                    .on_button(|s: &mut St, _, _| {
+                        s.target_hits += 1;
+                        true
+                    }),
+            )
+    }
+    let buttons = [
+        PointerButton::Primary,
+        PointerButton::Secondary,
+        PointerButton::Middle,
+        PointerButton::Back,
+        PointerButton::Forward,
+    ];
+    for button in buttons {
+        let mut rt = Runtime::new(St::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.core_mut().set_autoscroll_enabled(true);
+        rt.frame(0.0);
+        // Latch autoscroll on the blank region above the interactive target.
+        rt.button_down(100.0, 40.0, PointerButton::Middle);
+        rt.button_up(100.0, 40.0, PointerButton::Middle);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.core().autoscroll_active());
+        rt.state.seen.clear();
+        assert_eq!(rt.state.target_hits, 0);
+
+        // Dismiss autoscroll over the target: observer hears it, target does not.
+        rt.button_down(100.0, 140.0, button);
+        rt.button_up(100.0, 140.0, button);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.core().autoscroll_active(), "{button:?} must end autoscroll");
+        assert_eq!(rt.state.seen, [(button, (100.0, 140.0), true, false)], "{button:?}");
+        assert_eq!(rt.state.target_hits, 0, "{button:?} must stay consumed");
+
+        // The following press starts a clean gesture and reaches the target normally.
+        rt.state.seen.clear();
+        rt.button_down(100.0, 140.0, PointerButton::Primary);
+        rt.button_up(100.0, 140.0, PointerButton::Primary);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.seen, [(PointerButton::Primary, (100.0, 140.0), true, false)]);
+        assert_eq!(rt.state.target_hits, 1, "next press after {button:?} must reach target");
+    }
+}
+
+#[test]
+fn press_ending_autoscroll_preserves_press_activation_and_touch_has_none() {
+    use crate::PressActivation;
+    use crate::input::press_activation::{PlatformActivation, scope as activation_scope};
+
+    #[derive(Default)]
+    struct St {
+        seen: Vec<(PointerButton, bool, bool, Option<PressActivation>)>,
+        target_hits: u32,
+    }
+    fn view(_: &St, _: &mut Cx<St>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_any_press(|s: &mut St, btn, p, tx| {
+                s.seen.push((btn, p.pressing, p.touch(), tx.press_activation()));
+            })
+            .child(el().key("body").w_full().h(600.0).on_press(|s: &mut St| s.target_hits += 1))
+    }
+    let setup = |autoscroll: bool| {
+        let mut rt = Runtime::new(St::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.core_mut().set_autoscroll_enabled(autoscroll);
+        rt.window_focus(true);
+        rt.frame(0.0);
+        rt.button_down(100.0, 40.0, PointerButton::Middle);
+        rt.button_up(100.0, 40.0, PointerButton::Middle);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core().autoscroll_active(), autoscroll);
+        rt.state.seen.clear();
+        rt
+    };
+    for button in [
+        PointerButton::Primary,
+        PointerButton::Secondary,
+        PointerButton::Middle,
+        PointerButton::Back,
+    ] {
+        for (platform, expected) in [
+            (PlatformActivation::Activating, PressActivation::Activating),
+            (PlatformActivation::Ordinary, PressActivation::Ordinary),
+        ] {
+            for autoscroll in [false, true] {
+                let mut rt = setup(autoscroll);
+                {
+                    let _guard = activation_scope(platform);
+                    rt.button_down(100.0, 60.0, button);
+                }
+                rt.button_up(100.0, 60.0, button);
+                rt.frame(1.0 / 60.0);
+                assert_eq!(
+                    rt.state.seen,
+                    [(button, true, false, Some(expected))],
+                    "{button:?}, autoscroll={autoscroll}",
+                );
+            }
+        }
+    }
+
+    // A touch press ending autoscroll notifies observers with no mouse activation and no click.
+    let mut rt = setup(true);
+    rt.touch(1, crate::TouchPhase::Started, 100.0, 60.0, 0.1);
+    rt.touch(1, crate::TouchPhase::Ended, 100.0, 60.0, 0.15);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().autoscroll_active());
+    assert_eq!(rt.state.seen, [(PointerButton::Primary, true, true, None)]);
+    assert_eq!(rt.state.target_hits, 0);
+}
+
+#[test]
+fn chorded_press_ending_held_autoscroll_does_not_fire_on_any_press() {
+    #[derive(Default)]
+    struct St {
+        seen: Vec<PointerButton>,
+        target_hits: u32,
+    }
+    fn view(_: &St, _: &mut Cx<St>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_any_press(|s: &mut St, btn, _, _| s.seen.push(btn))
+            .child(
+                el().key("body")
+                    .w_full()
+                    .h(600.0)
+                    .on_press(|s: &mut St| s.target_hits += 1)
+                    .on_secondary_press(|s: &mut St, _, _| s.target_hits += 1),
+            )
+    }
+    for button in [PointerButton::Primary, PointerButton::Secondary, PointerButton::Back] {
+        let mut rt = Runtime::new(St::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.core_mut().set_autoscroll_enabled(true);
+        rt.frame(0.0);
+        rt.button_down(100.0, 40.0, PointerButton::Middle);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.core().autoscroll_held());
+        rt.state.seen.clear();
+
+        rt.button_down(100.0, 60.0, button);
+        rt.button_up(100.0, 60.0, button);
+        rt.button_up(100.0, 40.0, PointerButton::Middle);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.core().autoscroll_active(), "{button:?} must end held autoscroll");
+        assert!(rt.state.seen.is_empty(), "chorded {button:?} must not fire on_any_press");
+        assert_eq!(rt.state.target_hits, 0, "chorded {button:?} must stay consumed");
+    }
+}
