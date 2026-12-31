@@ -360,6 +360,38 @@ impl PopupBackend for WaylandBackend {
         crate::a11y_host::Adapter::windowless(wake)
     }
 
+    fn set_drop_interest(
+        &mut self,
+        id: PopupId,
+        interest: super::PopupDropInterest,
+        wake: Option<crate::Waker>,
+    ) {
+        let Some(ptr) = self.display_ptr else {
+            return;
+        };
+        let wake = wake.or_else(|| {
+            let core = std::sync::Arc::clone(self.overlay.as_ref()?);
+            Some(std::sync::Arc::new(move || core.wake_poll()))
+        });
+        crate::popup::wayland::wire::drop::set_drop_interest(ptr, self.key(id), interest, wake);
+    }
+
+    fn set_drop_feedback(&mut self, id: PopupId, feedback: Option<&crate::el::DropFeedback>) {
+        if let Some(ptr) = self.display_ptr {
+            crate::popup::wayland::wire::drop::set_drop_feedback(ptr, self.key(id), feedback);
+        }
+    }
+
+    fn finish_drop(
+        &mut self,
+        id: PopupId,
+        action: Option<rune_transfer::drag_out::DragOperation>,
+    ) {
+        if let Some(ptr) = self.display_ptr {
+            crate::popup::wayland::wire::drop::finish_drop(ptr, self.key(id), action);
+        }
+    }
+
     fn destroy(&mut self, id: PopupId) {
         if let Some(ptr) = self.display_ptr {
             crate::popup::wayland::wire::destroy_popup(ptr, self.key(id));
@@ -485,6 +517,7 @@ impl PopupBackend for WaylandBackend {
                         repeat,
                     }))
                 }
+                WirePopupEvent::FileDrop { id, step } => BackendEvent::FileDrop { id, step },
                 WirePopupEvent::SeatRemoved { seat } => BackendEvent::SeatRemoved { seat },
                 WirePopupEvent::DisplayLost => BackendEvent::DisplayLost,
             })

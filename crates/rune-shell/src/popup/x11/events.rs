@@ -137,8 +137,42 @@ impl X11PopupBackend {
                 self.handle_key_event(k.detail, k.state, false);
             }
 
+            XEvent::ClientMessage(cm) => {
+                self.handle_xdnd_client_message(&cm);
+            }
+
+            XEvent::SelectionNotify(sn) => {
+                self.handle_xdnd_selection_notify(&sn);
+            }
+
             _ => {}
         }
+    }
+
+    #[doc(hidden)] pub fn hit_windows_snapshot(&self) -> Vec<X11HitWindow> {
+        self.creation_order
+            .iter()
+            .filter_map(|id| {
+                let entry = self.popups.get(id)?;
+                if !entry.state.is_open() {
+                    return None;
+                }
+                Some(X11HitWindow {
+                    id: *id,
+                    rect: entry.state.physical_rect()?,
+                    passive: entry.state.is_passive(),
+                    scale: entry.state.scale_factor().unwrap_or(1.0),
+                })
+            })
+            .collect()
+    }
+
+    #[doc(hidden)] pub fn topmost_escape_target(&self) -> Option<PopupId> {
+        self.creation_order.iter().copied().rev().find(|id| {
+            self.popups.get(id).is_some_and(|e| {
+                e.state.is_open() && !e.state.is_passive() && e.dismiss_on_escape
+            })
+        })
     }
 
     fn handle_parent_moved(&mut self, root_xid: u32, root_origin: (i32, i32)) {

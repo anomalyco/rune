@@ -65,6 +65,10 @@ impl MacPopupMailbox {
         self.waker = waker;
     }
 
+    pub(super) fn cloned_waker(&self) -> Option<Rc<dyn Fn()>> {
+        self.waker.clone()
+    }
+
     #[doc(hidden)] pub fn next_serial(&mut self) -> u32 {
         self.next_serial = self.next_serial.wrapping_add(1).max(1);
         self.next_serial

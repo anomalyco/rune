@@ -608,6 +608,33 @@ pub(super) fn dispatch_shared_event<S: 'static>(
                 None => false,
             }
         }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        BackendEvent::FileDrop { id, step } => {
+            let (mapped, dark, srgb) = {
+                let h = get_host(state);
+                if !h
+                    .entries
+                    .get(&id)
+                    .is_some_and(|e| e.state.is_open() && !e.passive)
+                {
+                    return false;
+                }
+                (mapped_surface_geom(h, id), h.system_dark, h.srgb_blend)
+            };
+            let Some((rect, scale)) = mapped else {
+                return false;
+            };
+            let res = with_taken_content(state, get_host, id, |s, content| {
+                let m1 = content.ensure_laid_out_shared(s, rect, scale, dark, srgb, now);
+                let queued = content.file_drop(*step);
+                (queued, m1)
+            });
+            match res {
+                Some((true, m)) => finish_shared_input(state, get_host, id, rect, scale, now, m),
+                Some((false, m)) => m,
+                None => false,
+            }
+        }
         _ => false,
     }
 }

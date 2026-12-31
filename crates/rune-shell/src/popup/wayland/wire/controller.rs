@@ -28,6 +28,7 @@ use super::types::{
 use super::{CONTROLLERS, DisplaySlot, PENDING_WAKERS, RawOpenParams, drain_pending_and_wake};
 use crate::platform::layer_shell_machine::frame_callback;
 use crate::platform::wayland::drop::watch::{destroy_globals, seat_globals};
+use crate::platform::wayland::drop::wire::overlay::OverlayRegistration;
 use crate::platform::wayland::{
     drain_queue, foreign_connection_is_dead, forget_foreign_connection,
 };
@@ -38,6 +39,7 @@ use crate::window::display_queue::{DisplayQueueWatch, watch_display_queue};
     /// Declared FIRST so even if `Drop` panics mid-loop, every popup's `gpu_surface` (the first
     /// field of `PopupProxies`) drops strictly before `state`, `queue`, `globals`, and `conn`.
     #[doc(hidden)] pub popups: FxHashMap<WirePopupKey, PopupProxies>,
+    pub(super) drop_regs: FxHashMap<WirePopupKey, OverlayRegistration>,
     creation_order: Vec<WirePopupKey>,
     watch: Option<DisplayQueueWatch>,
     #[doc(hidden)] pub state: QueueState,
@@ -129,6 +131,7 @@ impl DisplayPopups {
             compositor,
             wm_base,
             popups: FxHashMap::default(),
+            drop_regs: FxHashMap::default(),
             creation_order: Vec::new(),
             watch: None,
             dead: false,
@@ -146,10 +149,12 @@ impl DisplayPopups {
     }
 
     #[doc(hidden)] pub fn has_pending(&self) -> bool {
-        !self.dead && self.queue.prepare_read().is_none()
+        !self.dead
+            && (self.queue.prepare_read().is_none()
+                || self.drop_regs.values().any(OverlayRegistration::has_pending))
     }
 
-    fn notify_display_lost_once(&mut self) {
+    pub(super) fn notify_display_lost_once(&mut self) {
         if !self.display_lost_emitted {
             self.display_lost_emitted = true;
             self.state.broadcast_event(WirePopupEvent::DisplayLost);
@@ -167,7 +172,8 @@ impl DisplayPopups {
             return self.state.take_wakers_to_fire();
         }
         self.state.flush_pending_keyboard_leaves();
-        if self.state.needs_flush {
+        self.pump_drop_regs();
+        if !self.dead && self.state.needs_flush {
             self.state.needs_flush = false;
             if self.queue.flush().is_err() && foreign_connection_is_dead(&self.conn) {
                 self.dead = true;
@@ -491,6 +497,7 @@ impl DisplayPopups {
     }
 
     fn destroy_single_popup(&mut self, key: WirePopupKey, dead: bool) {
+        self.unregister_drop_reg(key, dead);
         self.creation_order.retain(|k| *k != key);
         let staged_grab_seat = self.state.staged.remove(&key).and_then(|s| s.grab_seat);
         let grab_seat = self.state.remove_grab_entry(key).or(staged_grab_seat);
@@ -597,6 +604,7 @@ impl DisplayPopups {
     /// Destroys or abandons all live popups in reverse `creation_order` (dropping every
     /// `gpu_surface` strictly before any pending frame callback or Wayland role/surface proxy).
     fn drain_all_popups(&mut self, dead: bool) {
+        self.unregister_all_drop_regs(dead);
         let backend = self.conn.backend();
         self.state.grab_stack.clear();
         for key in self.creation_order.drain(..).rev() {

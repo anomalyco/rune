@@ -75,6 +75,8 @@ fn shared_event_target(ev: &BackendEvent) -> Option<PopupId> {
         | BackendEvent::KeyboardFocus { id, .. }
         | BackendEvent::KeyboardModifiers { id, .. } => Some(*id),
         BackendEvent::KeyboardKey(key) => Some(key.id),
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        BackendEvent::FileDrop { id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -220,6 +222,7 @@ impl PopupHost {
                     h.poll_clipboard(now);
                     h.poll_a11y_receive(now);
                     h.flush_dirty_popups(&deferred, now);
+                    h.sync_drop_targets();
                     h.sync_a11y();
                     if !h.has_retryable_frames() {
                         h.reset_frame_retry();
@@ -323,6 +326,7 @@ impl PopupHost {
                 let (more_events, rev_after, count_after) = {
                     let h = get_host(state);
                     h.flush_dirty_popups(&deferred, now);
+                    h.sync_drop_targets();
                     h.sync_a11y();
                     if !h.has_retryable_frames() {
                         h.reset_frame_retry();

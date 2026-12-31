@@ -215,6 +215,27 @@ impl PopupBackend for UnixDesktopBackend {
         crate::a11y_host::Adapter::windowless(wake)
     }
 
+    fn set_drop_interest(
+        &mut self,
+        id: PopupId,
+        interest: super::backend::PopupDropInterest,
+        wake: Option<crate::Waker>,
+    ) {
+        self.active.as_mut().set_drop_interest(id, interest, wake);
+    }
+
+    fn set_drop_feedback(&mut self, id: PopupId, feedback: Option<&crate::el::DropFeedback>) {
+        self.active.as_mut().set_drop_feedback(id, feedback);
+    }
+
+    fn finish_drop(
+        &mut self,
+        id: PopupId,
+        action: Option<rune_transfer::drag_out::DragOperation>,
+    ) {
+        self.active.as_mut().finish_drop(id, action);
+    }
+
     fn destroy(&mut self, id: PopupId) {
         self.active.as_mut().destroy(id);
     }

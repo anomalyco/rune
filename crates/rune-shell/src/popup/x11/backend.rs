@@ -22,7 +22,7 @@ use super::geometry::{
     resolve_x11_popup_geometry_with_shadow,
 };
 use super::machine::{
-    X11GrabEffect, X11GrabEvent, X11GrabState, X11HitWindow, X11PopupEffect, X11PopupEvent,
+    X11GrabEffect, X11GrabEvent, X11GrabState, X11PopupEffect, X11PopupEvent,
     X11PopupState, step_grab, step_lifecycle,
 };
 use super::surface::{X11PopupSurface, has_live_gpu, live_max_texture_dim};
@@ -159,36 +159,10 @@ impl X11PopupBackend {
         }
     }
 
-    #[doc(hidden)] pub fn hit_windows_snapshot(&self) -> Vec<X11HitWindow> {
-        self.creation_order
-            .iter()
-            .filter_map(|id| {
-                let entry = self.popups.get(id)?;
-                if !entry.state.is_open() {
-                    return None;
-                }
-                Some(X11HitWindow {
-                    id: *id,
-                    rect: entry.state.physical_rect()?,
-                    passive: entry.state.is_passive(),
-                    scale: entry.state.scale_factor().unwrap_or(1.0),
-                })
-            })
-            .collect()
-    }
-
     fn topmost_open_grabbed(&self) -> Option<(PopupId, u32)> {
         self.creation_order.iter().copied().rev().find_map(|id| {
             let entry = self.popups.get(&id)?;
             (entry.state.is_open() && entry.state.grab_attached()).then_some((id, entry.xwindow))
-        })
-    }
-
-    #[doc(hidden)] pub fn topmost_escape_target(&self) -> Option<PopupId> {
-        self.creation_order.iter().copied().rev().find(|id| {
-            self.popups.get(id).is_some_and(|e| {
-                e.state.is_open() && !e.state.is_passive() && e.dismiss_on_escape
-            })
         })
     }
 
@@ -338,6 +312,7 @@ impl X11PopupBackend {
             return;
         };
         self.window_to_id.remove(&entry.xwindow);
+        self.on_xdnd_popup_destroyed(entry.xwindow);
 
         let next_grab = self.topmost_open_grabbed();
         self.apply_grab_event(X11GrabEvent::ReleaseForPopup { id, next_grab });
@@ -750,6 +725,19 @@ impl PopupBackend for X11PopupBackend {
         self.popups
             .get(&id)
             .map_or(0.0, |e| e.effective_shadow_insets)
+    }
+
+    fn set_drop_interest(
+        &mut self,
+        id: PopupId,
+        interest: crate::popup::host::backend::PopupDropInterest,
+        _wake: Option<Waker>,
+    ) {
+        self.set_xdnd_interest(id, interest);
+    }
+
+    fn set_drop_feedback(&mut self, id: PopupId, feedback: Option<&crate::el::DropFeedback>) {
+        self.set_xdnd_feedback(id, feedback);
     }
 
     fn destroy(&mut self, id: PopupId) {

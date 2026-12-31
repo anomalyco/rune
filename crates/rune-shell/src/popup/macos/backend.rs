@@ -37,6 +37,7 @@ struct MacPopupEntry {
     shadow_insets: f32,
     grab_attached: bool,
     dismiss_on_escape: bool,
+    drop_target: Option<crate::platform::macos::drop::DropTarget>,
 }
 
 /// Native macOS `NSPanel` + Metal [`PopupBackend`] owned by [`crate::popup::PopupHost`].
@@ -151,6 +152,9 @@ impl MacPopupBackend {
         };
         self.order.retain(|live| *live != id);
         self.mailbox.borrow_mut().unregister_panel(id);
+        if entry.drop_target.take().is_some() {
+            entry.panel.clear_drag_destination();
+        }
 
         // Drive explicit `PanelLifecycle` teardown strictly in order:
         // `DropGpuSurface` -> `DetachChildWindow` (if attached) -> `OrderOutAndClosePanel`.
@@ -355,6 +359,7 @@ impl PopupBackend for MacPopupBackend {
                 shadow_insets,
                 grab_attached,
                 dismiss_on_escape: req.dismiss_on_escape,
+                drop_target: None,
             },
         );
         self.order.push(req.id);
@@ -553,12 +558,71 @@ impl PopupBackend for MacPopupBackend {
         self.entries.get(&id)?.panel.create_a11y_adapter(wake)
     }
 
+    fn set_drop_interest(
+        &mut self,
+        id: PopupId,
+        interest: crate::popup::host::backend::PopupDropInterest,
+        _wake: Option<crate::Waker>,
+    ) {
+        if !NSThread::is_main_thread() {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        if interest.is_empty() || entry.panel.is_passive() {
+            if entry.drop_target.take().is_some() {
+                entry.panel.clear_drag_destination();
+            }
+            return;
+        }
+        if entry.drop_target.is_some() {
+            return;
+        }
+        let mb = Rc::downgrade(&self.mailbox);
+        let on_step: Rc<dyn Fn()> = Rc::new(move || {
+            let waker = mb
+                .upgrade()
+                .and_then(|m| m.try_borrow().ok().and_then(|b| b.cloned_waker()));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+        entry.drop_target = entry.panel.install_drag_destination(Some(on_step));
+    }
+
+    fn set_drop_feedback(&mut self, id: PopupId, feedback: Option<&crate::el::DropFeedback>) {
+        let Some(fb) = feedback else {
+            return;
+        };
+        let Some(guard) = self.entries.get(&id).and_then(|e| e.drop_target.as_ref()) else {
+            return;
+        };
+        crate::platform::macos::drop::set_feedback_for_key(
+            guard.key,
+            fb.accepted_operations(),
+            fb.operation(),
+        );
+    }
+
     fn destroy(&mut self, id: PopupId) {
         self.run_close_lifecycle(id);
     }
 
     fn drain_events(&mut self) -> Vec<BackendEvent> {
-        self.mailbox.borrow_mut().drain()
+        let mut events = self.mailbox.borrow_mut().drain();
+        for &id in &self.order {
+            let Some(guard) = self.entries.get(&id).and_then(|e| e.drop_target.as_ref()) else {
+                continue;
+            };
+            for step in crate::platform::macos::drop::take_key(guard.key) {
+                events.push(BackendEvent::FileDrop {
+                    id,
+                    step: Box::new(step),
+                });
+            }
+        }
+        events
     }
 
     fn shutdown(&mut self) {

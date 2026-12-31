@@ -986,3 +986,7 @@ mod host_simulated_tests;
 
 #[path = "host_shared_tests.rs"]
 mod host_shared_tests;
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[path = "host_drop_tests.rs"]
+mod host_drop_tests;

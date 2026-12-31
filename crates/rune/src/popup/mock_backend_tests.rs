@@ -89,6 +89,8 @@ pub(super) struct MockShared {
     pub(super) has_waker: bool,
     pub(super) serial_guard_held: bool,
     pub(super) serial_guard_releases: usize,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub(super) drop_interests: Vec<(PopupId, super::super::host::backend::PopupDropInterest)>,
 }
 
 pub(super) struct MockBackend {
@@ -307,6 +309,15 @@ impl PopupBackend for MockBackend {
             .get(&id)
             .copied()
             .unwrap_or(0.0)
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    fn set_drop_interest(
+        &mut self,
+        id: PopupId,
+        interest: super::super::host::backend::PopupDropInterest,
+        _wake: Option<crate::Waker>,
+    ) {
+        self.shared.borrow_mut().drop_interests.push((id, interest));
     }
     fn destroy(&mut self, id: PopupId) {
         let mut s = self.shared.borrow_mut();
