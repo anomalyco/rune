@@ -90,6 +90,19 @@ fn bump_atlas_page(
         ],
     );
     bounds = union_bounds(bounds, info.rect_pt.map(|v| v * s));
+    if info.visible
+        && let Some(slop) = n.handlers.get().and_then(|h| h.rare_get()).map(|r| r.hit_slop).filter(|&e| e != [0.0; 4])
+    {
+        bounds = union_bounds(
+            bounds,
+            [
+                (info.rect_pt[0] - slop[3]) * s,
+                (info.rect_pt[1] - slop[0]) * s,
+                (info.rect_pt[2] + slop[1]) * s,
+                (info.rect_pt[3] + slop[2]) * s,
+            ],
+        );
+    }
 
     let has_round = n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some();
     let inh_i = rt.paint.inh_scratch[i];

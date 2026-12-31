@@ -267,7 +267,16 @@ pub(super) fn resting_parent_x_matches(
             .map_or(inh::DEFAULT_GROUP_RECT, |pr| paint.inh_cold_of(&paint.inh_scratch[pr]).group_rect);
         rect_pt = intersect(rect_pt, gr);
     }
-    let mut out = if for_hit { rect_pt.map(|v| (v * s) / s) } else { rect_pt };
+    let mut out = if for_hit {
+        let r = rect_pt.map(|v| (v * s) / s);
+        if let Some(slop) = n.handlers.get().and_then(|h| h.rare_get()).map(|r| r.hit_slop).filter(|&e| e != [0.0; 4]) {
+            [r[0] - slop[3], r[1] - slop[0], r[2] + slop[1], r[3] + slop[2]]
+        } else {
+            r
+        }
+    } else {
+        rect_pt
+    };
     if let Some(pr) = n.parent() {
         let c = if idx == root_i { outer_clip } else { paint.inh_clip_of(&paint.inh_scratch[pr]) };
         out = [out[0].max(c[0] / s), out[1].max(c[1] / s), out[2].min(c[2] / s), out[3].min(c[3] / s)];
