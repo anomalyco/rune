@@ -744,22 +744,42 @@ fn first_available_font_metrics(
             return Some(builder.font_metrics[run.metrics_index as usize]);
         }
     }
+    matched_face_metrics(&matched, style.variations, style.font_size)
+}
+
+/// Resolves unrounded scaled [`FontMetrics`] for the first matching face in `families`.
+pub(crate) fn resolve_face_metrics(
+    collection: &FontCollection,
+    families: &FamilyStack,
+    attrs: Attributes,
+    variations: &[Variation],
+    font_size: f32,
+) -> Option<FontMetrics> {
+    let matched = collection.first_matching_face(families, attrs)?;
+    matched_face_metrics(&matched, variations, font_size)
+}
+
+fn matched_face_metrics(
+    matched: &crate::fonts::collection::MatchedFace,
+    variations: &[Variation],
+    font_size: f32,
+) -> Option<FontMetrics> {
     if crate::fonts::WEB_PLATFORM_TEXT {
-        return Some(super::platform_font_metrics(style.font_size));
+        return Some(super::platform_font_metrics(font_size));
     }
     let font_ref = FontRef::from_index(matched.face.blob().data(), matched.face.index()).ok()?;
     let synth_vars = matched.synthesis.variation_settings();
     let mut coords = Vec::new();
-    if !synth_vars.is_empty() || !style.variations.is_empty() {
-        let mut settings = Vec::with_capacity(synth_vars.len() + style.variations.len());
+    if !synth_vars.is_empty() || !variations.is_empty() {
+        let mut settings = Vec::with_capacity(synth_vars.len() + variations.len());
         settings.extend(synth_vars.iter().map(|&(tag, val)| (Tag::new(tag), val)));
-        settings.extend(style.variations.iter().map(|v| (Tag::new(v.tag), v.value)));
+        settings.extend(variations.iter().map(|v| (Tag::new(v.tag), v.value)));
         if font_ref.normalize_coords(&settings, &mut coords).is_err() {
             coords.clear();
         }
     }
-    let m = font_ref.scaled_metrics(Some(style.font_size), &coords);
-    Some(crate::engine::font_metrics_from_scaled(&m, style.font_size))
+    let m = font_ref.scaled_metrics(Some(font_size), &coords);
+    Some(crate::engine::font_metrics_from_scaled(&m, font_size))
 }
 
 #[cfg(test)]

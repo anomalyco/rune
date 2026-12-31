@@ -1,0 +1,1 @@
+- Fixed `El::text_box_trim` on empty labels and text inputs to use the resolved root font's metrics (ascent, descent, cap height, and x-height) instead of the `0.8` / `0.2` fallback, so clearing the last character no longer shifts the element's height (#13804).

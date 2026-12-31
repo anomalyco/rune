@@ -343,3 +343,75 @@ fn text_box_trim_two_fonts_baseline_hit_test_and_input() {
     rt.frame(0.0);
     assert!((rect_of(&rt, "dyn")[3] - sans_cap).abs() <= tol);
 }
+
+#[test]
+fn text_box_trim_empty_keeps_font_height() {
+    struct State {
+        edit: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(13.0, 400.0).lh(24.0);
+        let mono = TextStyle::new(16.0, 400.0).lh(28.0).mono();
+        let field = |k: &'static str| {
+            text_input(&s.edit, style)
+                .key(k)
+                .w(120.0)
+                .text_box_trim(TextBoxTrim::Both)
+        };
+        col()
+            .items_start()
+            .child(text(s.edit.text.to_string()).key("label").font(style).text_box_trim(TextBoxTrim::Both))
+            .child(
+                text(s.edit.text.to_string())
+                    .key("label_cap")
+                    .font(style)
+                    .text_box_trim(TextBoxTrim::Both)
+                    .text_box_edge(TextBoxOver::Cap, TextBoxUnder::Alphabetic),
+            )
+            .child(
+                text(s.edit.text.to_string())
+                    .key("label_mono_ex")
+                    .font(mono)
+                    .text_box_trim(TextBoxTrim::Both)
+                    .text_box_edge(TextBoxOver::Ex, TextBoxUnder::Alphabetic),
+            )
+            .child(field("single").single_line())
+            .child(field("multi"))
+            .child(field("placeholder").single_line().placeholder("Name", crate::Color::WHITE))
+            .child(text("Below").key("below").font(style))
+    }
+
+    let keys = ["label", "label_cap", "label_mono_ex", "single", "multi", "placeholder"];
+    let tol_px = 1.0 / 32.0;
+    for scale in [1.0, 1.5, 2.0] {
+        let mut rt = Runtime::with_text(
+            State { edit: TextEdit::new("Read") },
+            view,
+            (400.0, 400.0),
+            Env::new(true, scale),
+            make_text_system(),
+        );
+        rt.frame(0.0);
+        let filled: Vec<f32> = keys.iter().map(|k| rect_of(&rt, k)[3] * scale).collect();
+        let below_y = rect_of(&rt, "below")[1] * scale;
+
+        rt.state.edit = TextEdit::new("");
+        rt.invalidate();
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        for (k, before) in keys.iter().zip(filled) {
+            let after = rect_of(&rt, k)[3] * scale;
+            assert!(
+                (before - after).abs() <= tol_px,
+                "{scale}x {k}: filled {before} px vs empty {after} px"
+            );
+        }
+        let below_after = rect_of(&rt, "below")[1] * scale;
+        assert!(
+            (below_y - below_after).abs() <= tol_px,
+            "{scale}x below shifted: {below_y} px -> {below_after} px"
+        );
+    }
+}
