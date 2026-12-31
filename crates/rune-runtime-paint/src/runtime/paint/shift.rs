@@ -555,6 +555,8 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
     let vis_clip = pinh_paint_clip;
     let (mode, edge_clipped) = if stationary_fade && shift_x == 0.0 && shift_y == 0.0 && vp_edges == 0 && !contain_plan.contain_x_shifted && !has_scroll_err {
         (contain::stationary_fade_mode(r, sr, is_offscreen), false)
+    } else if layers::rounded_layer_keeps_outer_mask(sr.flags, pcold.rounded, vis_clip) {
+        return None;
     } else if (sr.flags & ANY_SEEN) == 0 {
         if (moving.rounded_changed && !moving_inh::offscreen_rounded_ok(rt, sr, old_entering_cold, old_cold, pcold, old_outer_paint_clip, vis_clip))
             || !offscreen_still_hidden(rt, i, r, sr, vis_clip, vp, vp_edges, fade_origin_changed, ddx_px, ddy_px)
@@ -574,9 +576,8 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
             || (recompute_drawn_y && (sr.flags & HAS_UNBOXED_SHAPE) != 0)
             || ((sr.flags & INNER_ROUND) != 0 && (sr.flags & HAS_TEXT_FADE) != 0)
             || reclip_blocked
-            || ((sr.flags & INNER_CLIP) != 0
-                && ((pcold.rounded.is_some() && (sr.flags & HAS_LAYER) != 0)
-                    || ((sr.flags & CLIP_HIT) != 0 && (shift_x != ddx_px || shift_y != ddy_px))))
+            || ((sr.flags & (INNER_CLIP | CLIP_HIT)) == (INNER_CLIP | CLIP_HIT)
+                && (shift_x != ddx_px || shift_y != ddy_px))
         { return None; }
         let edge_clipped = if contain::visible_safe_bounds(
             sr, pcold, old_entering_cold.rounded, (prev_vp, vp),

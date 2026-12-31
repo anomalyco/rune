@@ -662,3 +662,220 @@ fn scroll_inside_scale_fails_closed_strict() {
         }
     }
 }
+
+fn assert_inh_clips_exact<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
+    for idx in 0..rt.paint.inh_scratch.len() {
+        let c1 = rt.paint.inh_clip_of(&rt.paint.inh_scratch[idx]);
+        let c2 = fresh.paint.inh_clip_of(&fresh.paint.inh_scratch[idx]);
+        let p1 = rt.paint.inh_paint_clip_of(&rt.paint.inh_scratch[idx]);
+        let p2 = fresh.paint.inh_paint_clip_of(&fresh.paint.inh_scratch[idx]);
+        assert_eq!(c1.map(f32::to_bits), c2.map(f32::to_bits), "{label}: node {idx} inh clip diverged: {c1:?} vs {c2:?}");
+        assert_eq!(p1.map(f32::to_bits), p2.map(f32::to_bits), "{label}: node {idx} inh paint_clip diverged: {p1:?} vs {p2:?}");
+    }
+}
+
+#[test]
+fn inset_horizontal_scroll_under_rounded_clip_keeps_ancestor_clip_strict() {
+    fn view(&radius: &f32, _: &mut Cx<f32>) -> El {
+        el().size(240.0, 64.0).child(
+            el().key("frame")
+                .size(180.0, 32.0)
+                .clip_rounded(radius)
+                .child(
+                    row()
+                        .key("vp")
+                        .absolute(0.0, 4.0)
+                        .size(180.0, 22.0)
+                        .scroll_x()
+                        .child(el().key("item-0").size(80.0, 22.0).shrink_by(0.0))
+                        .child(
+                            el().key("item-1")
+                                .size(80.0, 22.0)
+                                .shrink_by(0.0)
+                                .child(el().key("box-1").size(32.0, 12.0).fill(Color::WHITE)),
+                        )
+                        .child(
+                            row()
+                                .key("item-2")
+                                .size(80.0, 22.0)
+                                .shrink_by(0.0)
+                                .opacity(0.8)
+                                .child(el().size(18.0, 12.0).fill(rgb(0.4, 0.7, 0.9)))
+                                .child(el().size(18.0, 12.0).fill(rgb(0.9, 0.5, 0.3))),
+                        )
+                        .child(el().key("item-3").size(80.0, 22.0).shrink_by(0.0)),
+                ),
+        )
+    }
+
+    for spatial in [false, true] {
+        let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(spatial);
+        for scale in [1.0f32, 2.0] {
+            for radius in [0.0f32, 8.0] {
+                let mut strict = Runtime::new(radius, view, (240.0, 64.0), Env::new(true, scale));
+                let mut copy = Runtime::new(radius, view, (240.0, 64.0), Env::new(true, scale));
+                let mut fresh = Runtime::new(radius, view, (240.0, 64.0), Env::new(true, scale));
+                strict.set_paint_keep_strict(true);
+                for r in [&mut strict, &mut copy, &mut fresh] {
+                    r.frame(0.0);
+                }
+                if radius > 0.0 && !spatial {
+                    let vp = node_idx_by_key(&strict, "vp");
+                    let vh = strict.paint.inh_scratch[vp];
+                    let (mask, _) = strict.paint.inh_cold_of(&vh).rounded
+                        .expect("inset scroll_x must retain ancestor rounded mask");
+                    let pc = strict.paint.inh_paint_clip_of(&vh);
+                    assert_ne!(
+                        crate::runtime::rect::intersect(pc, mask),
+                        mask,
+                        "scale={scale}: inset scroll_x paint_clip must cut ancestor rounded mask"
+                    );
+                    let item1 = node_idx_by_key(&strict, "item-1");
+                    assert_ne!(
+                        strict.paint.keep.or_init().shift[item1].flags & HAS_LAYER,
+                        0,
+                        "scale={scale}: item-1 must open the rounded-clip wrapper layer"
+                    );
+                }
+                copy.set_paint_keep_copies(true);
+                let mut saw_child_reuse = false;
+                let deltas = std::iter::repeat_n(-7.5f32, 16).chain(std::iter::repeat_n(7.5, 4));
+                for (step, dx) in deltas.enumerate() {
+                    for r in [&mut strict, &mut copy, &mut fresh] {
+                        r.wheel_xy(40.0, 12.0, dx, 0.0);
+                    }
+                    strict.frame(1.0 / 60.0);
+                    copy.frame(1.0 / 60.0);
+                    fresh.paint.keep.or_insert().off_once = true;
+                    fresh.frame(1.0 / 60.0);
+
+                    let label = format!("inset_scroll_x spatial={spatial} scale={scale} r={radius} step={step}");
+                    assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+                    assert_bit_exact(&copy, &fresh, &label);
+                    assert_inh_clips_exact(&copy, &fresh, &label);
+                    #[cfg(debug_assertions)]
+                    if radius > 0.0 && !spatial {
+                        let item1 = node_idx_by_key(&strict, "item-1");
+                        let box1 = node_idx_by_key(&strict, "box-1");
+                        let sk = strict.paint.keep.or_init();
+                        assert!(sk.verify_shift[item1].is_none(), "{label}: wrapper layer item-1 must not shift-reuse");
+                        if sk.verify_shift[box1].is_some_and(|p| p.mode == ShiftMode::Visible) {
+                            saw_child_reuse = true;
+                        }
+                    }
+                }
+                #[cfg(debug_assertions)]
+                if radius > 0.0 && !spatial {
+                    assert!(saw_child_reuse, "scale={scale}: child inside wrapper layer should still shift-reuse");
+                }
+                let _ = saw_child_reuse;
+            }
+        }
+    }
+}
+
+#[test]
+fn inset_vertical_scroll_under_rounded_clip_keeps_ancestor_clip_strict() {
+    fn view(&radius: &f32, _: &mut Cx<f32>) -> El {
+        el().size(64.0, 240.0).child(
+            el().key("frame")
+                .size(32.0, 180.0)
+                .clip_rounded(radius)
+                .child(
+                    col()
+                        .key("vp")
+                        .absolute(4.0, 0.0)
+                        .size(22.0, 180.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(el().key("item-0").size(22.0, 80.0).shrink_by(0.0))
+                        .child(
+                            el().key("item-1")
+                                .size(22.0, 80.0)
+                                .shrink_by(0.0)
+                                .child(el().key("box-1").size(12.0, 32.0).fill(Color::WHITE)),
+                        )
+                        .child(el().key("item-2").size(22.0, 80.0).shrink_by(0.0))
+                        .child(el().key("item-3").size(22.0, 80.0).shrink_by(0.0)),
+                ),
+        )
+    }
+
+    for spatial in [false, true] {
+        let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(spatial);
+        for scale in [1.0f32, 2.0] {
+            for radius in [0.0f32, 8.0] {
+                let mut strict = Runtime::new(radius, view, (64.0, 240.0), Env::new(true, scale));
+                let mut copy = Runtime::new(radius, view, (64.0, 240.0), Env::new(true, scale));
+                let mut fresh = Runtime::new(radius, view, (64.0, 240.0), Env::new(true, scale));
+                strict.set_paint_keep_strict(true);
+                for r in [&mut strict, &mut copy, &mut fresh] {
+                    r.set_wheel_glide(false);
+                    r.frame(0.0);
+                }
+                copy.set_paint_keep_copies(true);
+                let deltas = std::iter::repeat_n(-7.5f32, 16).chain(std::iter::repeat_n(7.5, 4));
+                for (step, dy) in deltas.enumerate() {
+                    for r in [&mut strict, &mut copy, &mut fresh] {
+                        r.wheel_xy(12.0, 40.0, 0.0, dy);
+                    }
+                    strict.frame(1.0 / 60.0);
+                    copy.frame(1.0 / 60.0);
+                    fresh.paint.keep.or_insert().off_once = true;
+                    fresh.frame(1.0 / 60.0);
+
+                    let label = format!("inset_scroll_y spatial={spatial} scale={scale} r={radius} step={step}");
+                    assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+                    assert_bit_exact(&copy, &fresh, &label);
+                    assert_inh_clips_exact(&copy, &fresh, &label);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inset_layout_shift_under_rounded_clip_keeps_ancestor_clip_strict() {
+    fn view(&lead: &f32, _: &mut Cx<f32>) -> El {
+        el().size(240.0, 64.0).child(
+            el().size(180.0, 32.0).clip_rounded(8.0).child(
+                row()
+                    .absolute(0.0, 4.0)
+                    .size(180.0, 22.0)
+                    .clip_soft(0.0)
+                    .child(el().key("lead").size(lead, 22.0).shrink_by(0.0))
+                    .child(
+                        el().key("item")
+                            .size(60.0, 22.0)
+                            .shrink_by(0.0)
+                            .child(el().key("box").size(24.0, 12.0).fill(Color::WHITE)),
+                    ),
+            ),
+        )
+    }
+
+    for spatial in [false, true] {
+        let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(spatial);
+        let mut strict = Runtime::new(40.0, view, (240.0, 64.0), Env::new(true, 2.0));
+        let mut copy = Runtime::new(40.0, view, (240.0, 64.0), Env::new(true, 2.0));
+        let mut fresh = Runtime::new(40.0, view, (240.0, 64.0), Env::new(true, 2.0));
+        strict.set_paint_keep_strict(true);
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.frame(0.0);
+        }
+        copy.set_paint_keep_copies(true);
+        for (step, lead) in [48.0f32, 56.0, 64.0, 52.0, 36.0].into_iter().enumerate() {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update(|w, _| *w = lead);
+            }
+            strict.frame(1.0 / 60.0);
+            copy.frame(1.0 / 60.0);
+            fresh.paint.keep.or_insert().off_once = true;
+            fresh.frame(1.0 / 60.0);
+
+            let label = format!("inset_layout_shift spatial={spatial} step={step}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+            assert_bit_exact(&copy, &fresh, &label);
+            assert_inh_clips_exact(&copy, &fresh, &label);
+        }
+    }
+}
