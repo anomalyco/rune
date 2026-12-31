@@ -78,6 +78,13 @@ pub(super) fn flush_hidden_windows() {
     mut send: impl FnMut(crate::quit::Event) -> Vec<crate::quit::Effect>,
 ) -> bool {
     let no_main = !hosts.iter().flatten().any(|h| h.keeps_loop() && !h.finished());
+    if !no_main {
+        for host in hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.reap_if_orphaned_owner();
+            }
+        }
+    }
     if no_main && run_quit {
         for host in hosts.iter_mut().flatten() {
             if host.finished() { host.cancel_menus(); }

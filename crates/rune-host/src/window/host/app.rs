@@ -17,6 +17,7 @@ use crate::runtime::{AppDriver, RuntimeCore};
 use crate::window::DriverBridge;
 use crate::window::shell_hooks::ShortcutsGuard;
 
+mod peer;
 mod typed;
 
 #[doc(hidden)] pub use typed::TypedWindowApp;
@@ -258,6 +259,12 @@ pub(super) fn memory_warning_app_with_drop(
     fn sync_shared_state(&mut self) -> bool;
     fn has_pending_shared_windows(&self) -> bool;
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
+    /// Whether this primary host's app still has live keep-alive shared peer windows.
+    fn has_live_shared_peers(&self) -> bool { false }
+    /// Records that this window's native menu bar now takes menu picks.
+    fn set_menu_focus(&self, _focused: bool) {}
+    /// Clears menu focus if this peer still owns the focused menu target.
+    fn clear_menu_focus(&self) {}
     fn close_shared(&mut self);
     fn has_compositor(&self) -> bool;
     fn compositor_supports_cpu(&self) -> bool;

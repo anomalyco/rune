@@ -254,3 +254,69 @@ fn shared_island_runtime_drains_shared_window_and_runs_on_close_once() {
     assert_eq!(primary.state.borrow().value, 99);
     assert!(notifications.get() > before);
 }
+
+#[test]
+fn shared_island_runtime_forwards_shared_window_spec_overrides_and_hooks() {
+    let app = App::new(AppSpec::new("Main", (400.0, 300.0), PopState::default, main_view));
+    let wake: crate::Waker = Arc::new(|| {});
+    let (rt, shared, _, _, spec_fonts) = crate::platform::web_math::start_web_runtime(
+        app,
+        (400.0, 300.0),
+        Env::new(false, 1.0),
+        wake.clone(),
+        wake.clone(),
+    );
+    let defaults = SharedIslandDefaults {
+        fonts: spec_fonts,
+        families: ("", ""),
+        srgb_blend: false,
+        test_id_attribute: None,
+        web_automation: false,
+        keep_awake: false,
+        inhibit_shortcuts: false,
+        cpu_first: crate::CpuFirst::Auto,
+        web_idle_surface_reconfigure: None,
+        whole_frames: false,
+        prewarm_effects: crate::PrewarmEffects::NONE,
+    };
+    let primary = SharedIslandRuntime::from_primary(
+        rt,
+        shared,
+        defaults,
+        #[cfg(debug_assertions)]
+        None,
+    );
+    let mut spec = SharedWindowSpec::new("tools", "Tools", (320.0, 240.0), popup_view)
+        .color_scheme(crate::ColorScheme::Dark)
+        .wheel_glide(false)
+        .in_window_popup_menus(true)
+        .modifier_keys()
+        .tab_visits_controls(true)
+        .on_popup_menu(|s: &mut PopState, _req, _tx| s.value += 1)
+        .on_field_menu(|s: &mut PopState, _req, _tx| s.value += 10)
+        .on_file_drag(|s: &mut PopState, active, _tx| {
+            if active {
+                s.value += 100;
+            }
+        });
+    let (state, defs) = primary.sibling_blueprint();
+    let (mut popup_rt, _obs) = SharedIslandRuntime::start_shared_window(
+        state,
+        defs,
+        &mut spec,
+        (320.0, 240.0),
+        Env::new(false, 1.0),
+        wake,
+    );
+    assert_eq!(popup_rt.rt().host.color_scheme, crate::ColorScheme::Dark);
+    assert!(!popup_rt.rt().wheel_glide());
+    assert!(popup_rt.rt().in_window_popup_menus());
+    assert!(popup_rt.rt().modifier_keys());
+    assert!(popup_rt.rt().kbd.tab_visits_controls);
+    popup_rt.with_driver(&mut |core, driver| {
+        assert!(driver.has_on_popup_menu());
+        assert!(driver.has_on_field_menu());
+        assert!(driver.has_on_file_drag());
+        assert!(core.drop_target_kinds_all().0);
+    });
+}

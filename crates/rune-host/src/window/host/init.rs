@@ -657,6 +657,8 @@ impl Host {
             mac_chores: Default::default(),
             ends_app: false,
             closed_for_quit_cleanup: false,
+            retired_app_owner: false,
+            peer_guard: None,
             turn: any_host::Turn::Between,
             a11y_turn: super::events::A11yTurnState::default(),
             _incoming: incoming,

@@ -54,12 +54,14 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn show(&mut self, event_loop: &ActiveEventLoop) {
+        if self.retired_app_owner { return; }
         if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.invalidate_gpu_meta(); }
         if self.launcher() { self.reveal_launcher(event_loop); return; }
         self.reveal(event_loop, Reveal::Show, None);
     }
 
     #[doc(hidden)] pub fn open(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
+        if self.retired_app_owner { return; }
         if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.invalidate_gpu_meta(); }
         if self.launcher() { self.reveal_launcher(event_loop); return; }
         // Always read and clear the process's initial startup token env on the first window so
@@ -326,7 +328,7 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn focus(&mut self, event_loop: &ActiveEventLoop) {
-        if self.inspect_background_locked() {
+        if self.retired_app_owner || self.inspect_background_locked() {
             return;
         }
         #[cfg(target_os = "macos")]

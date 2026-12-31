@@ -675,7 +675,6 @@ impl ErasedAndroidPage {
             )
         ))]
         let inspect_deny_input = spec.options.is_inspect_input_denied();
-        let color_scheme = spec.color_scheme;
         let inhibit_shortcuts = spec.inhibit_shortcuts;
         handle.seed_inhibit_shortcuts(inhibit_shortcuts);
         let on_close_request = spec.on_close_request;
@@ -688,6 +687,7 @@ impl ErasedAndroidPage {
             .on_ready
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as OnWindow);
         let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
+        let color_scheme = spec.color_scheme.unwrap_or(defaults.color_scheme);
         let present_mode = match (spec.present_mode, spec.vsync) {
             (Some(mode), _) => Some(mode),
             (None, Some(_)) => None,

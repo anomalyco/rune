@@ -111,7 +111,12 @@ struct SharedHostFinish {
     #[allow(clippy::type_complexity)]
     on_created: Option<Box<dyn FnOnce(WindowHandle) + Send>>,
     #[allow(clippy::type_complexity)]
+    on_window: Option<crate::app::OnWindow>,
+    #[allow(clippy::type_complexity)]
+    on_window_released: Option<crate::app::OnWindow>,
+    #[allow(clippy::type_complexity)]
     on_ready: Option<Box<dyn FnMut(&WindowHandle) + Send>>,
+    keep_app_alive: bool,
 }
 
 #[inline(never)]
@@ -236,9 +241,16 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
     let _ = (ambient_period, unfocused_period);
     let on_created_erased: Option<Box<dyn FnOnce(WindowHandle)>> =
         p.on_created.map(|f| Box::new(f) as Box<dyn FnOnce(WindowHandle)>);
+    let on_window_erased: Option<crate::app::OnWindow> = p.on_window;
+    let on_window_released_erased: Option<crate::app::OnWindow> = p.on_window_released;
     let on_ready_erased: Option<crate::app::OnWindow> =
         p.on_ready.map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
-    let hooks = crate::window::geometry::WindowHooks::new(on_created_erased, None, None, on_ready_erased);
+    let hooks = crate::window::geometry::WindowHooks::new(
+        on_created_erased,
+        on_window_erased,
+        on_window_released_erased,
+        on_ready_erased,
+    );
     let defaults = p.defaults;
     let app = app_overlay_defaults(&defaults);
     let overlay_defaults = crate::overlay::OverlayDefaults {
@@ -322,7 +334,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             open_at_start: true,
             fit_height: p.fit_content_height,
             float_on_open: false,
-            app_id: None,
+            app_id: defaults.app_id.clone(),
             flash_wait: None,
             transient: p.transient,
             open_inactive: p.open_inactive,
@@ -333,7 +345,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             initial_gpu: None,
             gpu_pool: prep.gpu_pool,
             wayland: prep.wayland,
-            keeps_loop: false,
+            keeps_loop: p.keep_app_alive,
             incoming: IncomingListeners::default(),
         },
     )
@@ -398,6 +410,9 @@ impl Host {
         cx: crate::window::Start<'_>,
     ) -> Self {
         let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
+        let color_scheme = spec.color_scheme.unwrap_or(defaults.color_scheme);
+        let keep_app_alive = spec.keep_app_alive;
+        let live_peer_count = Arc::clone(&defaults.live_peer_count);
         let extract_startup_token =
             should_extract_startup_token(spec.macos_window.launcher, true, spec.options.visible);
         let prep = prepare_shared_host(&spec.key, handle, cx, extract_startup_token, spec.size, &args);
@@ -406,7 +421,14 @@ impl Host {
         prep.native_handle.bind_update_sink(defaults.owner_app_id, &shared);
         let shortcuts =
             ShortcutsGuard::attach(&shared, prep.prepared.waker.clone(), false, prep.wayland);
-        let menus = crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false);
+        let mut menus = if keep_app_alive
+            && let Some(owner) = defaults.owner_shared_weak::<S>().and_then(|weak| weak.upgrade())
+        {
+            owner.register_menu_peer(&shared.core);
+            crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&owner, false)
+        } else {
+            crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false)
+        };
         // Bind `on_frame_drawn` before `frame` so unwind drops `frame` first.
         let (on_frame_drawn, frame) =
             take_shared_frame_config_parts(&mut spec, &defaults, prep.native_handle.key());
@@ -428,6 +450,7 @@ impl Host {
             spec.options.borderless,
             defaults.trackpad_momentum,
         );
+        menus.sync_app_menu_title(&mut shared_rt.core);
         let comp = spec.take_compositor();
         let turn_scope = shared_rt.take_turn_scope();
         let typed: Box<dyn WindowApp> = Box::new(TypedWindowApp {
@@ -468,7 +491,15 @@ impl Host {
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state: None,
         });
-        finish_shared_host(
+        let on_window = spec
+            .on_window
+            .take()
+            .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
+        let on_window_released = spec
+            .on_window_released
+            .take()
+            .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
+        let mut host = finish_shared_host(
             typed,
             SharedHostFinish {
                 prep,
@@ -493,7 +524,7 @@ impl Host {
                 transient: spec.transient,
                 chrome: spec.chrome,
                 titlebar: spec.titlebar,
-                color_scheme: spec.color_scheme,
+                color_scheme,
                 inhibit_shortcuts: spec.inhibit_shortcuts,
                 window_backdrop: spec.window_backdrop,
                 resize_anchor: spec.resize_anchor,
@@ -503,8 +534,17 @@ impl Host {
                 keep_running: spec.keep_running,
                 prewarm_shaders: spec.prewarm_shaders,
                 on_created: spec.on_created,
+                on_window,
+                on_window_released,
                 on_ready: spec.on_ready,
+                keep_app_alive,
             },
-        )
+        );
+        if keep_app_alive {
+            host.peer_guard = Some(
+                crate::app::shared_runtime::SharedPeerGuard::new(&live_peer_count),
+            );
+        }
+        host
     }
 }

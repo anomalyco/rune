@@ -63,6 +63,8 @@ pub mod window {
         use exit::{prepare_fast_exit_wayland_with, run_display_close};
         #[path = "app_events_tests.rs"]
         mod tests;
+        #[path = "app_events_peer_tests.rs"]
+        mod peer_tests;
         #[path = "quit_request_tests.rs"]
         mod quit_request_tests;
         #[path = "quit_cleanup_tests.rs"]

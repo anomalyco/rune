@@ -28,6 +28,8 @@ impl<S: 'static> Default for SharedWindowQueue<S> {
     island_updates: Mutex<std::collections::HashMap<u64, std::collections::VecDeque<Update<S>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     pending_window_updates: Mutex<Vec<std::sync::Weak<crate::window::handle::NativeWindow>>>,
+    /// Focused peer target and live peer wakers sharing this app's native menu hub.
+    pub(super) menu_routing: Mutex<super::menu_target::MenuRouting<S>>,
 }
 
 impl<S: 'static> Default for Shared<S> {
@@ -43,6 +45,7 @@ impl<S: 'static> Default for Shared<S> {
             island_updates: Mutex::default(),
             #[cfg(not(target_arch = "wasm32"))]
             pending_window_updates: Mutex::default(),
+            menu_routing: Mutex::default(),
         }
     }
 }
@@ -264,6 +267,7 @@ impl<S: 'static> Shared<S> {
         self.close_shared_windows();
         #[cfg(not(target_arch = "wasm32"))]
         self.purge_pending_window_updates();
+        self.clear_menu_routing();
         drop((dropped_updates, dropped_islands));
     }
 

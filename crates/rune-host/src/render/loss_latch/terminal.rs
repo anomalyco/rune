@@ -151,14 +151,15 @@ impl TerminalLoss {
     /// Detaches before an intentional clean GPU drop (`release_gpu_when_closed`, normal quit, or
     /// an overlay dropping its own device) so wgpu's drop-triggered `DeviceLostReason::Destroyed`
     /// never falsely latches, while preserving `Destroyed` detection on sibling `Terminal` owners
-    /// still sharing the `Gpu`. Without a device, a healthy latch detaches outright: only a window
-    /// host passes `None`; an overlay without a device leaves the app's shared latch armed.
+    /// still sharing the `Gpu`. Without a device, a healthy latch detaches only when no GPU
+    /// callbacks hold a registration of it, so closing a GPU-less or parked-only window never
+    /// disarms a sibling window's shared latch.
     #[doc(hidden)] pub fn prepare_clean_gpu_drop(&self, gpu: Option<&Arc<Gpu>>) {
         let Some(latch) = &self.latch else { return };
         if let Some(gpu) = gpu {
             let is_last = Arc::strong_count(gpu) == 1;
             gpu.prepare_clean_drop_for(latch, is_last);
-        } else if !latch.is_failed() {
+        } else if !latch.is_failed() && latch.attached_gpus() == 0 {
             latch.detach();
         }
     }

@@ -58,8 +58,8 @@ pub(super) fn drain_pending_window_txs<S: 'static>(rt: &mut Runtime<S>) -> bool 
             continue;
         }
         let Some(f) = req.take() else { continue };
-        if key == primary_key {
-            if !rt.window_closed() && !rt.quitted() {
+        if key == primary_key && !rt.window_closed() {
+            if !rt.quitted() {
                 run_tx_without_drain(rt, f);
                 delivered = true;
             }

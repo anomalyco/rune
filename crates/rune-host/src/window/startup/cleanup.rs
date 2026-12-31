@@ -87,13 +87,18 @@ impl Windows {
             self.input_source_watch.shutdown();
             self.clock_watch.shutdown();
         }
+        if !no_main && !exiting {
+            for host in self.hosts.iter_mut().flatten() {
+                host.reap_if_orphaned_owner();
+            }
+        }
         let closed_overlays: Vec<usize> = if !(no_main && fast_exit) {
             self.hosts
                 .iter()
                 .enumerate()
                 .filter_map(|(i, h)| {
                     h.as_ref()
-                        .filter(|h| h.finished() && !h.keeps_loop() && h.key().is_none())
+                        .filter(|h| h.finished() && !h.keeps_loop() && h.key().is_none() && !h.is_retired_owner())
                         .map(|_| i)
                 })
                 .collect()

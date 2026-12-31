@@ -620,8 +620,9 @@ impl<S: 'static> App<S> {
     /// Closing the secondary window drops only that window without dropping `S` or closing the
     /// primary window (so it can be opened again later with [`Tx::open_shared_window`] or
     /// [`AppHandle::open_shared_window`]); opt into hide-on-close with
-    /// [`SharedWindowSpec::keep_running`](crate::SharedWindowSpec::keep_running). It never keeps
-    /// the app running alone.
+    /// [`SharedWindowSpec::keep_running`](crate::SharedWindowSpec::keep_running). It does not
+    /// keep the app running alone unless
+    /// [`SharedWindowSpec::keep_app_alive`](crate::SharedWindowSpec::keep_app_alive) is set.
     pub fn shared_window(&mut self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
         let shared_state = self
             .shared_state

@@ -81,7 +81,7 @@
     use std::sync::{Arc, Weak};
 
     use crate::app::Shared;
-    use crate::native_menu::hub::{HubCore, MenusHubExt, Presence, enqueue_core};
+    use crate::native_menu::hub::{HubCore, MenusHubExt, enqueue_core};
     use crate::native_menu::MenuError;
 
     use super::hooks;
@@ -93,8 +93,7 @@
 
     impl MenuGuard {
         #[doc(hidden)] pub fn attach<S: 'static>(shared: &Arc<Shared<S>>, headless: bool) -> Self {
-            crate::sync::lock_unpoisoned(&shared.menus.hub().core.state).presence =
-                Presence::Running { headless };
+            crate::sync::lock_unpoisoned(&shared.menus.hub().core.state).attach_guard(headless);
             Self {
                 core: Arc::downgrade(&shared.menus.hub().core),
                 synced_app_menu_title_gen: 0,
@@ -184,9 +183,7 @@
     impl Drop for MenuGuard {
         fn drop(&mut self) {
             if let Some(core) = self.core.upgrade() {
-                let mut state = crate::sync::lock_unpoisoned(&core.state);
-                state.presence = Presence::Absent;
-                state.clear();
+                let _last = crate::sync::lock_unpoisoned(&core.state).detach_guard();
             }
         }
     }

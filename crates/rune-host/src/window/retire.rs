@@ -595,7 +595,20 @@ impl<T> Retire<Weak<T>> {
         gpu
     });
     if active.is_none() {
-        terminal_loss.prepare_clean_gpu_drop(None);
+        match parked.as_ref() {
+            Some(gpu) if Arc::strong_count(gpu) == 1 => {
+                if let Some(latch) = terminal_loss.latch()
+                    && !latch.is_failed()
+                {
+                    gpu.callbacks.mark_clean_drop();
+                    if latch.attached_gpus() == 0 {
+                        latch.detach();
+                    }
+                }
+            }
+            Some(_) => {}
+            None => terminal_loss.prepare_clean_gpu_drop(None),
+        }
     }
     // Upgrade `retire` strictly after `prepare_clean_gpu_drop` so its weak reference never
     // inflates `Arc::strong_count(&gpu)` when determining `is_last` for a terminal latch.

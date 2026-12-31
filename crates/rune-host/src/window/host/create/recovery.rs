@@ -715,9 +715,11 @@ impl Host {
                 self.closed_for_quit_cleanup = true;
                 self.close_hook();
             }
-            self.finish_host();
-            if decrement_main_hosts {
-                crate::quit::cleanup::on_main_host_finished();
+            if !self.try_retire_as_app_owner(false, true) {
+                self.finish_host();
+                if decrement_main_hosts {
+                    crate::quit::cleanup::on_main_host_finished();
+                }
             }
         }
         false

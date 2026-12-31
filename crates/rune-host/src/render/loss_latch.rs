@@ -10,7 +10,7 @@
 
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use crate::machine::Effects;
@@ -262,6 +262,7 @@ impl Drop for WakeGuard {
     #[doc(hidden)] pub failed: AtomicBool,
     #[doc(hidden)] pub state: Mutex<LatchState>,
     #[doc(hidden)] pub wakes: Mutex<WakeList>,
+    #[doc(hidden)] pub attached_gpus: AtomicUsize,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -274,6 +275,7 @@ impl GpuLossLatch {
                 next_id: 1,
                 hooks: Vec::new(),
             }),
+            attached_gpus: AtomicUsize::new(0),
         })
     }
 
@@ -340,6 +342,26 @@ impl GpuLossLatch {
     #[inline]
     #[doc(hidden)] pub fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+    }
+
+    /// Number of GPU callback tables currently holding a registration of this latch.
+    #[inline]
+    #[doc(hidden)] pub fn attached_gpus(&self) -> usize {
+        self.attached_gpus.load(Ordering::Acquire)
+    }
+
+    /// Records that a GPU callback table added a registration of this latch.
+    #[doc(hidden)] pub fn note_gpu_attached(&self) {
+        self.attached_gpus.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Records that a GPU callback table removed a registration of this latch.
+    #[doc(hidden)] pub fn note_gpu_detached(&self) {
+        self.attached_gpus
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                Some(count.saturating_sub(1))
+            })
+            .ok();
     }
 
     /// Returns the latched first failure reason, or `None` while healthy.

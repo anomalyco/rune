@@ -339,6 +339,10 @@ use super::*;
     fn stop_pacing(&mut self) {}
     /// False for hosts that must not keep the loop running alone (overlays).
     fn keeps_loop(&self) -> bool { true }
+    /// Whether this host retired its native window while keep-alive shared peers continue.
+    fn is_retired_owner(&self) -> bool { false }
+    /// Finishes this host when it is a retired owner with no live shared peers left.
+    fn reap_if_orphaned_owner(&mut self) -> bool { false }
     /// An app window's key; overlays have none.
     fn key(&self) -> Option<&str> { None }
     /// How reopening the app sees it; overlays never come back.

@@ -683,8 +683,9 @@ fn make_dispatch<S: 'static>(shared: &Arc<Shared<S>>) -> MenuDispatch {
 }
 
 fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: String) {
+    let target = shared.menu_dispatch_target();
     let weak = Arc::downgrade(shared);
-    crate::AppHandle { shared: shared.clone() }.update(move |s, tx| {
+    crate::AppHandle { shared: target }.update(move |s, tx| {
         let Some(shared) = weak.upgrade() else {
             return;
         };

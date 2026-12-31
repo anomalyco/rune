@@ -161,7 +161,7 @@ impl AnyHost for Host {
         self.app.rt_mut().host.pending_focus_window.take()
     }
     fn focus(&mut self, event_loop: &ActiveEventLoop) -> bool {
-        if !self.started || self.life.finished() || self.shown_win().is_none() { return false; }
+        if self.retired_app_owner || !self.started || self.life.finished() || self.shown_win().is_none() { return false; }
         Host::focus(self, event_loop);
         true
     }
@@ -172,12 +172,23 @@ impl AnyHost for Host {
     fn close_after_quit_consent(&mut self, event_loop: &ActiveEventLoop) {
         self.in_turn(|h| h.close(event_loop));
     }
-    fn key(&self) -> Option<&str> { Some(self.native_handle.key()) }
+    fn is_retired_owner(&self) -> bool { self.retired_app_owner }
+    fn reap_if_orphaned_owner(&mut self) -> bool {
+        if self.retired_app_owner && !self.life.finished() && !self.app.has_live_shared_peers() {
+            self.finish_host();
+            true
+        } else {
+            false
+        }
+    }
+    fn key(&self) -> Option<&str> {
+        (!self.retired_app_owner).then(|| self.native_handle.key())
+    }
     fn reopen_candidate(&self) -> crate::platform::reopen::Candidate {
         let shown = self.shown_win();
         let minimized = shown.is_some_and(Win::is_minimized_native);
         crate::platform::reopen::Candidate {
-            reopenable: !self.life.finished() && !self.macos_window.nonactivating_panel && !self.no_activate(),
+            reopenable: !self.life.finished() && !self.retired_app_owner && !self.macos_window.nonactivating_panel && !self.no_activate(),
             visible: shown.is_some() && !minimized,
             minimized,
             hidden_at: self.life.hidden_at(),
@@ -332,7 +343,7 @@ impl AnyHost for Host {
     fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
     fn wants_display_watch(&self) -> bool {
         #[cfg(target_os = "macos")]
-        { !self.life.finished() && self.app.watches_placement() }
+        { !self.life.finished() && !self.retired_app_owner && self.app.watches_placement() }
         #[cfg(not(target_os = "macos"))]
         { false }
     }
@@ -379,7 +390,7 @@ impl AnyHost for Host {
         Some(crate::frame::work_interval::frame_budget(period, None, now))
     }
     fn pointer_motion(&mut self, dx: f64, dy: f64) {
-        if !self.app.rt().wants_raw_pointer_motion() { return; }
+        if self.retired_app_owner || !self.app.rt().wants_raw_pointer_motion() { return; }
         #[cfg(target_os = "macos")]
         if let Some(budget) = self.work_interval_budget() {
             crate::frame::work_interval::begin_turn(budget);

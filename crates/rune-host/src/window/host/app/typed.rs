@@ -542,6 +542,9 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         }
         self.shared.close_host();
     }
+    fn has_live_shared_peers(&self) -> bool { self.has_live_shared_peers_impl() }
+    fn set_menu_focus(&self, focused: bool) { self.set_menu_focus_impl(focused); }
+    fn clear_menu_focus(&self) { self.clear_menu_focus_impl(); }
 
     fn has_compositor(&self) -> bool { self.comp.is_some() }
 

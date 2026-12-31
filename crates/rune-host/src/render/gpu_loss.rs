@@ -36,6 +36,26 @@ use report::{PRINTED, enable_uncaptured_logging_for_test, print_once};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub type TerminalLatches = Arc<Mutex<Vec<Arc<super::loss_latch::GpuLossLatch>>>>;
 
+/// Owns the shared terminal-latch list and decrements each latch's registration count when the
+/// last [`GpuCallbacks`] clone drops with registrations still attached.
+#[cfg(not(target_arch = "wasm32"))]
+struct TerminalLatchGuard {
+    terminal: TerminalLatches,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TerminalLatchGuard {
+    fn drop(&mut self) {
+        let latches = {
+            let mut list = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *list)
+        };
+        for latch in latches {
+            latch.note_gpu_detached();
+        }
+    }
+}
+
 /// One-shot wake hooks registered by `GpuLossPolicy::Recover` hosts on a [`Gpu`]'s shared
 /// [`GpuCallbacks`]. Drained once when the device is reported lost unintentionally, so idle
 /// `Recover` windows wake promptly to recreate their device and surface.
@@ -141,6 +161,8 @@ impl Drop for RecoverWake {
     #[cfg(not(target_arch = "wasm32"))]
     terminal: TerminalLatches,
     #[cfg(not(target_arch = "wasm32"))]
+    _terminal_guard: Arc<TerminalLatchGuard>,
+    #[cfg(not(target_arch = "wasm32"))]
     clean_drop: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     recover: RecoverHooks,
@@ -182,6 +204,8 @@ impl GpuCallbacks {
         #[cfg(not(target_arch = "wasm32"))]
         let terminal: TerminalLatches = Arc::default();
         #[cfg(not(target_arch = "wasm32"))]
+        let terminal_guard = Arc::new(TerminalLatchGuard { terminal: Arc::clone(&terminal) });
+        #[cfg(not(target_arch = "wasm32"))]
         let clean_drop = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_arch = "wasm32"))]
         let recover = RecoverHooks::default();
@@ -212,6 +236,8 @@ impl GpuCallbacks {
             #[cfg(not(target_arch = "wasm32"))]
             terminal,
             #[cfg(not(target_arch = "wasm32"))]
+            _terminal_guard: terminal_guard,
+            #[cfg(not(target_arch = "wasm32"))]
             clean_drop,
             #[cfg(not(target_arch = "wasm32"))]
             recover,
@@ -239,7 +265,8 @@ impl GpuCallbacks {
     ) {
         {
             let mut list = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
-            list.push(latch);
+            list.push(Arc::clone(&latch));
+            latch.note_gpu_attached();
         }
         self.uncaptured_logged.store(true, Ordering::Release);
         install_lost_callback(
@@ -259,9 +286,15 @@ impl GpuCallbacks {
     /// `Terminal` owners still sharing the same `Gpu`.
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn detach_terminal_latch(&self, latch: &Arc<super::loss_latch::GpuLossLatch>) {
-        let mut list = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = list.iter().position(|existing| Arc::ptr_eq(existing, latch)) {
-            list.swap_remove(pos);
+        let removed = {
+            let mut list = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+            list.iter()
+                .position(|existing| Arc::ptr_eq(existing, latch))
+                .map(|pos| list.swap_remove(pos))
+        };
+        if let Some(removed) = removed {
+            removed.note_gpu_detached();
+            drop(removed);
         }
     }
 

@@ -4,6 +4,7 @@ use std::sync::{Mutex, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[doc(hidden)] pub mod inspect;
+#[doc(hidden)] pub mod menu_target;
 #[doc(hidden)] pub mod shared;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use inspect::DrainRuntime;
