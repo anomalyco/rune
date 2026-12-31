@@ -2,11 +2,16 @@
 //! test targets so the frame-step ordering, clock hand-off and request draining are verified
 //! off-Apple too.
 
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_vendor = "apple", unix, target_os = "windows")))]
+mod damage;
 mod inner;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod obs;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod subtree;
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_vendor = "apple", unix, target_os = "windows")))]
+#[allow(unused_imports)]
+pub(crate) use self::damage::*;
 #[allow(unused_imports)]
 pub(crate) use self::inner::*;
 #[allow(unused_imports)]

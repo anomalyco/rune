@@ -29,12 +29,16 @@ impl AtlasPrepareBefore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn invalidate_if_evicted(self, rt: &mut RuntimeCore) {
-        if rt.text.atlas.clock() != self.clock
+    fn evicted(self, rt: &RuntimeCore) -> bool {
+        rt.text.atlas.clock() != self.clock
             || rt.text.atlas.outlines.generation() != self.outlines
             || rt.text.atlas.resets() != self.resets
             || rt.text.atlas.resident_caches.len() < self.caches
-        {
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn invalidate_if_evicted(self, rt: &mut RuntimeCore) {
+        if self.evicted(rt) {
             rt.invalidate_rendered_text();
         }
     }
@@ -88,7 +92,12 @@ impl AtlasPrepareBefore {
         let before = AtlasPrepareBefore::capture(rt);
         let paint = rt.paint_buffers_mut();
         renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
-        before.invalidate_if_evicted(rt);
+        if before.evicted(rt) {
+            rt.invalidate_rendered_text();
+            if renderer.armed() && renderer.has_active_spatial_nodes() {
+                renderer.core.disarm_damage();
+            }
+        }
     }
     renderer.draw(encoder, target, clear);
 }

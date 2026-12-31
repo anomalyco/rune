@@ -104,6 +104,17 @@ fn render_fresh(
     read_tex(gpu, &ft, size)
 }
 
+fn assert_pixels_eq(actual: &[u8], expected: &[u8], width: u32, label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}: buffer length mismatch");
+    for (idx, (a, b)) in actual.chunks_exact(4).zip(expected.chunks_exact(4)).enumerate() {
+        if a != b {
+            let x = (idx as u32) % width;
+            let y = (idx as u32) / width;
+            panic!("{label}: first differing pixel at ({x}, {y}): actual={a:?} expected={b:?}");
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ListScene {
     show_list: bool,
@@ -202,19 +213,27 @@ fn embed_damage_virtual_rows_scroll_forces_spatial_whole_and_matches_fresh_pixel
             assert_eq!(prev_px, render_fresh(&gpu, usage, size, rt.core_mut()));
 
             // Scroll across multiple offsets while toggling an animated child each frame.
+            // Every frame must match a fresh full render with zero torn or sliced rows, and any
+            // frame whose spatial hints are missing or request a full redraw must fail closed to
+            // `whole_why = Some("spatial")`.
             for y in [30.0, 75.0, 140.0] {
                 set_scroll_y(&mut rt, "vp", y);
                 rt.update(|s, tx| { s.tick += 1; tx.instant(); });
                 rt.frame(DT);
                 assert!(rt.has_non_identity_spatial_nodes(), "y={y}: expected non-identity spatial nodes");
+                let hints_usable = rt
+                    .damage_hints()
+                    .is_some_and(|h| h.size == size && h.full_reason.is_none());
                 let (drawn, report) = draw_embed(&gpu, &mut renderer, &mut damage, &view, rt.core_mut(), target);
-                assert_eq!(drawn, Err("not armed"), "y={y} ({usage:?})");
+                if !hints_usable {
+                    assert_eq!(drawn, Err("not armed"), "y={y} ({usage:?})");
+                    assert_eq!(
+                        report,
+                        EmbedDamageReport { damage_pct: 100, whole_why: Some("spatial") },
+                        "y={y} ({usage:?})",
+                    );
+                }
                 assert!(!damage.is_armed(), "y={y} ({usage:?})");
-                assert_eq!(
-                    report,
-                    EmbedDamageReport { damage_pct: 100, whole_why: Some("spatial") },
-                    "y={y} ({usage:?})",
-                );
                 let px = read_tex(&gpu, &tex, size);
                 assert_eq!(px, render_fresh(&gpu, usage, size, rt.core_mut()), "y={y} ({usage:?}) pixel mismatch");
                 assert_ne!(px, prev_px, "y={y}: scrolled pixels must change");
@@ -402,6 +421,262 @@ fn embed_damage_all_identity_spatial_nodes_with_cached_layer_stays_partial() {
             assert!(!renderer.has_active_spatial_nodes(), "step {step}: draw_ui must not re-activate identity table");
             assert_eq!(drawn, Ok(KeptDraw::Partial), "step {step}: expected Partial");
             assert_eq!(report.whole_why, None, "step {step}: expected whole_why = None");
+        }
+    });
+}
+
+#[test]
+fn embed_damage_scrolled_scroller_stays_partial_on_local_update_and_matches_fresh_pixels() {
+    #[derive(Clone, Copy)]
+    struct ShelfScene {
+        focused: usize,
+    }
+
+    fn shelf_view(s: &ShelfScene, _: &mut Cx<ShelfScene>) -> El {
+        let shelves = (0..8usize).map(|r| {
+            let cards = (0..6usize).map(|c| {
+                let idx = r * 6 + c;
+                let fill = if idx == s.focused {
+                    rgb(0.95, 0.78, 0.18)
+                } else {
+                    row_color(idx)
+                };
+                el()
+                    .key(format!("card-{r}-{c}"))
+                    .size(56.0, 36.0)
+                    .shrink_by(0.0)
+                    .fill(fill)
+            });
+            row()
+                .key(format!("shelf-{r}"))
+                .size(280.0, 44.0)
+                .shrink_by(0.0)
+                .scroll_x()
+                .child(row().gap(12.0).children(cards))
+        });
+        col().w_full().h_full().fill(BG).child(
+            col()
+                .key("page")
+                .size(320.0, 240.0)
+                .shrink_by(0.0)
+                .scroll(ScrollSpec::default())
+                .child(col().w_full().gap(8.0).padding(12.0).children(shelves)),
+        )
+    }
+
+    let copy_and_src = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+        | rune_gpu::TextureUsages::COPY_DST
+        | rune_gpu::TextureUsages::COPY_SRC;
+    let blit_and_src = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
+    let size = (320u32, 240u32);
+
+    with_spatial_nodes_enabled(true, || {
+        for usage in [copy_and_src, blit_and_src] {
+            let Some(gpu) = Gpu::test_headless().filter(|g| !g.forces_whole_frames()) else { return };
+            let mut renderer = new_renderer(&gpu);
+            let mut damage = EmbedDamage::default();
+            let tex = make_texture(&gpu.device, size, usage);
+            let view = tex.create_view(&Default::default());
+            let target = EmbedDamageTarget {
+                size,
+                format: OFFSCREEN_FORMAT,
+                usage,
+                swap: 1,
+                has_compositor: false,
+                has_alpha: false,
+            };
+            let mut rt = Runtime::new(
+                ShelfScene { focused: 12 },
+                shelf_view,
+                (size.0 as f32, size.1 as f32),
+                Env::new(true, 1.0),
+            );
+            rt.set_paint_keep_copies(true);
+
+            // Initial frame at y = 0 (already mounts the scroller's spatial clip node and seeds
+            // the spatial-hint baseline), then scroll away from the origin.
+            rt.frame(DT);
+            let (init_drawn, init_report) =
+                draw_embed(&gpu, &mut renderer, &mut damage, &view, rt.core_mut(), target);
+            assert_eq!(init_drawn, Err("not armed"));
+            assert_eq!(init_report.damage_pct, 100);
+            assert_pixels_eq(
+                &read_tex(&gpu, &tex, size),
+                &render_fresh(&gpu, usage, size, rt.core_mut()),
+                size.0,
+                &format!("init ({usage:?})"),
+            );
+
+            set_scroll_y(&mut rt, "page", 64.0);
+            rt.frame(DT);
+            assert!(rt.has_non_identity_spatial_nodes(), "scrolled page must emit non-identity spatial node");
+            let (drawn, report) = draw_embed(&gpu, &mut renderer, &mut damage, &view, rt.core_mut(), target);
+            assert!(
+                drawn.is_ok() || report.damage_pct == 100,
+                "unexpected first scroll outcome ({usage:?}): {drawn:?} {report:?}",
+            );
+            assert_pixels_eq(
+                &read_tex(&gpu, &tex, size),
+                &render_fresh(&gpu, usage, size, rt.core_mut()),
+                size.0,
+                &format!("scroll y=64 ({usage:?})"),
+            );
+
+            // Move the focused card sideways along shelf 2 while the page stays scrolled.
+            let mut saw_partial = false;
+            let mut trace = Vec::new();
+            for (step, next_focus) in [13usize, 14, 15, 14, 13].into_iter().enumerate() {
+                rt.update(|s, tx| { s.focused = next_focus; tx.instant(); });
+                rt.frame(DT);
+                assert!(rt.has_non_identity_spatial_nodes(), "step {step}: expected non-identity spatial node");
+                let (drawn, report) = draw_embed(&gpu, &mut renderer, &mut damage, &view, rt.core_mut(), target);
+                trace.push((step, drawn, report));
+                assert_ne!(report.whole_why, Some("spatial"), "step {step} ({usage:?}): {drawn:?} {report:?}");
+                if drawn == Ok(KeptDraw::Partial) {
+                    assert_eq!(report.whole_why, None, "step {step} ({usage:?})");
+                    assert!(report.damage_pct < 60, "step {step} ({usage:?}): expected small damage, got {report:?}");
+                    saw_partial = true;
+                }
+                assert_pixels_eq(
+                    &read_tex(&gpu, &tex, size),
+                    &render_fresh(&gpu, usage, size, rt.core_mut()),
+                    size.0,
+                    &format!("step {step} ({usage:?}, {drawn:?}, {report:?})"),
+                );
+            }
+            assert!(saw_partial, "expected partial redraw while scrolled ({usage:?}): {trace:?}");
+
+            // Scroll further down and move focus again; every frame stays pixel-exact and resumes
+            // partial redraw without pinning to `whole_why = Some("spatial")`.
+            set_scroll_y(&mut rt, "page", 120.0);
+            rt.frame(DT);
+            let (scroll_drawn, scroll_report) =
+                draw_embed(&gpu, &mut renderer, &mut damage, &view, rt.core_mut(), target);
+            assert!(
+                scroll_drawn.is_ok() || scroll_report.damage_pct == 100,
+                "unexpected second scroll outcome: {scroll_drawn:?} {scroll_report:?}",
+            );
+            assert_pixels_eq(
+                &read_tex(&gpu, &tex, size),
+                &render_fresh(&gpu, usage, size, rt.core_mut()),
+                size.0,
+                &format!("scroll y=120 ({usage:?})"),
+            );
+
+            let mut saw_partial_after_scroll = false;
+            let mut trace2 = Vec::new();
+            for next_focus in [19usize, 20, 21, 20] {
+                rt.update(|s, tx| { s.focused = next_focus; tx.instant(); });
+                rt.frame(DT);
+                let (drawn, report) = draw_embed(&gpu, &mut renderer, &mut damage, &view, rt.core_mut(), target);
+                trace2.push((next_focus, drawn, report));
+                assert_ne!(report.whole_why, Some("spatial"), "focus {next_focus} ({usage:?}): {report:?}");
+                if drawn == Ok(KeptDraw::Partial) {
+                    assert_eq!(report.whole_why, None);
+                    assert!(report.damage_pct < 60, "focus {next_focus} ({usage:?}): {report:?}");
+                    saw_partial_after_scroll = true;
+                }
+                assert_pixels_eq(
+                    &read_tex(&gpu, &tex, size),
+                    &render_fresh(&gpu, usage, size, rt.core_mut()),
+                    size.0,
+                    &format!("focus {next_focus} ({usage:?}, {drawn:?}, {report:?})"),
+                );
+            }
+            assert!(
+                saw_partial_after_scroll,
+                "expected partial redraw after second scroll ({usage:?}): {trace2:?}",
+            );
+        }
+    });
+}
+
+#[test]
+fn embed_damage_scrolled_list_with_cached_layer_still_forces_spatial_whole() {
+    #[derive(Clone, Copy)]
+    struct CachedListScene {
+        tick: u32,
+    }
+
+    fn cached_list_view(s: &CachedListScene, _: &mut Cx<CachedListScene>) -> El {
+        let cached = el()
+            .key("cached")
+            .size(40.0, 20.0)
+            .shrink_by(0.0)
+            .fill(rgb(0.3, 0.4, 0.5))
+            .cache()
+            .child(el().size(12.0, 12.0).fill(rgb(0.8, 0.8, 0.2)));
+        let dot = el()
+            .key("dot")
+            .size(12.0, 12.0)
+            .shrink_by(0.0)
+            .fill(if s.tick % 2 == 0 { rgb(0.95, 0.25, 0.25) } else { rgb(0.25, 0.95, 0.45) });
+        let list = col().key("list").w_full().growth(GrowthSpec::default()).virtual_rows(
+            24,
+            32.0,
+            |_: &CachedListScene, i| format!("row-{i}").into(),
+            |_: &CachedListScene, i| row().size(200.0, 32.0).shrink_by(0.0).fill(row_color(i)),
+        );
+        col()
+            .w_full()
+            .h_full()
+            .fill(BG)
+            .child(row().size(200.0, 20.0).shrink_by(0.0).gap(8.0).child(cached).child(dot))
+            .child(col().key("vp").size(200.0, 120.0).shrink_by(0.0).scroll(ScrollSpec::default()).child(list))
+    }
+
+    let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+        | rune_gpu::TextureUsages::COPY_DST
+        | rune_gpu::TextureUsages::COPY_SRC;
+    let size = (200u32, 140u32);
+
+    with_spatial_nodes_enabled(true, || {
+        let Some(gpu) = Gpu::test_headless().filter(|g| !g.forces_whole_frames()) else { return };
+        let mut renderer = new_renderer(&gpu);
+        let mut damage = EmbedDamage::default();
+        let tex = make_texture(&gpu.device, size, usage);
+        let view = tex.create_view(&Default::default());
+        let target = EmbedDamageTarget {
+            size,
+            format: OFFSCREEN_FORMAT,
+            usage,
+            swap: 1,
+            has_compositor: false,
+            has_alpha: false,
+        };
+        let mut rt = Runtime::new(
+            CachedListScene { tick: 0 },
+            cached_list_view,
+            (size.0 as f32, size.1 as f32),
+            Env::new(true, 1.0),
+        );
+        // Keep a persistent unarmed reference renderer so `El::cache` retains its layer texture
+        // across steps identically to `renderer`.
+        let mut ref_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        ref_renderer.attach_gpu(&gpu);
+        let ref_tex = make_texture(&gpu.device, size, usage);
+        let ref_view = ref_tex.create_view(&Default::default());
+
+        rt.frame(DT);
+        set_scroll_y(&mut rt, "vp", 48.0);
+        for step in 0..3 {
+            rt.update(|s, tx| { s.tick += 1; tx.instant(); });
+            rt.frame(DT);
+            assert!(rt.has_non_identity_spatial_nodes());
+            assert!(rt.damage_hints().is_none(), "El::cache disables spatial damage hints");
+            let (drawn, report) = draw_embed(&gpu, &mut renderer, &mut damage, &view, rt.core_mut(), target);
+            assert_eq!(drawn, Err("not armed"), "step {step}");
+            assert_eq!(report, EmbedDamageReport { damage_pct: 100, whole_why: Some("spatial") }, "step {step}");
+            let mut ref_enc = gpu.device.create_command_encoder(&Default::default());
+            let clear = rt.core().clear_color();
+            host_step::draw_ui(&mut ref_renderer, &gpu, &mut ref_enc, &ref_view, rt.core_mut(), size, clear);
+            ref_renderer.submit(&gpu.queue, ref_enc);
+            assert_pixels_eq(
+                &read_tex(&gpu, &tex, size),
+                &read_tex(&gpu, &ref_tex, size),
+                size.0,
+                &format!("cached step {step}"),
+            );
         }
     });
 }
