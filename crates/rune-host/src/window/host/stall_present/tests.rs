@@ -101,6 +101,7 @@ fn snapshot_flattens_position_opacity_and_child_clip_and_clamps_horizon() {
                 ..CommittedSpatialRow::IDENTITY
             },
         ],
+        quads: Vec::new(),
     };
 
     let mut out = Vec::new();
@@ -167,6 +168,7 @@ fn snapshot_fails_closed_on_scale_unpainted_edge_and_delayed_segment() {
                 ..CommittedSpatialRow::IDENTITY
             },
         ],
+        quads: Vec::new(),
     };
     let mut out = Vec::new();
     assert!(scaled.flatten_at(anchor + Duration::from_millis(50), &mut out).is_none());
@@ -199,6 +201,7 @@ fn snapshot_fails_closed_on_scale_unpainted_edge_and_delayed_segment() {
                 ..CommittedSpatialRow::IDENTITY
             },
         ],
+        quads: Vec::new(),
     };
     assert!(clipped.flatten_at(anchor + Duration::from_millis(120), &mut out).is_none());
 
@@ -321,4 +324,221 @@ fn lease_core_bounds_records_and_self_disarms() {
     let out = core.revoke();
     assert_eq!(out.records.len(), MAX_STALL_RECORDS);
     assert!(out.drew_any);
+}
+
+#[test]
+fn snapshot_flattens_nested_scroll_child_and_rejects_unpopulated_scroll() {
+    let mut store = AnimationStore::new();
+    let id = NodeId(10);
+    store.set(id, prop::OFFSET, Vec2::new(-300.0, 0.0));
+    store.animate(id, prop::OFFSET, Vec2::new(0.0, 0.0), Spring::new(0.4, 0.0));
+    store.tick_at(0.02);
+    let anchor = crate::time::now();
+    let path = SpatialMotionPath {
+        base_position: [-300.0, 0.0],
+        base_opacity: 1.0,
+        base_scale: 1.0,
+        position: store.snapshot_moving_vec2(id, prop::OFFSET),
+        opacity: None,
+        scale: None,
+    };
+    let mut snap = CommittedSpatialSnapshot {
+        revision: 1,
+        scale: 2.0,
+        viewport_px: [0.0, 0.0, 1600.0, 1000.0],
+        store_now: 0.02,
+        time_scale: 1.0,
+        anchor,
+        rows: vec![
+            CommittedSpatialRow::IDENTITY,
+            CommittedSpatialRow {
+                parent: 0,
+                is_rigid: true,
+                snap_int: [true, true],
+                local_clip_px: [0.0, 0.0, 1600.0, 1000.0],
+                own_bounds_px: [0.0, 0.0, 640.0, 1000.0],
+                populated_local_rect: [-100.0, 0.0, 700.0, 1000.0],
+                motion: Some(path),
+                ..CommittedSpatialRow::IDENTITY
+            },
+            CommittedSpatialRow {
+                parent: 1,
+                is_scroll: true,
+                snap_int: [true, true],
+                local_clip_px: [0.0, 80.0, 640.0, 960.0],
+                own_bounds_px: [0.0, 80.0, 640.0, 960.0],
+                populated_local_rect: [0.0, 80.0, 640.0, 960.0],
+                base_delta_px: [0.0, -20.0],
+                ..CommittedSpatialRow::IDENTITY
+            },
+        ],
+        quads: Vec::new(),
+    };
+    let mut out = Vec::new();
+    let res = snap.flatten_at(anchor + Duration::from_millis(120), &mut out).expect("flatten");
+    assert!(res.changed);
+    assert_eq!(out[1].offset[0].fract(), 0.0, "whole-pixel snapped drawer");
+    assert_eq!(out[2].offset, [out[1].offset[0], -20.0]);
+    assert_eq!(out[2].clip[2], 640.0 + out[1].offset[0]);
+
+    // An unpopulated nested scroll child must fail closed once visible.
+    snap.rows[2].populated_local_rect = [0.0; 4];
+    assert!(snap.flatten_at(anchor + Duration::from_millis(120), &mut out).is_none());
+}
+
+#[test]
+fn snapshot_samples_layer_and_scrim_quads_and_guards_cropped_edges() {
+    use rune_paint::{Instance, LayerSpec, LayerTransform};
+    use rune_render_core::draw::replay::ReplayQuadSlot;
+    use super::quads::{CommittedQuad, bind_quad_slots};
+
+    let mut store = AnimationStore::new();
+    let scrim_id = NodeId(20);
+    let layer_id = NodeId(21);
+    let scale_id = NodeId(22);
+    store.set(scrim_id, prop::OPACITY, 0.2);
+    store.animate(scrim_id, prop::OPACITY, 1.0, Spring::new(0.3, 0.0));
+    store.set(layer_id, prop::OFFSET, Vec2::new(-40.0, 0.0));
+    store.set(layer_id, prop::OPACITY, 0.8);
+    store.animate(layer_id, prop::OFFSET, Vec2::new(-200.0, 0.0), Spring::new(0.3, 0.0));
+    store.animate(layer_id, prop::OPACITY, 0.0, Spring::new(0.3, 0.0));
+    store.set(scale_id, prop::SCALE, 0.96);
+    store.animate(scale_id, prop::SCALE, 1.0, Spring::new(0.3, 0.0));
+    store.tick_at(0.02);
+
+    let anchor = crate::time::now();
+    let vp = [0.0, 0.0, 800.0, 600.0];
+    let scrim_base = Instance {
+        rect: [0.0, 0.0, 800.0, 600.0],
+        fill: [0.0, 0.0, 0.0, 0.1],
+        clip: vp,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let exit_rect = [0.0, 0.0, 260.0, 600.0]; // left 40 px cropped offscreen at x = -40..0
+    let exit_base = Instance::begin_layer(exit_rect, vp, LayerSpec { opacity: 0.8, ..Default::default() });
+    let affine_base = Instance::begin_layer([200.0, 100.0, 300.0, 200.0], vp, LayerSpec { opacity: 0.5, ..Default::default() })
+        .with_layer_transform(LayerTransform::Affine([0.96, 0.0, 0.0, 0.96, 14.0, 8.0]));
+
+    let snap = CommittedSpatialSnapshot {
+        revision: 1,
+        scale: 1.0,
+        viewport_px: vp,
+        store_now: 0.02,
+        time_scale: 1.0,
+        anchor,
+        rows: Vec::new(),
+        quads: vec![
+            CommittedQuad::Animated {
+                base_quad: scrim_base,
+                base_rect: scrim_base.rect,
+                is_layer: false,
+                is_affine: false,
+                hw_bilinear: false,
+                pivot_px: [0.0; 2],
+                opacity_scale: 1.0,
+                unscaled_fill: [0.0, 0.0, 0.0, 0.5],
+                bounds_px: vp,
+                committed_offset_pt: [0.0; 2],
+                motion: SpatialMotionPath {
+                    base_position: [0.0; 2],
+                    base_opacity: 0.2,
+                    base_scale: 1.0,
+                    position: None,
+                    opacity: store.snapshot_moving_f32(scrim_id, prop::OPACITY),
+                    scale: None,
+                },
+                presence: None,
+            },
+            CommittedQuad::Animated {
+                base_quad: exit_base,
+                base_rect: exit_rect,
+                is_layer: true,
+                is_affine: false,
+                hw_bilinear: false,
+                pivot_px: [0.0; 2],
+                opacity_scale: 1.0,
+                unscaled_fill: [0.0; 4],
+                bounds_px: [-40.0, 0.0, 260.0, 600.0],
+                committed_offset_pt: [-40.0, 0.0],
+                motion: SpatialMotionPath {
+                    base_position: [-40.0, 0.0],
+                    base_opacity: 0.8,
+                    base_scale: 1.0,
+                    position: store.snapshot_moving_vec2(layer_id, prop::OFFSET),
+                    opacity: store.snapshot_moving_f32(layer_id, prop::OPACITY),
+                    scale: None,
+                },
+                presence: None,
+            },
+            CommittedQuad::Animated {
+                base_quad: affine_base,
+                base_rect: [200.0, 100.0, 300.0, 200.0],
+                is_layer: true,
+                is_affine: true,
+                hw_bilinear: true,
+                pivot_px: [350.0, 200.0],
+                opacity_scale: 1.0,
+                unscaled_fill: [0.0; 4],
+                bounds_px: [200.0, 100.0, 500.0, 300.0],
+                committed_offset_pt: [0.0; 2],
+                motion: SpatialMotionPath {
+                    base_position: [0.0; 2],
+                    base_opacity: 0.5,
+                    base_scale: 0.96,
+                    position: None,
+                    opacity: None,
+                    scale: store.snapshot_moving_f32(scale_id, prop::SCALE),
+                },
+                presence: None,
+            },
+        ],
+    };
+    let (mut nodes, mut quads) = (Vec::new(), Vec::new());
+    let res = snap.flatten_with_quads_at(anchor + Duration::from_millis(100), &mut nodes, &mut quads).expect("quad flatten");
+    assert!(res.changed && nodes.is_empty() && quads.len() == 3);
+    assert!(quads[0].fill[3] > 0.1 && quads[0].fill[3] < 0.5, "scrim faded up");
+    assert!(quads[1].rect[0] < 0.0 && quads[1].fill[3] < 0.8, "exiting layer slid left and faded");
+    assert_eq!(quads[2].fill[0], 1.0, "hw_bilinear preserved on affine layer");
+
+    // Pulling a cropped left edge inward into the viewport must fail closed.
+    let mut inward = store;
+    let in_id = NodeId(23);
+    inward.set(in_id, prop::OFFSET, Vec2::new(-40.0, 0.0));
+    inward.animate(in_id, prop::OFFSET, Vec2::new(0.0, 0.0), Spring::new(0.3, 0.0));
+    inward.tick_at(0.03);
+    let bad_quad = CommittedQuad::Animated {
+        base_quad: exit_base,
+        base_rect: exit_rect,
+        is_layer: true,
+        is_affine: false,
+        hw_bilinear: false,
+        pivot_px: [0.0; 2],
+        opacity_scale: 1.0,
+        unscaled_fill: [0.0; 4],
+        bounds_px: [-40.0, 0.0, 260.0, 600.0],
+        committed_offset_pt: [-40.0, 0.0],
+        motion: SpatialMotionPath {
+            base_position: [-40.0, 0.0],
+            base_opacity: 0.8,
+            base_scale: 1.0,
+            position: inward.snapshot_moving_vec2(in_id, prop::OFFSET),
+            opacity: None,
+            scale: None,
+        },
+        presence: None,
+    };
+    assert!(bad_quad.sample_at(0.15, 1.0, vp).is_none());
+
+    // A layer target that baked a moving SpatialNode must fail closed during bind.
+    let slot = ReplayQuadSlot {
+        inst_idx: 4,
+        is_layer: true,
+        is_affine: false,
+        hw_bilinear: false,
+        rect: exit_rect,
+        base_quad: exit_base,
+        spatial_mask: [1 << 2, 0, 0, 0],
+    };
+    assert!(bind_quad_slots(&[slot], &[], [1 << 2, 0, 0, 0]).is_none());
+    assert!(bind_quad_slots(&[slot], &[], [1 << 3, 0, 0, 0]).is_some());
 }

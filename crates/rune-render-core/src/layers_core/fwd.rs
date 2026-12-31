@@ -175,6 +175,9 @@ impl Renderer {
     pub fn encode_layers_timed_for_rects(&self, p0: &mut rune_gpu::CommandEncoder, p1: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, p2: &mut EffectBackdropHook<'_>, p3: Option<&[[u32; 4]]>) -> bool { (renderer_hooks().encode_layers_timed_for_rects)(self, p0, p1, p2, p3) }
     #[inline(always)]
     pub fn layer_composite_pipeline(&self, p0: rune_gpu::TextureFormat) -> &rune_gpu::RenderPipeline { (renderer_hooks().layer_composite_pipeline)(self, p0) }
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn capture_replay_layers(&self, p0: rune_gpu::TextureFormat) -> Option<Vec<crate::draw::replay::ReplayLayerEntry>> { (renderer_hooks().capture_replay_layers)(self, p0) }
     #[inline(always)]
     pub fn draw_layer_range(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: Range<u32>, p3: Option<usize>, p4: &mut EffectBackdropHook<'_>) { (renderer_hooks().draw_layer_range)(self, p0, p1, p2, p3, p4) }
     #[inline(always)]

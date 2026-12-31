@@ -114,6 +114,9 @@ impl SpatialRigidChild {
     #[doc(hidden)] pub child_at: Vec<u32>,
     #[doc(hidden)] pub prev_child_at: Vec<u32>,
     #[doc(hidden)] pub from_scene_scratch: Vec<u32>,
+    /// Top-level animating `Kind::Layer` markers and plain fading `Kind::Rect` leaves recorded
+    /// during the current `build()` pass for off-thread stall replay (`0 B` at rest).
+    #[doc(hidden)] pub motion_quads: Vec<MotionQuadRecord>,
     layout_gen: u64,
     layout_gen_set: bool,
     prev_had_layer_effects: bool,
@@ -266,6 +269,7 @@ impl SpatialRigidState {
         self.child_at.clear();
         self.prev_child_at.clear();
         self.from_scene_scratch.clear();
+        self.motion_quads.clear();
         self.prev_had_layer_effects = false;
         self.motion = false;
         self.offset_motion = false;
@@ -285,6 +289,7 @@ impl SpatialRigidState {
             + vb(&self.child_at)
             + vb(&self.prev_child_at)
             + vb(&self.from_scene_scratch)
+            + vb(&self.motion_quads)
     }
 
     #[inline]
@@ -298,6 +303,7 @@ impl SpatialRigidState {
             self.child_at = Vec::new();
             self.prev_child_at = Vec::new();
             self.from_scene_scratch = Vec::new();
+            self.motion_quads = Vec::new();
             self.prev_had_layer_effects = false;
             self.motion = false;
             self.offset_motion = false;
@@ -310,24 +316,48 @@ impl SpatialRigidState {
             shrink_live_vec(&mut self.child_at, 64, false);
             shrink_live_vec(&mut self.prev_child_at, 64, false);
             shrink_live_vec(&mut self.from_scene_scratch, 64, false);
+            shrink_live_vec(&mut self.motion_quads, 8, false);
         }
     }
 }
 
-/// Computes uncropped horizontal `populated_local_rect` edges for a `RigidTranslate` scope, capped
-/// to `max_w` (viewport width + padding) so cropped sliding panes paint once and clip on GPU.
+/// One top-level animating `Kind::Layer` marker or plain fading `Kind::Rect` leaf recorded
+/// during `build()` so off-thread stall replay can update its composite quad in place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)]
+pub struct MotionQuadRecord {
+    pub node_id: NodeId,
+    pub inst_idx: u32,
+    pub is_layer: bool,
+    pub is_presence_scale: bool,
+    pub pivot_px: [f32; 2],
+    /// Multiplier mapping the node's presented `p.opacity` to the painted quad opacity.
+    pub opacity_scale: f32,
+    /// Un-faded premultiplied fill colour for plain `Kind::Rect` leaves (zeroed for layers).
+    pub unscaled_fill: [f32; 4],
+    /// Node's committed unclipped bounds `[x0, y0, x1, y1]` in device pixels.
+    pub bounds_px: [f32; 4],
+    /// Node's committed total translation (`prop::OFFSET` + presence offset) in points.
+    pub committed_offset_pt: [f32; 2],
+}
+
+/// Computes uncropped 1D `populated_local_rect` edges for a `RigidTranslate` scope, capped to
+/// `max_span` (viewport span + padding) so cropped sliding panes/sheets paint once and clip on GPU.
+#[inline]
+pub(super) fn rigid_pop_axis(vis0: f32, vis1: f32, own0: f32, own1: f32, scale: f32, max_span: f32) -> (f32, f32) {
+    let pad = 512.0 * scale;
+    let (o0, o1) = if own0.is_finite() && own1.is_finite() && own1 > own0 {
+        (own0, own1)
+    } else {
+        (vis0, vis1)
+    };
+    let lo = (vis0 - pad).min(o0.max(vis0 - max_span));
+    let hi = (vis1 + pad).max(o1).min(lo + max_span).max(vis1);
+    (lo, hi)
+}
+
+/// Computes uncropped horizontal `populated_local_rect` edges for a `RigidTranslate` scope.
 #[inline]
 pub(super) fn rigid_pop_x(vis: [f32; 4], own_bounds_px: [f32; 4], scale: f32, max_w: f32) -> (f32, f32) {
-    let pad_x = 512.0 * scale;
-    let (ox0, ox1) = if own_bounds_px[0].is_finite()
-        && own_bounds_px[2].is_finite()
-        && own_bounds_px[2] > own_bounds_px[0]
-    {
-        (own_bounds_px[0], own_bounds_px[2])
-    } else {
-        (vis[0], vis[2])
-    };
-    let lo = (vis[0] - pad_x).min(ox0.max(vis[0] - max_w));
-    let hi = (vis[2] + pad_x).max(ox1).min(lo + max_w).max(vis[2]);
-    (lo, hi)
+    rigid_pop_axis(vis[0], vis[2], own_bounds_px[0], own_bounds_px[2], scale, max_w)
 }

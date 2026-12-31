@@ -18,6 +18,7 @@ use crate::runtime::paint::paint_ext::*;
 use crate::runtime::paint::soft_edges::{inherit_fade, mixed_fade_overlap_mask};
 mod live_leaf;
 mod rigid;
+mod rigid_offset;
 mod scroll_rigid;
 use scroll_rigid::{spatial_rigid_raw, try_commit_spatial_rigid_scroll};
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))] pub(crate) use rigid::reconcile_rigid_scopes;

@@ -689,7 +689,7 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
         #[cfg(feature = "media")]
         for s in &mut self.surfaces { if s.before_instance as usize >= at { s.before_instance += count as u32; } }
         for es in &mut self.paint.element_shaders { if es.layer_instance as usize >= at { es.layer_instance += count as u32; } }
-        for lm in &mut self.paint.layer_masks { if lm.layer_instance as usize >= at { lm.layer_instance += count as u32; } }
+        self.paint.spatial.rigid.motion_quads.clear(); for lm in &mut self.paint.layer_masks { if lm.layer_instance as usize >= at { lm.layer_instance += count as u32; } }
         for mb in &mut self.paint.layer_motion_blurs { if mb.layer_instance as usize >= at { mb.layer_instance += count as u32; } }
         for sfb in &mut self.paint.layer_scroll_fade_blurs { sfb.shift_instances_from(at as u32, count as u32); }
         for ds in &mut self.paint.layer_drop_shadows { ds.shift_instances_from(at as u32, count as u32); }

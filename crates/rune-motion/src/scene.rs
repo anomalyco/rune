@@ -18,7 +18,7 @@ mod frame;
 mod intern;
 mod layout;
 mod phase;
-mod presence;
+mod presence; mod presence_snapshot;
 mod props;
 mod resting;
 mod sparse;
@@ -31,6 +31,8 @@ pub use external::{ExternalSlot, SCENE_NONE};
 use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
+#[doc(hidden)]
+pub use presence_snapshot::{PresenceMotionSnapshot, PresencePoseSample};
 #[doc(hidden)]
 pub use resting::{AncestorPose, RigidChildPose};
 use resting::{PrevActivePose, RestingStore, SlotRef, decode_slot, encode_resting};

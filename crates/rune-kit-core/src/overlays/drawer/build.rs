@@ -251,8 +251,12 @@ impl Drawer {
             backdrop.transition(Transition::opacity()).transition_motion(anim, anim)
         };
         layer.push(backdrop);
-        layer.push(
-            el().key(drawer_layer_key(&self.key)).absolute(0.0, 0.0).w_full().h_full().clip_soft(0.0).child(drawer_el),
-        );
+        let container = el().key(drawer_layer_key(&self.key)).absolute(0.0, 0.0).w_full().h_full().clip_soft(0.0);
+        let container = if reduced {
+            container.transition(Transition::none())
+        } else {
+            container.transition(Transition::identity()).transition_motion(Anim::INSTANT, anim)
+        };
+        layer.push(container.child(drawer_el));
     }
 }
