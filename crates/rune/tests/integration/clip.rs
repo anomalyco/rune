@@ -378,3 +378,68 @@ fn inner_digit_wheel_fade_does_not_clobber_growing_row_feather() {
         assert!(settled_linear, "scale {scale}: settled digit keeps its own -1.5 pt linear wheel fade");
     }
 }
+
+#[test]
+fn empty_raised_elements_under_rounded_clip_fold_without_opening_layers() {
+    use rune::render::{KIND_LAYER, KIND_LAYER_END, cpu_boot};
+    use rune::row;
+
+    fn view(&(handles, draw_raised): &(u32, bool), _: &mut Cx<(u32, bool)>) -> El {
+        let columns = (0..7).map(move |i| {
+            let handle = el().absolute(0.0, 0.0).w(8.0).h(28.0).raise();
+            row().w(24.0).h(28.0).children((i < handles).then_some(handle))
+        });
+        let painted_raised = draw_raised.then(|| {
+            el().absolute(0.0, 0.0).size(20.0, 20.0).fill(Color::srgb(0x4080ff)).raise()
+        });
+        col().size(200.0, 120.0).padding(10.0).fill(Color::BLACK).child(
+            col()
+                .w_full()
+                .h_full()
+                .clip_rounded(16.0)
+                .fill(Color::srgb(0x202020))
+                .child(row().w_full().h(28.0).children(columns))
+                .children(painted_raised)
+                .child(el().size(60.0, 20.0).fill(Color::WHITE)),
+        )
+    }
+
+    let size = (200u32, 120u32);
+    let paint_cpu = |rt: &Runtime<(u32, bool)>| -> Vec<u8> {
+        let scene = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0; 4]);
+        let mut out = vec![0u8; (size.0 * size.1 * 4) as usize];
+        cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut out, size.0, size.1), 1)
+            .expect("cpu_boot paints");
+        out
+    };
+
+    let mut rt_none = Runtime::new((0, false), view, (200.0, 120.0), Env::new(true, 1.0));
+    rt_none.frame(0.0);
+    let mut rt_seven = Runtime::new((7, false), view, (200.0, 120.0), Env::new(true, 1.0));
+    rt_seven.frame(0.0);
+
+    for (label, rt) in [("0 handles", &rt_none), ("7 empty handles", &rt_seven)] {
+        let layers = rt
+            .instances
+            .iter()
+            .filter(|i| i.params[1] == KIND_LAYER || i.params[1] == KIND_LAYER_END)
+            .count();
+        assert_eq!(layers, 0, "{label}: empty raised scopes under clip_rounded should fold");
+    }
+    assert_eq!(
+        paint_cpu(&rt_none),
+        paint_cpu(&rt_seven),
+        "empty raised elements must not change rendered pixels"
+    );
+
+    // A raised element that actually draws under clip_rounded still keeps its rounded-clip layer.
+    let mut rt_drawn = Runtime::new((7, true), view, (200.0, 120.0), Env::new(true, 1.0));
+    rt_drawn.frame(0.0);
+    let open_layers: Vec<_> = rt_drawn
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == KIND_LAYER)
+        .collect();
+    assert_eq!(open_layers.len(), 1, "only the drawn raised element keeps a rounded-clip layer");
+    assert_ne!(open_layers[0].fade[3], 0, "kept layer carries the rounded clip radii");
+}

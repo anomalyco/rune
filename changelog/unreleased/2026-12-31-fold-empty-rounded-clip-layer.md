@@ -1,0 +1,1 @@
+- Fold empty layer scopes in `end_layer_generic` regardless of `scope.fade[3]` (rounded-clip radii), eliminating redundant full-clip-sized offscreen layer targets for empty raised elements inside `El::clip_rounded` / `El::clip_corners` (#13841).

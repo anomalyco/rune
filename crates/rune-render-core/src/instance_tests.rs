@@ -359,3 +359,129 @@ fn end_layer_generic_guards_bounds_sanitizes_opacity_and_saturates_index() {
         }
     }
 }
+
+#[test]
+fn empty_layer_scope_folds_with_rounded_clip_and_preserves_invariants() {
+    use rune_core::{Blend, BlendMode};
+    use rune_image::place::SurfaceDraw;
+
+    let bounds = [0.0, 0.0, 320.0, 240.0];
+    let prefix = rect(4.0, 4.0, 12.0, 12.0);
+
+    let rounded_circular = Instance::begin_layer(
+        bounds,
+        bounds,
+        LayerSpec { clip_radius: 16.0, clip_curve: ClipCurve::Circular, ..LayerSpec::default() },
+    );
+    assert_ne!(rounded_circular.fade[3], 0);
+
+    let rounded_continuous = Instance::begin_layer(
+        bounds,
+        bounds,
+        LayerSpec { clip_radius: 16.0, clip_curve: ClipCurve::Continuous, ..LayerSpec::default() },
+    );
+    assert_ne!(rounded_continuous.fade[3], 0);
+
+    let mut rounded_and_faded = Instance::begin_layer(bounds, bounds, LayerSpec::default());
+    rounded_and_faded.fade = pack_fade([12.0, 0.0, 12.0, 0.0], bounds, bounds);
+    rounded_and_faded.round_clip(16.0, ClipCurve::Circular);
+    assert_ne!(rounded_and_faded.fade[3], 0);
+
+    let mut rounded_cutout = rounded_circular;
+    rounded_cutout.radii = [40.0, 40.0, 12.0, 12.0];
+
+    let rounded_turned = rounded_circular.turned(0.25, [160.0, 120.0]);
+    let rounded_fade_stops = rounded_circular.with_fade_stops([0.2, 0.8]);
+
+    let mut soft_fade_only = Instance::begin_layer(bounds, bounds, LayerSpec::default());
+    soft_fade_only.fade = pack_fade([10.0, 0.0, 10.0, 0.0], bounds, bounds);
+
+    for (label, scope) in [
+        ("unclipped", Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default())),
+        ("hard_clip", Instance::begin_layer(bounds, bounds, LayerSpec::default())),
+        ("soft_fade", soft_fade_only),
+        ("rounded_circular", rounded_circular),
+        ("rounded_continuous", rounded_continuous),
+        ("rounded_and_faded", rounded_and_faded),
+        ("rounded_cutout", rounded_cutout),
+        ("rounded_turned", rounded_turned),
+        ("rounded_fade_stops", rounded_fade_stops),
+    ] {
+        let mut list = vec![prefix, scope];
+        let mut marks = vec![11, 22];
+        end_layer(&mut list, &mut [], &mut marks, 1, 0);
+        assert_eq!(list.len(), 1, "{label}: empty scope should fold");
+        assert_eq!(marks, vec![11], "{label}: marks should stay aligned");
+        assert_eq!(bytemuck::bytes_of(&list[0]), bytemuck::bytes_of(&prefix), "{label}");
+    }
+
+    // Single primitive inside a rounded clip must keep its isolated layer (unclipped or clipped).
+    for (label, child) in [
+        ("single_unclipped_child", prefix),
+        ("single_clipped_child", {
+            let mut c = prefix;
+            c.clip = [2.0, 2.0, 20.0, 20.0];
+            c
+        }),
+    ] {
+        let mut list = vec![rounded_circular, child];
+        let mut marks = vec![1, 2];
+        end_layer(&mut list, &mut [], &mut marks, 0, 0);
+        assert_eq!(list.len(), 3, "{label}: rounded scope with child must stay open");
+        assert_eq!(marks, vec![1, 2, 1], "{label}: marks stay balanced");
+        assert_eq!(list[0].kind(), Some(Kind::Layer), "{label}");
+        assert_eq!(list[2].kind(), Some(Kind::LayerEnd), "{label}");
+    }
+
+    // Single surface inside a rounded clip must also keep its isolated layer.
+    let mut surf_list = vec![rounded_circular];
+    let mut surfs = [SurfaceDraw::new(1u32, bounds)];
+    let mut surf_marks = vec![7];
+    end_layer_generic(&mut surf_list, &mut surfs, &mut surf_marks, 0, 0);
+    assert_eq!(surf_list.len(), 2, "rounded scope with surface must stay open");
+    assert_eq!(surf_marks, vec![7, 7]);
+
+    // Empty scopes with blend/isolation/filter/mips (`params[0]`), blur (`params[2]`),
+    // or shader/cache (`params[3]`) must remain open even under a rounded clip.
+    let mut shader_scope = rounded_circular;
+    shader_scope.params[3] = 2.0;
+    let mut cache_scope = rounded_circular;
+    cache_scope.params[3] = 1.0;
+
+    for (label, scope) in [
+        (
+            "plus_lighter",
+            Instance::begin_layer(
+                bounds,
+                bounds,
+                LayerSpec {
+                    blend: Blend::PlusLighter,
+                    clip_radius: 16.0,
+                    ..LayerSpec::default()
+                },
+            ),
+        ),
+        ("blend_mode", rounded_circular.with_blend_mode(BlendMode::Multiply)),
+        ("isolated", rounded_circular.isolated()),
+        ("layer_filter", rounded_circular.with_layer_filter(LayerFilter::Nearest)),
+        ("layer_mips", rounded_circular.with_layer_mips(true)),
+        (
+            "blur",
+            Instance::begin_layer(
+                bounds,
+                bounds,
+                LayerSpec { blur: 4.0, clip_radius: 16.0, ..LayerSpec::default() },
+            ),
+        ),
+        ("shader", shader_scope),
+        ("cache", cache_scope),
+    ] {
+        let mut list = vec![scope];
+        let mut marks = vec![5];
+        end_layer(&mut list, &mut [], &mut marks, 0, 0);
+        assert_eq!(list.len(), 2, "{label}: non-foldable empty scope must stay open");
+        assert_eq!(marks, vec![5, 5], "{label}: marks stay balanced");
+        assert_eq!(list[0].kind(), Some(Kind::Layer), "{label}");
+        assert_eq!(list[1].kind(), Some(Kind::LayerEnd), "{label}");
+    }
+}
