@@ -415,3 +415,72 @@ fn text_box_trim_empty_keeps_font_height() {
         );
     }
 }
+
+#[test]
+fn text_box_trim_expands_tight_lines_and_trims_max_lines() {
+    const LONG: &str = "Read the spec before changing the parser, then run every single test again";
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let base = TextStyle::new(13.0, 400.0);
+        let tight = base.lh(11.0);
+        let roomy = base.lh(24.0);
+        let normal = base.lh(17.0);
+        col()
+            .items_start()
+            .child(text("Read").key("roomy_both").font(roomy).text_box_trim(TextBoxTrim::Both))
+            .child(text("Read").key("tight_raw").font(tight))
+            .child(text("Read").key("tight_both").font(tight).text_box_trim(TextBoxTrim::Both))
+            .child(text("Read").key("tight_start").font(tight).text_box_trim(TextBoxTrim::Start))
+            .child(text("Read").key("tight_end").font(tight).text_box_trim(TextBoxTrim::End))
+            .child(
+                text("Read")
+                    .key("roomy_cap")
+                    .font(roomy)
+                    .text_box_trim(TextBoxTrim::Both)
+                    .text_box_edge(TextBoxOver::Cap, TextBoxUnder::Alphabetic),
+            )
+            .child(
+                text("Read")
+                    .key("tight_cap")
+                    .font(tight)
+                    .text_box_trim(TextBoxTrim::Both)
+                    .text_box_edge(TextBoxOver::Cap, TextBoxUnder::Alphabetic),
+            )
+            .child(text("First\nSecond").key("tight_two_raw").font(tight))
+            .child(text("First\nSecond").key("tight_two_both").font(tight).text_box_trim(TextBoxTrim::Both))
+            .child(text("Read\nthe spec").key("two_both").font(normal).text_box_trim(TextBoxTrim::Both))
+            .child(text(LONG).key("clamp_both").font(normal).wrap().w(120.0).max_lines(2).text_box_trim(TextBoxTrim::Both))
+            .child(text(LONG).key("clamp_start").font(normal).wrap().w(120.0).max_lines(2).text_box_trim(TextBoxTrim::Start))
+            .child(text(LONG).key("clamp_roomy_raw").font(roomy).wrap().w(120.0).max_lines(2))
+            .child(text(LONG).key("clamp_roomy_end").font(roomy).wrap().w(120.0).max_lines(2).text_box_trim(TextBoxTrim::End))
+    }
+
+    for scale in [1.0, 1.5, 2.0] {
+        let mut rt = Runtime::with_text((), view, (400.0, 800.0), Env::new(true, scale), make_text_system());
+        rt.frame(0.0);
+        let h = |k: &str| rect_of(&rt, k)[3] * scale;
+
+        // Tight lines grow to the same font-metric box as roomy lines (within 1 device px rounding).
+        assert!((h("roomy_both") - h("tight_both")).abs() <= 1.0, "{scale}x: roomy={} tight={}", h("roomy_both"), h("tight_both"));
+        assert!((h("roomy_cap") - h("tight_cap")).abs() <= 1.0, "{scale}x: roomy_cap={} tight_cap={}", h("roomy_cap"), h("tight_cap"));
+
+        let raw = h("tight_raw");
+        let d_start = h("tight_start") - raw;
+        let d_end = h("tight_end") - raw;
+        let d_both = h("tight_both") - raw;
+        assert!(d_start > 0.0 && d_end > 0.0, "{scale}x: expected both sides to grow: start={d_start} end={d_end}");
+        assert!((d_start + d_end - d_both).abs() <= 1.0, "{scale}x: {d_start} + {d_end} vs {d_both}");
+
+        // Expanding a tight multi-line paragraph preserves the distance between baselines.
+        let l_raw = single_layout(&rt, "tight_two_raw");
+        let l_both = single_layout(&rt, "tight_two_both");
+        let step_raw = l_raw.line(1).unwrap().baseline() - l_raw.line(0).unwrap().baseline();
+        let step_both = l_both.line(1).unwrap().baseline() - l_both.line(0).unwrap().baseline();
+        assert!((step_raw - step_both).abs() <= 1e-3, "{scale}x: step {step_raw} vs {step_both}");
+        assert!(h("tight_two_both") > h("tight_two_raw"), "{scale}x: tight two-line should expand");
+
+        // `max_lines` trims the bottom of the last visible line.
+        assert!((h("two_both") - h("clamp_both")).abs() <= 1.0, "{scale}x: two={} clamp={}", h("two_both"), h("clamp_both"));
+        assert!(h("clamp_start") > h("clamp_both"), "{scale}x: start={} both={}", h("clamp_start"), h("clamp_both"));
+        assert!(h("clamp_roomy_end") < h("clamp_roomy_raw") - 1.0, "{scale}x: end={} raw={}", h("clamp_roomy_end"), h("clamp_roomy_raw"));
+    }
+}

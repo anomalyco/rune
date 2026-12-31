@@ -74,6 +74,18 @@ pub fn spec_height_with_mode(
     if exact { h } else { h.ceil() }
 }
 
+#[doc(hidden)]
+pub fn trimmed_height_to_line(
+    _l: &BrokenParagraph,
+    _last: usize,
+    _trim: crate::TextBoxTrim,
+    _edge: crate::TextBoxEdge,
+    _font_size_px: f32,
+    _exact: bool,
+) -> Option<f32> {
+    None
+}
+
 pub fn last_line_fill(l: &BrokenParagraph, width: f32) -> f32 {
     if width <= 0.0 || !width.is_finite() {
         return 0.0;

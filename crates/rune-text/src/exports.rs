@@ -271,6 +271,8 @@ pub use crate::layout::line_metrics::layout_height_with_mode;
 pub use crate::layout::line_metrics::spec_height;
 #[doc(hidden)]
 pub use crate::layout::line_metrics::spec_height_with_mode;
+#[doc(hidden)]
+pub use crate::layout::line_metrics::trimmed_height_to_line;
 pub use crate::layout::line_metrics::stream_height_lag;
 #[doc(hidden)]
 pub use crate::layout::line_metrics::text_width;

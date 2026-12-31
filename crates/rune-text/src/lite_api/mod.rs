@@ -203,7 +203,7 @@ pub use hash::{
     mix_font_extras, mix_text_box_trim, mix_word_break, mix_wrap_trailing_spaces,
     pretty_wrap, set_pretty_wrap, shape_key, shape_key_certified, spec_height,
     spec_height_with_mode, stream_height_lag, text_hash, text_hash_certified, text_width,
-    trim_line_layouts,
+    trim_line_layouts, trimmed_height_to_line,
 };
 pub use icon::{
     AnimState, AnimatedQuad, Facing, Icon, IconKind, OwnedIconCoverage, PlaybackInput,

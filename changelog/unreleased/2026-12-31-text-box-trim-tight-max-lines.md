@@ -1,0 +1,1 @@
+- Fixed `El::text_box_trim` to expand tight lines (where the chosen font-metric edge extends past the line height) instead of clamping trims at zero, and to trim the bottom edge of the last visible line when `El::max_lines` hides trailing lines (#13803).
