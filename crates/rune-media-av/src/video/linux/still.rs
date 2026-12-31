@@ -1,6 +1,7 @@
 //! Synchronous, silent GStreamer still-frame decoder for Linux headless (`Clock::Virtual`)
 //! `probe` and `decode`, and for off-main-thread video thumbnails (`Thumbnails`).
 
+use std::cell::Cell;
 use std::time::Duration;
 
 use super::super::thumbnails::{DecodedFrame, ThumbnailPrecision};
@@ -19,7 +20,8 @@ use super::thumbnail::{
     DecodeAttempt, NO_FRAME, clamp_thumbnail_target, convert_thumbnail_frame,
     decode_with_eos_fallback, effective_video_duration,
 };
-use crate::native_surface::ByteFrame;
+use super::orient::upright_size;
+use crate::native_surface::{ByteFrame, Orient};
 
 /// Maximum frames scanned forward in headless `decode_at` before stopping.
 const MAX_STILL_SCAN: usize = 512;
@@ -60,6 +62,7 @@ pub(super) struct StillDecoder {
     pipe: GstPipeline,
     current: Option<(f64, ByteFrame)>,
     next: Option<(f64, ByteFrame)>,
+    orient: Orient,
 }
 
 /// Attaches GStreamer's optional `videoflip` element in automatic orientation mode while `playbin`
@@ -82,6 +85,10 @@ fn attach_auto_orient_filter(api: GstApi, playbin: &GstElementRef) {
 }
 
 impl StillDecoder {
+    pub(super) fn orient(&self) -> Orient {
+        self.orient
+    }
+
     pub(super) fn open(
         source: &MediaSource,
         headers: &[(String, String)],
@@ -102,11 +109,16 @@ impl StillDecoder {
         let api = gst_api()?;
         let resolved = resolve_source_for_open(source, headers)?;
         let local_seekable = is_local_seekable_source(&resolved);
+        let track_orient = !auto_orient && kind == Kind::Video;
+        let tag_orient = Cell::new(None);
+        let stream_orient = Cell::new(None);
         let (pipe, stream_has_audio) = drive_still_preroll(
             STILL_TIMEOUT,
             local_seekable,
             rune_core::time::now,
             |choice| {
+                tag_orient.set(None);
+                stream_orient.set(None);
                 let pipe = GstPipeline::build(api, &resolved, headers, kind, true, choice)?;
                 if auto_orient && kind == Kind::Video {
                     attach_auto_orient_filter(api, pipe.playbin());
@@ -128,8 +140,17 @@ impl StillDecoder {
                 pipe.bus().timed_pop(POLL_NS).map(|ev| match ev {
                     BusEvent::AsyncDone => StillPrerollEvent::AsyncDone,
                     BusEvent::Error { message, .. } => StillPrerollEvent::Error(message),
-                    BusEvent::StreamCollection { has_audio, .. } => {
+                    BusEvent::StreamCollection { has_audio, streams } => {
+                        if track_orient && let Some(o) = streams.video_orient {
+                            stream_orient.set(Some(o));
+                        }
                         StillPrerollEvent::StreamCollection { has_audio }
+                    }
+                    BusEvent::ImageOrientation(o) => {
+                        if track_orient {
+                            tag_orient.set(Some(o));
+                        }
+                        StillPrerollEvent::Other
                     }
                     _ => StillPrerollEvent::Other,
                 })
@@ -152,10 +173,24 @@ impl StillDecoder {
         let sample = sink
             .appsink_try_pull_preroll(GST_SECOND)
             .ok_or_else(|| "GStreamer did not produce a preroll video frame".to_owned())?;
+        if track_orient {
+            while let Some(ev) = pipe.bus().pop() {
+                match ev {
+                    BusEvent::ImageOrientation(o) => tag_orient.set(Some(o)),
+                    BusEvent::Error { message, .. } => return Err(message),
+                    _ => {}
+                }
+            }
+        }
+        let orient = if track_orient {
+            tag_orient.get().or_else(|| stream_orient.get()).unwrap_or(Orient::UP)
+        } else {
+            Orient::UP
+        };
         let (frame, caps, pts) = sample.unpack(None)?;
         let meta = Meta {
             duration,
-            size: Some((caps.width, caps.height)),
+            size: Some(upright_size(caps.width, caps.height, orient)),
             frame: caps.frame_duration,
             sound,
         };
@@ -163,6 +198,7 @@ impl StillDecoder {
             pipe,
             current: Some((sanitize_time(pts.unwrap_or(0.0)), frame)),
             next: None,
+            orient,
         };
         Ok((Some(still), meta))
     }

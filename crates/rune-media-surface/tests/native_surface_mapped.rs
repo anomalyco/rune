@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use rune_media_surface::native_surface::{
-    ColorInfo, Format, MappedByteFrame, MappedBytes, MappedPlane, NativeSurface,
+    ColorInfo, Format, MappedByteFrame, MappedBytes, MappedPlane, NativeSurface, Orient,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -131,4 +131,33 @@ fn mapped_frame_rejects_invalid_layouts_and_drops_backing_immediately() {
         backing(40, &drops),
     );
     assert!(p010.is_ok());
+}
+
+#[test]
+fn push_mapped_bytes_oriented_records_orient_and_rejects_invalid() {
+    let surface = NativeSurface::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let make = || {
+        MappedByteFrame::new(
+            8,
+            4,
+            Format::Bgra,
+            ColorInfo::default(),
+            [MappedPlane { offset: 0, stride: 32 }, MappedPlane::default()],
+            backing(128, &drops),
+        )
+        .expect("valid BGRA")
+    };
+
+    surface
+        .push_mapped_bytes_oriented(make(), 1, Orient::ROTATE_270_CW)
+        .expect("push oriented");
+    let frame = surface.latest_video_frame().expect("latest frame");
+    assert_eq!(frame.orient(), Orient::ROTATE_270_CW);
+    assert_eq!(frame.coded_size(), [8, 4]);
+    drop(frame);
+
+    assert!(surface.push_mapped_bytes_oriented(make(), 2, Orient([0, 0, 0, 0])).is_err());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(surface.latest_video_frame().unwrap().orient(), Orient::ROTATE_270_CW);
 }

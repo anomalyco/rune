@@ -9,7 +9,10 @@ use super::ffi::{BusEvent, GstStreamInfo, legacy_playbin_tracks};
 use super::lifecycle::{
     STILL_TIMEOUT, StillPrerollEvent, drive_still_preroll, is_local_seekable_source,
 };
+use super::orient::upright_size;
 use super::pipeline::{GstPipeline, POLL_NS};
+use crate::native_surface::Orient;
+use std::cell::Cell;
 use super::state::{ResolvedSource, normalize_duration_ns, resolve_source_for_open};
 use rune_image::ColorGamut;
 
@@ -56,11 +59,13 @@ fn probe_with_gstreamer(
     };
     let mut collected = GstStreamInfo::default();
     let mut saw_collection = false;
+    let tag_orient = Cell::new(None);
     let (pipe, stream_has_audio) = drive_still_preroll(
         STILL_TIMEOUT,
         local_seekable,
         rune_core::time::now,
         |choice| {
+            tag_orient.set(None);
             let pipe = GstPipeline::build(api, resolved, headers, kind, true, choice)?;
             if pipe.playbin().set_state(GstState::Paused) == GstStateChange::Failure {
                 let mut msg = "failed to open media with GStreamer".to_owned();
@@ -84,6 +89,10 @@ fn probe_with_gstreamer(
                     saw_collection = true;
                     StillPrerollEvent::StreamCollection { has_audio }
                 }
+                BusEvent::ImageOrientation(o) => {
+                    tag_orient.set(Some(o));
+                    StillPrerollEvent::Other
+                }
                 _ => StillPrerollEvent::Other,
             })
         },
@@ -103,12 +112,19 @@ fn probe_with_gstreamer(
 
     // On legacy `playbin` (no `stream-collection`), inspect a non-blocking preroll sample if one
     // is already queued on the video `appsink`.
+    if collected.video_orient.is_none()
+        && let Some(orient) = tag_orient.get()
+        && let Some((w, h)) = size
+    {
+        size = Some(upright_size(w, h, orient));
+    }
     if size.is_none()
         && let Some(sink) = pipe.appsink.as_ref()
         && let Some(sample) = sink.appsink_try_pull_preroll(0)
         && let Ok((_, caps, _)) = sample.unpack(None)
     {
-        size = Some((caps.width, caps.height));
+        let orient = tag_orient.get().or(collected.video_orient).unwrap_or(Orient::UP);
+        size = Some(upright_size(caps.width, caps.height, orient));
         frame = frame.or(caps.frame_duration);
     }
 

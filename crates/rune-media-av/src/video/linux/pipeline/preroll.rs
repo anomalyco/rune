@@ -39,6 +39,11 @@ pub(super) struct WorkerAudioTracks {
 }
 
 impl super::WorkerHandle {
+    /// Returns the latest `image-orientation` transform reported for the active video stream.
+    pub(in crate::video::linux) fn orient(&self) -> crate::native_surface::Orient {
+        lock(&self.channel.state).orient
+    }
+
     /// Forwards the latest `Player::select_audio_track` request to the worker thread.
     pub(in crate::video::linux) fn sync_audio_track(&self, requested: Option<u64>, req_gen: u64) {
         let next = requested.map(|id| (id, req_gen));
@@ -53,6 +58,35 @@ impl super::WorkerHandle {
 }
 
 impl WorkerRun {
+    /// Applies a parsed GStreamer `image-orientation` tag, updating the shared frame orientation
+    /// and refreshing upright `Meta::size` once the pipeline is ready.
+    pub(super) fn on_image_orientation(
+        &mut self,
+        orient: crate::native_surface::Orient,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+    ) {
+        if let Some(watch) = &mut self.preroll {
+            watch.note_bus_activity(rune_core::time::now());
+        }
+        if self.kind != Kind::Video || self.video_orient == orient {
+            return;
+        }
+        self.video_orient = orient;
+        let meta = self.ready.then(|| self.build_meta(pipe));
+        {
+            let mut s = lock(&ch.state);
+            s.orient = orient;
+            if let Some(meta) = meta {
+                s.meta = Some(meta);
+            }
+        }
+        if meta.is_some() {
+            super::worker::wake_owner(weak, self.kind);
+        }
+    }
+
     /// Records a `playbin3` `stream-collection` update, publishes selectable audio tracks, and
     /// re-applies any preserved track selection.
     pub(super) fn on_stream_collection(
@@ -64,6 +98,9 @@ impl WorkerRun {
     ) {
         if !streams.video.is_empty() {
             crate::video::stream_info::publish_backend(weak, streams.video.clone());
+        }
+        if let Some(orient) = streams.video_orient {
+            self.on_image_orientation(orient, pipe, ch, weak);
         }
         if self.video_only || pipe.paired.is_some() {
             return;
@@ -406,6 +443,13 @@ impl WorkerRun {
                 BusEvent::Eos => {
                     c.0.eos = true;
                     Some(Ok(()))
+                }
+                BusEvent::ImageOrientation(orient) => {
+                    if c.0.kind == Kind::Video {
+                        c.0.video_orient = orient;
+                        lock(&ch.state).orient = orient;
+                    }
+                    None
                 }
                 _ => None,
             },

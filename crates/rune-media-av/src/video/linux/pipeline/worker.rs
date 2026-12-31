@@ -26,7 +26,7 @@ use rune_core::time::Instant;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-fn wake_owner(weak: &Weak<Shared>, kind: Kind) {
+pub(super) fn wake_owner(weak: &Weak<Shared>, kind: Kind) {
     let Some(shared) = weak.upgrade() else { return };
     match kind {
         Kind::Video => shared.wake_windows(),
@@ -70,6 +70,7 @@ pub(super) struct WorkerRun {
     pub(super) stream_has_audio: Option<bool>,
     pub(super) audio_tracks: super::preroll::WorkerAudioTracks,
     video_caps: Option<NegotiatedCaps>,
+    pub(super) video_orient: crate::native_surface::Orient,
     pub(super) dmabuf_disabled: bool,
     pub(super) retry_without_dmabuf: bool,
     pub(super) is_live_stream: bool,
@@ -83,20 +84,19 @@ pub(super) struct WorkerRun {
 }
 
 impl WorkerRun {
-    fn build_meta(&self, pipe: &GstPipeline) -> Meta {
+    pub(super) fn build_meta(&self, pipe: &GstPipeline) -> Meta {
         let duration = normalize_duration_ns(pipe.query_duration_ns());
         let sound = !self.video_only && pipe.detect_has_audio(self.kind, self.stream_has_audio);
         match self.kind {
             Kind::Video => {
-                let (size, frame) = self
-                    .video_caps
-                    .map_or((None, None), |c| (Some((c.width, c.height)), c.frame_duration));
+                let (size, frame) = self.video_caps.map_or((None, None), |c| {
+                    (Some(super::super::orient::upright_size(c.width, c.height, self.video_orient)), c.frame_duration)
+                });
                 Meta { duration, size, frame, sound }
             }
             Kind::Audio => Meta { duration, size: None, frame: None, sound: true },
         }
     }
-
 
     pub(super) fn handle_bus_event(
         &mut self,
@@ -133,6 +133,7 @@ impl WorkerRun {
                 wake_owner(weak, self.kind);
             }
             BusEvent::Buffering { percent } => self.on_buffering_message(percent, ch, weak),
+            BusEvent::ImageOrientation(o) => self.on_image_orientation(o, pipe, ch, weak),
             BusEvent::StreamCollection { has_audio, streams } => {
                 self.on_stream_collection(streams, pipe, ch, weak);
                 if let Some(watch) = &mut self.preroll {
@@ -370,6 +371,7 @@ pub(super) fn run_worker(
         stream_has_audio: None,
         audio_tracks: Default::default(),
         video_caps: None,
+        video_orient: crate::native_surface::Orient::UP,
         dmabuf_disabled: pipe.as_ref().is_some_and(|p| p.dmabuf_disabled),
         retry_without_dmabuf: false,
         is_live_stream,

@@ -4,6 +4,8 @@
 
 use super::GstElementRef;
 use crate::clock::FrameRate;
+use crate::native_surface::Orient;
+use crate::video::linux::orient::{parse_image_orientation, upright_size};
 use crate::video::audio_track::{AudioTrackInfo, clean_opt, gst_caps_codec};
 use crate::video::linux::abi::{
     GST_STREAM_FLAG_SELECT, GST_STREAM_TYPE_AUDIO, GST_STREAM_TYPE_VIDEO, GstApi,
@@ -25,6 +27,7 @@ pub(crate) struct GstStreamInfo {
     pub(crate) audio: Vec<(AudioTrackInfo, String)>,
     pub(crate) video: Vec<VideoStreamInfo>,
     pub(crate) video_id: Option<String>,
+    pub(crate) video_orient: Option<Orient>,
 }
 
 /// Parses a `GstStreamCollection*` into `(has_audio, GstStreamInfo)`.
@@ -63,7 +66,11 @@ pub(super) unsafe fn parse_stream_collection(
             }
             if info.video.len() < MAX_STREAMS {
                 let idx = info.video.len();
-                info.video.push(parse_video_stream(api, s, idx));
+                let (vinfo, orient) = parse_video_stream(api, s, idx);
+                if idx == 0 {
+                    info.video_orient = orient;
+                }
+                info.video.push(vinfo);
             }
         }
         if (stype & GST_STREAM_TYPE_AUDIO) == 0 {
@@ -118,6 +125,36 @@ struct ParsedTags {
     language: Option<String>,
     codec: Option<String>,
     bitrate: Option<u64>,
+    orient: Option<Orient>,
+}
+
+/// Reads a string tag from a live, non-null `GstTagList*`.
+///
+/// # Safety
+/// `tags` must be a live, non-null `GstTagList*`.
+unsafe fn tag_list_string(api: GstApi, tags: *const c_void, key: &CStr) -> Option<String> {
+    let get_str = api.gst_tag_list_get_string?;
+    let mut out: *mut c_char = ptr::null_mut();
+    // SAFETY: `tags` is a live `GstTagList*`, `key` is NUL-terminated; `out` is `g_free`-owned.
+    let ok = unsafe { get_str(tags, key.as_ptr(), &mut out) } != 0;
+    if !ok || out.is_null() {
+        return None;
+    }
+    // SAFETY: `out` is a non-null NUL-terminated GLib-allocated string.
+    let val = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+    // SAFETY: `out` was allocated by `gst_tag_list_get_string`.
+    unsafe { (api.g_free)(out.cast()) };
+    clean_opt(val)
+}
+
+/// Reads and parses `GST_TAG_IMAGE_ORIENTATION` (`"image-orientation"`) from a `GstTagList*`.
+///
+/// # Safety
+/// `tags` must be a live, non-null `GstTagList*`.
+pub(super) unsafe fn tag_list_image_orientation(api: GstApi, tags: *const c_void) -> Option<Orient> {
+    // SAFETY: caller guarantees `tags` is a live, non-null `GstTagList*`.
+    let raw = unsafe { tag_list_string(api, tags, c"image-orientation") }?;
+    parse_image_orientation(&raw)
 }
 
 fn stream_tags(api: GstApi, stream: *mut c_void, codec_key: &CStr) -> ParsedTags {
@@ -129,20 +166,8 @@ fn stream_tags(api: GstApi, stream: *mut c_void, codec_key: &CStr) -> ParsedTags
     if tags.is_null() {
         return ParsedTags::default();
     }
-    let read_str = |key: &CStr| -> Option<String> {
-        let get_str = api.gst_tag_list_get_string?;
-        let mut out: *mut c_char = ptr::null_mut();
-        // SAFETY: `tags` is a live `GstTagList*`, `key` is NUL-terminated; `out` is `g_free`-owned.
-        let ok = unsafe { get_str(tags, key.as_ptr(), &mut out) } != 0;
-        if !ok || out.is_null() {
-            return None;
-        }
-        // SAFETY: `out` is a non-null NUL-terminated GLib-allocated string.
-        let val = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
-        // SAFETY: `out` was allocated by `gst_tag_list_get_string`.
-        unsafe { (api.g_free)(out.cast()) };
-        clean_opt(val)
-    };
+    // SAFETY: `tags` is a live, non-null `GstTagList*`.
+    let read_str = |key: &CStr| unsafe { tag_list_string(api, tags, key) };
     let read_uint = |key: &CStr| -> Option<u64> {
         let get_u = api.gst_tag_list_get_uint?;
         let mut out: c_uint = 0;
@@ -154,6 +179,7 @@ fn stream_tags(api: GstApi, stream: *mut c_void, codec_key: &CStr) -> ParsedTags
         language: read_str(c"language-code"),
         codec: read_str(codec_key),
         bitrate: read_uint(c"bitrate").or_else(|| read_uint(c"nominal-bitrate")),
+        orient: read_str(c"image-orientation").as_deref().and_then(parse_image_orientation),
     };
     // SAFETY: `tags` is an owned `GstTagList*` (`GstMiniObject` subclass).
     unsafe { (api.gst_mini_object_unref)(tags) };
@@ -254,7 +280,11 @@ fn audio_stream_caps(api: GstApi, stream: *mut c_void) -> ParsedAudioCaps {
     .unwrap_or_default()
 }
 
-fn parse_video_stream(api: GstApi, stream: *mut c_void, index: usize) -> VideoStreamInfo {
+fn parse_video_stream(
+    api: GstApi,
+    stream: *mut c_void,
+    index: usize,
+) -> (VideoStreamInfo, Option<Orient>) {
     let tags = stream_tags(api, stream, c"video-codec");
     let mut info = VideoStreamInfo {
         index,
@@ -304,10 +334,13 @@ fn parse_video_stream(api: GstApi, stream: *mut c_void, index: usize) -> VideoSt
             info.hdr.hdr10_plus = parse_gst_hdr10_plus(&hdr_fmt);
         }
     });
+    if let (Some(orient), Some((dw, dh))) = (tags.orient, info.display_size) {
+        info.display_size = Some(upright_size(dw, dh, orient));
+    }
     if info.codec.is_none() {
         info.codec = tags.codec;
     }
-    info
+    (info, tags.orient)
 }
 
 /// Sends a `GST_EVENT_SELECT_STREAMS` event containing `stream_ids` to a `playbin3` element.

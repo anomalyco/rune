@@ -49,6 +49,9 @@ pub(crate) mod ffi;
 mod gpu;
 pub(crate) mod lifecycle;
 mod mapped;
+mod orient;
+#[cfg(test)]
+mod orient_tests;
 #[cfg(test)]
 mod pause_tests;
 #[cfg(target_os = "linux")]
@@ -104,7 +107,7 @@ struct GstHost<'a> {
     native: &'a mut Native,
     /// Video frame deferred until after `shared.native` and `shared.ctl` locks drop, so any
     /// `NativeSurface` waker callback runs with no player locks held.
-    pending_push: Option<(DecodedFrame, u64)>,
+    pending_push: Option<(DecodedFrame, u64, Orient)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -212,7 +215,8 @@ impl LinuxMediaHost for GstHost<'_> {
     }
 
     fn push_frame(&mut self, frame: DecodedFrame, frame_id: u64) -> Result<(), String> {
-        self.pending_push = Some((frame, frame_id));
+        let orient = self.native.worker.as_ref().map_or(Orient::UP, WorkerHandle::orient);
+        self.pending_push = Some((frame, frame_id, orient));
         Ok(())
     }
 }
@@ -255,12 +259,12 @@ pub(super) fn decode(
     if native.still.is_none() {
         let _meta = probe(native, source, headers, Kind::Video)?;
     }
-    let (frame, pts) = native
+    let still = native
         .still
         .as_mut()
-        .ok_or_else(|| "no playable video track".to_owned())?
-        .decode_at(req.at)?;
-    Ok((VirtualPicture::Bytes { frame, orient: Orient::UP }, pts))
+        .ok_or_else(|| "no playable video track".to_owned())?;
+    let (frame, pts) = still.decode_at(req.at)?;
+    Ok((VirtualPicture::Bytes { frame, orient: still.orient() }, pts))
 }
 
 #[cfg(target_os = "linux")]
@@ -365,12 +369,14 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
         }
         (active, pending)
     };
-    if let Some((frame, frame_id)) = pending_push {
+    if let Some((frame, frame_id, orient)) = pending_push {
         let res = match frame {
-            DecodedFrame::Bytes(bytes) => surface.push_bytes(bytes, frame_id),
-            DecodedFrame::PooledBytes(pooled) => pooled.push_to(surface, frame_id),
-            DecodedFrame::MappedBytes(mapped) => surface.push_mapped_bytes(mapped, frame_id),
-            DecodedFrame::Dmabuf(dmabuf) => surface.push_dmabuf(dmabuf, frame_id),
+            DecodedFrame::Bytes(bytes) => surface.push_bytes_oriented(bytes, frame_id, orient),
+            DecodedFrame::PooledBytes(pooled) => pooled.push_oriented_to(surface, frame_id, orient),
+            DecodedFrame::MappedBytes(mapped) => {
+                surface.push_mapped_bytes_oriented(mapped, frame_id, orient)
+            }
+            DecodedFrame::Dmabuf(dmabuf) => surface.push_dmabuf_oriented(dmabuf, frame_id, orient),
         };
         if let Err(err) = res {
             let mut native = lock(&shared.native);
