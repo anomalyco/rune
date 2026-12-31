@@ -198,6 +198,7 @@ impl X11EventProcessor {
         windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.process_ime_requests();
+        let xi2_active = self.xconn.xi2_opcode().is_some();
         match event {
             XrbEvent::ClientMessage(ev) => self.on_client_message(&ev, windows),
             XrbEvent::SelectionNotify(ev) => self.on_dnd_selection_notify(&ev, windows),
@@ -263,6 +264,19 @@ impl X11EventProcessor {
             }
             XrbEvent::KeyRelease(ev) => {
                 self.on_key_event(&ev, false, windows);
+                self.mark_xim_dirty();
+            }
+            XrbEvent::ButtonPress(_)
+            | XrbEvent::ButtonRelease(_)
+            | XrbEvent::MotionNotify(_)
+            | XrbEvent::EnterNotify(_)
+            | XrbEvent::LeaveNotify(_) => self.on_core_pointer(&event, windows),
+            XrbEvent::FocusIn(ev) if !xi2_active => {
+                self.on_core_focus_in(&ev, windows);
+                self.mark_xim_dirty();
+            }
+            XrbEvent::FocusOut(ev) if !xi2_active => {
+                self.on_core_focus_out(&ev, windows);
                 self.mark_xim_dirty();
             }
             XrbEvent::XinputButtonPress(ev) => self.on_xi_button(&ev, true, windows),
