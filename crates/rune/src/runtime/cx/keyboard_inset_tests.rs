@@ -799,3 +799,105 @@ fn paused_or_non_finite_time_scale_lets_runtime_rest_without_nan_and_resumes_cle
     assert_eq!(rt.core().waiting_work(), None);
     assert!(rt.rests());
 }
+
+#[test]
+fn interactive_mode_falls_back_to_on_drag_when_host_unsupported() {
+    let mut rt = Runtime::new(
+        ChatState {
+            mode: KeyboardDismissMode::Interactive,
+            draft: TextEdit::new("fallback"),
+            focused: false,
+            rows: 30,
+        },
+        chat_view,
+        (393.0, 852.0),
+        Env::default(),
+    );
+    rt.core_mut()
+        .set_interactive_keyboard_mode(crate::runtime::InteractiveKeyboardMode::FallbackOnDrag);
+    rt.window_focus(true);
+    _ = rt.frame(0.0);
+    focus_key(&mut rt, "composer");
+    rt.set_keyboard_inset(312.0);
+    _ = rt.frame(0.0);
+
+    // Starting a vertical drag above the keyboard immediately dismisses like OnDrag instead of
+    // arming an inset-only interactive drag.
+    rt.touch(1, TouchPhase::Started, 100.0, 300.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 100.0, 340.0, 0.02);
+    assert!(!rt.core().host.keyboard_inset.has_interactive());
+    assert!(!rt.keyboard_interactive_dismiss_active());
+    assert!(rt.take_keyboard_dismiss_request());
+    assert_eq!(rt.core_mut().take_interactive_keyboard_command(), None);
+}
+
+#[test]
+fn interactive_mode_host_driven_emits_commands_and_keeps_drag_alive_on_host_samples() {
+    use crate::runtime::{InteractiveKeyboardCommand, InteractiveKeyboardMode};
+    let mut rt = Runtime::new(
+        ChatState {
+            mode: KeyboardDismissMode::Interactive,
+            draft: TextEdit::new("android"),
+            focused: false,
+            rows: 30,
+        },
+        chat_view,
+        (393.0, 852.0),
+        Env::default(),
+    );
+    rt.core_mut().set_interactive_keyboard_mode(InteractiveKeyboardMode::HostDriven);
+    rt.window_focus(true);
+    _ = rt.frame(0.0);
+    focus_key(&mut rt, "composer");
+    rt.set_keyboard_inset(312.0);
+    _ = rt.frame(0.0);
+
+    // Query helper matches only while the keyboard is open over an Interactive scroll viewport.
+    assert!(rt.core().has_interactive_keyboard_dismiss_at(100.0, 300.0));
+    assert!(!rt.core().has_interactive_keyboard_dismiss_at(f32::NAN, 300.0));
+
+    // Drag across keyboard top edge (852 - 312 = 540) to y = 600 (inset 252).
+    rt.touch(1, TouchPhase::Started, 100.0, 400.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 100.0, 430.0, 0.02);
+    assert_eq!(rt.core_mut().take_interactive_keyboard_command(), None);
+
+    rt.touch(1, TouchPhase::Moved, 100.0, 600.0, 0.50);
+    assert_eq!(
+        rt.core_mut().take_interactive_keyboard_command(),
+        Some(InteractiveKeyboardCommand::Update { inset: 252.0 })
+    );
+
+    // Live OS `onProgress` sample updates current inset without cancelling the engaged drag.
+    rt.core_mut().set_host_keyboard_inset(250.0);
+    assert!(rt.keyboard_interactive_dismiss_active());
+    assert_eq!(rt.keyboard_inset(), 250.0);
+    assert_eq!(rt.keyboard_inset_target(), 312.0);
+
+    // Slow release above midpoint emits Finish { dismiss: false, .. }.
+    rt.touch(1, TouchPhase::Ended, 100.0, 600.0, 1.00);
+    assert!(matches!(
+        rt.core_mut().take_interactive_keyboard_command(),
+        Some(InteractiveKeyboardCommand::Finish { dismiss: false, duration_secs }) if duration_secs > 0.0
+    ));
+    assert!(!rt.keyboard_dismiss_requested());
+
+    // Drag past midpoint and release emits Finish { dismiss: true, .. }.
+    rt.set_keyboard_inset(312.0);
+    rt.touch(2, TouchPhase::Started, 100.0, 400.0, 2.0);
+    rt.touch(2, TouchPhase::Moved, 100.0, 430.0, 2.02);
+    rt.touch(2, TouchPhase::Moved, 100.0, 740.0, 2.50);
+    assert_eq!(
+        rt.core_mut().take_interactive_keyboard_command(),
+        Some(InteractiveKeyboardCommand::Update { inset: 112.0 })
+    );
+    rt.touch(2, TouchPhase::Ended, 100.0, 740.0, 2.80);
+    assert!(matches!(
+        rt.core_mut().take_interactive_keyboard_command(),
+        Some(InteractiveKeyboardCommand::Finish { dismiss: true, duration_secs }) if duration_secs > 0.0
+    ));
+    assert!(rt.take_keyboard_dismiss_request());
+
+    // Closed keyboard disables interactive hit-testing.
+    rt.set_keyboard_inset(0.0);
+    assert!(!rt.core().has_interactive_keyboard_dismiss_at(100.0, 300.0));
+}

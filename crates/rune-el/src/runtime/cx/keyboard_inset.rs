@@ -159,6 +159,35 @@ impl KeyboardInsetAnim {
     Restored,
 }
 
+/// How the active platform host executes
+/// [`KeyboardDismissMode::Interactive`](crate::el::KeyboardDismissMode::Interactive).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub enum InteractiveKeyboardMode {
+    /// Runtime tracks `keyboard_inset` directly (default for headless runtimes and iOS, where
+    /// UIKit's `UIScrollView` pan recognizer moves the system keyboard in lockstep with the touch).
+    #[default]
+    RuntimeDriven,
+    /// Host drives the system keyboard through an explicit animation controller (such as Android
+    /// API 30+ `WindowInsetsAnimationController`). The tracker emits
+    /// [`InteractiveKeyboardCommand`]s and preserves an engaged drag across live host inset
+    /// samples delivered via [`KeyboardInsetTracker::set_host_sample`].
+    HostDriven,
+    /// Host cannot move the system keyboard interactively (such as Android below API 30 or mobile
+    /// web); `KeyboardDismissMode::Interactive` falls back to `OnDrag`.
+    FallbackOnDrag,
+}
+
+/// Pending host command emitted by [`KeyboardInsetTracker`] while in
+/// [`InteractiveKeyboardMode::HostDriven`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub enum InteractiveKeyboardCommand {
+    /// Move the system keyboard so its bottom overlap matches `inset` logical points.
+    Update { inset: f32 },
+    /// Finish the controlled keyboard drag by dismissing (`dismiss == true`) or restoring it over
+    /// `duration_secs` (`0.0` when snapping immediately).
+    Finish { dismiss: bool, duration_secs: f32 },
+}
+
 /// Tracks the live animated `keyboard_inset`, its settled `target`, any active UIKit-curve
 /// transition, and any in-progress [`KeyboardDismissMode::Interactive`](crate::el::KeyboardDismissMode::Interactive) scroll drag.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -168,6 +197,8 @@ impl KeyboardInsetAnim {
     #[doc(hidden)] pub anim: Option<KeyboardInsetAnim>,
     #[doc(hidden)] pub interactive: Option<InteractiveKeyboardDrag>,
     dismiss_requested: bool,
+    mode: InteractiveKeyboardMode,
+    pending_command: Option<InteractiveKeyboardCommand>,
 }
 
 impl KeyboardInsetTracker {
@@ -211,12 +242,49 @@ impl KeyboardInsetTracker {
         std::mem::replace(&mut self.dismiss_requested, false)
     }
 
+    #[inline]
+    #[doc(hidden)] pub fn interactive_mode(&self) -> InteractiveKeyboardMode {
+        self.mode
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_interactive_mode(&mut self, mode: InteractiveKeyboardMode) {
+        self.mode = mode;
+        if mode != InteractiveKeyboardMode::HostDriven {
+            self.pending_command = None;
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn take_interactive_command(&mut self) -> Option<InteractiveKeyboardCommand> {
+        self.pending_command.take()
+    }
+
+    /// Applies a live host-reported keyboard inset sample (such as Android API 30+
+    /// `WindowInsetsAnimation.Callback.onProgress`). While an interactive drag is engaged in
+    /// [`InteractiveKeyboardMode::HostDriven`], this keeps `current` aligned with the real OS
+    /// keyboard without aborting the in-flight drag or overwriting its settled `target`.
+    #[doc(hidden)] pub fn set_host_sample(&mut self, points: f32) -> bool {
+        if self.mode == InteractiveKeyboardMode::HostDriven && self.is_interactive_engaged() {
+            let clean = sanitize_inset(points);
+            if (self.current - clean).abs() <= 1e-4 {
+                return false;
+            }
+            self.current = clean;
+            return true;
+        }
+        self.set_immediate(points)
+    }
+
     /// Sets the keyboard inset immediately, cancelling any in-flight animation or interactive drag.
     /// Returns whether `current` or `target` changed, or an active animation or engaged drag ended.
     #[doc(hidden)] pub fn set_immediate(&mut self, points: f32) -> bool {
         let clean = sanitize_inset(points);
         let had_anim = self.anim.take().is_some();
         let had_engaged = self.interactive.take().is_some_and(|d| d.engaged);
+        if had_engaged {
+            self.pending_command = None;
+        }
         let had_active = had_anim || had_engaged;
         if !had_active && self.current == clean && self.target == clean {
             return false;
@@ -239,6 +307,9 @@ impl KeyboardInsetTracker {
         let clean_target = sanitize_inset(target);
         let clean_dur = sanitize_duration(duration_secs);
         let had_engaged = self.interactive.take().is_some_and(|d| d.engaged);
+        if had_engaged {
+            self.pending_command = None;
+        }
 
         if reduced_motion || clean_dur == 0.0 || (self.current - clean_target).abs() <= 1e-4 {
             let had_anim = self.anim.take().is_some();
@@ -360,6 +431,7 @@ impl KeyboardInsetTracker {
         } else {
             drag.base_inset
         };
+        let was_engaged = drag.engaged;
         let engage_top = (view_h - live_inset / k).max(0.0);
         if y > engage_top && live_inset > 0.0 {
             drag.engaged = true;
@@ -375,6 +447,9 @@ impl KeyboardInsetTracker {
         let changed = (self.current - next).abs() > 1e-4;
         self.current = next;
         self.interactive = Some(drag);
+        if self.mode == InteractiveKeyboardMode::HostDriven && (changed || !was_engaged) {
+            self.pending_command = Some(InteractiveKeyboardCommand::Update { inset: next });
+        }
         changed
     }
 
@@ -407,6 +482,13 @@ impl KeyboardInsetTracker {
                 DEFAULT_KEYBOARD_ANIM_SECS * frac
             };
             _ = self.animate_to(0.0, dur, KeyboardCurve::IosKeyboard, reduced_motion);
+            if self.mode == InteractiveKeyboardMode::HostDriven {
+                let duration_secs = if reduced_motion { 0.0 } else { dur };
+                self.pending_command = Some(InteractiveKeyboardCommand::Finish {
+                    dismiss: true,
+                    duration_secs,
+                });
+            }
             InteractiveEndOutcome::Dismissed
         } else {
             let remaining = (drag.base_inset - drag.current_inset).max(0.0);
@@ -421,6 +503,13 @@ impl KeyboardInsetTracker {
                 DEFAULT_KEYBOARD_ANIM_SECS * frac
             };
             _ = self.animate_to(drag.base_inset, dur, KeyboardCurve::IosKeyboard, reduced_motion);
+            if self.mode == InteractiveKeyboardMode::HostDriven {
+                let duration_secs = if reduced_motion { 0.0 } else { dur };
+                self.pending_command = Some(InteractiveKeyboardCommand::Finish {
+                    dismiss: false,
+                    duration_secs,
+                });
+            }
             InteractiveEndOutcome::Restored
         }
     }

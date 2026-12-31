@@ -257,11 +257,15 @@ pub(super) extern "C-unwind" fn layout_subviews(this: *mut AnyObject, _cmd: Sel)
         };
         let (viewport, scale) = read_view_geometry(&*view);
         let cell = cell_ptr(&*view);
-        if !cell.is_null()
-            && let Ok(guard) = (*cell).inner.try_borrow()
-            && let Some(inner) = guard.as_ref()
-        {
-            inner.scroll_top.sync_width(viewport.0);
+        if !cell.is_null() {
+            if let Ok(guard) = (*cell).inner.try_borrow()
+                && let Some(inner) = guard.as_ref()
+            {
+                inner.scroll_top.sync_width(viewport.0);
+            }
+            if let Ok(kb) = (*cell).keyboard_dismiss_host.try_borrow() {
+                kb.sync_size(viewport);
+            }
         }
         step_view_retained(&view, Event::LayoutChanged { viewport, scale });
         let safe_area = read_view_safe_area(&*view);
@@ -291,11 +295,15 @@ pub(super) extern "C-unwind" fn did_move_to_window(this: *mut AnyObject, _cmd: S
             // scale before reading bounds so `WindowAttached` reports true Retina scale.
             let (viewport, scale) = read_view_geometry(&*view);
             let cell = cell_ptr(&*view);
-            if !cell.is_null()
-                && let Ok(guard) = (*cell).inner.try_borrow()
-                && let Some(inner) = guard.as_ref()
-            {
-                inner.scroll_top.sync_window(viewport.0);
+            if !cell.is_null() {
+                if let Ok(guard) = (*cell).inner.try_borrow()
+                    && let Some(inner) = guard.as_ref()
+                {
+                    inner.scroll_top.sync_window(viewport.0);
+                }
+                if let Ok(kb) = (*cell).keyboard_dismiss_host.try_borrow() {
+                    kb.sync_size(viewport);
+                }
             }
             let safe_area = read_view_safe_area(&*view);
             let dark = read_view_dark(&*view).unwrap_or(true);

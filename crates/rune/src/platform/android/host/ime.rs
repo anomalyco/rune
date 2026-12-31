@@ -105,6 +105,47 @@ impl PendingImeSync {
     }
 }
 
+/// `RuneView.controlImeDismiss` phase codes matching `RuneImeDismissController`.
+pub(crate) const IME_DISMISS_UPDATE: i32 = 0;
+pub(crate) const IME_DISMISS_FINISH_HIDE: i32 = 1;
+pub(crate) const IME_DISMISS_FINISH_SHOW: i32 = 2;
+pub(crate) const IME_DISMISS_NOW: i32 = 4;
+
+/// Encodes a runtime interactive keyboard-dismiss command (and/or latched `OnDrag` dismiss
+/// request) into a `(phase, value)` pair for `RuneView.controlImeDismiss(II)V`.
+///
+/// A `Finish { dismiss: true, .. }` command already hides the IME after its settle animation, so
+/// it takes precedence over `dismiss_requested` to avoid cutting the animation short.
+pub(crate) fn encode_ime_dismiss_command(
+    cmd: Option<crate::runtime::InteractiveKeyboardCommand>,
+    dismiss_requested: bool,
+    scale: f32,
+) -> Option<(i32, i32)> {
+    use crate::runtime::InteractiveKeyboardCommand;
+    match cmd {
+        Some(InteractiveKeyboardCommand::Update { inset }) => {
+            let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+            let px = if inset.is_finite() && inset > 0.0 {
+                (inset * s).round().clamp(0.0, i32::MAX as f32) as i32
+            } else {
+                0
+            };
+            Some((IME_DISMISS_UPDATE, px))
+        }
+        Some(InteractiveKeyboardCommand::Finish { dismiss, duration_secs }) => {
+            let ms = if duration_secs.is_finite() && duration_secs > 0.0 {
+                (duration_secs * 1000.0).round().clamp(0.0, 500.0) as i32
+            } else {
+                0
+            };
+            let phase = if dismiss { IME_DISMISS_FINISH_HIDE } else { IME_DISMISS_FINISH_SHOW };
+            Some((phase, ms))
+        }
+        None if dismiss_requested => Some((IME_DISMISS_NOW, 0)),
+        None => None,
+    }
+}
+
 #[cfg(target_os = "android")]
 mod jni_bridge {
     #![allow(unsafe_code)]
@@ -127,14 +168,16 @@ mod jni_bridge {
         obj: LocalRef,
         set_ime_state: jmethodID,
         update_ime_selection: jmethodID,
+        control_ime_dismiss: jmethodID,
     }
 
-    /// Pending `setImeState` and `updateImeSelection` JNI calls paired with a local ref promoted
-    /// under the bridge lock so earlier Java callbacks (such as selection UI) cannot tear down
-    /// the global ref before delivery.
+    /// Pending `controlImeDismiss`, `setImeState`, and `updateImeSelection` JNI calls paired with
+    /// a local ref promoted under the bridge lock so earlier Java callbacks (such as selection UI)
+    /// cannot tear down the global ref before delivery.
     #[derive(Default)]
     pub(in super::super) struct PendingImeCalls {
         sync: PendingImeSync,
+        dismiss: Option<(i32, i32)>,
         target: Option<ImeTarget>,
     }
 
@@ -142,6 +185,7 @@ mod jni_bridge {
         pub(in super::super) const fn new() -> Self {
             Self {
                 sync: PendingImeSync::new(),
+                dismiss: None,
                 target: None,
             }
         }
@@ -161,7 +205,26 @@ mod jni_bridge {
                 obj,
                 set_ime_state: v.set_ime_state,
                 update_ime_selection: v.update_ime_selection,
+                control_ime_dismiss: v.control_ime_dismiss,
             });
+        }
+
+        /// Drains any pending interactive or `OnDrag` keyboard-dismiss command from `stack`.
+        ///
+        /// SAFETY: `env` must be the UI thread's valid `JNIEnv*`.
+        pub(in super::super) unsafe fn record_dismiss_from_stack(
+            &mut self,
+            env: *mut JNIEnv,
+            bridge: &Mutex<Option<ViewBridge>>,
+            stack: &mut crate::platform::android::stack::PageStack,
+            scale: f32,
+        ) {
+            let (cmd, dismiss_requested) = stack.take_keyboard_dismiss();
+            if let Some(encoded) = super::encode_ime_dismiss_command(cmd, dismiss_requested, scale) {
+                self.dismiss = Some(encoded);
+                // SAFETY: forwarded from caller.
+                unsafe { self.ensure_target(env, bridge) };
+            }
         }
 
         /// SAFETY: `env` must be the UI thread's valid `JNIEnv*`.
@@ -198,7 +261,22 @@ mod jni_bridge {
         /// SAFETY: `env` must be the UI thread's valid `JNIEnv*` and `HOST` must not be borrowed.
         pub(in super::super) unsafe fn flush(self, env: *mut JNIEnv) {
             let (ime, selection) = self.sync.take();
+            let dismiss = self.dismiss;
             let Some(target) = self.target else { return };
+            // Deliver `controlImeDismiss` before `setImeState` so `RuneImeDismissController`
+            // marks `isSettlingToHidden()` before a companion blur hides the IME.
+            if let Some((phase, value)) = dismiss
+                && !target.control_ime_dismiss.is_null()
+            {
+                let args = [jvalue { i: phase }, jvalue { i: value }];
+                // SAFETY: `env` is the UI thread's `JNIEnv*` and `target.obj` is an owned local ref.
+                unsafe {
+                    if let Some(call) = (**env).CallVoidMethodA {
+                        call(env, target.obj.obj(), target.control_ime_dismiss, args.as_ptr());
+                        jni_clear_exception(env);
+                    }
+                }
+            }
             if let Some(ime) = ime {
                 let (
                     enabled,

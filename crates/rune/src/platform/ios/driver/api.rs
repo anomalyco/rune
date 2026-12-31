@@ -67,6 +67,7 @@ pub(in crate::platform::ios) trait IosApp {
         curve: crate::KeyboardCurve,
     );
     fn take_keyboard_dismiss_request(&mut self) -> bool;
+    fn has_interactive_keyboard_dismiss_at(&self, _x: f32, _y: f32) -> bool { false }
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
     fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool;
     fn notify_network_path_change(&mut self);

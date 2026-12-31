@@ -143,6 +143,15 @@ pub(crate) const fn should_use_empty_input_view(
     view_is_first_responder && view_is_alive
 }
 
+/// Returns whether a `UIPanGestureRecognizer` velocity `(vx, vy)` should allow the interactive
+/// keyboard-dismiss `UIScrollView` pan recognizer to begin. Rejects non-finite and
+/// horizontal-dominant drags so horizontal carousels and edge-swipe gestures stay unaffected.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn should_begin_interactive_pan(vx: f64, vy: f64) -> bool {
+    vx.is_finite() && vy.is_finite() && vy.abs() >= vx.abs()
+}
+
 /// Validates an Objective-C `NSValue.objCType` C string as holding a `CGRect` (64-bit `double`
 /// or 32-bit `float` `CGFloat` fields) before reading its bytes.
 #[cfg(test)]

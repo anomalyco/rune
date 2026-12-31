@@ -40,6 +40,7 @@ use super::surface::{AndroidSurface, ChoreographerTarget};
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
 pub(crate) mod inspect;
+mod keyboard;
 mod lifecycle;
 #[cfg(target_os = "android")]
 mod pay;
@@ -164,6 +165,7 @@ impl PageStack {
         self.env.keyboard_inset = points;
         self.sync_top_env();
     }
+
 
     pub(crate) fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>) {
         self.env.display_features = if features.is_empty() { None } else { Some(std::rc::Rc::from(features)) };

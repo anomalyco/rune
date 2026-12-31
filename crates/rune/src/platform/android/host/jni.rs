@@ -670,6 +670,7 @@ unsafe extern "system" fn native_reattach(
                 return false;
             };
             host.reset_view_state_for_reattach();
+            host.stack.set_interactive_keyboard_supported(bound.api_level >= 30 && !bound.control_ime_dismiss.is_null());
             {
                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                 stale_bridge = guard.replace(bound);

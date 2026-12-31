@@ -66,6 +66,46 @@ impl RuntimeCore {
         self.host.keyboard_inset.is_interactive_engaged()
     }
 
+    /// Configures how the active platform host executes [`KeyboardDismissMode::Interactive`].
+    #[inline]
+    #[doc(hidden)] pub fn set_interactive_keyboard_mode(&mut self, mode: InteractiveKeyboardMode) {
+        self.host.keyboard_inset.set_interactive_mode(mode);
+    }
+
+    /// Takes the latest pending [`InteractiveKeyboardCommand`] queued while in
+    /// [`InteractiveKeyboardMode::HostDriven`].
+    #[inline]
+    #[doc(hidden)] pub fn take_interactive_keyboard_command(&mut self) -> Option<InteractiveKeyboardCommand> {
+        self.host.keyboard_inset.take_interactive_command()
+    }
+
+    /// Applies a live host-reported keyboard inset sample without aborting an engaged
+    /// [`InteractiveKeyboardMode::HostDriven`] drag.
+    #[doc(hidden)] pub fn set_host_keyboard_inset(&mut self, points: f32) {
+        if self.host.keyboard_inset.set_host_sample(points) {
+            self.host.languages_gen = self.host.languages_gen.wrapping_add(1);
+            self.commit.dirty = true;
+            if self.host.keyboard_inset() > 0.0 && !self.host.keyboard_inset.is_interactive_engaged() {
+                self.edit.caret_follow = true;
+            }
+        }
+    }
+
+    /// Returns whether a software keyboard is open and view-space point `(x, y)` sits inside a
+    /// reachable vertical scroll viewport configured with [`KeyboardDismissMode::Interactive`].
+    #[doc(hidden)] pub fn has_interactive_keyboard_dismiss_at(&self, x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        if self.host.keyboard_inset.target() <= 0.0 && self.host.keyboard_inset.current() <= 0.0 {
+            return false;
+        }
+        matches!(
+            self.keyboard_dismiss_scroll_at(x, y),
+            Some((_, KeyboardDismissMode::Interactive))
+        )
+    }
+
     /// Resolves the [`KeyboardDismissMode`] configured on scroll viewport `id`.
     fn scroll_keyboard_dismiss_mode(&self, id: NodeId) -> KeyboardDismissMode {
         self.tree
@@ -151,7 +191,12 @@ impl RuntimeCore {
             KeyboardDismissMode::None => {}
             KeyboardDismissMode::OnDrag => self.trigger_keyboard_dismiss_on_drag(),
             KeyboardDismissMode::Interactive => {
-                if !horizontal {
+                let fallback = cfg!(target_arch = "wasm32")
+                    || self.host.keyboard_inset.interactive_mode()
+                        == InteractiveKeyboardMode::FallbackOnDrag;
+                if fallback {
+                    self.trigger_keyboard_dismiss_on_drag();
+                } else if !horizontal {
                     _ = self.host.keyboard_inset.begin_interactive(origin.1, down_time);
                 }
             }
