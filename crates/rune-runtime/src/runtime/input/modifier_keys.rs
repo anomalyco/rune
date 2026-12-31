@@ -370,7 +370,8 @@ impl focus_machine::KeyboardState {
         self.modifier_keys.enabled
     }
 
-    /// Whether `event` presses or releases a modifier key, which needs a frame to deliver.
+    /// Whether `event` presses or releases a modifier key, which needs a frame to deliver
+    /// (including a `Modifiers` update clearing `alt` while a lone-Alt menu-bar tap is armed).
     #[inline]
     #[doc(hidden)] pub fn modifier_pending(
         &self,
@@ -378,6 +379,7 @@ impl focus_machine::KeyboardState {
         logical_modifier: Option<Modifier>,
     ) -> bool {
         self.modifier_keys.pending(event, logical_modifier)
+            || self.access_keys.alt_release_pending(event)
     }
 
     #[inline]

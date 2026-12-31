@@ -1,0 +1,1 @@
+- Input (`rune-runtime`): queue a `Modifiers` update that clears `Alt` while a lone-`Alt` menu-bar tap is armed instead of dispatching it synchronously at rest, so Windows' `WM_SYSKEYUP` `ModifiersChanged` and `Alt` key-up stay in the same frame batch and focus `El::on_menu_bar_key` (including `rune_kit::Menubar`) without requiring `App::modifier_keys(true)` (#13776).
