@@ -254,6 +254,7 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && r.lang.is_none()
         && r.text_wrap.is_none()
         && r.font_synthesis.is_none()
+        && r.calibrate_baseline.is_none()
         && !r.width_leads
         && !r.instant_entrances
         && !r.mount_whole
@@ -413,6 +414,7 @@ pub(super) struct MatchedPlainRoot {
         && parent_node.hover_within_idx != types::NodeTables::OVERFLOW
         && parent_node.lang_idx != types::NodeTables::OVERFLOW
         && parent_node.font_synthesis().is_all()
+        && !parent_node.calibrate_baseline()
 }
 
 /// Whether `parent_node` permits coalescing contiguous keyed plain siblings (non-growth,

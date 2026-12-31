@@ -463,6 +463,7 @@ impl TextSystem {
     pub fn emit_key_global(&self) -> u64 { self.atlas.global_clock() }
     pub fn emit_key_alpha_atlas(&self) -> u64 { self.atlas.page_epoch(0) }
     pub fn set_glyph_effect(&mut self, _effect: Option<GlyphEffect>) {}
+    pub fn set_calibrate_baseline(&mut self, _on: bool) {}
     pub fn touch_quad(&mut self, _page: u16, _texels: u32) {}
     pub fn glyph_shifts(&self) -> HashMap<[u32; 3], f32> { HashMap::new() }
     pub fn coverage_exponent(&self, _fill: [f32; 4]) -> f32 { 1.0 }

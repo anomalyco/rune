@@ -44,6 +44,7 @@ fn layout_plain_single(tn: &mut types::NodeText, rare: &mut types::NodeRare, tex
     let spec: &TextSpec = &tn.spec;
     let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none()
         && spec.cold.line_layouts.is_empty()
+        && !rare.calibrate_baseline
         && spec.dir() != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
     if tabular_ok {
         let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut rare.tabular_layout);

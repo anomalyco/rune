@@ -569,6 +569,18 @@ impl El {
         [fn(e)] font_synthesis / set_font_synthesis(weight: bool, style: bool) => {
             e.cold_mut().font_synthesis = Some(crate::text::FontSynthesis::new(weight, style));
         };
+        /// Opts `text` and `rich` elements in this element or subtree into paint-only vertical
+        /// baseline calibration (default `false`), inherited by descendants.
+        ///
+        /// Each shaped run is shifted at paint time so its font face and script's fixed reference
+        /// glyphs (such as `H` for Latin or `国`/`國`/`永`/`中` for Han, including fallback fonts)
+        /// centre optically on the line box midpoint. Layout, measured size, `items_baseline`, and
+        /// editable `text_input` fields are unchanged, so labels stay steady as their text changes.
+        /// Line decorations follow one shared per-line shift to stay continuous across mixed-script
+        /// runs. Pass `false` on a descendant to opt out beneath an ancestor that enabled it.
+        [fn(e)] calibrate_baseline / set_calibrate_baseline(on: bool) => {
+            e.cold_mut().calibrate_baseline = Some(on);
+        };
         /// Outlines each glyph by `width` points outside its contour in `color`, drawn behind the
         /// glyph fills (matching CSS `paint-order: stroke fill`) so neighbouring glyphs never cover
         /// each other's fills and thin strokes stay crisp.

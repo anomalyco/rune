@@ -53,7 +53,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
         let fx_bleed_px = if has_fx { spec.effect_bleed_pt() * s } else { 0.0 };
         let lands = self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()));
         let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
-        let tabular = n.cold.get().and_then(|c| c.tabular_layout.as_deref());
+        let tabular = if n.calibrate_baseline() { None } else { n.cold.get().and_then(|c| c.tabular_layout.as_deref()) };
         let secret = spec.redacted || n.in_secure() || n.is_secure() || n.input.as_ref().is_some_and(|inp| inp.edit.is_secure());
         let em = if spec.spans.proof().is_paint_only() {
             spec.style.size.max(spec.style.line_px())

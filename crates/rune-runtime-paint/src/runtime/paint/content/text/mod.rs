@@ -303,6 +303,13 @@ impl PaintLeafTextInner for RuntimeCore {
                     self.paint.text_rows.insert(n.id, (leaf.rows.start, leaf.rows.end));
                 }
             }
+            let calibrate = {
+                let n = self.tree.node(i);
+                n.input.is_none() && n.calibrate_baseline()
+            };
+            if calibrate {
+                self.text.set_calibrate_baseline(true);
+            }
             let deco = self.prepare_text_decorations(&leaf, &link_fx, opening.is_some());
             if let Some(base) = deco && opening.is_none() {
                 self.paint_text_decorations(&mut leaf, base, None);
@@ -328,6 +335,7 @@ impl PaintLeafTextInner for RuntimeCore {
         if let Some(at) = leaf.inline_image_wake {
             self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
         }
+        self.text.set_calibrate_baseline(false);
         self.text.set_glyph_effect(None);
         self.text.set_emit(crate::text::outline::Emit::Atlas);
         Some(text_start)

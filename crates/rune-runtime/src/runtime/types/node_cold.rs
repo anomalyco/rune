@@ -174,6 +174,8 @@ impl NodeCold {
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,
     /// Resolved inherited `El::font_synthesis` policy (default `FontSynthesis::ALL`).
     #[doc(hidden)] pub font_synthesis: crate::text::FontSynthesis,
+    /// Resolved inherited `El::calibrate_baseline` flag (default `false`).
+    #[doc(hidden)] pub calibrate_baseline: bool,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
     #[doc(hidden)] pub scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
@@ -441,6 +443,7 @@ impl crate::cold::Empty for NodeRare {
         hover_within_overflow: None,
         lang_overflow: None,
         font_synthesis: crate::text::FontSynthesis::ALL,
+        calibrate_baseline: false,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,

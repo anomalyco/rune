@@ -213,6 +213,8 @@ pub struct TextSystem {
     frame_counter: u16,
     /// Last observed process-wide `set_unicode_line_breaks` value for cache invalidation.
     last_unicode_line_breaks: bool,
+    /// Paint-only vertical baseline calibration toggle for the active text leaf.
+    calibrate_baseline: bool,
     /// Monotonic per-instance identifier for scoping lent `font_epoch()` values.
     pub(crate) instance_id: u64,
     /// Optional pluggable host text measurer (`None` on the default Parley path).

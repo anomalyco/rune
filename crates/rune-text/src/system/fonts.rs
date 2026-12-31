@@ -309,6 +309,7 @@ impl TextSystem {
             zoom_masks: Default::default(),
             frame_counter: 0,
             last_unicode_line_breaks: crate::engine::break_table::unicode_line_breaks(),
+            calibrate_baseline: false,
             instance_id: next_instance_id(),
             measurer: None,
             measure_config: std::cell::Cell::new(None),

@@ -350,7 +350,12 @@ impl TextSystem {
                 }
                 let face = super::face_of(&glyph_run, &mut coords);
                 let shift_x = glyph_run.mono_shift_px();
-                let baseline = (origin[1] + face.baseline * k).round();
+                let run_base = if self.calibrate_baseline {
+                    face.baseline + crate::atlas::baseline_cal::run_shift(&line, &glyph_run, &face, &coords)
+                } else {
+                    face.baseline
+                };
+                let baseline = (origin[1] + run_base * k).round();
                 let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
                 let x_limits = x_band.as_ref().and_then(|xb| {
                     let fx_pad = match self.raster.glyph_effect {

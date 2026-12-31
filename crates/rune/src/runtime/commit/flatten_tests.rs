@@ -1102,7 +1102,7 @@ fn inline_transition_presets_skip_node_cold_and_preserve_semantics() {
         motion_overflow: None,
         hover_within_overflow: None,
         lang_overflow: None,
-        font_synthesis: crate::text::FontSynthesis::ALL,
+        font_synthesis: crate::text::FontSynthesis::ALL, calibrate_baseline: false,
         mirror: false,
         mirror_shadows: false,
         pixel_aspect: None,

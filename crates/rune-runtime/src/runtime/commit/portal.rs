@@ -92,7 +92,7 @@ struct AuthorCtx {
     #[doc(hidden)] pub flow: Flow,
     directed: bool,
     lang: Option<crate::text::Language>, lang_set: bool,
-    font_synthesis: Option<crate::text::FontSynthesis>,
+    font_synthesis: Option<crate::text::FontSynthesis>, calibrate_baseline: Option<bool>,
     #[doc(hidden)] pub instant_changes: bool,
     instant_entrances: bool,
     trace_namespace: Option<(&'static str, &'static str)>,
@@ -111,7 +111,7 @@ impl Default for AuthorCtx {
             group: None,
             flow: Flow::Ltr,
             directed: false,
-            lang: None, lang_set: false, font_synthesis: None,
+            lang: None, lang_set: false, font_synthesis: None, calibrate_baseline: None,
             instant_changes: false,
             instant_entrances: false,
             trace_namespace: None,
@@ -172,7 +172,7 @@ fn collect_portals(
             flow: if meta.owner_directed() { meta.owner_flow } else { ctx.flow },
             directed: meta.owner_directed() || ctx.directed,
             lang: if meta.owner_lang_set() { meta.owner_lang } else { ctx.lang },
-            lang_set: meta.owner_lang_set() || ctx.lang_set, font_synthesis: meta.owner_font_synthesis().or(ctx.font_synthesis),
+            lang_set: meta.owner_lang_set() || ctx.lang_set, font_synthesis: meta.owner_font_synthesis().or(ctx.font_synthesis), calibrate_baseline: meta.owner_calibrate_baseline().or(ctx.calibrate_baseline),
             instant_changes: meta.owner_instant_changes() || ctx.instant_changes,
             instant_entrances: meta.owner_instant_entrances() || ctx.instant_entrances,
             trace_namespace: meta.owner_trace_namespace.as_deref().copied().or(ctx.trace_namespace),
@@ -243,7 +243,7 @@ fn collect_portals(
         group,
         flow,
         directed,
-        lang, lang_set, font_synthesis: el.cold.rare_get().and_then(|r| r.font_synthesis).or(base_ctx.font_synthesis),
+        lang, lang_set, font_synthesis: el.cold.rare_get().and_then(|r| r.font_synthesis).or(base_ctx.font_synthesis), calibrate_baseline: el.cold.rare_get().and_then(|r| r.calibrate_baseline).or(base_ctx.calibrate_baseline),
         instant_changes,
         instant_entrances,
         trace_namespace,
@@ -466,6 +466,7 @@ fn finalize_portal_content(
             | if fs.weight { 0 } else { PortalFlags::OWNER_NO_SYNTH_WEIGHT }
             | if fs.style { 0 } else { PortalFlags::OWNER_NO_SYNTH_STYLE };
     }
+    if let Some(cb) = ctx.calibrate_baseline { meta_flags |= PortalFlags::OWNER_CALIBRATE_BASELINE_SET | if cb { PortalFlags::OWNER_CALIBRATE_BASELINE } else { 0 }; }
     content.cold_mut().portal_mut().meta = Some(PortalMeta {
         target,
         owner_path: Rc::clone(&owner_path),

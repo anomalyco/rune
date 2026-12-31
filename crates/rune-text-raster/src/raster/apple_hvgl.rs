@@ -657,7 +657,7 @@ mod platform {
         })
     }
 
-    fn open_descriptor(
+    pub(super) fn open_descriptor(
         blob: &FontBlob,
         index: u32,
         font_ref: &FontRef<'_>,
@@ -803,6 +803,8 @@ mod platform {
     }
 }
 
+mod bounds;
+pub use bounds::average_glyph_y_midpoint_em;
 pub use platform::Faces;
 pub(crate) use platform::rasterize_alpha;
 

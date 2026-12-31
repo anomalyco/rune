@@ -154,7 +154,7 @@ impl TextSystem {
         if start >= end {
             return;
         }
-        if self.raster.glyph_effect.is_some() || self.raster.emit == outline::Emit::Outline {
+        if self.raster.glyph_effect.is_some() || self.raster.emit == outline::Emit::Outline || self.calibrate_baseline {
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
         let (inline, inline_delta) = layout.borrow_inline_glyphs(&mut self.cluster_scratch);

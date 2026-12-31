@@ -50,7 +50,7 @@ pub(super) struct NodeHeader {
     pub(super) text_wrap: Option<crate::text::TextWrap>,
     pub(super) memo: Option<(Rc<str>, u64)>,
     pub(super) lang_overflow: Option<crate::text::Language>,
-    pub(super) font_synthesis: crate::text::FontSynthesis,
+    pub(super) font_synthesis: crate::text::FontSynthesis, pub(super) calibrate_baseline: bool,
     pub(super) mirror: bool,
     pub(super) mirror_shadows: bool,
     pub(super) role: crate::el::RoleTag,
@@ -389,12 +389,13 @@ pub(super) fn enter_node_prefix(
     } else {
         inherit_lang(el_ref, portal_meta, parent, t.tree)
     };
-    let font_synthesis = el_ref
-        .cold
-        .rare_get()
-        .and_then(|r| r.font_synthesis)
+    let el_rare = el_ref.cold.rare_get();
+    let font_synthesis = el_rare.and_then(|r| r.font_synthesis)
         .or_else(|| portal_meta.and_then(crate::el::PortalMeta::owner_font_synthesis))
         .unwrap_or_else(|| parent.map_or(crate::text::FontSynthesis::ALL, |p| t.tree.node(p).font_synthesis()));
+    let calibrate_baseline = el_rare.and_then(|r| r.calibrate_baseline)
+        .or_else(|| portal_meta.and_then(crate::el::PortalMeta::owner_calibrate_baseline))
+        .unwrap_or_else(|| parent.is_some_and(|p| t.tree.node(p).calibrate_baseline()));
     let freeze_while_selected = !in_secure
         && crate::el::freeze_selected(
             el_ref.cold.freeze_while_selected,
@@ -475,7 +476,7 @@ pub(super) fn enter_node_prefix(
             frozen_before,
             trace_namespace, text_wrap,
             memo,
-            lang_overflow, font_synthesis,
+            lang_overflow, font_synthesis, calibrate_baseline,
             mirror,
             mirror_shadows,
             role,
@@ -556,9 +557,8 @@ pub(super) fn push_flattened_node(
         frozen_before,
         trace_namespace, text_wrap,
         memo,
-        lang_overflow, font_synthesis,
-        mirror,
-        mirror_shadows,
+        lang_overflow, font_synthesis, calibrate_baseline,
+        mirror, mirror_shadows,
         role,
         custom_role,
         vis_flags,
@@ -597,7 +597,7 @@ pub(super) fn push_flattened_node(
         && ime_purpose == crate::ImePurpose::Normal && !private_input
         && motion_overflow.is_none()
         && hover_within_overflow.is_none()
-        && lang_overflow.is_none() && font_synthesis.is_all()
+        && lang_overflow.is_none() && font_synthesis.is_all() && !calibrate_baseline
         && pixel_aspect.is_none()
         && aspect_fit.is_none()
         && input.is_none()
@@ -624,7 +624,7 @@ pub(super) fn push_flattened_node(
                 ime_purpose, private_input,
                 motion_overflow,
                 hover_within_overflow,
-                lang_overflow, font_synthesis,
+                lang_overflow, font_synthesis, calibrate_baseline,
                 mirror,
                 mirror_shadows,
                 pixel_aspect,
