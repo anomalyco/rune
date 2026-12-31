@@ -362,3 +362,203 @@ fn root_cached_static_skips_inner_memo_matches_uncached_and_keeps_windowed_and_s
     .join()
     .unwrap();
 }
+
+#[test]
+fn verify_memos_accepts_unchanged_windowed_markdown_blocks_and_catches_stale_edits() {
+    use std::fmt::Write as _;
+    use rune::memo::{MemoVerifyMode, memo};
+
+    struct State {
+        blocks: usize,
+        label: &'static str,
+        version: u64,
+        keyed: bool,
+        tick: u32,
+    }
+
+    fn make_doc(blocks: usize, label: &str) -> String {
+        let mut out = String::new();
+        for i in 0..blocks {
+            writeln!(out, "{label} {i}.\n").unwrap();
+        }
+        out
+    }
+
+    fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let style = MarkdownStyle::neutral(true);
+        let body = memo("doc", s.version, || {
+            let mut md = Markdown::new(make_doc(s.blocks, s.label)).windowed(true);
+            if s.keyed {
+                md = md.key("md");
+            }
+            let first = md.render(&style);
+            let second = Markdown::new(make_doc(s.blocks, "Sibling")).windowed(true).render(&style);
+            let nested = memo("inner", s.version, || {
+                Markdown::new(make_doc(s.blocks, "Nested")).windowed(true).render(&style)
+            });
+            col().w_full().child(first).child(second).child(nested)
+        });
+        col()
+            .w_full()
+            .h_full()
+            .scroll(rune::ScrollSpec::default())
+            .child(rune::text(format!("tick {}", s.tick)))
+            .child(body)
+    }
+
+    for keyed in [false, true] {
+        for blocks in [32, 33] {
+            let mut rt = rune::Runtime::new(
+                State { blocks, label: "Para", version: 1, keyed, tick: 0 },
+                view,
+                (400.0, 300.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.verify_memos(MemoVerifyMode::WARN);
+            rt.frame(0.0);
+
+            // Unrelated sibling update hits the memo with unchanged windowed content.
+            rt.update(|s, _| s.tick += 1);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.stale_memo_reuses().is_empty(),
+                "unexpected stale memo (keyed={keyed}, blocks={blocks}): {:?}",
+                rt.stale_memo_reuses()
+            );
+
+            // Version-bumped edit advances the mirrored block prefix epoch; a subsequent hit must
+            // still match the cached epoch during verification.
+            rt.update(|s, _| {
+                s.label = "Updated";
+                s.version = 2;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.update(|s, _| s.tick += 1);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.stale_memo_reuses().is_empty(),
+                "unexpected stale memo after versioned edit (keyed={keyed}, blocks={blocks}): {:?}",
+                rt.stale_memo_reuses()
+            );
+
+            // Editing content without bumping the memo version must still be flagged in debug
+            // builds without polluting the live mirror cache.
+            #[cfg(debug_assertions)]
+            {
+                rt.update(|s, _| {
+                    s.label = "Unversioned";
+                    s.tick += 1;
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(
+                    !rt.stale_memo_reuses().is_empty(),
+                    "expected stale memo report (keyed={keyed}, blocks={blocks})"
+                );
+                rt.clear_stale_memo_reuses();
+                rt.update(|s, _| {
+                    s.label = "Updated";
+                    s.tick += 1;
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(
+                    rt.stale_memo_reuses().is_empty(),
+                    "verification probe mutated live mirror cache (keyed={keyed}, blocks={blocks}): {:?}",
+                    rt.stale_memo_reuses()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn verify_memos_accepts_unchanged_windowed_markdown_table_and_catches_stale_edits() {
+    use std::fmt::Write as _;
+    use rune::memo::{MemoVerifyMode, memo};
+
+    struct State {
+        rows: usize,
+        label: &'static str,
+        version: u64,
+        keyed: bool,
+        tick: u32,
+    }
+
+    fn make_table(rows: usize, label: &str) -> String {
+        let mut out = String::from("| Key | Value |\n| --- | --- |\n");
+        for i in 0..rows {
+            writeln!(out, "| {label}-{i} | {i} |").unwrap();
+        }
+        out
+    }
+
+    fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let style = MarkdownStyle::neutral(true).text_width(360.0);
+        let body = memo("tbl", s.version, || {
+            let mut md = Markdown::new(make_table(s.rows, s.label)).windowed(true);
+            if s.keyed {
+                md = md.key("tbl-md");
+            }
+            md.render(&style)
+        });
+        col()
+            .w_full()
+            .h_full()
+            .scroll(rune::ScrollSpec::default())
+            .child(rune::text(format!("tick {}", s.tick)))
+            .child(body)
+    }
+
+    let rows = crate::markdown::table::WINDOW_TABLE_MIN_ROWS + 5;
+    for keyed in [false, true] {
+        let mut rt = rune::Runtime::new(
+            State { rows, label: "row", version: 1, keyed, tick: 0 },
+            view,
+            (400.0, 300.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.verify_memos(MemoVerifyMode::WARN);
+        rt.frame(0.0);
+
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.stale_memo_reuses().is_empty(),
+            "unexpected stale table memo (keyed={keyed}): {:?}",
+            rt.stale_memo_reuses()
+        );
+
+        rt.update(|s, _| {
+            s.label = "next";
+            s.version = 2;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.stale_memo_reuses().is_empty(),
+            "unexpected stale table memo after versioned edit (keyed={keyed}): {:?}",
+            rt.stale_memo_reuses()
+        );
+
+        #[cfg(debug_assertions)]
+        {
+            rt.update(|s, _| {
+                s.label = "stale";
+                s.tick += 1;
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.stale_memo_reuses().is_empty(), "expected stale table memo report (keyed={keyed})");
+            rt.clear_stale_memo_reuses();
+            rt.update(|s, _| {
+                s.label = "next";
+                s.tick += 1;
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.stale_memo_reuses().is_empty(),
+                "verification probe mutated live table mirror cache (keyed={keyed}): {:?}",
+                rt.stale_memo_reuses()
+            );
+        }
+    }
+}

@@ -74,8 +74,8 @@ fn greedy_streamed_slot() -> Rc<RefCell<GreedyStreamed>> {
 /// Computes a stable document identity for streaming-tail settle parity strictly from explicit
 /// document identity ([`Markdown::key`], [`StreamSourceKey`], or [`Markdown::block_keys`]),
 /// scoped by the active memo/virtual-row scope and never derived from raw paragraph text or
-/// positional call order. Returns `None` for unkeyed documents or outside a live non-verifying
-/// `Runtime` view build.
+/// positional call order. Returns `None` for unkeyed documents or outside a live `Runtime`
+/// view build.
 pub(in crate::markdown) fn greedy_doc_id(
     key: Option<&str>,
     stream_key: Option<StreamSourceKey>,
@@ -128,7 +128,7 @@ pub(in crate::markdown) fn has_streamed_greedy_doc(doc_id: Option<u64>) -> bool 
 /// Clears any recorded open streaming paragraph for document `doc_id` in the active live
 /// `Runtime` (for example when a subsequent non-paragraph block closes the streaming tail).
 pub(in crate::markdown) fn clear_streamed_greedy_doc(doc_id: Option<u64>) {
-    if let Some(doc_id) = doc_id {
+    if !(cfg!(debug_assertions) && rune::memo::is_verifying()) && let Some(doc_id) = doc_id {
         greedy_streamed_slot().borrow_mut().remove_doc(doc_id);
     }
 }
@@ -746,7 +746,7 @@ impl Renderer<'_> {
             && self.reveal_lines.is_none()
             && (self.input_transform.is_some() || !self.tail_para_closed);
         if live_tail {
-            if let Some(doc_id) = self.doc_id {
+            if !(cfg!(debug_assertions) && rune::memo::is_verifying()) && let Some(doc_id) = self.doc_id {
                 let para_key = greedy_para_key(
                     doc_id,
                     self.current_top_block.get(),
@@ -761,7 +761,7 @@ impl Renderer<'_> {
         }
         if open_tail && self.reveal_lines.is_none() && let Some(doc_id) = self.doc_id {
             if self.streaming {
-                greedy_streamed_slot().borrow_mut().remove_doc(doc_id);
+                clear_streamed_greedy_doc(Some(doc_id));
             } else if self.settled_greedy_tail {
                 let para_key = greedy_para_key(
                     doc_id,
@@ -774,7 +774,7 @@ impl Renderer<'_> {
                 if greedy_streamed_slot().borrow().matches(doc_id, para_key) {
                     return ParaJustify::Greedy;
                 }
-                greedy_streamed_slot().borrow_mut().remove_doc(doc_id);
+                clear_streamed_greedy_doc(Some(doc_id));
             }
         }
         ParaJustify::TotalFit

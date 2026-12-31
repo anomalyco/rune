@@ -305,8 +305,12 @@ fn sync_mirrored_table(
         None => fallback_prefix_hashes(&t.rows, settled_rows),
     };
 
+    let verifying = cfg!(debug_assertions) && rune::memo::is_verifying();
     let cache = slot_key.map(|_| mirror_cache_slot());
-    let prev = slot_key.and_then(|k| cache.as_ref()?.borrow_mut().tables.get(&k).cloned());
+    let prev = slot_key.and_then(|k| {
+        let c = cache.as_ref()?;
+        if verifying { c.borrow().tables.peek(&k).cloned() } else { c.borrow_mut().tables.get(&k).cloned() }
+    });
 
     // Fast path 1: O(1) exact hit on unchanged table.
     if let Some(p) = &prev
@@ -421,7 +425,7 @@ fn sync_mirrored_table(
         open_est: Cell::new(((0, 0), f32::NAN)),
         heap_bytes,
     });
-    if let (Some(k), Some(cache)) = (slot_key, cache) {
+    if !verifying && let (Some(k), Some(cache)) = (slot_key, cache) {
         cache.borrow_mut().tables.insert(k, Rc::clone(&mirrored), mirrored.heap_bytes);
     }
     mirrored

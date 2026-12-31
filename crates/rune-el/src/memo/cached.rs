@@ -682,23 +682,36 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
 
 pub use super::pair_hasher::PairHasher;
 
-/// Returns `(scope_hash, virtual_row)` for the active non-verifying memo build scope,
-/// matching the exact scope identity used by [`cached`]. Returns `None` outside a view build
-/// or during a debug stale-memo verification probe.
+/// Returns `(scope_hash, virtual_row)` for the active memo build scope, matching the exact scope
+/// identity used by [`cached`]. During a debug stale-memo or `region` verification probe, returns
+/// the probe's mirrored scope identity so rebuilt subtrees match the cached build; callers that
+/// mutate persistent state must check [`is_verifying`](super::is_verifying). Returns `None`
+/// outside a view build or inside a verification pass without an active probe.
 #[inline]
 #[doc(hidden)]
 pub fn build_scope() -> Option<(u64, u64)> {
     build_scope_pass().map(|(_, scope, row)| (scope, row))
 }
 
-/// Returns `(pass, scope_hash, virtual_row)` for the active non-verifying memo build scope,
-/// matching the exact pass and scope identity used by [`cached`]. Returns `None` outside a
-/// view build or during a debug stale-memo verification probe.
+/// Returns `(pass, scope_hash, virtual_row)` for the active memo build scope, matching the exact
+/// pass and scope identity used by [`cached`]. During a debug stale-memo or `region` verification
+/// probe, returns the probe's mirrored scope identity so rebuilt subtrees match the cached build;
+/// callers that mutate persistent state must check [`is_verifying`](super::is_verifying). Returns
+/// `None` outside a view build or inside a verification pass without an active probe.
 #[inline]
 #[doc(hidden)]
 pub fn build_scope_pass() -> Option<(u64, u64, u64)> {
     SCOPES.with_borrow(|scopes| {
-        let s = scopes.last().filter(|s| !s.verifying)?;
+        let s = scopes.last()?;
+        if s.verifying {
+            #[cfg(debug_assertions)]
+            {
+                let (scope, row) = super::verify::probe_scope(s.retained_region)?;
+                return Some((s.cache.pass, scope, row));
+            }
+            #[cfg(not(debug_assertions))]
+            return None;
+        }
         Some((
             s.cache.pass,
             current_scope_hash(&s.path, s.retained_region),

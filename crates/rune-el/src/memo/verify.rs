@@ -111,6 +111,16 @@ rune_core::tls::thread_local! {
     VERIFY_PROBE.with_borrow(Option::is_some)
 }
 
+/// Returns `(scope_hash, virtual_row)` for the active verification probe's mirrored scope path,
+/// matching the exact scope identity a live build of the probed memo or region receives.
+#[cfg(debug_assertions)]
+pub(super) fn probe_scope(retained_region: u64) -> Option<(u64, u64)> {
+    VERIFY_PROBE.with_borrow(|slot| {
+        let probe = slot.as_ref()?;
+        Some((current_scope_hash(&probe.path, retained_region), current_virtual_row()))
+    })
+}
+
 #[cfg(debug_assertions)]
 #[must_use]
 pub(super) struct ProbeGuard {
