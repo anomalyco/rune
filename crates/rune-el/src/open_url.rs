@@ -102,10 +102,10 @@ impl crate::Tx {
     /// the link to copy. A link refused here returns its error and `on_result` never runs.
     ///
     /// What "took the link" means differs: macOS, Windows, and Android say whether a handler
-    /// opened it; Linux whether `xdg-open` started, not whether it found a browser. The web can't see a
-    /// blocked tab, since a tab opened without an opener is never handed back; it fails a link
-    /// asked for outside a click or key press, which browsers block, and reports `Ok(())` for
-    /// the rest. Headless runs and tests record the link and report `Ok(())`.
+    /// opened it; Linux tries the `OpenURI` portal (with `dbus`) and falls back to `xdg-open`,
+    /// failing on a non-zero exit within a few seconds and treating a still-running opener as
+    /// opened. The web can't see a blocked `noopener` tab; it fails calls outside a click or key
+    /// press and reports `Ok(())` otherwise. Headless runs record the link and report `Ok(())`.
     ///
     /// ```
     /// # use rune::{Tx, el};
@@ -540,6 +540,11 @@ fn valid_authority(authority: &str) -> bool {
         format!("rune: open_url({}): {error}", redact_url_for_log(url))
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod pending;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub use pending::{OpenUrlPending, OpenUrlReply};
 
 #[cfg(test)]
 mod tests {

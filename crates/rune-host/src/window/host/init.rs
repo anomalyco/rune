@@ -546,6 +546,8 @@ impl Host {
             rt.host.open_urls_natively = interactive;
             if interactive {
                 rt.host.set_open_with_waker(waker.clone());
+                #[cfg(not(target_arch = "wasm32"))]
+                rt.host.set_open_url_waker(waker.clone());
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             {

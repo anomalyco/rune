@@ -52,6 +52,7 @@ fn default_open_url_unsupported(
 fn default_open_url_with_token_unsupported(
     link: &rune_el::open_url::Link,
     _token: Option<&str>,
+    _on_done: Option<rune_el::open_url::OpenUrlReply>,
 ) -> Result<(), crate::OpenUrlError> {
     default_open_url_unsupported(link)
 }
