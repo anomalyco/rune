@@ -1,5 +1,6 @@
 use super::{
-    ModifierCandidate, candidate_modifiers, instantiate_modifier, should_reconnect_on_instantiate,
+    DrainedKeyAction, ModifierCandidate, candidate_modifiers, classify_drained_key,
+    instantiate_modifier, should_reconnect_on_instantiate,
 };
 
 fn cand(modifier: &str, is_fallback: bool) -> ModifierCandidate {
@@ -75,4 +76,16 @@ fn reconnect_predicate_upgrades_fallback_and_recovers_missing_or_destroyed() {
     assert!(should_reconnect_on_instantiate(true, true, false));
     assert!(should_reconnect_on_instantiate(true, false, true));
     assert!(!should_reconnect_on_instantiate(true, false, false));
+}
+
+#[test]
+fn classify_drained_key_recovers_filtered_synthetic_commit_and_drops_filtered_replays() {
+    assert_eq!(classify_drained_key(true, 0, false), DrainedKeyAction::LookupCommit);
+    assert_eq!(classify_drained_key(true, 0, true), DrainedKeyAction::LookupCommit);
+    assert_eq!(classify_drained_key(false, 0, false), DrainedKeyAction::Ignore);
+    assert_eq!(classify_drained_key(false, 0, true), DrainedKeyAction::Ignore);
+    assert_eq!(classify_drained_key(true, 65, false), DrainedKeyAction::Replay);
+    assert_eq!(classify_drained_key(false, 65, false), DrainedKeyAction::Replay);
+    assert_eq!(classify_drained_key(true, 65, true), DrainedKeyAction::Ignore);
+    assert_eq!(classify_drained_key(false, 65, true), DrainedKeyAction::Ignore);
 }

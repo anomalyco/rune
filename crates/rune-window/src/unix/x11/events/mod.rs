@@ -175,9 +175,16 @@ impl X11EventProcessor {
                     let is_current = generation == self.ime_generation(win);
                     let is_focused = self.active_window == Some(win);
                     let is_allowed = self.xim.as_ref().is_some_and(|xim| xim.is_ime_allowed(win));
+                    let has_window = windows.contains_key(&win);
                     self.composing_windows.remove(&win);
-                    if is_current && is_focused && is_allowed && windows.contains_key(&win) {
+                    if is_current && is_focused && is_allowed && has_window {
                         emit(make_window_id(win), WindowEvent::Ime(Ime::Commit(text)));
+                    } else {
+                        crate::diag_log!(
+                            warn,
+                            "X11 XIM: dropped commit for {win:#x} (bytes={}, current={is_current}, focused={is_focused}, allowed={is_allowed}, window={has_window})",
+                            text.len()
+                        );
                     }
                 }
                 XimDrainedEvent::ReplayedKey { window, keycode, pressed, state, time } => {

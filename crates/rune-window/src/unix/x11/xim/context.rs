@@ -491,27 +491,57 @@ impl ImeContext {
     }
 
     pub(crate) fn lookup_utf8(&self, xlib: &XlibFfi, key_ev: &mut XKeyEvent) -> String {
-        let mut buf = [0u8; 256];
-        let mut keysym: ffi::KeySym = 0;
-        let mut status: ffi::Status = 0;
-        // SAFETY: `self.ic` is live and `buf` has 256 writable bytes.
-        let len = unsafe {
-            (xlib.Xutf8LookupString)(
-                self.ic,
-                key_ev,
-                buf.as_mut_ptr().cast::<c_char>(),
-                buf.len() as c_int,
-                &mut keysym,
-                &mut status,
-            )
-        };
-        if len > 0 && (status == ffi::XLookupChars || status == ffi::XLookupBoth) {
-            let n = (len as usize).min(buf.len());
-            String::from_utf8_lossy(&buf[..n]).into_owned()
-        } else {
-            String::new()
+        lookup_utf8_with(|buf| {
+            let mut keysym: ffi::KeySym = 0;
+            let mut status: ffi::Status = 0;
+            // SAFETY: `self.ic` is live and `buf` is writable for `buf.len()` bytes (bounded by
+            // `MAX_XIM_COMMIT_BYTES`, well within `c_int::MAX`).
+            let len = unsafe {
+                (xlib.Xutf8LookupString)(
+                    self.ic,
+                    key_ev,
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len() as c_int,
+                    &mut keysym,
+                    &mut status,
+                )
+            };
+            (len, status)
+        })
+    }
+}
+
+/// Upper bound on the retry buffer allocated when `Xutf8LookupString` reports `XBufferOverflow`.
+const MAX_XIM_COMMIT_BYTES: usize = 1024 * 1024;
+
+fn decode_lookup_result(buf: &[u8], len: c_int, status: ffi::Status) -> String {
+    if len > 0 && (status == ffi::XLookupChars || status == ffi::XLookupBoth) {
+        let n = (len as usize).min(buf.len());
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    } else {
+        crate::diag_log!(
+            warn,
+            "X11 XIM: Xutf8LookupString returned no text (status={status}, len={len})"
+        );
+        String::new()
+    }
+}
+
+/// Calls an `Xutf8LookupString`-shaped lookup into a 256-byte stack buffer, retrying once on
+/// `XBufferOverflow` so commits larger than 256 bytes are neither dropped nor left stranded at
+/// the head of libX11's `commit_info` list.
+fn lookup_utf8_with(mut lookup: impl FnMut(&mut [u8]) -> (c_int, ffi::Status)) -> String {
+    let mut buf = [0u8; 256];
+    let (len, status) = lookup(&mut buf);
+    if status == ffi::XBufferOverflow && len > 0 {
+        let needed = len as usize;
+        if needed <= MAX_XIM_COMMIT_BYTES {
+            let mut heap = vec![0u8; needed];
+            let (len2, status2) = lookup(&mut heap);
+            return decode_lookup_result(&heap, len2, status2);
         }
     }
+    decode_lookup_result(&buf, len, status)
 }
 
 #[cfg(test)]
