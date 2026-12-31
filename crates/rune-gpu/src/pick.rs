@@ -823,7 +823,10 @@ mod dmabuf;
 mod dri_prime;
 #[doc(hidden)]
 pub mod vulkan_icd;
+mod wayland_probe;
 pub(crate) use compositor::CompositorPolicy;
+#[doc(hidden)]
+pub use wayland_probe::probe_wayland_cross_gpu_present;
 #[cfg(test)]
 use compositor::{compositor_device_from_links, dev_numbers, driver_name, pci_address};
 #[cfg(target_os = "linux")]
