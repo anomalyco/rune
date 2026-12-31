@@ -83,7 +83,7 @@ use self::linux as backend;
 mod macos;
 #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
 use macos as backend;
-#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test))]
 pub(crate) mod nv12;
 #[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
 mod pcm;

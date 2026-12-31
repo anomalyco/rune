@@ -63,9 +63,12 @@ mod probe;
 pub(super) use probe::probe_info;
 pub(crate) mod state;
 #[cfg(target_os = "linux")]
-mod still;
+pub(in crate::video) mod still;
 #[cfg(test)]
 mod tests;
+mod thumbnail;
+#[cfg(test)]
+mod thumbnail_tests;
 
 #[cfg(target_os = "linux")]
 use self::pipeline::WorkerHandle;

@@ -194,7 +194,23 @@ fn thumbnails_reexport_paints_via_pixels_fit_and_keeps_idle_window_still() {
             assert!(frame.error().is_some());
         }
     }
-    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media"))))]
+    #[cfg(target_os = "linux")]
+    for frame in strip.frames() {
+        if frame.is_ready() {
+            assert_eq!(frame.size(), Some((64, 36)));
+        } else {
+            let message = frame.error().expect("unready Linux thumbnail must report an error");
+            assert!(
+                message.contains("GStreamer runtime library")
+                    || message.contains("is not installed; install GStreamer 1.0")
+                    || message.contains("missing GStreamer plugin:")
+                    || message.contains("missing GStreamer codec plugin")
+                    || message.contains("missing a plug-in"),
+                "unexpected Linux thumbnail failure: {message}",
+            );
+        }
+    }
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "ios", all(target_os = "windows", feature = "windows-media"), target_os = "linux")))]
     for frame in strip.frames() {
         assert!(!frame.is_ready());
         assert!(frame.error().is_some());
