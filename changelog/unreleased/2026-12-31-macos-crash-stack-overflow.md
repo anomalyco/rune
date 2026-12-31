@@ -1,0 +1,1 @@
+- `rune-host` (`App::capture_crashes`, `App::on_crash`): install POSIX crash handlers with `SA_NODEFER | SA_RESETHAND` (and guard chained prior handlers the same way while moving the captured PC buffer to static storage) so a stack overflow on a non-Rust thread without a `sigaltstack` terminates instead of spinning at 100% CPU on macOS. (#13773)
