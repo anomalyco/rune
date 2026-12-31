@@ -57,6 +57,10 @@ impl<S> TurnScope<S> {
 ///
 /// Exhaustively destructured in [`Runtime::configure`] so adding a field updates every host
 /// together instead of drifting across bootstrap sites.
+/// Callback synchronizing an app-owned `PopupHost`'s shared-state popups against `&mut S`.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub type SharedPopupSync<S> = std::sync::Arc<dyn Fn(&mut S, u64, &mut Tx) -> bool + Send + Sync>;
+
 #[doc(hidden)] pub struct RuntimeConfig<S: 'static> {
     #[doc(hidden)] pub map_pointer: Option<crate::runtime::PointerMap<S>>,
     #[doc(hidden)] pub on_focus: Option<fn(&mut S, bool, &mut Tx)>,
@@ -79,6 +83,8 @@ impl<S> TurnScope<S> {
     #[doc(hidden)] pub on_screenshot: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     #[doc(hidden)] pub on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub shared_popup_sync: Option<SharedPopupSync<S>>,
     #[doc(hidden)] pub turn_scope: Option<TurnScope<S>>,
     #[doc(hidden)] pub reveal_fps: f32,
     #[doc(hidden)] pub core: CoreConfig,
@@ -139,6 +145,8 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_screenshot: self.on_screenshot,
             on_field_menu: self.on_field_menu,
             on_popup_menu: self.on_popup_menu,
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_popup_sync: self.shared_popup_sync.clone(),
             turn_scope: self.turn_scope,
             reveal_fps: self.reveal_fps,
             core: self.core.clone(),
@@ -172,6 +180,8 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_screenshot: None,
             on_field_menu: None,
             on_popup_menu: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_popup_sync: None,
             turn_scope: None,
             reveal_fps: 0.0,
             core: default_core_config(),
@@ -247,6 +257,8 @@ pub(crate) fn configure_parts<S: 'static>(
         on_screenshot,
         on_field_menu,
         on_popup_menu,
+        #[cfg(not(target_arch = "wasm32"))]
+        shared_popup_sync,
         turn_scope,
         reveal_fps,
         core: core_config,
@@ -282,6 +294,10 @@ pub(crate) fn configure_parts<S: 'static>(
     hooks.on_screenshot = on_screenshot;
     hooks.on_field_menu = on_field_menu;
     hooks.on_popup_menu = on_popup_menu;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        hooks.shared_popup_sync = shared_popup_sync;
+    }
     hooks.turn_scope = turn_scope;
     hooks.panic_fallback = panic_fallback;
     hooks.on_panic = on_panic;

@@ -66,7 +66,13 @@ impl PopupHost {
                         self.fail_popup_surface(id, reason);
                         return;
                     }
-                    if let Some((rect, true)) = self
+                    if self.entries.get(&id).is_some_and(|e| {
+                        e.content.as_deref().is_some_and(PopupContent::is_shared)
+                    }) {
+                        if let Some(content) = self.entries.get_mut(&id).and_then(|e| e.content.as_deref_mut()) {
+                            content.mark_dirty();
+                        }
+                    } else if let Some((rect, true)) = self
                         .entries
                         .get(&id)
                         .and_then(|e| e.state.rect().map(|r| (r, e.state.is_mapped())))
@@ -245,6 +251,17 @@ impl PopupHost {
         if !self.prepare_entry_runtime(id, rect, scale_factor, now) {
             return Err(PopupFallbackReason::ParentPopupNotMapped);
         }
+        self.present_prepared_surface(id, serial, rect, scale_factor)
+    }
+
+    /// Presents an already-prepared popup `RuntimeCore` to the backend and records the outcome.
+    pub(super) fn present_prepared_surface(
+        &mut self,
+        id: PopupId,
+        serial: Option<u32>,
+        rect: PopupAnchorRect,
+        scale_factor: f32,
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         let rt = self
             .entries
             .get_mut(&id)
@@ -288,6 +305,9 @@ impl PopupHost {
             .filter(|id| !skip.contains(id))
             .filter_map(|id| {
                 let entry = self.entries.get(&id)?;
+                if entry.content.as_deref().is_some_and(PopupContent::is_shared) {
+                    return None;
+                }
                 if let PopupState::PendingCommit {
                     rect,
                     scale_factor,
@@ -459,6 +479,9 @@ impl PopupHost {
 
     fn finish_native_destroy(&mut self, id: PopupId) {
         self.clear_pointer_focus_for_destroyed(id);
+        if let Some(shared) = self.shared.as_deref_mut() {
+            shared.drop_events_for(id);
+        }
         self.detach_popup_a11y(id);
         self.backend.as_mut().destroy(id);
         let parent_and_focus = self.entries.get(&id).map(|e| {

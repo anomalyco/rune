@@ -39,7 +39,7 @@ use super::super::types::PopupAnchorRect;
 }
 
 /// Maps surface-local logical coordinates into view points (matching `overlay::input::to_view`).
-fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f32)> {
+pub(super) fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f32)> {
     let zoom = rt.zoom();
     if !x.is_finite() || !y.is_finite() || !zoom.is_finite() || zoom <= 0.0 {
         return None;
@@ -52,6 +52,32 @@ fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f32)> {
     (pt.0.is_finite() && pt.1.is_finite()).then_some(pt)
 }
 
+pub(super) fn configure_child_core(
+    size: (f32, f32),
+    scale: f32,
+    system_dark: bool,
+    srgb_blend: bool,
+) -> RuntimeCore {
+    // Inherit the active app/thread fonts, families, and emoji preference without calling
+    // `measure::note_fonts*` so opening a popup never overwrites custom fonts or bumps
+    // `font_epoch()`.
+    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(unused_mut))]
+    let mut text = crate::text::TextSystem::for_child_surface();
+    #[cfg(any(test, feature = "test-hooks"))]
+    text.set_respect_user_font_smoothing(false);
+    let mut core = RuntimeCore::new(size, Env::new(system_dark, scale), text);
+    core.set_srgb_blend(srgb_blend);
+    core.set_renderer_kind(crate::RendererKind::Gpu);
+    // Keep the default smooth mouse-wheel glide (paced by `PopupMotionState`) and match native
+    // window/overlay trackpad momentum defaults so touchpad flings coast on platforms without
+    // OS-supplied momentum phases (such as Linux).
+    #[cfg(not(target_arch = "wasm32"))]
+    core.apply_trackpad_momentum(None, crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
+    core.set_host_trackpad_momentum(cfg!(target_os = "macos"));
+    core.transparent = true;
+    core
+}
+
 #[doc(hidden)] pub fn configure_child_runtime<S: 'static>(
     state: S,
     view: fn(&S, &mut Cx<S>) -> El,
@@ -60,26 +86,8 @@ fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f32)> {
     system_dark: bool,
     srgb_blend: bool,
 ) -> Runtime<S> {
-    // Inherit the active app/thread fonts, families, and emoji preference without calling
-    // `measure::note_fonts*` so opening a popup never overwrites custom fonts or bumps
-    // `font_epoch()`.
-    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(unused_mut))]
-    let mut text = crate::text::TextSystem::for_child_surface();
-    #[cfg(any(test, feature = "test-hooks"))]
-    text.set_respect_user_font_smoothing(false);
-    let mut rt = Runtime::with_text_hosted(state, view, size, Env::new(system_dark, scale), text);
-    rt.set_srgb_blend(srgb_blend);
-    rt.set_renderer_kind(crate::RendererKind::Gpu);
-    // Keep the default smooth mouse-wheel glide (paced by `PopupMotionState`) and match native
-    // window/overlay trackpad momentum defaults so touchpad flings coast on platforms without
-    // OS-supplied momentum phases (such as Linux).
-    #[cfg(not(target_arch = "wasm32"))]
-    rt.core_mut()
-        .apply_trackpad_momentum(None, crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
-    rt.core_mut()
-        .set_host_trackpad_momentum(cfg!(target_os = "macos"));
-    rt.core_mut().transparent = true;
-    rt
+    let core = configure_child_core(size, scale, system_dark, srgb_blend);
+    Runtime::from_parts(core, state, None, None, crate::runtime::RuntimeHooks::new(view))
 }
 
 #[doc(hidden)] pub trait PopupRuntimeOps {
@@ -89,7 +97,21 @@ fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f32)> {
         unreachable!("test-only hook")
     }
     fn core_mut(&mut self) -> &mut RuntimeCore;
-    fn state_any_mut(&mut self) -> &mut dyn Any;
+    fn state_any_mut(&mut self) -> Option<&mut dyn Any>;
+    fn is_shared(&self) -> bool {
+        false
+    }
+    fn shared_seen_revision(&self) -> u64 {
+        0
+    }
+    fn set_shared_seen_revision(&mut self, _rev: u64) {}
+    fn with_shared_driver(
+        &mut self,
+        _state: &mut dyn Any,
+        _f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn crate::runtime::AppDriver),
+    ) -> Option<bool> {
+        None
+    }
     fn has_pending_input(&self) -> bool;
     fn set_viewport(&mut self, size: (f32, f32), scale: f32);
     fn set_system_dark(&mut self, dark: bool);
@@ -133,8 +155,8 @@ impl<S: 'static> PopupRuntimeOps for TypedPopupRuntime<S> {
         self.rt.core_mut()
     }
 
-    fn state_any_mut(&mut self) -> &mut dyn Any {
-        &mut self.rt.state
+    fn state_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(&mut self.rt.state)
     }
 
     fn has_pending_input(&self) -> bool {

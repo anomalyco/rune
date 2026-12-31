@@ -65,6 +65,24 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
+    /// Connects a `PopupHost` stored inside the app's state `S` so popups opened with
+    /// `PopupHost::open_shared` run their views and handlers directly against the app's single
+    /// `S` instance, and changes on either side automatically redraw the other.
+    ///
+    /// No-op on `wasm32`, where native `PopupHost` surfaces are unavailable.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn popup_host<H: SharedPopupHost>(mut self, host: fn(&mut S) -> &mut H) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.runtime.shared_popup_sync = Some(std::sync::Arc::new(move |state, commit_gen, tx| {
+                H::sync_shared_for(state, host, commit_gen, tx)
+            }));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = host;
+        self
+    }
+
     /// Opts into routing pop-up and context menus through [`Self::on_popup_menu`] and
     /// [`Self::on_field_menu`] on macOS and Windows too instead of opening native `NSMenu` /
     /// Win32 `TrackPopupMenuEx` menus (default `false`).
@@ -494,3 +512,15 @@ fn set_app_scroll_physics(cfg: &mut CoreConfig, physics: crate::SharedScrollPhys
 }
 
 use rune_el::popup_menu::PopupMenuRequest;
+
+/// Implemented by `PopupHost` so [`App::popup_host`](crate::App::popup_host) can synchronize
+/// shared-state popups against the app's state `S` without coupling `rune-host` to `rune-shell`.
+pub trait SharedPopupHost: 'static {
+    #[doc(hidden)]
+    fn sync_shared_for<S: 'static>(
+        state: &mut S,
+        host: fn(&mut S) -> &mut Self,
+        parent_commit_gen: u64,
+        tx: &mut Tx,
+    ) -> bool;
+}

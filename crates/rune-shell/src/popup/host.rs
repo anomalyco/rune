@@ -19,6 +19,7 @@ mod clipboard;
 #[doc(hidden)] pub mod input;
 #[doc(hidden)] pub mod motion;
 #[doc(hidden)] pub mod runtime;
+#[doc(hidden)] pub mod shared;
 #[doc(hidden)] pub mod simulated;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[doc(hidden)] pub mod unix;
@@ -174,6 +175,7 @@ pub struct PopupHost {
     retry: FrameRetryState,
     clock: PopupClock,
     pending_parent_focus_restore: bool,
+    shared: Option<Box<shared::SharedHostState>>,
     backend: HostBackend,
     _not_send_sync: PhantomData<*const ()>,
 }
@@ -252,6 +254,7 @@ impl PopupHost {
             retry: FrameRetryState::Idle,
             clock: PopupClock::System,
             pending_parent_focus_restore: false,
+            shared: None,
             backend,
             _not_send_sync: PhantomData,
         }
