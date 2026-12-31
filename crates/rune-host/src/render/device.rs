@@ -116,16 +116,16 @@ fn gpu_init_panic(error: String) -> ! {
     panic!("{error}")
 }
 
-/// Outlined error when a wgpu Metal instance is requested on an Apple build compiled without
-/// `wgpu-metal-fallback`.
-#[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+/// Outlined error when a wgpu Metal instance is requested on an Apple target (Rune no longer ships
+/// the wgpu backend).
+#[cfg(target_vendor = "apple")]
 #[cold]
 #[inline(never)]
 fn wgpu_metal_fallback_disabled() -> ! {
     #[cfg(feature = "metal-backend")]
-    panic!("GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets");
+    panic!("{}", super::surface_setup::APPLE_WGPU_UNAVAILABLE_ERROR);
     #[cfg(not(feature = "metal-backend"))]
-    panic!("no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)")
+    panic!("{}", super::surface_setup::APPLE_NO_BACKEND_ERROR)
 }
 
 impl Gpu {
@@ -192,14 +192,14 @@ impl Gpu {
 
     /// Active DX12 swap-chain presentation system on Windows: DirectComposition (`DxgiFromVisual`)
     /// by default, overridden explicitly by `WGPU_DX12_PRESENTATION_SYSTEM` (`visual` or `hwnd`).
-    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
+    #[cfg_attr(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))), allow(dead_code))]
     #[doc(hidden)] pub fn dx12_swapchain_kind() -> rune_gpu::Dx12SwapchainKind {
         rune_gpu::Dx12SwapchainKind::DxgiFromVisual.with_env()
     }
 
     /// Active DX12 shader compiler: full-path `dxcompiler.dll` beside the executable on Windows,
     /// else FXC (returned directly outside Windows without calling `dx12_compiler::pick`).
-    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
+    #[cfg_attr(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))), allow(dead_code))]
     #[doc(hidden)] pub fn dx12_compiler() -> rune_gpu::Dx12Compiler {
         #[cfg(target_os = "windows")]
         {
@@ -379,7 +379,7 @@ impl Gpu {
     /// 40 ms on a Mac's first launch after an install or update). Indirect draws a compositor
     /// records on Rune's device still work; wgpu just doesn't check their argument buffers.
     pub fn instance() -> rune_gpu::Instance {
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(target_vendor = "apple")]
         {
             #[cfg(feature = "metal-backend")]
             {
@@ -391,10 +391,8 @@ impl Gpu {
             #[cfg(not(feature = "metal-backend"))]
             wgpu_metal_fallback_disabled()
         }
-        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        #[cfg(not(target_vendor = "apple"))]
         {
-            #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-            if crate::gpu::metal::enabled() { return crate::gpu::metal::instance(); }
             Self::wgpu_instance()
         }
     }
@@ -403,12 +401,12 @@ impl Gpu {
     /// the features a compositor wants (`Compositor::features`).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn instance_for(wanted: rune_gpu::Features) -> rune_gpu::Instance {
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(target_vendor = "apple")]
         {
             let _ = wanted;
             Self::instance()
         }
-        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        #[cfg(not(target_vendor = "apple"))]
         if crate::gpu::backend::wgpu_for(wanted) { Self::wgpu_instance() } else { Self::instance() }
     }
 
@@ -418,7 +416,7 @@ impl Gpu {
     }
 
     /// The default wgpu backends for this target: DX12 alone on Windows, all backends elsewhere.
-    #[cfg_attr(any(all(target_arch = "wasm32", not(any(test, feature = "test-hooks"))), all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(any(test, feature = "test-hooks")))), allow(dead_code))]
+    #[cfg_attr(any(all(target_arch = "wasm32", not(any(test, feature = "test-hooks"))), all(target_vendor = "apple", not(any(test, feature = "test-hooks")))), allow(dead_code))]
     #[doc(hidden)] pub const fn default_backends() -> rune_gpu::Backends {
         crate::gpu::backend::default_wgpu_backends()
     }
@@ -433,11 +431,11 @@ impl Gpu {
     /// by default so healthy Vulkan hosts never load `libEGL` (with lazy GL fallback or explicit
     /// `RUNE_GPU_BACKEND=gl`), and active backends elsewhere.
     #[doc(hidden)] pub fn wgpu_instance() -> rune_gpu::Instance {
-        #[cfg(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test, feature = "test-hooks"))))]
+        #[cfg(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))))]
         {
             wgpu_metal_fallback_disabled()
         }
-        #[cfg(not(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test, feature = "test-hooks")))))]
+        #[cfg(not(all(target_vendor = "apple", not(any(test, feature = "test-hooks")))))]
         {
             #[cfg(target_os = "windows")]
             let instance = {
@@ -525,12 +523,12 @@ impl Gpu {
 
     /// One instance per (backends, display-handle, direct-vs-unlimited scope) for the process.
     fn wgpu_instance_on(backends: rune_gpu::Backends, unlimited_vulkan: bool) -> rune_gpu::Instance {
-        #[cfg(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test, feature = "test-hooks"))))]
+        #[cfg(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))))]
         {
             let _ = (backends, unlimited_vulkan);
             wgpu_metal_fallback_disabled()
         }
-        #[cfg(all(not(target_arch = "wasm32"), not(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test, feature = "test-hooks"))))))]
+        #[cfg(all(not(target_arch = "wasm32"), not(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))))))]
         {
             policy::cached_wgpu_instance(backends, unlimited_vulkan, || Self::new_wgpu_instance(backends, unlimited_vulkan))
         }
@@ -555,7 +553,7 @@ impl Gpu {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    #[cfg_attr(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test, feature = "test-hooks"))), allow(dead_code))]
+    #[cfg_attr(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))), allow(dead_code))]
     fn new_wgpu_instance(backends: rune_gpu::Backends, unlimited_vulkan: bool) -> (rune_gpu::Instance, bool) {
         #[cfg(target_os = "linux")]
         {
@@ -586,12 +584,12 @@ impl Gpu {
             );
             (instance, false)
         }
-        #[cfg(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test, feature = "test-hooks"))))]
+        #[cfg(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))))]
         {
             let _ = (backends, unlimited_vulkan);
             wgpu_metal_fallback_disabled()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows", all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test, feature = "test-hooks"))))))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", all(target_vendor = "apple", not(any(test, feature = "test-hooks"))))))]
         {
             (rune_gpu::Instance::new(Self::instance_descriptor(backends, false)), false)
         }
@@ -604,7 +602,7 @@ impl Gpu {
     /// remain unchanged from wgpu's build-config defaults. When `allow_noncompliant` is true,
     /// `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` is set so Vulkan drivers reporting conformance
     /// version `0.0.0.0` (such as Mesa Honeykrisp/Aurora on Apple silicon Linux) are enumerated.
-    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
+    #[cfg_attr(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))), allow(dead_code))]
     #[doc(hidden)] pub fn instance_descriptor(
         backends: rune_gpu::Backends,
         allow_noncompliant: bool,

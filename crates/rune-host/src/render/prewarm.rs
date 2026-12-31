@@ -121,15 +121,15 @@ impl Slot {
                         return None;
                     }
                     super::gpu_events::starting();
-                    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
+                    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend")))]
                     {
                         let _ = resolved;
                         failed();
                         None
                     }
-                    #[cfg(any(not(target_vendor = "apple"), feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+                    #[cfg(any(not(target_vendor = "apple"), feature = "metal-backend"))]
                     {
-                        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+                        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
                         if !crate::gpu::metal::enabled() {
                             failed();
                             return None;

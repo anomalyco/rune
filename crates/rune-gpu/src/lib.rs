@@ -599,11 +599,8 @@ use rune_objc::AnyObject;
 /// Creates a `wgpu::Surface<'static>` targeting a live `CALayer` / `CAMetalLayer` pointer on
 /// `instance`.
 ///
-/// Uses Rune's native Metal backend directly when `instance` is a native Metal instance (so lean
-/// Apple builds without `wgpu-metal-fallback` never need `wgpu/metal`'s
-/// `SurfaceTargetUnsafe::CoreAnimationLayer` variant), and falls back to
-/// `SurfaceTargetUnsafe::CoreAnimationLayer` for wgpu Metal instances when
-/// `wgpu-metal-fallback` is enabled.
+/// Uses Rune's native Metal backend directly when `metal-backend` is enabled (and `test-gpu-noop`
+/// is off); otherwise returns an error because Rune no longer ships a `wgpu` Metal fallback.
 ///
 /// # Safety
 ///

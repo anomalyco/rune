@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// the first `embed::LayerHost`). Elsewhere Rune uses its direct platform backend.
 ///
 /// `default` enables `metal-backend`; `default-features = false` leaves it off so library crates
-/// stay backend-neutral, so Apple GPU apps must enable `metal-backend`. With `metal-backend` on
-/// and without the deprecated no-op `wgpu-metal-fallback` alias, both macOS and iOS default to
-/// `Metal` (there is no `wgpu` Metal fallback after retiring `wgpu`, `wgpu-hal`, and `naga`).
-/// `Default` stays `Wgpu` for compatibility; selecting `GpuBackend::Wgpu` without
-/// `wgpu-metal-fallback` is rejected because no fallback backend is compiled in.
+/// stay backend-neutral, so Apple GPU apps must enable `metal-backend`. With `metal-backend` on,
+/// both macOS and iOS default to `Metal` (there is no `wgpu` Metal fallback after retiring `wgpu`,
+/// `wgpu-hal`, and `naga`; `wgpu-metal-fallback` is a deprecated no-op compatibility alias).
+/// `Default` stays `Wgpu` for compatibility; selecting `GpuBackend::Wgpu` is rejected on Apple
+/// targets because Rune no longer ships that backend.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GpuBackend {
     /// Legacy `wgpu` Metal backend variant (retained for compatibility after retiring `wgpu`;
-    /// rejected on Apple targets unless the deprecated no-op `wgpu-metal-fallback` alias is set).
+    /// rejected on Apple targets because Rune no longer ships the `wgpu` backend).
     #[default]
     Wgpu,
     /// Rune's direct native Metal backend (requires `metal-backend`, enabled by `default`).
@@ -30,10 +30,8 @@ const METAL: u8 = 2;
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(dead_code))]
 static CHOSEN: AtomicU8 = AtomicU8::new(UNSET);
 
-/// The backend an app that chooses none draws with: the native one on macOS with the feature.
-const DEFAULT: GpuBackend = if cfg!(all(target_os = "macos", feature = "metal-backend"))
-    || cfg!(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))
-{
+/// The backend an app that chooses none draws with: the native one on Apple targets with the feature.
+const DEFAULT: GpuBackend = if cfg!(all(target_vendor = "apple", feature = "metal-backend")) {
     GpuBackend::Metal
 } else {
     GpuBackend::Wgpu

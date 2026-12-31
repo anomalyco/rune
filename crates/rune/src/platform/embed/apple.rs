@@ -16,16 +16,9 @@ use super::{AttachedSurface, EmbedError, LayerHost, LayerHostCore, LayerHostOpti
 static SHARED_GPU: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
 
 fn create_shared_gpu(features: rune_gpu::Features) -> Result<Arc<Gpu>, String> {
-    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
-    {
-        let _ = features;
-        return Err("no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)".into());
+    if let Some(err) = crate::render::surface_setup::apple_unavailable_backend_error() {
+        return Err(err.message);
     }
-    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
-    if !crate::gpu::metal::enabled() {
-        return Err("GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into());
-    }
-    #[cfg(any(not(target_vendor = "apple"), feature = "metal-backend", feature = "wgpu-metal-fallback"))]
     Gpu::try_for_display(Gpu::instance(), features).map(Arc::new)
 }
 

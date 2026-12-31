@@ -571,27 +571,40 @@ impl Gpu {
 
 }
 
+/// Error reported on Apple targets when `metal-backend` is disabled.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub const APPLE_NO_BACKEND_ERROR: &str =
+    "no Apple GPU backend is enabled (enable Rune's `metal-backend` feature)";
+
+/// Error reported on Apple targets when `GpuBackend::Wgpu` is selected (or Metal is gated off).
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub const APPLE_WGPU_UNAVAILABLE_ERROR: &str =
+    "GpuBackend::Wgpu is unavailable on Apple targets (Rune no longer ships the wgpu backend)";
+
 /// Target-parameterized form of [`apple_unavailable_backend_error`] for cross-platform tests.
+///
+/// `_has_wgpu_metal_fallback` is retained for signature compatibility and ignored because
+/// `wgpu-metal-fallback` is a deprecated no-op alias after retiring `wgpu`.
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub fn apple_unavailable_backend_error_for(
     is_apple: bool,
     has_metal_backend: bool,
-    has_wgpu_metal_fallback: bool,
+    _has_wgpu_metal_fallback: bool,
     metal_enabled: bool,
 ) -> Option<SurfaceSetupError> {
     if !is_apple {
         return None;
     }
-    if !has_metal_backend && !has_wgpu_metal_fallback {
+    if !has_metal_backend {
         return Some(SurfaceSetupError {
             kind: rune_gpu::fallback::Failure::DeviceCreate,
-            message: "no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)".into(),
+            message: APPLE_NO_BACKEND_ERROR.into(),
         });
     }
-    if has_metal_backend && !has_wgpu_metal_fallback && !metal_enabled {
+    if !metal_enabled {
         return Some(SurfaceSetupError {
             kind: rune_gpu::fallback::Failure::DeviceCreate,
-            message: "GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into(),
+            message: APPLE_WGPU_UNAVAILABLE_ERROR.into(),
         });
     }
     None
@@ -662,8 +675,7 @@ impl Gpu {
 }
 
 /// Returns an explicit `SurfaceSetupError` when the active target has no compiled GPU backend
-/// enabled (Apple without `metal-backend` / `wgpu-metal-fallback`, or Windows without
-/// `dx12-backend`).
+/// enabled (Apple without `metal-backend`, or Windows without `dx12-backend`).
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub fn unavailable_backend_error() -> Option<SurfaceSetupError> {
     apple_unavailable_backend_error().or_else(windows_unavailable_backend_error)
