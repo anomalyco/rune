@@ -102,7 +102,8 @@ fn scope_has_glyphs(tree: &crate::runtime::types::TreeState, root: usize, sub_le
 /// unmounted nodes.
 #[inline]
 pub(super) fn sync_rigid_frame(rt: &mut RuntimeCore) {
-    let offset_motion = rt.scene.store().has_active_or_touched_prop(prop::OFFSET.id);
+    let store = rt.scene.store();
+    let offset_motion = store.has_active_or_touched_prop(prop::OFFSET.id) || store.has_active_or_touched_prop(prop::PRESENCE.id);
     let sp = &mut rt.paint.spatial;
     let live_resize_x = sp.live_resize_x;
     sp.rigid.sync_motion(live_resize_x, rt.frame.live_size_springs, rt.frame.live_layout_gen);
@@ -183,7 +184,8 @@ pub(super) fn node_spills_active_rigid(rt: &RuntimeCore, i: usize) -> bool {
     let Some(rsid) = rt.paint.spatial.active_rigid_sid() else { return false; };
     let n = rt.tree.node(i);
     if let Some(rs) = rt.paint.spatial.rigid.scopes.iter().find(|rs| rs.sid == rsid && rs.offset_owned) {
-        if n.looping.is_some() || n.material.is_some() || n.scroll.is_some() || n.scroll_axes.x() {
+        let is_frac = rt.paint.spatial.entries.get(usize::from(rsid)).is_some_and(|e| !e.snap_int[0]);
+        if n.looping.is_some() || n.material.is_some() || ((n.scroll.is_some() || n.scroll_axes.x()) && (rs.node_idx == i || is_frac)) {
             return true;
         }
         if rt.paint.spatial.cur_outline_glide()
@@ -311,12 +313,13 @@ pub(super) fn try_open_spatial_rigid_translate(
     if !rt.paint.spatial.frame_enabled || rt.paint.spatial.needs_retry { return false; }
     let id = rt.tree.node(i).id;
     let promoted = rt.paint.spatial.rigid.is_promoted(id);
-    let (own_off_opt, off_anim) = if promoted || rt.paint.spatial.rigid.offset_motion {
-        (rt.scene_get(id, prop::OFFSET), rt.scene.store().is_animating(id, prop::OFFSET))
+    let off_pose = if promoted || rt.paint.spatial.rigid.offset_motion {
+        super::rigid_offset::resolve_offset_pose(&rt.scene, id)
     } else {
-        (None, false)
+        None
     };
-    let has_own_off = off_anim || own_off_opt.is_some_and(|o| o.x != 0.0 || o.y != 0.0);
+    let (own_off_opt, off_anim, pres_off) = off_pose.map_or((None, false, false), |op| (Some(op.cur), op.anim, op.has_presence));
+    let has_own_off = off_pose.is_some();
     if !promoted && !rt.paint.spatial.rigid.motion && !(rt.paint.spatial.rigid.offset_motion && has_own_off) {
         return false;
     }
@@ -340,33 +343,17 @@ pub(super) fn try_open_spatial_rigid_translate(
     let gliding = is_offset_scope && off_anim && !steps;
     let pmod = *rt.paint.inh_mod_of(pinh);
     let pcold = *pcold_buf.as_ref().unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
-    // Atlas-mask text (e.g. macOS `FontSmoothing::On`, `DirectWrite`, `ClearType`) selects
-    // sub-pixel glide phases during paint; keep text-bearing subtrees on the normal path while
-    // gliding so glyphs do not step whole pixels inside a fractional `SpatialNode`. Text-free
-    // subtrees (such as a plain gliding card) have no atlas glyphs and are checked below.
+    // Atlas-mask text (e.g. macOS `FontSmoothing::On`, `DirectWrite`, `ClearType`) snaps gliding
+    // `RigidTranslate` scopes to whole device pixels (matching scroll) so glyph masks keep their
+    // exact rasterized phase and stay crisp while still moving off-thread during app stalls.
     let outline_glides = rt.text.draws_outline_glides();
-    // `RigidTranslate` (and off-thread stall replay) applies raw `offset * scale` while gliding
-    // and rounds to whole pixels once settled, without `apply_offset_snap_cold`'s eased
-    // `offset_delta_px` correction. Keep glides with fractional-pixel resting endpoints on the
-    // normal path so they do not pop by up to 0.5 px on launch or landing.
-    let frac_glide_endpoint = gliding && {
-        let store = rt.scene.store();
-        let o = own_off_opt.unwrap_or(Vec2::ZERO);
-        let t = store.target(id, prop::OFFSET).unwrap_or(o);
-        snap::offset_delta_px(t.x, s) != 0.0
-            || snap::offset_delta_px(t.y, s) != 0.0
-            || (!promoted && {
-                let orig = store.origin(id, prop::OFFSET).unwrap_or(o);
-                snap::offset_delta_px(orig.x, s) != 0.0 || snap::offset_delta_px(orig.y, s) != 0.0
-            })
-    };
+    let frac_glide_endpoint = gliding && super::rigid_offset::has_frac_endpoint(off_pose, promoted, s);
     if gliding
         && (rt.host.renderer_kind.is_cpu()
             || frac_glide_endpoint
             || pcold.font_smoothing.is_some()
             || n.vis.grid.is_some()
-            || n.vis.cold.rare_extra_get().is_some_and(|e| e.font_smoothing.is_some())
-            || (!outline_glides && n.text().is_some()))
+            || n.vis.cold.rare_extra_get().is_some_and(|e| e.font_smoothing.is_some()))
     {
         if promoted { rt.paint.spatial.rigid.evict(id); }
         return false;
@@ -388,7 +375,7 @@ pub(super) fn try_open_spatial_rigid_translate(
         || pcold.rounded.is_some() || has_nonzero_fade(pcold.paint_fade) || has_nonzero_fade(pcold.fade)
         || pcold.group_hidden || pcold.group_rect != inh::DEFAULT_GROUP_RECT
         || (!self_origin && pcold.snap_parent.is_some_and(|sp| sp.left_moving()))
-        || p.phase != Phase::Present || p.blur != 0.0 || !(p.opacity >= 1.0)
+        || (p.phase != Phase::Present && !(pres_off && matches!(p.phase, Phase::Entering | Phase::Exiting { .. }))) || p.blur != 0.0 || !(p.opacity >= 1.0)
         || !(p.opacity * pinh.opacity > 0.001) || !p.mask.is_none()
         || !live_leaf::is_identity_transform(p.transform)
         || !(p.rect.x.is_finite() && p.rect.y.is_finite() && p.rect.w > 0.0 && p.rect.h > 0.0
@@ -421,10 +408,10 @@ pub(super) fn try_open_spatial_rigid_translate(
     {
         return false;
     }
-    if gliding && !outline_glides && descendants_have_glyphs(&rt.tree, i, sub_len, dense, false) {
-        if promoted { rt.paint.spatial.rigid.evict(id); }
-        return false;
-    }
+    let has_atlas_text = gliding && !outline_glides
+        && (rt.tree.node(i).text().is_some() || descendants_have_glyphs(&rt.tree, i, sub_len, dense, false));
+    let frac_glide = gliding && !has_atlas_text
+        && !super::rigid_offset::descendants_have_scroll(&rt.tree, i, sub_len, dense);
     let (nw, nh) = rt.tree.geom(&rt.commit.layout).size(rt.tree.node(i));
     if !(nw > 0.0 && nh > 0.0 && nw.is_finite() && nh.is_finite()) {
         if promoted { rt.paint.spatial.rigid.evict(id); }
@@ -446,7 +433,7 @@ pub(super) fn try_open_spatial_rigid_translate(
         let o = own_off_opt.unwrap_or(Vec2::ZERO);
         if !(o.x.is_finite() && o.y.is_finite()) { return false; }
         let dpt = [f64::from(o.x), f64::from(o.y)];
-        let dpx = if gliding { [o.x * s, o.y * s] } else { [snap::round(o.x * s), snap::round(o.y * s)] };
+        let dpx = if frac_glide { [o.x * s, o.y * s] } else { [snap::round(o.x * s), snap::round(o.y * s)] };
         if !(dpx[0].is_finite() && dpx[1].is_finite()) { return false; }
         let zr = unoffset_rect(rt.scene_ctx(), i, id, p.rect, dpt);
         let za = [(f64::from(p.anchor.x) - dpt[0]) as f32, (f64::from(p.anchor.y) - dpt[1]) as f32];
@@ -566,7 +553,7 @@ pub(super) fn try_open_spatial_rigid_translate(
     let pe = rt.paint.spatial.entries.get(usize::from(parent_sid)).copied().unwrap_or(SpatialEntry::IDENTITY);
     let entry = SpatialEntry {
         parent: parent_sid, node_id: id, node_idx: i, kind: SpatialKind::RigidTranslate,
-        snap_int: [!gliding, !gliding], outline_glide: (gliding && outline_glides) || pe.outline_glide, pixel_locked_y: pe.pixel_locked_y,
+        snap_int: [!frac_glide, !frac_glide], outline_glide: (frac_glide && outline_glides) || pe.outline_glide, pixel_locked_y: pe.pixel_locked_y,
         offset_pt: scope.delta_pt, local_clip_px: clip_px, own_bounds_px: scope.base_bounds_px,
         opacity: 1.0, ..SpatialEntry::IDENTITY
     };
@@ -651,7 +638,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
         { continue; }
         let d = if rs.offset_owned {
             if store.is_animating(rs.node_id, prop::FRAME) { continue; }
-            let o = store.get(rs.node_id, prop::OFFSET).unwrap_or(Vec2::ZERO);
+            let o = super::rigid_offset::current_total_offset(&rt.scene, rs.node_id);
             if !(o.x.is_finite() && o.y.is_finite()) { continue; }
             let d = [f64::from(o.x), f64::from(o.y)];
             if ((f64::from(op.rect.x) - d[0] - f64::from(rs.base_pos_pt[0])) * sf).abs() > wf

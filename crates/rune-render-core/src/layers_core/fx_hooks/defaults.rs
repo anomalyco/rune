@@ -169,6 +169,7 @@ pub const DEFAULT_RENDERER_FX_HOOKS: RendererFxHooks = RendererFxHooks {
         false
     },
     layer_composite_pipeline,
+    capture_replay_layers: |_, _| None,
     draw_layer_range,
     validate_layer_range,
     draw_culled_layer_runs,

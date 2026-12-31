@@ -7,11 +7,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rune_gpu::{CurrentSurfaceTexture, MetalSurfaceLease};
-use rune_paint::SpatialNode;
+use rune_paint::{Instance, SpatialNode};
 use rune_present::FrameExecPath;
 use rune_render_core::draw::replay::SpatialFrameReplay;
 
-use super::snapshot::{CommittedSpatialSnapshot, capture_spatial_snapshot};
+use super::snapshot::{CommittedSpatialSnapshot, capture_pending_snapshot};
 use super::{
     StallFrameRecord, StallGate, StallLeaseCore, TIMEOUT_RETRY, TurnOutcome, WorkerWake,
     off_thread_redraw_enabled, stall_grace,
@@ -95,6 +95,9 @@ impl Drop for StallPresent {
 
 fn worker_loop(core: Arc<StallLeaseCore<ArmedFrame>>) {
     let mut nodes: Vec<SpatialNode> = Vec::new();
+    let mut quads: Vec<Instance> = Vec::new();
+    let mut quad_buf: Option<(rune_gpu::Buffer, usize)> = None;
+    let mut last_gpu_ptr = 0usize;
     let mut last_epoch = 0u64;
     loop {
         let (epoch, due, armed) = match core.wait_next() {
@@ -107,9 +110,17 @@ fn worker_loop(core: Arc<StallLeaseCore<ArmedFrame>>) {
         };
         if epoch != last_epoch {
             nodes.clear();
+            quads.clear();
             last_epoch = epoch;
         }
-        let outcome = rune_objc::autoreleasepool(|| run_one_frame(&core, epoch, due, &armed, &mut nodes));
+        let gpu_ptr = Arc::as_ptr(&armed.gpu) as usize;
+        if gpu_ptr != last_gpu_ptr {
+            quad_buf = None;
+            last_gpu_ptr = gpu_ptr;
+        }
+        let outcome = rune_objc::autoreleasepool(|| {
+            run_one_frame(&core, epoch, due, &armed, &mut nodes, &mut quads, &mut quad_buf)
+        });
         // Drop the worker's `Arc<ArmedFrame>` before finishing the turn so the main thread is
         // guaranteed no lingering `MetalSurfaceLease` clone remains once `revoke()` returns.
         rune_objc::autoreleasepool(|| drop(armed));
@@ -123,6 +134,8 @@ fn run_one_frame(
     due: Instant,
     armed: &ArmedFrame,
     nodes: &mut Vec<SpatialNode>,
+    quads: &mut Vec<Instance>,
+    quad_buf: &mut Option<(rune_gpu::Buffer, usize)>,
 ) -> TurnOutcome {
     if core.epoch() != epoch || armed.gpu.is_lost() {
         return TurnOutcome::Disarm {
@@ -132,7 +145,7 @@ fn run_one_frame(
     }
     let started = crate::time::now();
     let sample_at = (started + armed.lead).max(armed.snapshot.anchor);
-    let Some(flat) = armed.snapshot.flatten_at(sample_at, nodes) else {
+    let Some(flat) = armed.snapshot.flatten_with_quads_at(sample_at, nodes, quads) else {
         return TurnOutcome::Disarm {
             wrote_gpu: false,
             record: None,
@@ -204,9 +217,14 @@ fn run_one_frame(
     let view = frame
         .texture
         .create_view(&rune_gpu::TextureViewDescriptor::default());
-    let cb = armed
-        .replay
-        .encode(&armed.gpu.device, &armed.gpu.queue, &view, nodes);
+    let cb = armed.replay.encode(
+        &armed.gpu.device,
+        &armed.gpu.queue,
+        &view,
+        nodes,
+        quads,
+        quad_buf,
+    );
     drop(view);
     let _ = armed.gpu.queue.submit([cb]);
     let encoded = crate::time::now();
@@ -313,15 +331,21 @@ impl Host {
         }
         let anchor = self.clock.last();
         let rev = self.stall_present.next_revision();
-        let Some(snapshot) = capture_spatial_snapshot(rt, anchor, rev) else {
+        let size = (l.config.width, l.config.height);
+        let vp = [0.0, 0.0, size.0 as f32, size.1 as f32];
+        let Some(pending) = capture_pending_snapshot(rt, anchor, rev, vp) else {
             return;
         };
-        let size = (l.config.width, l.config.height);
         let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
-        let Some(replay) = renderer
-            .core
-            .capture_spatial_replay(l.config.format, size, clear)
-        else {
+        let Some(replay) = renderer.core.capture_spatial_replay(
+            l.config.format,
+            size,
+            clear,
+            &pending.rect_overrides,
+        ) else {
+            return;
+        };
+        let Some(snapshot) = pending.bind_replay_quads(&replay.quad_slots) else {
             return;
         };
         let period = l

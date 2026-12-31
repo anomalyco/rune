@@ -119,6 +119,7 @@ pub(in crate::runtime::paint::content) fn shift_splice_tables(
             draw.layer_instance = shift_u32(draw.layer_instance, delta);
         }
     }
+    rt.paint.spatial.rigid.motion_quads.clear();
     for draw in &mut rt.paint.layer_masks {
         if draw.layer_instance as usize >= abs_end {
             draw.layer_instance = shift_u32(draw.layer_instance, delta);

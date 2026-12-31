@@ -133,6 +133,7 @@ pub(super) fn renderer_fx_hooks_table() -> RendererFxHooks {
         encode_layers_timed_for_rects:
             <Renderer as fx_ext::LayersEncodeFxExt>::encode_layers_timed_for_rects,
         layer_composite_pipeline: <Renderer as fx_ext::LayersEncodeFxExt>::layer_composite_pipeline,
+        capture_replay_layers: super::descriptor::capture_replay_layers,
         draw_layer_range: <Renderer as fx_ext::LayersEncodeFxExt>::draw_layer_range,
         validate_layer_range: <Renderer as fx_ext::LayersEncodeFxExt>::validate_layer_range,
         draw_culled_layer_runs: <Renderer as fx_ext::LayersEncodeFxExt>::draw_culled_layer_runs,

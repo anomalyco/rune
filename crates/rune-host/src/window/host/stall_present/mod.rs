@@ -27,6 +27,7 @@ use crate::time::Instant;
 
 #[cfg(all(target_os = "macos", feature = "metal-backend", not(feature = "test-gpu-noop")))]
 mod macos;
+pub(crate) mod quads;
 pub(crate) mod snapshot;
 #[cfg(test)]
 mod tests;

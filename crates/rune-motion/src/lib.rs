@@ -137,6 +137,8 @@ pub use store::Release;
 pub use store::RetargetAudit;
 pub use store::TrackId;
 #[doc(hidden)]
+pub use scene::{PresenceMotionSnapshot, PresencePoseSample};
+#[doc(hidden)]
 pub use store::TrackSnapshot;
 pub use tokens as motion;
 pub use trace::Intent;

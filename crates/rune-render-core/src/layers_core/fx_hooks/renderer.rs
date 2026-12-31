@@ -148,6 +148,8 @@ pub struct RendererFxHooks {
     ) -> bool,
     pub layer_composite_pipeline:
         fn(&Renderer, rune_gpu::TextureFormat) -> &rune_gpu::RenderPipeline,
+    pub capture_replay_layers:
+        fn(&Renderer, rune_gpu::TextureFormat) -> Option<Vec<crate::draw::replay::ReplayLayerEntry>>,
     pub draw_layer_range: fn(
         &Renderer,
         &mut ActivePass<'_, '_>,

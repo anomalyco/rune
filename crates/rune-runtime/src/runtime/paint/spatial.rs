@@ -19,7 +19,7 @@ mod fade;
 mod populated;
 #[cfg(debug_assertions)] #[doc(hidden)] pub mod spill_warn;
 #[doc(hidden)] pub mod rigid;
-#[doc(hidden)] pub use rigid::{MAX_PROMOTED_RIGID, MAX_RIGID_TOTAL_CHILDREN, PromotedRigid, RIGID_PROMOTE_TTL, SpatialRigidChild, SpatialRigidScope, SpatialRigidState};
+#[doc(hidden)] pub use rigid::{MAX_PROMOTED_RIGID, MAX_RIGID_TOTAL_CHILDREN, MotionQuadRecord, PromotedRigid, RIGID_PROMOTE_TTL, SpatialRigidChild, SpatialRigidScope, SpatialRigidState};
 use super::damage_emit::FrameDamageHints;
 use super::inh::quantize_px_f64;
 use super::state::pixel_snap::{Rest, round};

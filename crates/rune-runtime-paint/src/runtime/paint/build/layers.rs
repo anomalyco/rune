@@ -558,7 +558,14 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             *isolate = true;
             o = 1.0;
         }
+        if folded_turn && gpu_presence_k.is_some() && p.blur == 0.0 && layers.len() == 1
+            && (p.flags & rune_motion::flags::ANIMATED) != 0
+            && let Some(t_idx) = turned_layer_idx
+        {
+            presence_blur::maybe_record_motion_layer(self, i, t_idx, p, (paint_own * pmod.paint_opacity).clamp(0.0, 1.0), r, true, own_turn);
+        }
         if !folded_turn && !skip_paint && if ds_absorbs_opacity { p.blur > 0.0 || non_opacity_except_blur } else { *isolate } {
+            let iso_start = self.instances.len();
             self.open_isolating_layer_cold(
                 cold::IsolatingLayerArgs {
                     i, s, now, p, pinh, pmod, pcold_buf, r, r_exact, radii, w, h, sc, m,
@@ -574,6 +581,13 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                 clip, fade, fade_origin, rounded, &mut layer_round, &mut in_cache, &mut skip_paint,
                 layers, active_cache,
             );
+            if layers.len() == 1 && (p.flags & rune_motion::flags::ANIMATED) != 0
+                && !open_cache && !in_cache && !dissolve && !additive_parent
+                && !shader_isolate && !blend_mode_isolate && !ds_absorbs_opacity
+                && p.blur == 0.0 && own_turn.is_none() && node_turn.is_none()
+            {
+                presence_blur::maybe_record_motion_layer(self, i, iso_start, p, (paint_own * pmod.paint_opacity).clamp(0.0, 1.0), r, false, None);
+            }
         } else if !folded_turn && !skip_paint && (!iso_layer_filter.is_linear() || iso_layer_mips)
             && let Some(outer_idx) = layers.iter().find(|&&(ni, _, _)| ni == i).map(|&(_, idx, _)| idx)
         {

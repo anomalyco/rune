@@ -93,56 +93,7 @@ impl LayersDescriptorFxExt for crate::Renderer {
         let Some(t) = layers.targets[index].as_ref() else {
             return;
         };
-        let mut quad = Instance::begin_layer(
-            rect,
-            l.clip,
-            LayerSpec {
-                opacity: l.opacity,
-                blend: l.blend,
-                ..Default::default()
-            },
-        );
-        quad.fade = l.fade;
-        if cached_uv {
-            if (t.content_size[0] - rect[2]).abs() > 0.5
-                || (t.content_size[1] - rect[3]).abs() > 0.5
-            {
-                quad.uv = [0.0, 0.0, t.content_size[0], t.content_size[1]];
-            }
-        } else {
-            quad.radii = l.hole;
-        }
-        if l.uses_filtered_composite() {
-            let lt = match l.turn {
-                Some(x @ (LayerTransform::Affine(_) | LayerTransform::Perspective(_))) => x,
-                Some(LayerTransform::Rotate { angle, pivot }) => {
-                    LayerTransform::Affine(super::filter::rotate_to_affine(angle, pivot))
-                }
-                None => LayerTransform::Affine([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
-            };
-            let has_mips = l.mips
-                && t.texture.mip_level_count() > 1
-                && ((!cached_uv && !t.skip_render) || super::filter::target_mips_valid(t));
-            quad = quad
-                .with_layer_transform(lt)
-                .with_layer_filter(l.filter)
-                .with_layer_mips(has_mips);
-        } else if let Some(lt) = l.turn {
-            quad = quad.with_layer_transform(lt);
-            if l.hw_bilinear && matches!(lt, LayerTransform::Affine(_)) {
-                quad.fill[0] = 1.0;
-            }
-        }
-        let comp_dither = if l.blur > 0.0 {
-            rune_paint::dither::LayerDither::Full
-        } else if float_layer {
-            l.dither
-        } else {
-            rune_paint::dither::LayerDither::None
-        };
-        if comp_dither != rune_paint::dither::LayerDither::None {
-            quad = quad.with_layer_dither(comp_dither);
-        }
+        let quad = build_layer_quad(&l, t, rect, cached_uv, float_layer);
         layers.slabs.write_quad_cached(
             t.slab_slot.index(),
             &quad,
@@ -150,6 +101,186 @@ impl LayersDescriptorFxExt for crate::Renderer {
             &mut core.descriptor_commit,
         );
     }
+}
+
+/// Builds the 128-byte composite quad [`Instance`] for a planned `Render` or `Cached` layer.
+#[inline]
+pub(super) fn build_layer_quad(
+    l: &super::Layer,
+    t: &Target,
+    rect: [f32; 4],
+    cached_uv: bool,
+    float_layer: bool,
+) -> Instance {
+    let mut quad = Instance::begin_layer(
+        rect,
+        l.clip,
+        LayerSpec {
+            opacity: l.opacity,
+            blend: l.blend,
+            ..Default::default()
+        },
+    );
+    quad.fade = l.fade;
+    if cached_uv {
+        if (t.content_size[0] - rect[2]).abs() > 0.5
+            || (t.content_size[1] - rect[3]).abs() > 0.5
+        {
+            quad.uv = [0.0, 0.0, t.content_size[0], t.content_size[1]];
+        }
+    } else {
+        quad.radii = l.hole;
+    }
+    if l.uses_filtered_composite() {
+        let lt = match l.turn {
+            Some(x @ (LayerTransform::Affine(_) | LayerTransform::Perspective(_))) => x,
+            Some(LayerTransform::Rotate { angle, pivot }) => {
+                LayerTransform::Affine(super::filter::rotate_to_affine(angle, pivot))
+            }
+            None => LayerTransform::Affine([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        };
+        let has_mips = l.mips
+            && t.texture.mip_level_count() > 1
+            && ((!cached_uv && !t.skip_render) || super::filter::target_mips_valid(t));
+        quad = quad
+            .with_layer_transform(lt)
+            .with_layer_filter(l.filter)
+            .with_layer_mips(has_mips);
+    } else if let Some(lt) = l.turn {
+        quad = quad.with_layer_transform(lt);
+        if l.hw_bilinear && matches!(lt, LayerTransform::Affine(_)) {
+            quad.fill[0] = 1.0;
+        }
+    }
+    let comp_dither = if l.blur > 0.0 {
+        rune_paint::dither::LayerDither::Full
+    } else if float_layer {
+        l.dither
+    } else {
+        rune_paint::dither::LayerDither::None
+    };
+    if comp_dither != rune_paint::dither::LayerDither::None {
+        quad = quad.with_layer_dither(comp_dither);
+    }
+    quad
+}
+
+/// Captures already-rendered top-level plain `Kind::Layer` composites for off-thread stall
+/// replay, failing closed (`None`) on inline, tiled, blurred, masked, shaded, or blended layers.
+pub(super) fn capture_replay_layers(
+    renderer: &crate::Renderer,
+    format: rune_gpu::TextureFormat,
+) -> Option<Vec<rune_render_core::draw::replay::ReplayLayerEntry>> {
+    use rune_render_core::draw::replay::ReplayLayerEntry;
+    use super::plan::Disposition;
+
+    let fx = renderer.layers.fx.layers_ref()?;
+    let float_layer = !crate::layers_core::policy::is_sdr_8bit(renderer.layer_format());
+    let plan = &fx.plan;
+    let mut out = Vec::new();
+    let mut cursor = 0u32;
+    let mut index = 0usize;
+    while index < plan.len() {
+        let l = plan[index];
+        if l.begin < cursor {
+            index += plan[index..].partition_point(|n| n.begin < cursor);
+            continue;
+        }
+        if l.end < l.begin || l.end >= renderer.count {
+            return None;
+        }
+        let disp = fx
+            .planner
+            .dispositions
+            .get(index)
+            .copied()
+            .unwrap_or(Disposition::Skip);
+        match disp {
+            Disposition::Skip => out.push(ReplayLayerEntry::Skip {
+                begin: l.begin,
+                end: l.end,
+            }),
+            Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } => {
+                let Some(t) = fx.targets.get(index).and_then(Option::as_ref) else {
+                    out.push(ReplayLayerEntry::Skip {
+                        begin: l.begin,
+                        end: l.end,
+                    });
+                    cursor = l.end + 1;
+                    index += 1;
+                    continue;
+                };
+                if t.stands_for.is_some()
+                    || t.composite_globals_state == CompositeGlobalsState::Stale
+                    || !l.blend_mode.is_normal()
+                    || l.blend != crate::Blend::SourceOver
+                    || l.blur > 0.0
+                    || l.blur_atlas
+                    || l.shader.is_some()
+                    || l.mask.is_some()
+                    || l.motion_blur.is_some()
+                    || l.scroll_fade_blur.is_some()
+                    || l.drop_shadow.is_some()
+                    || l.render_effect.is_some()
+                    || l.hole != [0.0; 4]
+                    || l.uses_filtered_composite()
+                {
+                    return None;
+                }
+                let (is_affine, pipeline, bind_group) = match l.turn {
+                    None => {
+                        #[cfg(feature = "frame-profile")]
+                        let allowed = crate::pinned_forced() != Some(false);
+                        #[cfg(not(feature = "frame-profile"))]
+                        let allowed = true;
+                        let pinned = if allowed && format == renderer.format {
+                            renderer
+                                .pinned
+                                .as_deref()
+                                .and_then(|p| p.get(crate::variant::PINNED_SLOT_LAYER))
+                                .and_then(Option::as_ref)
+                        } else {
+                            None
+                        };
+                        let pipe = pinned.or_else(|| {
+                            fx.pipelines
+                                .iter()
+                                .find(|(f, _)| *f == format)
+                                .map(|(_, p)| p)
+                        })?;
+                        (false, pipe.clone(), t.composite.clone())
+                    }
+                    Some(LayerTransform::Affine(_)) => {
+                        let pipe = super::filter::lookup_pipeline(
+                            fx,
+                            format,
+                            crate::BlendMode::Normal,
+                            false,
+                        )?;
+                        (true, pipe.clone(), super::filter::composite_bg(t).clone())
+                    }
+                    _ => return None,
+                };
+                let cached_uv = matches!(disp, Disposition::Cached { .. });
+                let base_quad = build_layer_quad(&l, t, rect, cached_uv, float_layer);
+                out.push(ReplayLayerEntry::Composite {
+                    begin: l.begin,
+                    end: l.end,
+                    pipeline,
+                    bind_group,
+                    base_quad,
+                    rect,
+                    is_affine,
+                    hw_bilinear: l.hw_bilinear,
+                    spatial_mask: t.rendered_spatial_mask,
+                });
+            }
+            _ => return None,
+        }
+        cursor = l.end + 1;
+        index += 1;
+    }
+    Some(out)
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]

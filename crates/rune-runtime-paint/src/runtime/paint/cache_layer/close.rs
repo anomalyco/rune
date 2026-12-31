@@ -171,6 +171,7 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
         while self.element_shaders.last().is_some_and(|d| d.layer_instance >= cut) {
             self.element_shaders.pop();
         }
+        while self.spatial.rigid.motion_quads.last().is_some_and(|d| d.inst_idx >= cut) { self.spatial.rigid.motion_quads.pop(); }
         while self.layer_masks.last().is_some_and(|d| d.layer_instance >= cut) {
             self.layer_masks.pop();
         }

@@ -786,14 +786,18 @@ fn live_offset_spring_glides_with_outline_and_stays_closed_for_atlas_text() {
         let e = rt.core().paint.spatial.entries[usize::from(sid)];
         assert!(e.outline_glide && e.snap_int == [false, false]);
 
-        // Atlas-mask mode (`FontSmoothing::On`) stays closed while gliding so sub-pixel phases stay intact.
+        // Atlas-mask mode (`FontSmoothing::On`) promotes with whole-pixel snapping (matching scroll)
+        // so glyphs keep their exact rasterized phase and stay eligible for off-thread stall redraw.
         let mut atlas = Runtime::new(State { off: Live::new([0.0, 0.0]) }, view, (240.0, 140.0), Env::new(true, 2.0));
         atlas.set_font_smoothing(crate::FontSmoothing::On);
         atlas.frame(0.0);
         atlas.state.off.set([0.0, -40.0]);
         atlas.frame(1.0 / 60.0);
         atlas.frame(1.0 / 60.0);
-        assert!(entry_sid_of(&atlas, "list").is_none(), "atlas-mask gliding live_offset must stay closed");
+        let (asid, akind, _) = entry_sid_of(&atlas, "list").expect("atlas-mask gliding live_offset opens snapped scope");
+        assert_eq!(akind, SpatialKind::RigidTranslate);
+        let ae = atlas.core().paint.spatial.entries[usize::from(asid)];
+        assert!(!ae.outline_glide && ae.snap_int == [true, true]);
     });
 }
 

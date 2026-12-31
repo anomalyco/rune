@@ -307,7 +307,15 @@ impl PaintNodeBoxInner for RuntimeCore {
                 }
                 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
                 let box_start = self.instances.len() as u32;
+                let rect_idx = self.instances.len();
                 self.instances.push(Instance { fill, ..ring });
+                if !in_open_layer && !isolate && !in_cache && !skip_paint && !turned && bw == 0.0
+                    && border_kind == KIND_RECT && overlay == [0.0; 4] && slant == 0.0
+                    && !has_any_shadow && native_material.is_none() && !under_punched
+                    && cover.is_none() && self.scene.store().active_len() > 0
+                {
+                    super::layers::presence_blur::maybe_record_motion_rect(self, i, rect_idx, o, base, r);
+                }
                 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
                 if !recorded_plain_rect && self.tree.node(i).cold.get().is_some_and(|c| !c.live.is_empty()) {
                     maybe_record_direct_fill_cold(self, &DirectFillCheck {
