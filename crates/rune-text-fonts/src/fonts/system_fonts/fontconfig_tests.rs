@@ -280,3 +280,70 @@ fn myanmar_fallback_prefers_mym2_otlayout_and_my_lang() {
         Some(2),
     );
 }
+
+#[test]
+fn fontconfig_unique_paths_and_prioritize_dedup_by_inode() {
+    use super::super::fontconfig_ffi::{FcFaceEntry, FcFamilyEntry, FontconfigSystem};
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("rune-fc-inode-dedup-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let tmp = TempDir(dir);
+
+    let orig = tmp.0.join("a.ttc");
+    let hard = tmp.0.join("b.ttc");
+    let sym = tmp.0.join("c.ttc");
+    let copy = tmp.0.join("d.ttc");
+    let missing = tmp.0.join("missing.ttf");
+    std::fs::write(&orig, b"ttc-bytes").expect("write orig");
+    std::fs::hard_link(&orig, &hard).expect("hard link");
+    std::os::unix::fs::symlink(&orig, &sym).expect("symlink");
+    std::fs::write(&copy, b"ttc-bytes").expect("write copy");
+
+    let face = |path: &Path, index: u32, weight: f32| FcFaceEntry {
+        path: path.to_path_buf(),
+        index,
+        weight,
+        weight_range: None,
+        slant: 0,
+        spacing: None,
+    };
+    let entry = FcFamilyEntry {
+        name: String::from("Test Family"),
+        faces: vec![
+            face(&orig, 0, 700.0),
+            face(&orig, 1, 400.0),
+            face(&hard, 0, 700.0),
+            face(&hard, 1, 400.0),
+            face(&sym, 0, 700.0),
+            face(&copy, 0, 400.0),
+            face(&missing, 0, 400.0),
+        ],
+    };
+
+    assert_eq!(
+        FontconfigSystem::unique_paths(&entry),
+        vec![orig.clone(), copy, missing],
+    );
+    assert!(entry.faces.iter().any(|f| f.index == 0));
+    assert!(entry.faces.iter().any(|f| f.index == 1));
+
+    // When FcFontSort matches a hardlink or symlink alias of a path past MAX_CHAR_FALLBACK_FILES,
+    // the kept canonical path is promoted to index 0 instead of being truncated away.
+    let mut many: Vec<PathBuf> =
+        (0..19).map(|i| PathBuf::from(format!("/nonexistent/f{i}.ttf"))).collect();
+    many.push(orig.clone());
+    for alias in [&hard, &sym] {
+        let got = prioritize_family_paths(&many, Some(alias.as_path()), MAX_CHAR_FALLBACK_FILES);
+        assert_eq!(got.len(), MAX_CHAR_FALLBACK_FILES);
+        assert_eq!(got[0], orig);
+        assert_eq!(got.iter().filter(|p| p.as_path() == orig.as_path()).count(), 1);
+    }
+}

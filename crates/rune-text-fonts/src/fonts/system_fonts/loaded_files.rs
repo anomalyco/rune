@@ -263,6 +263,19 @@ impl LoadedFiles {
         }
     }
 
+    #[cfg(unix)]
+    fn has_any_unloaded(&self, paths: &[PathBuf]) -> bool {
+        match &self.inner {
+            LoadedFilesInner::Private(priv_files) => {
+                paths.iter().any(|path| !priv_files.files.contains_key(path))
+            }
+            LoadedFilesInner::Shared(shared) => {
+                let guard = shared.table.lock().unwrap_or_else(|e| e.into_inner());
+                paths.iter().any(|path| !guard.files.contains_key(path))
+            }
+        }
+    }
+
     /// Loads `paths` into `collection`, returning their deduplicated `FamilyId`s in order.
     ///
     /// Disk/mmap I/O (`blobs::load_blob`) always runs outside the shared mutex; the mutex is held
@@ -278,6 +291,14 @@ impl LoadedFiles {
         if !system_fonts_enabled() {
             return families;
         }
+        #[cfg(unix)]
+        let paths = {
+            let mut paths: Vec<PathBuf> = paths.into_iter().collect();
+            if paths.len() > 1 && self.has_any_unloaded(&paths) {
+                dedup_paths_by_inode(&mut paths);
+            }
+            paths
+        };
         match &mut self.inner {
             LoadedFilesInner::Private(priv_files) => {
                 let mut changed = false;
@@ -407,6 +428,42 @@ fn push_unique_families(families: &mut Vec<FamilyId>, ids: &[FamilyId]) {
             families.push(*id);
         }
     }
+}
+
+/// Unix file identity `(st_dev, st_ino)` resolved via [`std::fs::metadata`] (following symlinks),
+/// or `None` when metadata cannot be read.
+#[cfg(unix)]
+pub(super) fn file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// Removes later entries in `paths` that resolve (following symlinks) to the same Unix
+/// `(dev, ino)` as an earlier entry, preserving first-seen order.
+///
+/// Paths whose metadata cannot be read are retained (deduplicated only by exact path spelling)
+/// so missing files, broken symlinks, or permission errors never panic. Empty and single-entry
+/// vectors perform no filesystem calls.
+#[cfg(unix)]
+pub(super) fn dedup_paths_by_inode(paths: &mut Vec<PathBuf>) {
+    if paths.len() <= 1 {
+        return;
+    }
+    let mut seen_inodes: rune_core::HashSet<(u64, u64)> =
+        rune_core::HashSet::with_capacity_and_hasher(paths.len(), Default::default());
+    let mut seen_unstat: Vec<PathBuf> = Vec::new();
+    paths.retain(|path| match file_identity(path) {
+        Some(id) => seen_inodes.insert(id),
+        None => {
+            if seen_unstat.iter().any(|p| p == path) {
+                false
+            } else {
+                seen_unstat.push(path.clone());
+                true
+            }
+        }
+    });
 }
 
 /// No-op browser `wasm32` counterpart of `LoadedFiles`.
