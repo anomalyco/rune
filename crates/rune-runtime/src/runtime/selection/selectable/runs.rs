@@ -62,8 +62,8 @@ fn clamp_vertical_overlap_excluding(
 }
 
 /// Pushes the selection boxes of bytes `a..b` of `layout`, whose top-left draws at `origin`
-/// (device px) `k` times its size. Text fields and selectable text both draw through here, so
-/// their highlights match.
+/// (device px) `k` times its size, with corner `radius` in logical points. Text fields and
+/// selectable text both draw through here, so their highlights match.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn push_selection(
     out: &mut Vec<Instance>,
@@ -75,26 +75,27 @@ fn clamp_vertical_overlap_excluding(
     k: f32,
     fill: [f32; 4],
     s: f32,
+    radius: f32,
     clip: [f32; 4],
     fade: [f32; 4],
     join_from: usize,
 ) {
     if flow.is_multi_column() {
         // Multi-column line boxes share y bands across gutters; never bridge them with `extend_run`.
-        push_field_selection(out, sel_rects, flow, a, b, origin, k, fill, s, clip, fade);
+        push_field_selection(out, sel_rects, flow, a, b, origin, k, fill, s, radius, clip, fade);
         return;
     }
+    let radius_px = radius * s * k;
     for (bb, _) in flow.range_boxes(a, b, true) {
         let mut rect = super::super::text_marks::pixel_rect(origin, bb, k);
         if !super::super::visibility::rect_in_clip(rect, clip) { continue; }
         clamp_vertical_overlap(out, sel_rects, &mut rect, fill, clip);
         if rect[3] <= 0.0 { continue; }
-        let radius = 2.0 * s * k;
-        extend_run(out, sel_rects, rect, fill, radius, clip, fade, 40.0 * s * k, join_from);
+        extend_run(out, sel_rects, rect, fill, radius_px, clip, fade, 40.0 * s * k, join_from);
     }
 }
 
-/// A text field's selection: one layout, so no runs to join.
+/// A text field's selection: one layout, so no runs to join (`radius` in logical points).
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn push_field_selection(
     out: &mut Vec<Instance>,
@@ -106,16 +107,18 @@ fn clamp_vertical_overlap_excluding(
     k: f32,
     fill: [f32; 4],
     s: f32,
+    radius: f32,
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
+    let radius_px = radius * s * k;
     for (bb, _) in layout.range_boxes(a, b, true) {
         let mut rect = super::super::text_marks::pixel_rect(origin, bb, k);
         if !super::super::visibility::rect_in_clip(rect, clip) { continue; }
         clamp_vertical_overlap(out, sel_rects, &mut rect, fill, clip);
         if rect[3] <= 0.0 { continue; }
         let idx = out.len();
-        out.push(rect_inst(rect, fill, 2.0 * s * k, clip, fade));
+        out.push(rect_inst(rect, fill, radius_px, clip, fade));
         sel_rects.push(idx);
     }
 }

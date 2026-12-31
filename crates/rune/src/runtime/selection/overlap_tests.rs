@@ -7,7 +7,8 @@ use bytemuck::Zeroable;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::render::{Instance, KIND_GLYPH, KIND_RECT, NO_CLIP};
 use crate::{
-    Color, Cx, El, Env, PaintCommand, Runtime, TextEdit, TextMark, TextStyle, col, text, text_input,
+    Color, Cx, El, Env, PaintCommand, Runtime, SelectionStyle, TextEdit, TextMark, TextStyle, col,
+    text, text_input,
 };
 
 const SEL_BLUE: Color = Color { r: 0.0, g: 0.45, b: 1.0, a: 0.35 };
@@ -539,4 +540,96 @@ fn shift_selection_rect_indices_tracks_insertions_splices_and_layer_folds() {
     // Positive signed shift delegates identically to shift_selection_rect_indices_from.
     paint.shift_selection_rect_indices_signed(6, 3);
     assert_eq!(paint.selection_rect_indices, vec![4, 9, 12, 15]);
+}
+
+#[test]
+fn selection_style_radius_defaults_and_sanitizes_values() {
+    assert_eq!(SelectionStyle::radius_of(None), 2.0);
+    assert_eq!(SelectionStyle::radius_of(Some(SelectionStyle::new(SEL_BLUE))), 2.0);
+    assert_eq!(SelectionStyle::radius_of(Some(SelectionStyle::chromium())), 2.0);
+    assert_eq!(SelectionStyle::radius_of(Some(SelectionStyle::new(SEL_BLUE).radius(6.5))), 6.5);
+
+    let square = SelectionStyle::new(SEL_BLUE).radius(0.0);
+    for invalid in [-0.0, -4.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let style = SelectionStyle::new(SEL_BLUE).radius(invalid);
+        assert_eq!(SelectionStyle::radius_of(Some(style)).to_bits(), 0.0_f32.to_bits(), "input {invalid:?}");
+        // Canonicalized so memo/keep-epoch equality stays reflexive for NaN and -0.0.
+        assert_eq!(style, square, "input {invalid:?}");
+    }
+
+    let huge = SelectionStyle::radius_of(Some(SelectionStyle::new(SEL_BLUE).radius(f32::MAX)));
+    assert!(huge.is_finite() && huge > 0.0 && (huge * 4.0).is_finite());
+}
+
+#[test]
+fn selection_style_radius_applies_to_text_field_snapshot_and_updates() {
+    struct State {
+        edit: TextEdit,
+        style: Option<SelectionStyle>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let font = TextStyle::new(14.0, 400.0);
+        let apply = |el: El| match s.style {
+            Some(st) => el.selection_style(st),
+            None => el.selection_color(SEL_BLUE),
+        };
+        col().size(320.0, 200.0).fill(Color::BLACK).children([
+            apply(text("Selected").key("prose").font(font).selectable(true)),
+            apply(text_input(&s.edit, font).key("editor").w(200.0).on_edit(|s: &mut State| &mut s.edit)),
+        ])
+    }
+    let read_radii = |rt: &mut Runtime<State>| {
+        let live: Vec<[f32; 4]> = selection_instances(&rt.core().instances).into_iter().map(|i| i.radii).collect();
+        let snap: Vec<([f32; 4], [f32; 4])> = rt
+            .frame_snapshot(0.0)
+            .snapshot
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                PaintCommand::Fill { role: "selection", shape, .. } => Some((shape.rect, shape.radii)),
+                _ => None,
+            })
+            .collect();
+        (live, snap)
+    };
+
+    for is_field in [false, true] {
+        let mut edit = TextEdit::new("Selected");
+        edit.focused = is_field;
+        edit.set_selection(0, if is_field { 8 } else { 0 });
+        let mut rt = Runtime::new(State { edit, style: None }, view, (320.0, 200.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        if !is_field {
+            rt.update(|_, tx| tx.select_all_text("prose"));
+            rt.frame(0.0);
+        }
+
+        // Reuse the same Runtime across updates so repaint invalidation is exercised too.
+        let cases = [
+            (None, 2.0),
+            (Some(SelectionStyle::chromium()), 2.0),
+            (Some(SelectionStyle::new(SEL_BLUE).radius(0.0)), 0.0),
+            (Some(SelectionStyle::new(SEL_BLUE).radius(5.0)), 5.0),
+            (Some(SelectionStyle::new(SEL_BLUE).radius(-2.0)), 0.0),
+            (Some(SelectionStyle::new(SEL_BLUE).radius(f32::NAN)), 0.0),
+            (Some(SelectionStyle::new(SEL_BLUE).radius(f32::INFINITY)), 0.0),
+        ];
+        for (style, expected_pt) in cases {
+            rt.update(|s, _| s.style = style);
+            rt.frame(0.0);
+            let (live, snap) = read_radii(&mut rt);
+            assert_eq!(live, vec![[expected_pt * 2.0; 4]], "field={is_field} style={style:?}");
+            let snap_radii: Vec<[f32; 4]> = snap.into_iter().map(|(_, r)| r).collect();
+            assert_eq!(snap_radii, vec![[expected_pt; 4]], "field={is_field} style={style:?}");
+        }
+
+        // Snapshot caps radii above half the shorter side of the highlight rect.
+        rt.update(|s, _| s.style = Some(SelectionStyle::new(SEL_BLUE).radius(100.0)));
+        rt.frame(0.0);
+        let (_, snap) = read_radii(&mut rt);
+        assert_eq!(snap.len(), 1, "field={is_field}");
+        let (rect, radii) = snap[0];
+        let half = rect[2].min(rect[3]) * 0.5;
+        assert_eq!(radii, [half; 4], "field={is_field} rect={rect:?}");
+    }
 }

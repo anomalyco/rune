@@ -390,13 +390,14 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                 &mut self.paint.selection_rect_indices,
                 &mut self.paint.extra_carets_scratch,
             );
+            let sel_radius = crate::SelectionStyle::radius_of(inp.selection_style);
             if let Some((da, db, c)) = Self::collect_field_selections_and_carets(
                 n, shown_bytes, origin, r[0], tk, s, gliding, window_focused,
                 if focused { input_caret } else { None },
                 &mut leaf.caret, extra_carets,
                 |flow, highlight, sa, sb| {
                     selectable::push_field_selection(
-                        instances, sel_rects, flow, sa, sb, origin, tk, premul(highlight, o, srgb), s, clip, fade,
+                        instances, sel_rects, flow, sa, sb, origin, tk, premul(highlight, o, srgb), s, sel_radius, clip, fade,
                     );
                 },
             ) {
@@ -751,6 +752,7 @@ impl PaintSelectableTextInner for RuntimeCore {
                 tk,
                 premul(highlight, o, srgb),
                 s,
+                crate::SelectionStyle::radius_of(spec.cold.selection_style),
                 clip,
                 fade,
                 if text_fades { text_start } else { 0 },

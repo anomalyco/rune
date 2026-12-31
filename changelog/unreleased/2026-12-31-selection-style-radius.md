@@ -1,0 +1,1 @@
+- Add `SelectionStyle::radius(f32)` to customize the corner radius (in logical points) of text selection highlights for selectable text, text fields, positioned text, and frame snapshots. The default remains `2.0` pt; negative, `-0.0`, and non-finite values normalize to `0.0` (square corners).

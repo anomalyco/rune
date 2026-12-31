@@ -1,33 +1,39 @@
 //! How a text field or selectable text paints its selection
-//! ([`El::selection_style`](crate::El::selection_style)): the highlight under the selected text
-//! and the ink the selected glyphs take, while the window is active and while it isn't, as a
-//! browser paints `::selection`.
+//! ([`El::selection_style`](crate::El::selection_style)): the highlight under the selected text,
+//! its corner radius, and the ink the selected glyphs take, while the window is active and while
+//! it isn't, as a browser paints `::selection`.
 
 use crate::color::Color;
 
-/// Selection colours: active while the window has focus, inactive while it doesn't.
-/// `None` ink keeps the text's own colours.
+/// Selection colours and highlight corner radius: active while the window has focus, inactive
+/// while it doesn't. `None` ink keeps the text's own colours.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelectionStyle {
     active: Color,
     active_ink: Option<Color>,
     inactive: Color,
     inactive_ink: Option<Color>,
+    radius: f32,
 }
 
 impl SelectionStyle {
+    /// Default highlight corner radius in logical points when no style overrides it.
+    const DEFAULT_RADIUS: f32 = 2.0;
+    /// Upper bound on highlight corner radius in logical points so device-pixel scaling stays finite.
+    const MAX_RADIUS: f32 = 1e4;
+
     /// Chromium's default selection on Windows and Linux in either color scheme: its
     /// `kDefaultActiveSelectionBgColor` (#1967D2) and `kDefaultInactiveSelectionBgColor`
     /// (#C8C8C8) made see-through by `Color::BlendWithWhite` (alpha 0.8, so they look the same
     /// over white), with white text, and #323232 text while the window is inactive.
     pub fn chromium() -> Self {
         let c = |h: &str| crate::color::hex(h).unwrap_or(Color::TRANSPARENT);
-        SelectionStyle { active: c("#0041c6cc"), active_ink: Some(Color::WHITE), inactive: c("#bababacc"), inactive_ink: Some(c("#323232")) }
+        SelectionStyle { active: c("#0041c6cc"), active_ink: Some(Color::WHITE), inactive: c("#bababacc"), inactive_ink: Some(c("#323232")), radius: Self::DEFAULT_RADIUS }
     }
 
     /// `highlight` under the selected text, active or not, the text keeping its colours.
     pub const fn new(highlight: Color) -> Self {
-        SelectionStyle { active: highlight, active_ink: None, inactive: highlight, inactive_ink: None }
+        SelectionStyle { active: highlight, active_ink: None, inactive: highlight, inactive_ink: None, radius: Self::DEFAULT_RADIUS }
     }
 
     /// The selected glyphs take `ink` while the window is active.
@@ -41,6 +47,26 @@ impl SelectionStyle {
         self.inactive = highlight;
         self.inactive_ink = ink;
         self
+    }
+
+    /// Sets the highlight's corner radius in logical points (`2.0` by default).
+    ///
+    /// Non-finite, negative, or `-0.0` values become `+0.0` (square corners). Values larger than
+    /// half the highlight's shorter side are capped when painted.
+    #[inline]
+    pub const fn radius(mut self, radius: f32) -> Self {
+        self.radius = if radius.is_finite() && radius > 0.0 {
+            if radius > Self::MAX_RADIUS { Self::MAX_RADIUS } else { radius }
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// The highlight corner radius in logical points for `style`, or the default `2.0` when `None`.
+    #[inline]
+    #[doc(hidden)] pub fn radius_of(style: Option<Self>) -> f32 {
+        style.map_or(Self::DEFAULT_RADIUS, |st| st.radius)
     }
 
     /// The highlight and ink for a window that is `active`.
