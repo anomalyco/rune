@@ -243,6 +243,8 @@ impl PortalFlags {
     #[doc(hidden)] pub const OWNER_FONT_SYNTH_SET: u16 = 1 << 10;
     #[doc(hidden)] pub const OWNER_NO_SYNTH_WEIGHT: u16 = 1 << 11;
     #[doc(hidden)] pub const OWNER_NO_SYNTH_STYLE: u16 = 1 << 12;
+    #[doc(hidden)] pub const OWNER_CALIBRATE_BASELINE_SET: u16 = 1 << 13;
+    #[doc(hidden)] pub const OWNER_CALIBRATE_BASELINE: u16 = 1 << 14;
 
     #[inline]
     #[doc(hidden)] pub const fn from_bits(bits: u16) -> Self {
@@ -340,6 +342,15 @@ impl PortalMeta {
                 !self.flags.has(PortalFlags::OWNER_NO_SYNTH_WEIGHT),
                 !self.flags.has(PortalFlags::OWNER_NO_SYNTH_STYLE),
             ))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub const fn owner_calibrate_baseline(&self) -> Option<bool> {
+        if self.flags.has(PortalFlags::OWNER_CALIBRATE_BASELINE_SET) {
+            Some(self.flags.has(PortalFlags::OWNER_CALIBRATE_BASELINE))
         } else {
             None
         }

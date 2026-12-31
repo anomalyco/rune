@@ -454,7 +454,8 @@ impl TextSystem {
                         .then(|| line_fragment_byte_range(layout, &line, a, b, bb.x0, bb.x1))
                         .flatten()
                         .map_or_else(|| { let s = lr.start.max(a).min(b); (s as u32, lr.end.min(b).max(s) as u32) }, |r| (r.start as u32, r.end as u32));
-                    emit_styled_box(deco, rm, Some(&line), origin[0] + bx0, w, color, scale, origin, byte, text_range, line_idx as u32, out);
+                    let line_origin = if self.calibrate_baseline { [origin[0], origin[1] + crate::atlas::baseline_cal::line_shift(&line)] } else { origin };
+                    emit_styled_box(deco, rm, Some(&line), origin[0] + bx0, w, color, scale, line_origin, byte, text_range, line_idx as u32, out);
                 }
             }
         });

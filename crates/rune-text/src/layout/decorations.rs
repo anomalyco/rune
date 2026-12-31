@@ -252,6 +252,7 @@ impl TextSystem {
         let is_rtl_layout = layout.is_rtl();
         for li in lines.start..lines.end.min(layout.len()) {
             let Some(line) = layout.get(li) else { continue };
+            let line_origin = if self.calibrate_baseline { [origin[0], origin[1] + crate::atlas::baseline_cal::line_shift(&line)] } else { origin };
             let mut last_bg: Option<(usize, f32, f32)> = None;
             let mut ul_bounds = None;
             for item in line.items() {
@@ -276,7 +277,7 @@ impl TextSystem {
                         } else { (pad, pad) };
                         let fm = gr.metrics();
                         let cap = fm.cap_height.unwrap_or(gr.font_size() * 0.7);
-                        let base = origin[1] + run_base;
+                        let base = line_origin[1] + run_base;
                         let (top, bot) = if s.mono {
                             (base.round() - fm.ascent.round(), base.round() + fm.descent.round())
                         } else { ((base - cap * 1.35).round(), (base + cap * 0.55).round()) };
@@ -306,8 +307,8 @@ impl TextSystem {
                         let bounds = *ul_bounds.get_or_insert_with(|| super::underline::underline_bounds(&line));
                         let Some((l, r)) = bounds.edges(origin[0], sub_off, sub_off + w) else { return };
                         let (off, h) = super::underline::underline_metrics(gr.font_size(), scale, None, None);
-                        let y = (origin[1] + run_base + off).round();
-                        skip_ink::for_each_skip_ink_segment(&line, origin, l, r, y, h, h, scale, |sx0, sx1| {
+                        let y = (line_origin[1] + run_base + off).round();
+                        skip_ink::for_each_skip_ink_segment(&line, line_origin, l, r, y, h, h, scale, |sx0, sx1| {
                             let deco = Deco { rect: [sx0, y, sx1 - sx0, h], color: uc, radius: 0.0 };
                             match &mut out { DecoSink::Plain(v) => v.push(deco), DecoSink::Painted(v) => v.push(PaintedDeco::new_line_on_line(deco, byte, start, end, li as u32)) }
                         });
@@ -429,8 +430,9 @@ impl TextSystem {
                     }
                 };
                 let (base, (off, h, gap)) = best.unwrap_or((m.baseline, fallback));
+                let line_origin = if self.calibrate_baseline { [origin[0], origin[1] + crate::atlas::baseline_cal::line_shift(&line)] } else { origin };
                 let x0 = origin[0] + bx0;
-                let y = (origin[1] + base - off).round();
+                let y = (line_origin[1] + base - off).round();
                 let lr = line.text_range();
                 let byte = lr.end.min(raw_b).saturating_sub(1) as u32;
                 let multi_frag = (bi > 0 && boxes[bi - 1].1 == line_idx) || (bi + 1 < boxes.len() && boxes[bi + 1].1 == line_idx);
@@ -445,7 +447,7 @@ impl TextSystem {
                         let sw = if sx0 == x0 && sx1 == x1 { w } else { sx1 - sx0 };
                         out.push(PaintedDeco::new(Deco { rect: [sx0, ry, sw, h], color, radius: 0.0 }, None, byte).with_text_range(fs, fe).with_line(line_idx as u32).as_line());
                     };
-                    if skip { skip_ink::for_each_skip_ink_segment(&line, origin, x0, x1, ry, h, h, scale, emit); } else { emit(x0, x1); }
+                    if skip { skip_ink::for_each_skip_ink_segment(&line, line_origin, x0, x1, ry, h, h, scale, emit); } else { emit(x0, x1); }
                 };
                 push_row(y);
                 if gap > 0.0 { push_row(y + h + gap); }

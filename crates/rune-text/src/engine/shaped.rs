@@ -164,6 +164,9 @@ pub const RUN_FLAG_IS_CJK: u16 = 1 << 2;
 /// Set when shaping already positioned combining marks (active `GPOS` `mark` + `mkmk`, or
 /// Thai/Lao script shaping), so the post-shaping bbox mark-stacking guard leaves `y` untouched.
 pub const RUN_FLAG_HAS_MARK_POS: u16 = 1 << 3;
+/// Bit shift and mask for the 4-bit baseline-calibration script bucket (`0` = Latin/Common).
+pub(crate) const RUN_FLAG_SCRIPT_SHIFT: u16 = 4;
+pub(crate) const RUN_FLAG_SCRIPT_MASK: u16 = 0x0f << RUN_FLAG_SCRIPT_SHIFT;
 
 /// Compact `56 B` shaped text run carrying `span_id`, `mono_shift_px`, `synth_bold`, and `face_id`
 /// directly on the run (no `Ink(u32)` smuggling).

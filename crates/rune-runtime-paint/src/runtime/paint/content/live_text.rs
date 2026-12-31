@@ -112,7 +112,7 @@ fn live_text_node_eligible(rt: &RuntimeCore, i: usize) -> bool {
         || n.input.is_some() || n.ime_cursor() || n.vis.icon.is_some() || n.vis.grid.is_some()
         || n.material.is_some() || n.looping.is_some() || n.vis_flags.raise()
         || n.above.is_some() || n.matched.is_some() || n.collapsing()
-        || n.vis.layer_opacity < 1.0 || n.vis.glide_wrap
+        || n.vis.layer_opacity < 1.0 || n.vis.glide_wrap || n.calibrate_baseline()
         || n.vis.cold.get().is_some_and(|vc| vc.shape_builder.is_some())
         || n.vis.cold.rare_extra_get().is_some_and(|e| e.dot_cycle.is_some())
         || !retained_keep::scan::static_ok(n)

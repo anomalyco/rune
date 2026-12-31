@@ -96,6 +96,7 @@ impl TextSystem {
         self.raster.paths = Default::default();
         crate::outline::trim_thread_scratch(true);
         crate::measure::ink::clear_cache();
+        crate::atlas::baseline_cal::clear_cache();
         self.raster.apple.release();
         self.raster.windows.release();
         self.trim_masks(true);
@@ -141,6 +142,7 @@ impl TextSystem {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         self.raster.ink_spans.clear();
         self.raster.glyph_effect = None;
+        self.calibrate_baseline = false;
         if self.raster.color_bytes > COLOR_GLYPH_BUDGET {
             self.evict_unused_color_glyphs(false);
         }

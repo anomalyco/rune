@@ -136,7 +136,7 @@ fn test_inherited() -> InheritedFlatten {
         freeze_while_selected: false,
         in_secure: false,
         flow: crate::el::Flow::Ltr,
-        directed: false, lang: None, font_synthesis: crate::text::FontSynthesis::ALL,
+        directed: false, lang: None, font_synthesis: crate::text::FontSynthesis::ALL, calibrate_baseline: false,
         in_whole_rows: false,
         trace_namespace: None,
         text_wrap: None,

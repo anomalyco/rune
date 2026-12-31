@@ -17,6 +17,7 @@ fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
         || meta.hover_within_overflow.is_some()
         || meta.lang_overflow.is_some()
         || !meta.font_synthesis.is_all()
+        || meta.calibrate_baseline
         || meta.pixel_aspect.is_some()
         || meta.aspect_fit.is_some()
         || meta.input.is_some()
@@ -159,6 +160,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             hover_within_overflow: meta.hover_within_overflow,
             lang_overflow: meta.lang_overflow,
             font_synthesis: meta.font_synthesis,
+            calibrate_baseline: meta.calibrate_baseline,
             scroll_chrome: meta.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: None,
@@ -300,6 +302,7 @@ macro_rules! build_node_rare {
             hover_within_overflow: $m.hover_within_overflow,
             lang_overflow: $m.lang_overflow,
             font_synthesis: $m.font_synthesis,
+            calibrate_baseline: $m.calibrate_baseline,
             scroll_chrome: $m.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: $r.scroll_source,

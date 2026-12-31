@@ -351,12 +351,12 @@ impl Shaper {
             && let Some(last) = builder.runs.last_mut()
         {
             let sc = ctx.script.to_bytes();
-            if matches!(&sc, b"Hani" | b"Hira" | b"Kana" | b"Hang" | b"Bopo" | b"Yiii")
-                || (&sc == b"Zyyy"
-                    && run_text.chars().any(|c| super::super::unicode::is_cjk_common_char(c, rune_unicode::Script::Common)))
-            {
+            let is_cjk_common = &sc == b"Zyyy"
+                && run_text.chars().any(|c| super::super::unicode::is_cjk_common_char(c, rune_unicode::Script::Common));
+            if matches!(&sc, b"Hani" | b"Hira" | b"Kana" | b"Hang" | b"Bopo" | b"Yiii") || is_cjk_common {
                 last.flags |= super::super::shaped::RUN_FLAG_IS_CJK;
             }
+            last.flags |= crate::atlas::baseline_cal::ScriptClass::from_iso15924(&sc, is_cjk_common).to_run_flag_bits();
             // Skip the post-shaping bbox mark-stacking guard when the plan already carries both
             // GPOS mark-to-base/ligature and mark-to-mark lookups, or for Thai/Lao/Myanmar (where
             // marks sit beside tall stems such as ป ฝ ฟ or tuck under descenders such as ฎ ฏ and ည

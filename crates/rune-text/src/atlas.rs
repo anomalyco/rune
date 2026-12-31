@@ -3,5 +3,6 @@
 
 pub use rune_text_raster::atlas::*;
 
+pub(crate) mod baseline_cal;
 pub(crate) mod glyph_emit;
 pub(crate) mod path_emit;

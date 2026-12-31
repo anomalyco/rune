@@ -550,6 +550,7 @@ impl TextSystem {
         crate::outline::trim_thread_scratch(idle_rest);
         if idle_rest {
             crate::measure::ink::clear_cache();
+            crate::atlas::baseline_cal::clear_cache();
             crate::layout::decorations::skip_ink::clear_cache();
             crate::icon::shrink_idle_scratch();
             crate::raster::effects::shrink_idle_scratch();

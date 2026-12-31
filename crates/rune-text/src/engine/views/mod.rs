@@ -476,6 +476,13 @@ impl<'a> GlyphRunView<'a> {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_line_edge_aligned(self) -> bool {
+        let si = self.style_index() as usize;
+        let sf = self.broken.shaped.span_flags.get(si).copied().unwrap_or(0);
+        (sf & (SPAN_FLAG_VA_TOP | SPAN_FLAG_VA_BOTTOM)) != 0
+    }
+
     #[inline] pub fn mono_shift_px(self) -> f32 { self.broken.shaped.runs[self.run_index as usize].mono_shift_px }
     #[inline] pub fn synth_bold(self) -> bool { self.broken.shaped.runs[self.run_index as usize].synth_bold }
     #[inline] pub fn face(self) -> &'a ShapedFace {
