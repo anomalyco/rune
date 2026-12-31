@@ -1,0 +1,1 @@
+- Let unconsumed `Ctrl+Shift+A` / `Cmd+Shift+A` pass through to the browser outside standalone PWAs so browser tab search (such as Chrome's Search tabs) opens when no app shortcut claims the chord (refs anomalyco/opencode#77696).

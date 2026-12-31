@@ -5492,6 +5492,7 @@ test('keydown leaves browser shortcuts un-prevented in focused text inputs unles
             { key: 'i', code: 'KeyI', ctrlKey: true, altKey: true },
             { key: 'j', code: 'KeyJ', ctrlKey: true, altKey: true },
             { key: 'u', code: 'KeyU', ctrlKey: true, altKey: true },
+            { key: 'A', code: 'KeyA', ctrlKey: true, shiftKey: true },
             { key: 'I', code: 'KeyI', ctrlKey: true, shiftKey: true },
             { key: 'J', code: 'KeyJ', ctrlKey: true, shiftKey: true },
             { key: 'C', code: 'KeyC', ctrlKey: true, shiftKey: true },
@@ -5512,7 +5513,8 @@ test('keydown leaves browser shortcuts un-prevented in focused text inputs unles
 
             // When an app handler explicitly consumes a browser shortcut (e.g. in-app Cmd/Ctrl+F or zoom),
             // syncKey(h, true) prevents the browser's default action.
-            consumeKeys = new Set(['f', 'l', '+', '0']);
+            consumeKeys = new Set(['a', 'f', 'l', '+', '0']);
+            assert.equal(dispatchKeydown(field, { key: 'A', code: 'KeyA', ctrlKey: true, shiftKey: true }), true);
             assert.equal(dispatchKeydown(field, { key: 'f', code: 'KeyF', ctrlKey: true }), true);
             assert.equal(dispatchKeydown(field, { key: 'l', code: 'KeyL', ctrlKey: true }), true);
             assert.equal(dispatchKeydown(field, { key: '+', code: 'Equal', ctrlKey: true, shiftKey: true }), true);
@@ -13433,6 +13435,7 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
             { key: 'o', code: 'KeyO', ctrlKey: true },
             { key: 'j', code: 'KeyJ', ctrlKey: true },
             { key: 'h', code: 'KeyH', ctrlKey: true },
+            { key: 'A', code: 'KeyA', ctrlKey: true, shiftKey: true },
             { key: 'B', code: 'KeyB', ctrlKey: true, shiftKey: true },
             { key: 'O', code: 'KeyO', ctrlKey: true, shiftKey: true },
             { key: 'J', code: 'KeyJ', ctrlKey: true, shiftKey: true },
@@ -13461,6 +13464,8 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
         assert.equal(dispatchKeydown(lin.canvas, { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true }), true);
         bridge.syncKey(lin.h, true);
         assert.equal(dispatchKeydown(lin.canvas, { key: 'h', code: 'KeyH', ctrlKey: true }), true);
+        bridge.syncKey(lin.h, true);
+        assert.equal(dispatchKeydown(lin.canvas, { key: 'A', code: 'KeyA', ctrlKey: true, shiftKey: true }), true);
 
         // Stray proxy (!inField): forwards non-F5/F12 function keys & nav keys un-prevented while skipping F5/F12.
         bridge.sync(lin.h, '', '', 0, 0, 0, false);
@@ -13502,6 +13507,7 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
             { key: 'd', code: 'KeyD', metaKey: true },
             { key: 'o', code: 'KeyO', metaKey: true },
             { key: 'j', code: 'KeyJ', metaKey: true },
+            { key: 'A', code: 'KeyA', metaKey: true, shiftKey: true },
             { key: 'B', code: 'KeyB', metaKey: true, shiftKey: true },
             { key: 'O', code: 'KeyO', metaKey: true, shiftKey: true },
             { key: 'J', code: 'KeyJ', metaKey: true, shiftKey: true },
@@ -13526,6 +13532,7 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
             { key: 'h', code: 'KeyH', ctrlKey: true },
             { key: 'r', code: 'KeyR', ctrlKey: true },
             { key: 'l', code: 'KeyL', ctrlKey: true },
+            { key: 'A', code: 'KeyA', ctrlKey: true, shiftKey: true },
             { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true },
             { key: 'ArrowLeft', code: 'ArrowLeft', metaKey: true, shiftKey: true },
         ]) {
@@ -13551,6 +13558,7 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
             assert.equal(dispatchKeydown(mac.canvas, { key: 'Tab', code: 'Tab', ctrlKey: true }), true);
             assert.equal(dispatchKeydown(mac.canvas, { key: 'ArrowLeft', code: 'ArrowLeft', metaKey: true, altKey: true }), true);
             assert.equal(dispatchKeydown(mac.canvas, { key: 't', code: 'KeyT', metaKey: true }), true);
+            assert.equal(dispatchKeydown(mac.canvas, { key: 'A', code: 'KeyA', metaKey: true, shiftKey: true }), true);
             assert.equal(dispatchKeydown(mac.canvas, { key: 'p', code: 'KeyP', metaKey: true }), false);
         } finally {
             Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
