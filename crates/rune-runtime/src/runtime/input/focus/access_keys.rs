@@ -146,6 +146,19 @@ impl AccessKeyState {
         self.defer_alt_release = defer;
     }
 
+    /// Whether `event` is a `Modifiers` update clearing `alt` while a lone-Alt tap is armed.
+    ///
+    /// Hosts such as Windows (`WM_SYSKEYUP`) emit `ModifiersChanged` immediately before the
+    /// matching physical `Alt` key-up. Queueing that update when the window is at rest keeps both
+    /// events in the same frame batch so `defer_alt_release` preserves the tap, matching
+    /// `App::modifier_keys(true)` without requiring it.
+    #[inline]
+    #[doc(hidden)] pub fn alt_release_pending(&self, event: &PhysicalInput) -> bool {
+        self.alt_down
+            && self.alt_tap_armed
+            && matches!(event, PhysicalInput::Modifiers(m) if !m.alt)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn disarm_alt_tap(&mut self) {
         self.alt_tap_armed = false;

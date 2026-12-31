@@ -380,6 +380,28 @@ fn lone_alt_tap_physical_and_logical_activates_and_dismisses_returning_focus() {
     tap_alt_physical(&mut rt);
     assert_eq!(focused_key(&rt), None);
     assert!(!rt.keyboard_cues());
+
+    // Host-path Windows WM_SYSKEYUP at rest: Modifiers(none) arrives via `physical_observation`
+    // before the physical AltLeft release and must still focus the first menu trigger (#13776).
+    let alt = Mods { alt: true, ..Mods::default() };
+    let none = Mods::default();
+    let alt_key = |mods, pressed| PhysicalInput::Key {
+        key: Code::AltLeft,
+        mods,
+        pressed,
+        repeat: false,
+        text: None,
+        consumed_mods: none,
+    };
+    let _ = rt.physical_observation(PhysicalInput::Modifiers(alt));
+    let _ = rt.physical_with_fallback(alt_key(alt, true), None);
+    settle(&mut rt);
+    assert!(rt.keyboard_cues());
+    assert!(rt.physical_observation(PhysicalInput::Modifiers(none)));
+    let _ = rt.physical_with_fallback(alt_key(none, false), None);
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-button"));
+    assert!(rt.keyboard_cues());
 }
 
 #[test]

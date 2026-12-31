@@ -431,3 +431,172 @@ fn unidentified_key_press_disarms_lone_alt_tap_in_fifo_order() {
     rt.frame(0.0);
     assert_eq!(rt.state, 3);
 }
+
+#[test]
+fn held_lone_alt_tap_at_rest_survives_leading_modifiers_changed() {
+    use crate::Modifier;
+    use crate::input::host_events::{keyboard_core_with_modifier, modifiers_core};
+
+    let mut rt = Runtime::new(
+        Vec::<Modifier>::new(),
+        |_, _| {
+            el().size(100.0, 100.0).on_menu_bar_key(|taps: &mut Vec<Modifier>, ev, _| {
+                if let Key::Modifier { modifier, pressed: false } = ev.key {
+                    taps.push(modifier);
+                    return true;
+                }
+                false
+            })
+        },
+        (100.0, 100.0),
+        Env::default(),
+    );
+    assert!(!rt.modifier_keys(), "must work without App::modifier_keys(true)");
+    rt.frame(0.0);
+
+    let alt = Mods { alt: true, ..Mods::default() };
+    let none = Mods::default();
+    let send = |rt: &mut Runtime<Vec<Modifier>>,
+                physical: Option<PhysicalKeyCode>,
+                mods: Mods,
+                pressed: bool,
+                logical_mod: Option<Modifier>| {
+        let (core, mut app) = rt.split_mut();
+        keyboard_core_with_modifier(
+            core,
+            &mut app,
+            KeyInput {
+                physical,
+                logical: None,
+                base: None,
+                mods,
+                pressed,
+                repeat: false,
+                unhandled: None,
+                text: None,
+                consumed_mods: Mods::default(),
+            },
+            logical_mod,
+        )
+    };
+    let send_mods = |rt: &mut Runtime<Vec<Modifier>>, mods: Mods| {
+        let (core, mut app) = rt.split_mut();
+        modifiers_core(core, &mut app, mods)
+    };
+
+    // 1. Windows WM_SYSKEYDOWN settled to rest, then WM_SYSKEYUP (ModifiersChanged(none) followed
+    //    immediately by the physical Alt release) activates the menu bar for both AltLeft and
+    //    plain AltRight without App::modifier_keys(true).
+    for (code, expected) in [
+        (PhysicalKeyCode::AltLeft, Modifier::AltLeft),
+        (PhysicalKeyCode::AltRight, Modifier::AltRight),
+    ] {
+        send_mods(&mut rt, alt);
+        send(&mut rt, Some(code), alt, true, None);
+        rt.frame(0.0);
+        assert!(rt.keyboard_cues());
+
+        assert!(send_mods(&mut rt, none), "clearing armed Alt at rest must request a frame");
+        assert!(rt.keyboard_cues(), "leading Modifiers(none) must wait for the trailing key-up");
+        send(&mut rt, Some(code), none, false, None);
+        rt.frame(0.0);
+        assert_eq!(rt.state.last().copied(), Some(expected));
+        assert!(!rt.keyboard_cues());
+    }
+    assert_eq!(rt.state.len(), 2);
+
+    // 2. Unidentified mask key (e.g. Windows 0xE8) before Modifiers(none) still disarms at rest.
+    send_mods(&mut rt, alt);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    rt.frame(0.0);
+    assert!(!send(&mut rt, None, alt, true, None));
+    assert!(!send(&mut rt, None, alt, false, None));
+    send_mods(&mut rt, none);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), none, false, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.len(), 2, "0xE8 before Modifiers(none) must keep Alt tap disarmed");
+    assert!(!rt.keyboard_cues());
+
+    // 3. Unidentified mask key between queued Modifiers(none) and Alt release also disarms.
+    send_mods(&mut rt, alt);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    rt.frame(0.0);
+    assert!(send_mods(&mut rt, none));
+    assert!(!send(&mut rt, None, none, true, None));
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), none, false, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.len(), 2, "0xE8 between Modifiers(none) and Alt up must disarm");
+    assert!(!rt.keyboard_cues());
+
+    // 4. Dropped key-up (only Modifiers(none) arrives before the frame) hides cues without firing.
+    send_mods(&mut rt, alt);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    rt.frame(0.0);
+    assert!(send_mods(&mut rt, none));
+    rt.frame(0.0);
+    assert_eq!(rt.state.len(), 2, "Modifiers(none) alone must not activate the menu bar");
+    assert!(!rt.keyboard_cues());
+
+    // 5. Alt+Tab focus loss between Modifiers(none) and a late Alt release does not fire.
+    rt.window_focus(true);
+    rt.frame(0.0);
+    send_mods(&mut rt, alt);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    rt.frame(0.0);
+    assert!(send_mods(&mut rt, none));
+    rt.window_focus(false);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), none, false, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.len(), 2, "Alt+Tab blur must block a trailing Alt release");
+    assert!(!rt.keyboard_cues());
+
+    // 6. Alt+key and AltGr stay disarmed across the at-rest release.
+    rt.window_focus(true);
+    rt.frame(0.0);
+    send_mods(&mut rt, alt);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), alt, true, None);
+    rt.frame(0.0);
+    send(&mut rt, Some(PhysicalKeyCode::KeyF), alt, true, None);
+    send(&mut rt, Some(PhysicalKeyCode::KeyF), alt, false, None);
+    rt.frame(0.0);
+    send_mods(&mut rt, none);
+    send(&mut rt, Some(PhysicalKeyCode::AltLeft), none, false, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.len(), 2, "Alt+key must not activate the menu bar");
+    assert!(!rt.keyboard_cues());
+
+    send(&mut rt, Some(PhysicalKeyCode::AltRight), none, true, Some(Modifier::AltGraph));
+    rt.frame(0.0);
+    send_mods(&mut rt, none);
+    send(&mut rt, Some(PhysicalKeyCode::AltRight), none, false, Some(Modifier::AltGraph));
+    rt.frame(0.0);
+    assert_eq!(rt.state.len(), 2, "AltGr must not activate the menu bar");
+    assert!(!rt.keyboard_cues());
+
+    // 7. Windows without a menu bar do not request an extra frame when Alt clears at rest.
+    let mut plain = Runtime::new((), |_, _| el().size(100.0, 100.0), (100.0, 100.0), Env::default());
+    plain.frame(0.0);
+    {
+        let (core, mut app) = plain.split_mut();
+        modifiers_core(core, &mut app, alt);
+        keyboard_core_with_modifier(
+            core,
+            &mut app,
+            KeyInput {
+                physical: Some(PhysicalKeyCode::AltLeft),
+                logical: None,
+                base: None,
+                mods: alt,
+                pressed: true,
+                repeat: false,
+                unhandled: None,
+                text: None,
+                consumed_mods: Mods::default(),
+            },
+            None,
+        );
+    }
+    plain.frame(0.0);
+    let (core, mut app) = plain.split_mut();
+    assert!(!modifiers_core(core, &mut app, none));
+}
