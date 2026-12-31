@@ -740,3 +740,208 @@ fn opacity_only_presence_stays_still_and_scaling_child_exit_stays_moving() {
     assert!(rt.paint.inh_scratch[leaving].scale_motion == ScaleMotion::Moving, "scaling child_exit must enter ScaleMotion::Moving");
     assert!(rt.paint.inh_scratch[fade_lbl].scale_motion == ScaleMotion::Still, "opacity-only transition must stay ScaleMotion::Still");
 }
+
+#[test]
+fn promoting_hover_and_press_fill_to_base_fill_does_not_dip() {
+    use crate::color::Color;
+
+    let max_alpha = |rt: &Runtime<bool>| rt.instances.iter().map(|i| i.fill[3]).fold(0.0f32, f32::max);
+    let dt = 1.0 / 120.0;
+
+    // 1. Programmatic selection while hovered: hover_fill (0.06) -> fill (0.08).
+    let hover_view = |selected: &bool, _: &mut Cx<bool>| {
+        let item = el().key("item").size(80.0, 40.0);
+        if *selected {
+            item.fill(Color::WHITE.alpha(0.08))
+        } else {
+            item.hover_fill(Color::WHITE.alpha(0.06))
+        }
+    };
+    let mut rt = Runtime::new(false, hover_view, (80.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(40.0, 20.0);
+    rt.frame(dt);
+    let mut prev = max_alpha(&rt);
+    assert!((prev - 0.06).abs() < 1e-4, "expected hovered alpha 0.06, got {prev}");
+    rt.update(|s, _| *s = true);
+    let mut saw_mid = false;
+    for frame in 0..120 {
+        rt.frame(dt);
+        let cur = max_alpha(&rt);
+        assert!(cur >= prev - 1e-4, "hover promotion dipped on frame {frame}: {prev} -> {cur}");
+        saw_mid |= cur > 0.06 + 1e-5 && cur < 0.08 - 1e-5;
+        prev = cur;
+    }
+    assert!(saw_mid, "expected smooth transition from hover_fill 0.06 to fill 0.08");
+    assert!((max_alpha(&rt) - 0.08).abs() < 1e-4, "expected settled alpha 0.08");
+
+    // 2. Pointer-release selection with distinct hover_fill (0.04) and press_fill (0.06) -> fill (0.08).
+    let press_view = |selected: &bool, _: &mut Cx<bool>| {
+        let item = el().key("item").size(80.0, 40.0).on_press(|s: &mut bool| *s = true);
+        if *selected {
+            item.fill(Color::WHITE.alpha(0.08))
+        } else {
+            item.hover_fill(Color::WHITE.alpha(0.04)).press_fill(Color::WHITE.alpha(0.06))
+        }
+    };
+    let mut rt = Runtime::new(false, press_view, (80.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(40.0, 20.0);
+    rt.frame(dt);
+    rt.pointer_down(40.0, 20.0);
+    for _ in 0..60 {
+        rt.frame(dt);
+    }
+    let mut prev = max_alpha(&rt);
+    assert!((prev - 0.06).abs() < 1e-4, "expected pressed alpha 0.06, got {prev}");
+    rt.pointer_up(40.0, 20.0);
+    let mut saw_mid = false;
+    for frame in 0..120 {
+        rt.frame(dt);
+        let cur = max_alpha(&rt);
+        assert!(cur >= prev - 1e-4, "press promotion dipped on frame {frame}: {prev} -> {cur}");
+        saw_mid |= cur > 0.06 + 1e-5 && cur < 0.08 - 1e-5;
+        prev = cur;
+    }
+    assert!(saw_mid, "expected smooth transition from press_fill 0.06 to fill 0.08");
+    assert!((max_alpha(&rt) - 0.08).abs() < 1e-4, "expected settled alpha 0.08");
+
+    // 3. Releasing mid-press (before the press spring settles) continues from the visible alpha.
+    let mut rt = Runtime::new(false, press_view, (80.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(40.0, 20.0);
+    rt.frame(dt);
+    rt.pointer_down(40.0, 20.0);
+    rt.frame(dt);
+    let mut prev = max_alpha(&rt);
+    assert!(prev > 0.04 && prev < 0.06, "expected mid-press alpha, got {prev}");
+    rt.pointer_up(40.0, 20.0);
+    for frame in 0..120 {
+        rt.frame(dt);
+        let cur = max_alpha(&rt);
+        assert!(cur >= prev - 1e-4, "mid-press promotion dipped on frame {frame}: {prev} -> {cur}");
+        prev = cur;
+    }
+    assert!((max_alpha(&rt) - 0.08).abs() < 1e-4, "expected settled alpha 0.08");
+
+    // 4. Press-only fill (no hover_fill) promoted to identical base fill stays flat.
+    let press_only_view = |selected: &bool, _: &mut Cx<bool>| {
+        let item = el().key("item").size(80.0, 40.0).on_press(|s: &mut bool| *s = true);
+        if *selected {
+            item.fill(Color::WHITE.alpha(0.06))
+        } else {
+            item.press_fill(Color::WHITE.alpha(0.06))
+        }
+    };
+    let mut rt = Runtime::new(false, press_only_view, (80.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(40.0, 20.0);
+    rt.frame(dt);
+    rt.pointer_down(40.0, 20.0);
+    for _ in 0..60 {
+        rt.frame(dt);
+    }
+    assert!((max_alpha(&rt) - 0.06).abs() < 1e-4);
+    rt.pointer_up(40.0, 20.0);
+    for frame in 0..60 {
+        rt.frame(dt);
+        let cur = max_alpha(&rt);
+        assert!((cur - 0.06).abs() < 1e-4, "press-only promotion shifted on frame {frame}: {cur}");
+    }
+}
+
+#[test]
+fn promoting_group_fill_to_base_fill_stays_steady_across_reselection() {
+    use crate::color::Color;
+
+    let dt = 1.0 / 120.0;
+    let view = |selected: &bool, _: &mut Cx<bool>| {
+        let tint = Color::BLACK.alpha(0.10);
+        let overlay = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+        let overlay = if *selected {
+            overlay.fill(tint)
+        } else {
+            overlay.group_fill(tint).group_press().press_fill(tint)
+        };
+        el().key("btn")
+            .size(80.0, 40.0)
+            .fill(Color::WHITE)
+            .hover_group_pointer()
+            .press_group()
+            .child(overlay)
+            .on_press(|s: &mut bool| *s = !*s)
+    };
+    let overlay_alpha = |rt: &Runtime<bool>| {
+        rt.instances
+            .iter()
+            .find(|i| i.fill[3] > 0.0 && i.fill[0] == 0.0)
+            .map_or(0.0, |i| i.fill[3])
+    };
+    let assert_steady = |rt: &mut Runtime<bool>, frames: usize, label: &str| {
+        for frame in 0..frames {
+            rt.frame(dt);
+            let a = overlay_alpha(rt);
+            assert!((a - 0.10).abs() < 1e-4, "{label} frame {frame}: expected 0.10, got {a}");
+        }
+    };
+
+    let mut rt = Runtime::new(false, view, (80.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(40.0, 20.0);
+    rt.frame(dt);
+    assert!((overlay_alpha(&rt) - 0.10).abs() < 1e-4);
+
+    // Programmatic selection while parent hover group is lit.
+    rt.update(|s, _| *s = true);
+    assert_steady(&mut rt, 60, "select while hovered");
+
+    // Deselect to settle P_FILL back to transparent, then click to re-select.
+    rt.pointer_down(40.0, 20.0);
+    rt.frame(dt);
+    rt.pointer_up(40.0, 20.0);
+    assert_steady(&mut rt, 120, "deselect");
+
+    rt.pointer_down(40.0, 20.0);
+    rt.frame(dt);
+    rt.pointer_up(40.0, 20.0);
+    assert_steady(&mut rt, 60, "re-select after settle");
+
+    // Rapid deselect and re-select while P_FILL is still in flight toward transparent.
+    rt.update(|s, _| *s = false);
+    assert_steady(&mut rt, 3, "rapid deselect");
+    rt.update(|s, _| *s = true);
+    assert_steady(&mut rt, 60, "re-select mid-flight");
+}
+
+#[test]
+fn keeping_hover_fill_on_base_fill_change_does_not_double_blend() {
+    use crate::color::Color;
+    use crate::runtime::P_FILL;
+    use rune_motion::{Anim, Spring};
+
+    let dt = 1.0 / 120.0;
+    let view = |selected: &bool, _: &mut Cx<bool>| {
+        let slow = Anim::from(Spring::new(0.4, 0.0));
+        let base = if *selected { Color::WHITE.alpha(0.20) } else { Color::TRANSPARENT };
+        el().key("item")
+            .size(80.0, 40.0)
+            .fill(base)
+            .hover_fill(Color::WHITE.alpha(0.80))
+            .hover_motion(slow, slow)
+    };
+    let mut rt = Runtime::new(false, view, (80.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(40.0, 20.0);
+    for _ in 0..10 {
+        rt.frame(dt);
+    }
+    let painted = rt.instances.iter().map(|i| i.fill[3]).fold(0.0f32, f32::max);
+    assert!(painted > 0.05 && painted < 0.75, "expected mid-hover alpha, got {painted}");
+
+    rt.update(|s, _| *s = true);
+    rt.frame(dt);
+    let slot = rt.tree.find_slot(|n| n.key.as_deref() == Some("item")).expect("item mounted");
+    let id = rt.tree.node(slot).id;
+    let base_a = rt.scene.store().get(id, P_FILL).expect("P_FILL track started").a;
+    assert!(base_a < 0.05, "kept hover_fill must not seed P_FILL (got {base_a}, painted {painted})");
+}
