@@ -18,15 +18,17 @@ use rune_wayland::wp::tablet::zv2::client::{
     zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2,
     zwp_tablet_pad_v2::{self, ZwpTabletPadV2},
     zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
-    zwp_tablet_tool_v2::{self, ButtonState, ZwpTabletToolV2},
+    zwp_tablet_tool_v2::{self, ButtonState, Type as ToolType, ZwpTabletToolV2},
     zwp_tablet_v2::{self, ZwpTabletV2},
 };
 use rune_wayland::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
 };
+use winit::platform::stylus::{PendingStylusAxes, StylusToolKind, TabletToolAxes};
 use winit::platform::wayland::WaylandSerialEvent;
 
 use crate::platform::layer_shell_machine::pointer;
+use crate::platform::wayland::pointer::stylus_to_pointer_telemetry;
 use super::super::shape;
 use super::types::{
     PointerTarget, RoutedSeatEvent, SeatGlobal, SurfaceTarget, SurfaceTargetKind,
@@ -53,7 +55,9 @@ struct PendingToolFrame {
     leave_before_enter: bool,
     proximity_in: Option<(u32, Option<SurfaceTarget>)>,
     motion: Option<(f64, f64)>,
-    buttons: Vec<(Option<u32>, u32, bool)>,
+    axes: PendingStylusAxes,
+    /// `(serial, normalized_button, pressed, is_barrel)`.
+    buttons: Vec<(Option<u32>, u32, bool, bool)>,
     wheel_degrees: f64,
     wheel_clicks: i32,
     proximity_out: bool,
@@ -64,17 +68,29 @@ struct TabletToolSlot {
     shape: Option<WpCursorShapeDeviceV1>,
     wire_surface: Option<u32>,
     focus: Option<(SurfaceTarget, u32)>,
+    last_pos: Option<(f32, f32)>,
+    axes: TabletToolAxes,
     last_button_serial: u32,
     pending: PendingToolFrame,
 }
 
 impl TabletToolSlot {
+    fn reset_focus(&mut self) -> Option<SurfaceTarget> {
+        let (prev, _) = self.focus.take()?;
+        self.last_pos = None;
+        self.axes.reset_proximity();
+        Some(prev)
+    }
+
     fn flush_frame(&mut self, seat: u32) -> Vec<(super::SurfaceToken, RoutedSeatEvent)> {
         let mut pending = std::mem::take(&mut self.pending);
         let mut out = Vec::new();
+        let pointer_id = u64::from(self.tool.id().protocol_id());
+        let mut emitted_telemetry = false;
+        let mut entered = false;
 
         if pending.leave_before_enter
-            && let Some((prev, _)) = self.focus.take()
+            && let Some(prev) = self.reset_focus()
         {
             out.push(leave_event(seat, prev));
         }
@@ -82,20 +98,26 @@ impl TabletToolSlot {
         if let Some((serial, next)) = pending.proximity_in {
             if let Some((prev, _)) = self.focus
                 && Some(prev) != next
+                && let Some(prev) = self.reset_focus()
             {
-                self.focus = None;
                 out.push(leave_event(seat, prev));
             }
             if let Some(target) = next {
                 self.focus = Some((target, serial));
+                entered = true;
+                let _ = self.axes.apply(pending.axes);
                 // Consume same-frame motion so the enter carries the tool's real initial position
                 // instead of a synthetic (0, 0) followed by a duplicate motion event.
                 let (x, y) = pending
                     .motion
                     .take()
                     .map_or((0.0, 0.0), |(mx, my)| (pointer::clean_wire(mx), pointer::clean_wire(my)));
+                self.last_pos = Some((x, y));
                 let ev = match target.kind {
                     SurfaceTargetKind::Overlay => {
+                        let tel = stylus_to_pointer_telemetry(self.axes.snapshot(pointer_id));
+                        out.push((target.token, RoutedSeatEvent::PointerTelemetry(Some(tel))));
+                        emitted_telemetry = true;
                         RoutedSeatEvent::PointerEnterOverlay { seat, serial, x, y }
                     }
                     SurfaceTargetKind::Catcher(output) => {
@@ -109,15 +131,44 @@ impl TabletToolSlot {
         }
 
         if let Some((target, _)) = self.focus {
+            let is_overlay = target.kind == SurfaceTargetKind::Overlay;
             let pt = match target.kind {
                 SurfaceTargetKind::Overlay => PointerTarget::Overlay,
                 SurfaceTargetKind::Catcher(output) => PointerTarget::Catcher(output),
             };
-            if let Some((mx, my)) = pending.motion {
-                let (x, y) = (pointer::clean_wire(mx), pointer::clean_wire(my));
+            let axes_changed = !entered && self.axes.apply(pending.axes);
+            let move_pos = if let Some((mx, my)) = pending.motion {
+                let p = (pointer::clean_wire(mx), pointer::clean_wire(my));
+                self.last_pos = Some(p);
+                Some(p)
+            } else if axes_changed && is_overlay {
+                self.last_pos
+            } else {
+                None
+            };
+            if let Some((x, y)) = move_pos {
+                if is_overlay && !emitted_telemetry {
+                    let tel = stylus_to_pointer_telemetry(self.axes.snapshot(pointer_id));
+                    out.push((target.token, RoutedSeatEvent::PointerTelemetry(Some(tel))));
+                    emitted_telemetry = true;
+                }
                 out.push((target.token, RoutedSeatEvent::PointerMotion { seat, target: pt, x, y }));
             }
-            for (serial_opt, button, pressed) in pending.buttons {
+            for (serial_opt, button, pressed, is_barrel) in pending.buttons {
+                let mut tel_dirty = !emitted_telemetry;
+                if is_barrel {
+                    self.axes.set_barrel(pressed);
+                    tel_dirty = true;
+                }
+                if button == BTN_LEFT && !pressed {
+                    self.axes.on_tip_up();
+                    tel_dirty = true;
+                }
+                if is_overlay && tel_dirty {
+                    let tel = stylus_to_pointer_telemetry(self.axes.snapshot(pointer_id));
+                    out.push((target.token, RoutedSeatEvent::PointerTelemetry(Some(tel))));
+                    emitted_telemetry = true;
+                }
                 let serial = match serial_opt {
                     Some(s) => {
                         self.last_button_serial = s;
@@ -129,6 +180,9 @@ impl TabletToolSlot {
                     target.token,
                     RoutedSeatEvent::PointerButton { seat, target: pt, serial, button, pressed },
                 ));
+            }
+            if emitted_telemetry {
+                out.push((target.token, RoutedSeatEvent::PointerTelemetry(None)));
             }
             if target.kind == SurfaceTargetKind::Overlay {
                 if pending.wheel_clicks != 0 {
@@ -171,7 +225,7 @@ impl TabletToolSlot {
         }
 
         if pending.proximity_out
-            && let Some((prev, _)) = self.focus.take()
+            && let Some(prev) = self.reset_focus()
         {
             out.push(leave_event(seat, prev));
         }
@@ -267,7 +321,7 @@ impl TabletSeatSlot {
     pub(super) fn clear_focus_where(&mut self, pred: impl Fn(SurfaceTarget) -> bool) {
         for tool in self.tools.values_mut() {
             if tool.focus.is_some_and(|(t, _)| pred(t)) {
-                tool.focus = None;
+                tool.reset_focus();
             }
             if let Some((_, ref mut next)) = tool.pending.proximity_in
                 && next.is_some_and(&pred)
@@ -382,6 +436,8 @@ impl Dispatch<ZwpTabletSeatV2, SeatGlobal> for SeatRouterState {
                         shape,
                         wire_surface: None,
                         focus: None,
+                        last_pos: None,
+                        axes: TabletToolAxes::default(),
                         last_button_serial: 0,
                         pending: PendingToolFrame::default(),
                     },
@@ -466,29 +522,50 @@ impl Dispatch<ZwpTabletToolV2, ()> for SeatRouterState {
                     .and_then(|s| s.tablet_seat.as_mut())
                     .and_then(|ts| ts.tools.get_mut(&tool_id))
                 {
-                    tool.pending.buttons.push((Some(serial), BTN_LEFT, true));
+                    tool.pending.buttons.push((Some(serial), BTN_LEFT, true, false));
                 }
             }
             zwp_tablet_tool_v2::Event::Up => {
-                if let Some(tool) = state
-                    .seats
-                    .get_mut(&seat_name)
-                    .and_then(|s| s.tablet_seat.as_mut())
-                    .and_then(|ts| ts.tools.get_mut(&tool_id))
-                {
-                    tool.pending.buttons.push((None, BTN_LEFT, false));
+                if let Some(tool) = state.seats.get_mut(&seat_name).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
+                    tool.pending.buttons.push((None, BTN_LEFT, false, false));
+                }
+            }
+            zwp_tablet_tool_v2::Event::Type { tool_type: WEnum::Value(kind) } => {
+                let mapped = match kind {
+                    ToolType::Eraser => StylusToolKind::Eraser,
+                    ToolType::Mouse | ToolType::Lens => StylusToolKind::Mouse,
+                    _ => StylusToolKind::Pen,
+                };
+                if let Some(tool) = state.seats.get_mut(&seat_name).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
+                    tool.axes.set_tool_kind(mapped);
                 }
             }
             zwp_tablet_tool_v2::Event::Motion { x, y } => {
                 if x.is_finite()
                     && y.is_finite()
-                    && let Some(tool) = state
-                        .seats
-                        .get_mut(&seat_name)
-                        .and_then(|s| s.tablet_seat.as_mut())
-                        .and_then(|ts| ts.tools.get_mut(&tool_id))
+                    && let Some(tool) = state.seats.get_mut(&seat_name).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id))
                 {
                     tool.pending.motion = Some((x, y));
+                }
+            }
+            zwp_tablet_tool_v2::Event::Pressure { pressure } => {
+                if let Some(tool) = state.seats.get_mut(&seat_name).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
+                    tool.pending.axes.set_pressure(pressure);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Tilt { tilt_x, tilt_y } => {
+                if let Some(tool) = state.seats.get_mut(&seat_name).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
+                    tool.pending.axes.set_tilt(tilt_x, tilt_y);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Rotation { degrees } => {
+                if let Some(tool) = state.seats.get_mut(&seat_name).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
+                    tool.pending.axes.set_rotation(degrees);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Slider { position } => {
+                if let Some(tool) = state.seats.get_mut(&seat_name).and_then(|s| s.tablet_seat.as_mut()).and_then(|ts| ts.tools.get_mut(&tool_id)) {
+                    tool.pending.axes.set_slider(position);
                 }
             }
             zwp_tablet_tool_v2::Event::Wheel { degrees, clicks } => {
@@ -521,9 +598,12 @@ impl Dispatch<ZwpTabletToolV2, ()> for SeatRouterState {
                     .and_then(|s| s.tablet_seat.as_mut())
                     .and_then(|ts| ts.tools.get_mut(&tool_id))
                 {
-                    tool.pending
-                        .buttons
-                        .push((Some(serial), normalize_tool_button(button), pressed));
+                    tool.pending.buttons.push((
+                        Some(serial),
+                        normalize_tool_button(button),
+                        pressed,
+                        button == BTN_STYLUS,
+                    ));
                 }
             }
             zwp_tablet_tool_v2::Event::Frame { .. } => {

@@ -297,6 +297,7 @@ pub fn is_subpixel_scroll_hover_jitter(rt: &crate::runtime::RuntimeCore, x: f32,
     !rt.has_active_pointer_interaction()
         && !rt.any_button_down()
         && !rt.pointer_left()
+        && !rt.scoped_pointer_telemetry().is_some_and(|t| t.kind == crate::PointerKind::Pen)
         && (rt.wheel_gesture_active()
             || rt.a11y_scroll_active()
             || rt.scroll.has_active_wheel_ease())

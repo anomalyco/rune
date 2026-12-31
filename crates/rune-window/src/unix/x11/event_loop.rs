@@ -498,6 +498,12 @@ impl X11EventLoopCore {
                 QueuedEvent::Window { window_id, event } => {
                     app.window_event(active, window_id, event);
                 }
+                #[cfg(feature = "wayland-full")]
+                QueuedEvent::WindowWithStylus { window_id, event, stylus } => {
+                    crate::platform::stylus::with_stylus_telemetry(Some(stylus), || {
+                        app.window_event(active, window_id, event);
+                    });
+                }
                 QueuedEvent::Device { device_id, event } => {
                     app.device_event(active, device_id, event);
                 }

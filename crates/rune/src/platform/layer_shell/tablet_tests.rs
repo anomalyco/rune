@@ -213,6 +213,7 @@ fn tablet_v2_tool_routes_press_buttons_cursor_and_cleans_up_pad_objects() -> std
     // Announce tablet, tool, and a pad with a group containing a ring and strip, then remove pad.
     send_msg(&mut server_tx, tablet_seat_id, zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE, &TABLET_ID.to_ne_bytes())?;
     send_msg(&mut server_tx, tablet_seat_id, zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE, &TOOL_ID.to_ne_bytes())?;
+    send_msg(&mut server_tx, TOOL_ID, zwp_tablet_tool_v2::EVT_TYPE_OPCODE, &u32::from(zwp_tablet_tool_v2::Type::Eraser).to_ne_bytes())?;
     send_msg(&mut server_tx, tablet_seat_id, zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE, &PAD_ID.to_ne_bytes())?;
     send_msg(&mut server_tx, PAD_ID, zwp_tablet_pad_v2::EVT_GROUP_OPCODE, &PAD_GROUP_ID.to_ne_bytes())?;
     send_msg(&mut server_tx, PAD_GROUP_ID, zwp_tablet_pad_group_v2::EVT_RING_OPCODE, &PAD_RING_ID.to_ne_bytes())?;
@@ -240,10 +241,29 @@ fn tablet_v2_tool_routes_press_buttons_cursor_and_cleans_up_pad_objects() -> std
     push_u32(&mut p, fixed(120.0));
     push_u32(&mut p, fixed(80.0));
     send_msg(&mut server_tx, TOOL_ID, zwp_tablet_tool_v2::EVT_MOTION_OPCODE, &p)?;
+    send_msg(&mut server_tx, TOOL_ID, zwp_tablet_tool_v2::EVT_PRESSURE_OPCODE, &65_535u32.to_ne_bytes())?;
+    p.clear();
+    p.extend_from_slice(&((12.5_f64 * 256.0) as i32).to_ne_bytes());
+    p.extend_from_slice(&((-20.0_f64 * 256.0) as i32).to_ne_bytes());
+    send_msg(&mut server_tx, TOOL_ID, zwp_tablet_tool_v2::EVT_TILT_OPCODE, &p)?;
+    send_msg(&mut server_tx, TOOL_ID, zwp_tablet_tool_v2::EVT_ROTATION_OPCODE, &((-45.0_f64 * 256.0) as i32).to_ne_bytes())?;
+    send_msg(&mut server_tx, TOOL_ID, zwp_tablet_tool_v2::EVT_SLIDER_OPCODE, &(-65_535i32).to_ne_bytes())?;
     send_msg(&mut server_tx, TOOL_ID, zwp_tablet_tool_v2::EVT_FRAME_OPCODE, &200u32.to_ne_bytes())?;
 
     host_read_once(&host);
     let enter_batch = layer.dispatch().input;
+    let enter_tel = enter_batch.iter().find_map(|ev| match ev {
+        Input::PointerTelemetry(Some(t)) => Some(*t),
+        _ => None,
+    }).expect("expected scoped PointerTelemetry in enter batch");
+    assert_eq!(enter_tel.kind, crate::PointerKind::Pen);
+    assert_eq!(enter_tel.id, u64::from(TOOL_ID));
+    let m = enter_tel.metrics.expect("expected stylus metrics");
+    assert_eq!(m.pressure, Some(1.0));
+    assert_eq!((m.tilt_x, m.tilt_y, m.twist), (12.5, -20.0, 315.0));
+    assert_eq!(m.tangential_pressure, Some(-1.0));
+    assert!(m.eraser && !m.barrel);
+    assert!(matches!(enter_batch.last(), Some(Input::PointerTelemetry(None))), "telemetry scope must close after frame");
     assert!(
         enter_batch.iter().any(|ev| matches!(ev, Input::Move(x, y) if (*x, *y) == (120.0, 80.0))),
         "expected Move(120, 80) in enter batch (len={})",

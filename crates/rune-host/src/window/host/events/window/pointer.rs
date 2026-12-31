@@ -87,6 +87,10 @@ impl Host {
         {
             return false;
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if winit::platform::stylus::current_stylus_telemetry().is_some() {
+            return false;
+        }
         true
     }
 
@@ -148,7 +152,16 @@ impl Host {
         } else {
             crate::platform::win32::touch_input::current_promoted_telemetry()
         });
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(if verified_mouse {
+            None
+        } else {
+            crate::platform::wayland::pointer::current_stylus_telemetry()
+        });
+        #[cfg(not(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        )))]
         let _ = verified_mouse;
         let (redraw, drag_out) = cursor_moved_physical_core(
             app,
@@ -160,7 +173,10 @@ impl Host {
         if let Some(saved) = saved_pose {
             app.rt_mut().restore_temp_spatial_pose(saved);
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        ))]
         let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         // Deferred mouse drags on Linux cross the drag threshold during motion while the
         // original press serial is still current on Wayland.
@@ -375,6 +391,10 @@ impl Host {
         let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
             crate::platform::win32::touch_input::current_promoted_telemetry(),
         );
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
+            crate::platform::wayland::pointer::current_stylus_telemetry(),
+        );
         let mapped_button = pointer_button(button);
         let mut dispatched = false;
         match button_at(app, &l.window, pressed) {
@@ -459,7 +479,10 @@ impl Host {
         if let Some(saved) = saved_pose.take() {
             app.rt_mut().restore_temp_spatial_pose(saved);
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        ))]
         let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         if button == MouseButton::Left && !pressed {
             self.control_click = false;

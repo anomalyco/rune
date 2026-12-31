@@ -139,9 +139,9 @@ fn resolve_inspect_point(
         .map_err(|why| format!("event {idx}: {why}"))?;
     if active_drag_out.is_some() {
         match &ev.kind {
-            Kind::Move => { if let Some(d) = active_drag_out.as_mut() { d.hover(rt, window_key, at); } return Ok(()); }
+            k if k.is_move() => { if let Some(d) = active_drag_out.as_mut() { d.hover(rt, window_key, at); } return Ok(()); }
             Kind::PointerLeave => { if let Some(d) = active_drag_out.as_mut() { d.leave_if_hovered(rt, window_key); } rt.pointer_leave(); return Ok(()); }
-            Kind::Up => { if let Some(d) = active_drag_out.take() { d.drop_at(rt, window_key, at); } *drag_target = None; return Ok(()); }
+            Kind::Up | Kind::PointerWith { step: PointerStep::Up, .. } => { if let Some(d) = active_drag_out.take() { d.drop_at(rt, window_key, at); } *drag_target = None; return Ok(()); }
             Kind::Key(k, _) if k.key == Key::Escape => {
                 if let Some(d) = active_drag_out.take() {
                     let leave = (d.hovered_window() == Some(window_key)).then_some(rt);

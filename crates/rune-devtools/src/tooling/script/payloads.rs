@@ -364,3 +364,101 @@ fn read_bounded_paste_png(path: &str) -> Result<Vec<u8>, String> {
     crate::platform::text_scale::sanitize(raw as f32)
         .ok_or_else(|| format!("text_scale must be a finite number above 0: {raw}"))
 }
+
+/// Parses optional W3C Pointer Events Level 3 telemetry fields on a `--script` pointer event or
+/// coalesced `"samples"` entry, inheriting unspecified fields from `base`.
+///
+/// Recognized fields: `"pointer"` (`"mouse"`, `"pen"`, `"touch"`), `"pointer_id"` (`u64`),
+/// `"pressure"`, `"tilt_x"`, `"tilt_y"`, `"twist"`, `"tangential_pressure"`, `"eraser"`, and
+/// `"barrel"`. Returns `Ok(None)` when neither `e` nor `base` specifies any telemetry field so
+/// ordinary mouse scripts keep emitting plain `Kind::Move`/`Down`/`Up` steps.
+#[doc(hidden)] pub fn parse_pointer_telemetry(
+    e: &Value,
+    base: Option<rune_el::el::PointerTelemetry>,
+) -> Result<Option<rune_el::el::PointerTelemetry>, String> {
+    let opt_f32 = |key: &str| -> Result<Option<f32>, String> {
+        match e.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .map(|n| Some(n as f32))
+                .ok_or_else(|| format!("pointer \"{key}\" must be a finite number")),
+        }
+    };
+    let opt_bool = |key: &str| -> Result<Option<bool>, String> {
+        match e.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| format!("pointer \"{key}\" must be a boolean")),
+        }
+    };
+    let explicit_kind = match e.get("pointer") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some("mouse") => Some(crate::PointerKind::Mouse),
+            Some("pen") => Some(crate::PointerKind::Pen),
+            Some("touch") => Some(crate::PointerKind::Touch),
+            _ => return Err("pointer \"pointer\" must be \"mouse\", \"pen\", or \"touch\"".into()),
+        },
+    };
+    let explicit_id = match e.get("pointer_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "pointer \"pointer_id\" must be a non-negative integer".to_owned())?,
+        ),
+    };
+    let pressure = opt_f32("pressure")?;
+    let tilt_x = opt_f32("tilt_x")?;
+    let tilt_y = opt_f32("tilt_y")?;
+    let twist = opt_f32("twist")?;
+    let tangential = opt_f32("tangential_pressure")?;
+    let eraser = opt_bool("eraser")?;
+    let barrel = opt_bool("barrel")?;
+
+    let has_metrics = pressure.is_some()
+        || tilt_x.is_some()
+        || tilt_y.is_some()
+        || twist.is_some()
+        || tangential.is_some()
+        || eraser.is_some()
+        || barrel.is_some();
+    if base.is_none() && explicit_kind.is_none() && explicit_id.is_none() && !has_metrics {
+        return Ok(None);
+    }
+
+    let kind = explicit_kind
+        .or_else(|| base.map(|b| b.kind))
+        .unwrap_or(if has_metrics { crate::PointerKind::Pen } else { crate::PointerKind::Mouse });
+    let id = explicit_id.or_else(|| base.map(|b| b.id)).unwrap_or(0);
+    let metrics = if kind == crate::PointerKind::Mouse {
+        None
+    } else if has_metrics || base.and_then(|b| b.metrics).is_some() {
+        let mut m = base.and_then(|b| b.metrics).unwrap_or_default();
+        if let Some(p) = pressure {
+            m = m.with_pressure(p);
+        }
+        if tilt_x.is_some() || tilt_y.is_some() {
+            m = m.with_tilt(tilt_x.unwrap_or(m.tilt_x), tilt_y.unwrap_or(m.tilt_y));
+        }
+        if let Some(tw) = twist {
+            m = m.with_twist(tw);
+        }
+        if let Some(tp) = tangential {
+            m = m.with_tangential_pressure(tp);
+        }
+        if let Some(er) = eraser {
+            m = m.with_eraser(er);
+        }
+        if let Some(ba) = barrel {
+            m = m.with_barrel(ba);
+        }
+        Some(m)
+    } else {
+        None
+    };
+    Ok(Some(rune_el::el::PointerTelemetry { kind, id, metrics }.sanitized()))
+}

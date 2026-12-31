@@ -2,6 +2,9 @@
 
 use crate::dpi::LogicalPosition;
 use crate::event::{MouseButton, MouseScrollDelta};
+use crate::platform::stylus::{
+    PendingStylusAxes, StylusTelemetry, StylusToolKind, TabletToolAxes,
+};
 use crate::window::WindowId;
 
 use super::super::pointer::{
@@ -61,8 +64,20 @@ pub(crate) fn tablet_wheel_delta(degrees: f64, clicks: i32) -> Option<MouseScrol
 pub(crate) enum ToolAction {
     Leave { window_id: WindowId, lost_capture: bool },
     Enter { window_id: WindowId, serial: u32 },
-    Motion { window_id: WindowId, position: LogicalPosition<f64>, time_ms: u32 },
-    Button { window_id: WindowId, serial: Option<u32>, button: u32, pressed: bool, time_ms: u32 },
+    Motion {
+        window_id: WindowId,
+        position: LogicalPosition<f64>,
+        time_ms: u32,
+        stylus: StylusTelemetry,
+    },
+    Button {
+        window_id: WindowId,
+        serial: Option<u32>,
+        button: u32,
+        pressed: bool,
+        time_ms: u32,
+        stylus: StylusTelemetry,
+    },
     Wheel { window_id: WindowId, delta: MouseScrollDelta, time_ms: u32 },
 }
 
@@ -71,7 +86,9 @@ struct PendingToolFrame {
     leave_before_enter: bool,
     proximity_in: Option<(u32, Option<WindowId>)>,
     motion: Option<(f64, f64)>,
-    buttons: Vec<(Option<u32>, u32, bool)>,
+    axes: PendingStylusAxes,
+    /// `(serial, normalized_button, pressed, is_barrel)`.
+    buttons: Vec<(Option<u32>, u32, bool, bool)>,
     wheel_degrees: f64,
     wheel_clicks: i32,
     proximity_out: bool,
@@ -79,17 +96,30 @@ struct PendingToolFrame {
 
 /// Pure per-tool frame-batching state machine for `zwp_tablet_tool_v2`.
 ///
-/// Buffers events until `frame(time)` so `proximity_in` (which carries no coordinates) and
-/// `motion` always resolve before `down`/`button` transitions, and `up`/release resolves before
-/// `proximity_out` in the same hardware frame.
+/// Buffers events until `frame(time)` so `proximity_in` (which carries no coordinates), `motion`,
+/// and axis updates always resolve before `down`/`button` transitions, and `up`/release resolves
+/// before `proximity_out` in the same hardware frame. Stationary axis changes (such as a pressure
+/// or tilt ramp at a fixed coordinate) emit a `Motion` at the last known position so downstream
+/// telemetry consumers observe every hardware frame in order.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TabletToolMachine {
+    pointer_id: u64,
     focus: Option<(WindowId, u32)>,
+    last_pos: Option<(f64, f64)>,
+    axes: TabletToolAxes,
     held_buttons: Vec<u32>,
     pending: PendingToolFrame,
 }
 
 impl TabletToolMachine {
+    pub(crate) fn with_pointer_id(pointer_id: u64) -> Self {
+        Self { pointer_id, ..Self::default() }
+    }
+
+    pub(crate) fn on_tool_kind(&mut self, kind: StylusToolKind) {
+        self.axes.set_tool_kind(kind);
+    }
+
     pub(crate) fn on_proximity_in(&mut self, serial: u32, window_id: Option<WindowId>) {
         if self.pending.proximity_out {
             self.pending.leave_before_enter = true;
@@ -108,18 +138,37 @@ impl TabletToolMachine {
         }
     }
 
+    pub(crate) fn on_pressure(&mut self, pressure: u32) {
+        self.pending.axes.set_pressure(pressure);
+    }
+
+    pub(crate) fn on_tilt(&mut self, tilt_x: f64, tilt_y: f64) {
+        self.pending.axes.set_tilt(tilt_x, tilt_y);
+    }
+
+    pub(crate) fn on_rotation(&mut self, degrees: f64) {
+        self.pending.axes.set_rotation(degrees);
+    }
+
+    pub(crate) fn on_slider(&mut self, position: i32) {
+        self.pending.axes.set_slider(position);
+    }
+
     pub(crate) fn on_down(&mut self, serial: u32) {
-        self.pending.buttons.push((Some(serial), BTN_LEFT, true));
+        self.pending.buttons.push((Some(serial), BTN_LEFT, true, false));
     }
 
     pub(crate) fn on_up(&mut self) {
-        self.pending.buttons.push((None, BTN_LEFT, false));
+        self.pending.buttons.push((None, BTN_LEFT, false, false));
     }
 
     pub(crate) fn on_button(&mut self, serial: u32, button: u32, pressed: bool) {
-        self.pending
-            .buttons
-            .push((Some(serial), tablet_button_to_linux_pointer(button), pressed));
+        self.pending.buttons.push((
+            Some(serial),
+            tablet_button_to_linux_pointer(button),
+            pressed,
+            button == BTN_STYLUS,
+        ));
     }
 
     pub(crate) fn on_wheel(&mut self, degrees: f64, clicks: i32) {
@@ -155,13 +204,30 @@ impl TabletToolMachine {
         }
 
         if let Some((window_id, _)) = self.focus {
-            if let Some((x, y)) = pending.motion {
+            let axes_changed = self.axes.apply(pending.axes);
+            let move_pos = if let Some(pos) = pending.motion {
+                self.last_pos = Some(pos);
+                Some(pos)
+            } else if axes_changed {
+                self.last_pos
+            } else {
+                None
+            };
+            if let Some((x, y)) = move_pos {
                 let position = LogicalPosition::new(x, y);
-                out.push(ToolAction::Motion { window_id, position, time_ms });
+                let stylus = self.axes.snapshot(self.pointer_id);
+                out.push(ToolAction::Motion { window_id, position, time_ms, stylus });
             }
-            for (serial, button, pressed) in pending.buttons {
+            for (serial, button, pressed, is_barrel) in pending.buttons {
+                if is_barrel {
+                    self.axes.set_barrel(pressed);
+                }
+                if button == BTN_LEFT && !pressed {
+                    self.axes.on_tip_up();
+                }
                 record_pointer_button(&mut self.held_buttons, button, pressed);
-                out.push(ToolAction::Button { window_id, serial, button, pressed, time_ms });
+                let stylus = self.axes.snapshot(self.pointer_id);
+                out.push(ToolAction::Button { window_id, serial, button, pressed, time_ms, stylus });
             }
             if let Some(delta) = tablet_wheel_delta(pending.wheel_degrees, pending.wheel_clicks) {
                 out.push(ToolAction::Wheel { window_id, delta, time_ms });
@@ -179,6 +245,8 @@ impl TabletToolMachine {
 
     pub(crate) fn clear_focus(&mut self) -> Option<(WindowId, bool)> {
         let (window_id, _) = self.focus.take()?;
+        self.last_pos = None;
+        self.axes.reset_proximity();
         let lost_capture = take_held_pointer_buttons(&mut self.held_buttons);
         Some((window_id, lost_capture))
     }

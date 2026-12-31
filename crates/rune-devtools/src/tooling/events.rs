@@ -18,6 +18,51 @@ use super::*;
     Toward(String, f32),
 }
 
+/// Pointer operation carried by [`Kind::PointerWith`] alongside explicit telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum PointerStep {
+    Move,
+    Down,
+    Up,
+    SecondaryDown,
+    SecondaryUp,
+    ButtonDown(crate::PointerButton),
+    ButtonUp(crate::PointerButton),
+}
+
+impl PointerStep {
+    /// Wraps this step in [`Kind::PointerWith`] when `telemetry` is present, or returns the plain
+    /// [`Kind`] variant so ordinary mouse scripts stay unchanged.
+    #[inline]
+    #[doc(hidden)] pub fn into_kind(self, telemetry: Option<rune_el::el::PointerTelemetry>) -> Kind {
+        if let Some(telemetry) = telemetry {
+            return Kind::PointerWith { step: self, telemetry };
+        }
+        match self {
+            Self::Move => Kind::Move,
+            Self::Down => Kind::Down,
+            Self::Up => Kind::Up,
+            Self::SecondaryDown => Kind::SecondaryDown,
+            Self::SecondaryUp => Kind::SecondaryUp,
+            Self::ButtonDown(b) => Kind::ButtonDown(b),
+            Self::ButtonUp(b) => Kind::ButtonUp(b),
+        }
+    }
+
+    #[inline]
+    fn public_action(self) -> PointerAction {
+        match self {
+            Self::Move => PointerAction::Move,
+            Self::Down => PointerAction::Down,
+            Self::Up => PointerAction::Up,
+            Self::SecondaryDown => PointerAction::SecondaryDown,
+            Self::SecondaryUp => PointerAction::SecondaryUp,
+            Self::ButtonDown(b) => PointerAction::ButtonDown(b),
+            Self::ButtonUp(b) => PointerAction::ButtonUp(b),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 #[doc(hidden)] pub enum Kind {
     /// A named time with no input effect.
@@ -71,6 +116,9 @@ use super::*;
     /// A registered global shortcut, delivered only to its handler.
     Shortcut(rune_el::shortcuts::Shortcut),
     Move,
+    /// A pointer move or button transition scoped with explicit W3C Pointer Events Level 3
+    /// telemetry (such as synthetic stylus pressure, tilt, twist, or eraser state).
+    PointerWith { step: PointerStep, telemetry: rune_el::el::PointerTelemetry },
     /// The pointer left the window (`{"type": "pointer-leave"}`).
     PointerLeave,
     /// Relative mouse motion while pointer lock is held (`{"type": "pointer-motion", "dx": …, "dy": …}`).
@@ -106,9 +154,35 @@ use super::*;
 }
 
 impl Kind {
+    /// Whether this event is a pointer move (plain or carrying explicit telemetry).
+    #[doc(hidden)] pub fn is_move(&self) -> bool {
+        matches!(self, Kind::Move | Kind::PointerWith { step: PointerStep::Move, .. })
+    }
     /// A press that later `Rel` positions are relative to.
-    #[doc(hidden)] pub fn is_down(&self) -> bool { matches!(self, Kind::Down | Kind::SecondaryDown | Kind::ButtonDown(_)) }
-    #[doc(hidden)] pub fn is_up(&self) -> bool { matches!(self, Kind::Up | Kind::SecondaryUp | Kind::ButtonUp(_)) }
+    #[doc(hidden)] pub fn is_down(&self) -> bool {
+        matches!(
+            self,
+            Kind::Down
+                | Kind::SecondaryDown
+                | Kind::ButtonDown(_)
+                | Kind::PointerWith {
+                    step: PointerStep::Down | PointerStep::SecondaryDown | PointerStep::ButtonDown(_),
+                    ..
+                }
+        )
+    }
+    #[doc(hidden)] pub fn is_up(&self) -> bool {
+        matches!(
+            self,
+            Kind::Up
+                | Kind::SecondaryUp
+                | Kind::ButtonUp(_)
+                | Kind::PointerWith {
+                    step: PointerStep::Up | PointerStep::SecondaryUp | PointerStep::ButtonUp(_),
+                    ..
+                }
+        )
+    }
     /// Without a position it lands where the pointer is, not at the last press.
     #[doc(hidden)] pub fn at_pointer(&self) -> bool {
         matches!(self, Kind::Wheel(..) | Kind::Fling(..) | Kind::WheelEvent(_) | Kind::Magnify(_) | Kind::Rotate(_) | Kind::SmartMagnify)
@@ -120,7 +194,7 @@ impl Kind {
     #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))), allow(dead_code))]
     #[doc(hidden)] pub fn stamps_input_time(&self) -> bool {
         match self {
-            Kind::Move | Kind::PointerLeave | Kind::PointerMotion(..) | Kind::Down | Kind::Up
+            Kind::Move | Kind::PointerWith { .. } | Kind::PointerLeave | Kind::PointerMotion(..) | Kind::Down | Kind::Up
             | Kind::SecondaryDown | Kind::SecondaryUp | Kind::Key(..) | Kind::PhysicalKey(..)
             | Kind::KeyUp(_) | Kind::Paste(_) | Kind::Ime(_) | Kind::Wheel(..) | Kind::Fling(..)
             | Kind::Files(_) | Kind::WheelEvent(_) | Kind::Magnify(_) | Kind::Rotate(_)
@@ -139,6 +213,32 @@ impl Kind {
 fn point_outside_viewport(rt: &crate::runtime::RuntimeCore, (x, y): (f32, f32)) -> bool {
     let (vw, vh) = rt.viewport;
     vw > 0.0 && vh > 0.0 && !(x >= 0.0 && y >= 0.0 && x < vw && y < vh)
+}
+
+fn dispatch_pointer_step(
+    core: &mut crate::runtime::RuntimeCore,
+    app: &mut dyn crate::runtime::AppDriver,
+    step: PointerStep,
+    (x, y): (f32, f32),
+) {
+    match step {
+        PointerStep::Move => {
+            if point_outside_viewport(core, (x, y))
+                && !core.pointer_captured()
+                && !crate::app_drag::is_globally_active()
+            {
+                core.pointer_leave();
+            } else {
+                core.pointer_move(app, x, y);
+            }
+        }
+        PointerStep::Down => core.pointer_down(app, x, y),
+        PointerStep::Up => core.pointer_up(app, x, y),
+        PointerStep::SecondaryDown => core.secondary_down(x, y),
+        PointerStep::SecondaryUp => core.secondary_up(app, x, y),
+        PointerStep::ButtonDown(b) => core.button_down(app, x, y, b),
+        PointerStep::ButtonUp(b) => core.button_up(app, x, y, b),
+    }
 }
 
 /// Shared script input translation for both headless (`headless.rs`) and virtual-desktop
@@ -171,10 +271,11 @@ fn point_outside_viewport(rt: &crate::runtime::RuntimeCore, (x, y): (f32, f32)) 
     match kind {
         Kind::Focus(focused) => { core.window_focus(app, *focused); }
         Kind::FocusKey { key, ring } => core.script_focus_key(key.clone(), *ring),
-        Kind::Move => if point_outside_viewport(core, (x, y)) && !core.pointer_captured() && !crate::app_drag::is_globally_active() {
-            core.pointer_leave();
-        } else {
-            core.pointer_move(app, x, y);
+        Kind::Move => dispatch_pointer_step(core, app, PointerStep::Move, (x, y)),
+        Kind::PointerWith { step, telemetry } => {
+            core.with_pointer_telemetry(*telemetry, |core| {
+                dispatch_pointer_step(core, app, *step, (x, y));
+            });
         }
         Kind::PointerLeave => core.pointer_leave(),
         Kind::PointerMotion(dx, dy) => core.pointer_motion(*dx, *dy),
@@ -360,6 +461,7 @@ impl Ev {
             Kind::Physical(input) => ScriptEvent::Physical(input.clone()),
             Kind::Shortcut(chord) => ScriptEvent::Shortcut(chord.clone()),
             Kind::Move => pointer(PointerAction::Move),
+            Kind::PointerWith { step, .. } => pointer(step.public_action()),
             Kind::PointerLeave => ScriptEvent::PointerLeave,
             Kind::PointerMotion(dx, dy) => ScriptEvent::PointerMotion { dx: *dx, dy: *dy },
             Kind::Down => pointer(PointerAction::Down),
@@ -443,7 +545,7 @@ impl Ev {
         &Kind::Physical(crate::PhysicalInput::Key { key, mods, pressed: true, .. }) => {
             if let Ok(chord) = rune_el::shortcuts::Shortcut::from_physical_key(key, mods) { ov.chord(e.t, &chord); }
         }
-        Kind::Down => ov.press(e.t, x, y),
+        Kind::Down | Kind::PointerWith { step: PointerStep::Down, .. } => ov.press(e.t, x, y),
         _ => {}
     }
 }

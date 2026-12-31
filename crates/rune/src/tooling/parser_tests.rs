@@ -877,3 +877,111 @@ fn timeline_validates_args_and_rejects_frame_overflow() {
     assert!(Timeline::of(&Args { fps: 1e-4, ..Args::defaults() }, &[]).is_ok());
     assert!(Timeline::of(&Args { fps: 100_000.0, ..Args::defaults() }, &[]).is_ok());
 }
+
+#[test]
+fn script_replays_pen_telemetry_and_coalesced_burst_without_view_rebuild() {
+    use std::cell::Cell;
+    use crate::{Drag, Phase, PointerKind};
+
+    #[derive(Default)]
+    struct State {
+        views: Cell<usize>,
+        samples: Vec<Drag>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        crate::el()
+            .key("canvas")
+            .size(200.0, 200.0)
+            .on_drag(|s: &mut State, d, tx| {
+                s.samples.push(*d);
+                tx.live_only();
+            })
+    }
+
+    let script = parse_script(json!([
+        {
+            "t": 0.0, "type": "down", "x": 20.0, "y": 30.0,
+            "pointer": "pen", "pointer_id": 9,
+            "pressure": 0.25, "tilt_x": 10.0, "tilt_y": -5.0,
+            "twist": -45.0, "tangential_pressure": 0.5, "barrel": true
+        },
+        {
+            "t": 0.01, "type": "move", "pointer": "pen", "pointer_id": 9,
+            "tilt_x": 12.0, "tilt_y": -6.0, "twist": 90.0,
+            "samples": [
+                {"x": 24.0, "y": 32.0, "pressure": 0.4},
+                {"x": 28.0, "y": 34.0, "pressure": 0.6, "dt": 0.002},
+                {"x": 28.0, "y": 34.0, "pressure": 0.85, "dt": 0.004},
+                {"x": 36.0, "y": 40.0, "pressure": 1.5, "twist": 405.0, "dt": 0.006}
+            ]
+        },
+        {"t": 0.02, "type": "up", "x": 36.0, "y": 40.0, "pointer": "pen", "pointer_id": 9, "pressure": 0.0},
+        {"t": 0.03, "type": "down", "x": 50.0, "y": 50.0, "pointer_id": 10, "pressure": 0.7, "eraser": true},
+        {"t": 0.04, "type": "up", "x": 50.0, "y": 50.0, "pointer_id": 10, "pressure": 0.0, "eraser": true}
+    ]));
+    // down (move+down) + 4 burst samples + up + eraser down (move+down) + eraser up = 10.
+    assert_eq!(script.len(), 10);
+    assert!(script.iter().all(|e| e.kind.stamps_input_time()));
+    assert!(matches!(script[0].public().event, ScriptEvent::Pointer { action: PointerAction::Move, .. }));
+    assert!(matches!(script[1].public().event, ScriptEvent::Pointer { action: PointerAction::Down, .. }));
+
+    // Plain mouse events keep emitting untagged `Kind` variants.
+    let plain = parse_script(json!([{"t": 0.0, "type": "move", "x": 1.0, "y": 2.0}]));
+    assert!(matches!(plain[0].kind, Kind::Move));
+
+    // Invalid telemetry / samples payloads are rejected cleanly.
+    assert!(try_parse_script(json!([{"type": "move", "x": 0, "y": 0, "pointer": "stylus"}])).is_err());
+    assert!(try_parse_script(json!([{"type": "move", "x": 0, "y": 0, "pressure": "high"}])).is_err());
+    assert!(try_parse_script(json!([{"type": "move", "x": 0, "y": 0, "eraser": 1}])).is_err());
+    assert!(try_parse_script(json!([{"type": "move", "x": 0, "y": 0, "pointer_id": -1}])).is_err());
+    assert!(try_parse_script(json!([{"type": "move", "x": 0, "y": 0, "samples": []}])).is_err());
+    assert!(try_parse_script(json!([{"type": "move", "x": 0, "y": 0, "samples": [1]}])).is_err());
+    assert!(crate::tooling::script::try_parse_script_bounded(
+        json!([{"type": "move", "samples": [{"x": 1, "y": 1}, {"x": 2, "y": 2}, {"x": 3, "y": 3}]}]),
+        Some(2),
+        false,
+    ).is_err());
+
+    let mut rt = Runtime::new(State::default(), view, (200.0, 200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let views_after_init = rt.state.views.get();
+
+    // Deliver the pen down + 4-sample burst within a single 16.6 ms display frame.
+    let mut last_down = (0.0, 0.0);
+    let mut drag_target = None;
+    for ev in &script[..6] {
+        let (core, mut app) = rt.split_mut();
+        let at = crate::tooling::script_point(core, ev, last_down, &mut drag_target).unwrap();
+        assert!(script_input_at(core, &mut app, &ev.kind, at, Some(ev.t)));
+        if ev.kind.is_down() { last_down = at; }
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.get(), views_after_init, "live_only pen burst must not rebuild view");
+
+    let down = rt.state.samples[0];
+    assert_eq!((down.phase, down.pointer_kind(), down.pointer_id(), down.touch()), (Phase::Down, PointerKind::Pen, 9, false));
+    let dm = down.metrics().expect("down metrics");
+    assert_eq!((dm.pressure, dm.tilt_x, dm.tilt_y, dm.twist, dm.tangential_pressure, dm.eraser, dm.barrel),
+        (Some(0.25), 10.0, -5.0, 315.0, Some(0.5), false, true));
+
+    let moves: Vec<_> = rt.state.samples.iter().filter(|d| d.phase == Phase::Move).collect();
+    assert_eq!(moves.len(), 4, "all 4 coalesced burst samples must arrive in order");
+    let pressures: Vec<_> = moves.iter().map(|d| d.metrics().and_then(|m| m.pressure)).collect();
+    assert_eq!(pressures, vec![Some(0.4), Some(0.6), Some(0.85), Some(1.0)]);
+    assert_eq!(moves[0].metrics().unwrap().tilt_x, 12.0);
+    assert_eq!(moves[3].metrics().unwrap().twist, 45.0);
+
+    // Finish the pen stroke and replay the eraser stroke.
+    for ev in &script[6..] {
+        let (core, mut app) = rt.split_mut();
+        let at = crate::tooling::script_point(core, ev, last_down, &mut drag_target).unwrap();
+        assert!(script_input_at(core, &mut app, &ev.kind, at, Some(ev.t)));
+        if ev.kind.is_down() { last_down = at; }
+    }
+    rt.frame(1.0 / 60.0);
+    let eraser_down = rt.state.samples.iter().find(|d| d.pointer_id() == 10 && d.phase == Phase::Down).expect("eraser down");
+    assert_eq!(eraser_down.pointer_kind(), PointerKind::Pen);
+    assert!(eraser_down.metrics().unwrap().eraser);
+    assert_eq!(eraser_down.metrics().unwrap().pressure, Some(0.7));
+}
