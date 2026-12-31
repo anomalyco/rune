@@ -327,6 +327,9 @@ impl Host {
         // (`hand_over_if_done`). Named here, the hand-over frame's own prepare would start the
         // warm worker, and while the GPU finishes that frame nothing is prepared: a frame it is
         // slow to finish would read to the worker as a window at rest.
+        if let Some(bytes) = self.layer_cache_budget {
+            renderer.set_cache_budget(bytes);
+        }
         if !matches!(w.native.mode, SurfaceMode::HandingOver { .. }) {
             renderer.core.set_prewarm_effects_if_hooked(crate::window::surface::setup::host_prewarm_effects(
                 self.prewarm_effects,

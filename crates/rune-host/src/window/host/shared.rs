@@ -23,6 +23,7 @@ use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
     #[doc(hidden)] pub vsync: bool,
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     #[doc(hidden)] pub retain_large_damage: bool,
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     #[doc(hidden)] pub ambient_period: Option<std::time::Duration>,
     #[doc(hidden)] pub unfocused_period: Option<std::time::Duration>,
     #[doc(hidden)] pub rest_after: std::time::Duration,
@@ -36,6 +37,7 @@ struct SharedFrameConfigInput {
     vsync: Option<bool>,
     present_mode: Option<rune_gpu::PresentMode>,
     retain_large_damage: Option<bool>,
+    layer_cache_budget: Option<u64>,
     ambient_period: Option<Option<std::time::Duration>>,
     unfocused_period: Option<Option<std::time::Duration>>,
     rest_after: Option<std::time::Duration>,
@@ -54,6 +56,7 @@ struct SharedFrameConfigCore {
     vsync: bool,
     present_mode: Option<rune_gpu::PresentMode>,
     retain_large_damage: bool,
+    layer_cache_budget: Option<u64>,
     ambient_period: Option<std::time::Duration>,
     unfocused_period: Option<std::time::Duration>,
     rest_after: std::time::Duration,
@@ -137,6 +140,7 @@ fn build_shared_frame_config_core(
         (None, None) => (defaults.vsync, defaults.present_mode),
     };
     let retain_large_damage = input.retain_large_damage.unwrap_or(defaults.retain_large_damage);
+    let layer_cache_budget = input.layer_cache_budget.or(defaults.layer_cache_budget);
     let ambient_period = input.ambient_period.unwrap_or(defaults.ambient_period);
     let unfocused_period = input.unfocused_period.unwrap_or(defaults.unfocused_period);
     let rest_after = input
@@ -173,6 +177,7 @@ fn build_shared_frame_config_core(
         vsync,
         present_mode,
         retain_large_damage,
+        layer_cache_budget,
         ambient_period,
         unfocused_period,
         rest_after,
@@ -230,6 +235,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
         vsync,
         present_mode,
         retain_large_damage,
+        layer_cache_budget,
         ambient_period,
         unfocused_period,
         rest_after,
@@ -303,6 +309,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             vsync,
             present_mode,
             retain_large_damage,
+            layer_cache_budget,
             native_handle: prep.native_handle,
             hooks,
             on_frame_encoded,
@@ -362,6 +369,7 @@ fn take_shared_frame_config_parts<S: 'static>(
             vsync: spec.vsync,
             present_mode: spec.present_mode,
             retain_large_damage: spec.retain_large_damage,
+            layer_cache_budget: spec.layer_cache_budget,
             ambient_period: spec.ambient_period,
             unfocused_period: spec.unfocused_period,
             rest_after: spec.rest_after,
@@ -391,6 +399,7 @@ fn take_shared_frame_config_parts<S: 'static>(
         vsync: core.vsync,
         present_mode: core.present_mode,
         retain_large_damage: core.retain_large_damage,
+        layer_cache_budget: core.layer_cache_budget,
         ambient_period: core.ambient_period,
         unfocused_period: core.unfocused_period,
         rest_after: core.rest_after,

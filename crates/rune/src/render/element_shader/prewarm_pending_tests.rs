@@ -471,6 +471,7 @@ fn gpu_build_renderer_and_overlay_prewarm_shaders_warm_shared_cache_for_first_fr
         vsync: true,
         present_mode: None,
         retain_large_damage: false,
+        layer_cache_budget: None,
         frame_latency: 2,
         prewarm_effects: crate::PrewarmEffects::NONE,
         prewarm_shaders: &specs,

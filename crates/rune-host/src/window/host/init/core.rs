@@ -204,6 +204,7 @@ pub(super) struct WindowHostConfig {
     pub(super) vsync: bool,
     pub(super) present_mode: Option<rune_gpu::PresentMode>,
     pub(super) retain_large_damage: bool,
+    pub(super) layer_cache_budget: Option<u64>,
     #[cfg(any(
         target_os = "macos",
         target_os = "windows",
@@ -452,6 +453,7 @@ pub(super) fn finish_window_host(
             vsync: cfg.vsync,
             present_mode: cfg.present_mode,
             retain_large_damage: cfg.retain_large_damage,
+            layer_cache_budget: cfg.layer_cache_budget,
             native_handle: prep.base.native_handle,
             hooks: prep.hooks,
             on_frame_encoded: finish.on_frame_encoded,

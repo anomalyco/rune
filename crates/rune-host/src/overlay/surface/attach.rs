@@ -161,6 +161,7 @@ impl OverlayCore {
             vsync: self.vsync,
             present_mode: self.present_mode,
             retain_large_damage: self.retain_large_damage,
+            layer_cache_budget: self.layer_cache_budget,
             frame_latency: backing.window().map_or_else(
                 || crate::window::frame_latency(self.frame_latency),
                 |w| crate::window::window_frame_latency(self.frame_latency, w),

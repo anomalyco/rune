@@ -651,6 +651,8 @@ impl<S: 'static> WindowSpec<S> {
         present_mode(mode: rune_gpu::PresentMode);
         /// Opts into retaining partial-damage backing above Apple Silicon's `8 MiB` cap, like [`App::retain_large_damage`].
         retain_large_damage(enabled: bool);
+        /// Sets the `El::cache` offscreen GPU layer budget in bytes, like [`App::layer_cache_budget`].
+        layer_cache_budget(bytes: u64);
         /// Keep this window's layout reads across launches, like `App::layout_seed`.
         layout_seed(seed: Option<crate::LayoutSeed>, keep: impl FnMut(crate::LayoutSeed) + 'static);
         /// Render this window on an app-owned `Gpu`, like [`App::with_gpu`].

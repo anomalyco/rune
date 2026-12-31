@@ -121,6 +121,8 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     /// Per-window opt-in lifting Apple Silicon's default `8 MiB` retained-damage cap.
     #[doc(hidden)] pub retain_large_damage: bool,
+    /// Optional per-window `El::cache` offscreen layer budget override in bytes.
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     #[doc(hidden)] pub applied_theme: Option<winit::window::Theme>,
     #[doc(hidden)] pub native_handle: WindowHandle,

@@ -293,6 +293,8 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub retain_large_damage: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     #[doc(hidden)] pub gpu: Option<crate::render::Gpu>,
     #[doc(hidden)] pub compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     #[doc(hidden)] pub window_options: crate::WindowOptions,
@@ -462,6 +464,7 @@ impl<S: 'static> App<S> {
             vsync: true,
             present_mode: None,
             retain_large_damage: false,
+            layer_cache_budget: None,
             gpu: None,
             compositor: None,
             window_options: crate::WindowOptions::default(),

@@ -174,6 +174,7 @@ struct OverlayCoreConfig {
     vsync: bool,
     present_mode: Option<rune_gpu::PresentMode>,
     retain_large_damage: bool,
+    layer_cache_budget: Option<u64>,
     keyboard_dispatch: crate::KeyboardDispatch,
     pointer_dispatch: crate::PointerDispatch,
     on_materials: Option<crate::window::shell_hooks::OnMaterials>,
@@ -277,6 +278,7 @@ fn build_overlay_core(
     core.vsync = cfg.vsync;
     core.present_mode = cfg.present_mode;
     core.retain_large_damage = cfg.retain_large_damage;
+    core.layer_cache_budget = cfg.layer_cache_budget;
     core.keyboard_dispatch = cfg.keyboard_dispatch;
     core.pointer_dispatch = cfg.pointer_dispatch;
     core.on_materials = cfg.on_materials;
@@ -341,6 +343,7 @@ fn build_overlay_core(
         vsync,
         present_mode,
         retain_large_damage,
+        layer_cache_budget,
         keyboard_dispatch,
         pointer_dispatch,
         on_materials,
@@ -418,6 +421,7 @@ fn build_overlay_core(
             vsync,
             present_mode,
             retain_large_damage,
+            layer_cache_budget,
             keyboard_dispatch,
             pointer_dispatch,
             on_materials,
