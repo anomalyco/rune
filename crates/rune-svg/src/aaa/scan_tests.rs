@@ -1,0 +1,303 @@
+use crate::aaa::scan::{RenderPlan, ScanScratch, rasterize_segments};
+use crate::aaa::{Mask, Scratch};
+use crate::geom::{Cap, Command, Fill, Format, Join, Origin, Placement, Point};
+use crate::path_stroke::Stroke;
+
+fn rect_cmds(x0: f32, y0: f32, x1: f32, y1: f32) -> [Command; 5] {
+    [
+        Command::MoveTo(Point::new(x0, y0)),
+        Command::LineTo(Point::new(x1, y0)),
+        Command::LineTo(Point::new(x1, y1)),
+        Command::LineTo(Point::new(x0, y1)),
+        Command::Close,
+    ]
+}
+
+fn sample_polyline(points: usize, width: f32, height: f32) -> Vec<Command> {
+    let mid = height * 0.5;
+    let amp = height * 0.45;
+    (0..points)
+        .map(|i| {
+            let t = i as f32;
+            let x = width * t / points as f32;
+            let y = mid + amp * (t * 1.37).sin() * (t * 0.83).cos();
+            let p = Point::new(x, y);
+            if i == 0 {
+                Command::MoveTo(p)
+            } else {
+                Command::LineTo(p)
+            }
+        })
+        .collect()
+}
+
+/// Independent supersampled reference for a single row of closed segments.
+fn supersample_row(segs: &[[f32; 4]], width: usize, fill: Fill, sub_y: usize) -> Vec<u8> {
+    let mut accum = vec![0.0f64; width];
+    let mut xs: Vec<(f64, i32)> = Vec::new();
+    for sy in 0..sub_y {
+        let y = (sy as f64 + 0.5) / sub_y as f64;
+        xs.clear();
+        for &[x0, y0, x1, y1] in segs {
+            let (x0, y0, x1, y1) = (f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
+            let (ax, ay, bx, by, dir) = if y0 < y1 {
+                (x0, y0, x1, y1, 1)
+            } else if y1 < y0 {
+                (x1, y1, x0, y0, -1)
+            } else {
+                continue;
+            };
+            if ay <= y && y < by {
+                let x = ax + (y - ay) * (bx - ax) / (by - ay);
+                xs.push((x, dir));
+            }
+        }
+        xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut winding = 0i32;
+        let mut inside = false;
+        let mut left = 0.0f64;
+        for &(x, dir) in &xs {
+            winding += dir;
+            let now = match fill {
+                Fill::NonZero => winding != 0,
+                Fill::EvenOdd => (winding & 1) != 0,
+            };
+            if !inside && now {
+                inside = true;
+                left = x;
+            } else if inside && !now {
+                inside = false;
+                let lo = left.max(0.0);
+                let hi = x.min(width as f64);
+                if hi > lo {
+                    let i0 = lo.floor() as usize;
+                    let i1 = (hi.ceil() as usize).min(width);
+                    for (ix, cell) in accum[i0..i1].iter_mut().enumerate() {
+                        let px0 = (i0 + ix) as f64;
+                        let px1 = px0 + 1.0;
+                        *cell += (hi.min(px1) - lo.max(px0)).max(0.0);
+                    }
+                }
+            }
+        }
+    }
+    accum
+        .into_iter()
+        .map(|v| ((v / sub_y as f64).clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+        .collect()
+}
+
+fn push_rect_segs(out: &mut Vec<[f32; 4]>, x0: f32, y0: f32, x1: f32, y1: f32) {
+    out.push([x0, y0, x0, y1]);
+    out.push([x1, y1, x1, y0]);
+}
+
+fn row_plan(width: u32, fill: Fill) -> RenderPlan {
+    RenderPlan {
+        placement: Placement {
+            left: 0,
+            top: 0,
+            width,
+            height: 1,
+        },
+        format: Format::Alpha,
+        origin: Origin::TopLeft,
+        fill,
+        shift_x: 0.0,
+        shift_y: 0.0,
+        crisp_edges: false,
+        embolden_aux: false,
+        cell_accumulation: false,
+    }
+}
+
+#[test]
+fn disjoint_partial_row_shapes_inside_outer_span_preserve_winding() {
+    // An outer full-row rectangle keeps base_winding = 1 across many disjoint inner partial-row
+    // rectangles and crossing diamonds, plus a wide partial-row rectangle whose left and right
+    // edges sit far apart and must stay grouped until their interior Y delta cancels.
+    let width = 64usize;
+    let mut segs = Vec::new();
+    push_rect_segs(&mut segs, 1.25, 0.0, 62.75, 1.0);
+    for i in 0..10 {
+        let x = 4.0 + i as f32 * 5.0;
+        let y0 = 0.1 + (i % 3) as f32 * 0.15;
+        let y1 = y0 + 0.4;
+        push_rect_segs(&mut segs, x, y0, x + 2.5, y1);
+    }
+    // Wide partial-row span straddling several inner rectangles.
+    push_rect_segs(&mut segs, 10.5, 0.25, 42.5, 0.75);
+    // Overlapping same-pixel disjoint edges (x = 56.2 and x = 56.7).
+    push_rect_segs(&mut segs, 56.2, 0.0, 56.7, 1.0);
+
+    let mut scan = ScanScratch::default();
+    for fill in [Fill::NonZero, Fill::EvenOdd] {
+        let mut out = vec![0u8; width];
+        rasterize_segments(&segs, &row_plan(width as u32, fill), &mut scan, &mut out, None);
+        let expected = supersample_row(&segs, width, fill, 256);
+        for (x, (&got, &exp)) in out.iter().zip(&expected).enumerate() {
+            assert!(
+                got.abs_diff(exp) <= 1,
+                "fill={fill:?} x={x}: got {got}, expected {exp}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dense_overlapping_group_matches_supersampled_winding_without_leaking() {
+    // 80 overlapping partial-row rectangles with distinct interior Y endpoints force the dense
+    // uniform-slab fallback, flanked by an outer full-row span and a clean trailing edge to
+    // verify winding does not leak past the dense group.
+    let width = 48usize;
+    let mut segs = Vec::new();
+    push_rect_segs(&mut segs, 2.0, 0.0, 44.0, 1.0);
+    for i in 0..80 {
+        let x0 = 6.0 + (i % 16) as f32 * 1.25;
+        let x1 = x0 + 8.0;
+        let y0 = 0.02 + (i as f32) * 0.005;
+        let y1 = 0.55 + (i as f32) * 0.005;
+        push_rect_segs(&mut segs, x0, y0, x1, y1);
+    }
+    // Also add a shallow partial-row triangle inside the dense group so clamping to [ay, by]
+    // is exercised instead of extrapolating outside the edge.
+    segs.push([10.0, 0.40, 30.0, 0.43]);
+    segs.push([30.0, 0.43, 10.0, 0.46]);
+    segs.push([10.0, 0.46, 10.0, 0.40]);
+
+    let mut scan = ScanScratch::default();
+    for fill in [Fill::NonZero, Fill::EvenOdd] {
+        let mut out = vec![0u8; width];
+        rasterize_segments(&segs, &row_plan(width as u32, fill), &mut scan, &mut out, None);
+        let expected = supersample_row(&segs, width, fill, 256);
+        // Outside the outer rectangle must be strictly zero (no leaked coverage).
+        assert_eq!(&out[..2], &[0, 0], "fill={fill:?} left margin");
+        assert_eq!(&out[44..], &[0, 0, 0, 0], "fill={fill:?} right margin");
+        // Between the dense group and the outer right edge, coverage must stay solid 255.
+        assert!(
+            out[34..44].iter().all(|&v| v == 255),
+            "fill={fill:?} trailing span: {:?}",
+            &out[34..44]
+        );
+        let mean_err: f64 = out
+            .iter()
+            .zip(&expected)
+            .map(|(&g, &e)| f64::from(g.abs_diff(e)))
+            .sum::<f64>()
+            / width as f64;
+        assert!(mean_err <= 8.0, "fill={fill:?} mean_err={mean_err:.2}");
+    }
+}
+
+#[test]
+fn many_disjoint_partial_rects_sharing_one_row_stay_exact() {
+    // 200 disjoint partial-row rectangles with distinct Y endpoints share one row; because each
+    // forms its own small x-group, every rectangle stays on the exact analytic path.
+    let width = 800usize;
+    let mut cmds = Vec::new();
+    for i in 0..200 {
+        let x0 = i as f32 * 4.0 + 0.5;
+        let y0 = 0.05 + (i as f32 / 200.0) * 0.4;
+        let y1 = y0 + 0.5;
+        cmds.extend_from_slice(&rect_cmds(x0, y0, x0 + 2.0, y1));
+    }
+    let (out, placement) = Mask::new(&cmds).size(width as u32, 1).render();
+    assert_eq!(placement.width, width as u32);
+    for i in 0..200 {
+        let base = i * 4;
+        // Each rect has height 0.5, spanning [base+0.5, base+2.5]:
+        // pixel base = 0.25, base+1 = 0.5, base+2 = 0.25, base+3 = 0.
+        assert!(out[base].abs_diff(64) <= 1, "i={i} left={}", out[base]);
+        assert!(out[base + 1].abs_diff(128) <= 1, "i={i} mid={}", out[base + 1]);
+        assert!(out[base + 2].abs_diff(64) <= 1, "i={i} right={}", out[base + 2]);
+        assert_eq!(out[base + 3], 0, "i={i} gap={}", out[base + 3]);
+    }
+}
+
+#[test]
+fn stroked_512_point_polyline_renders_consistently_with_reused_scratch() {
+    let path = sample_polyline(512, 400.0, 120.0);
+    let mut scratch = Scratch::new();
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    for join in [Join::Round, Join::Bevel] {
+        let stroke = Stroke {
+            width: 2.0,
+            cap: Cap::Square,
+            join,
+            ..Default::default()
+        };
+        let p1 = Mask::with_scratch(&path, &mut scratch)
+            .style(&stroke)
+            .size(400, 120)
+            .render_into_vec(&mut first);
+        let p2 = Mask::with_scratch(&path, &mut scratch)
+            .style(&stroke)
+            .size(400, 120)
+            .render_into_vec(&mut second);
+        assert_eq!(p1, p2);
+        assert_eq!(first.len(), 400 * 120);
+        assert_eq!(first, second, "join={join:?} scratch reuse mismatch");
+        assert!(first.contains(&255), "join={join:?} expected solid stroke pixels");
+        assert!(first.contains(&0), "join={join:?} expected uncovered background pixels");
+        // Verify top and bottom margins stay empty (waveform stays within [6, 114] +/- 1px).
+        assert!(first[..400].iter().all(|&v| v == 0), "join={join:?} top row not empty");
+        assert!(
+            first[119 * 400..].iter().all(|&v| v == 0),
+            "join={join:?} bottom row not empty"
+        );
+    }
+}
+
+#[test]
+fn open_y_overflow_and_offscreen_right_edges_match_reference() {
+    // 40 nested partial-row rectangles exceed MAX_OPEN_Y (32) at the center, while extra
+    // canceling edges past the right edge of the mask should be skipped without affecting output.
+    let width = 100usize;
+    let mut segs = Vec::new();
+    for i in 0..40 {
+        let x0 = 2.0 + i as f32;
+        let x1 = 98.0 - i as f32;
+        let y0 = 0.01 * (i + 1) as f32;
+        let y1 = 1.0 - 0.01 * (i + 1) as f32;
+        push_rect_segs(&mut segs, x0, y0, x1, y1);
+    }
+    for i in 0..20 {
+        let x = 120.0 + i as f32 * 2.0;
+        push_rect_segs(&mut segs, x, 0.2, x + 1.0, 0.8);
+    }
+    let mut scan = ScanScratch::default();
+    let mut out = vec![0u8; width];
+    rasterize_segments(&segs, &row_plan(width as u32, Fill::NonZero), &mut scan, &mut out, None);
+    let expected = supersample_row(&segs, width, Fill::NonZero, 256);
+    assert_eq!(&out[..2], &[0, 0]);
+    assert_eq!(&out[98..], &[0, 0]);
+    for (x, (&got, &exp)) in out.iter().zip(&expected).enumerate() {
+        assert!(got.abs_diff(exp) <= 16, "x={x}: got {got}, expected {exp}");
+    }
+}
+
+#[test]
+fn subpixel_mask_with_many_row_edges_matches_fresh_scratch() {
+    let mut cmds = Vec::new();
+    cmds.extend_from_slice(&rect_cmds(1.0, 0.0, 30.0, 2.0));
+    for i in 0..12 {
+        let x = 2.0 + i as f32 * 2.2;
+        cmds.extend_from_slice(&rect_cmds(x, 0.2, x + 1.1, 0.8));
+    }
+    let mut scratch = Scratch::new();
+    for fill in [Fill::NonZero, Fill::EvenOdd] {
+        let (a, pa) = Mask::with_scratch(&cmds, &mut scratch)
+            .style(fill)
+            .format(Format::Subpixel)
+            .size(32, 2)
+            .render();
+        let (b, pb) = Mask::new(&cmds)
+            .style(fill)
+            .format(Format::Subpixel)
+            .size(32, 2)
+            .render();
+        assert_eq!(pa, pb);
+        assert_eq!(a, b);
+    }
+}

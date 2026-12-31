@@ -1,0 +1,1 @@
+- Speed up `rune_svg::Mask` scan conversion on rows shared by many edges (such as dense stroked polylines and waveforms) by splitting each row into x-disjoint, constant-winding edge groups and capping dense overlapping groups at 16 uniform sub-rows, keeping `NonZero` and `EvenOdd` winding resolution intact while avoiding quadratic per-row slab work.

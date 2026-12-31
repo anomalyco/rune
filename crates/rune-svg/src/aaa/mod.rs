@@ -24,6 +24,8 @@ mod raster;
 #[cfg(test)]
 mod raster_tests;
 mod scan;
+#[cfg(test)]
+mod scan_tests;
 
 pub use crate::geom::{Cap, Command, Fill, Format, Join, Origin, Placement, Point, Transform, Vector};
 pub use raster::{Mask, Scratch, Style};

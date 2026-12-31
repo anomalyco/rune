@@ -6,8 +6,17 @@ use rune_core::sort::{f32_sort_key, small_sort_unstable_by};
 use crate::geom::{Fill, Format, Origin, Placement};
 /// Cap on distinct Y-crossing events per pixel row to bound pathological self-intersections.
 const MAX_ROW_Y_EVENTS: usize = 64;
-/// Cap on backward active-edge crossing probes per pixel row to bound worst-case `O(n^2)` scans.
+/// Cap on backward active-edge crossing probes per x-group to bound worst-case `O(n^2)` scans.
 const MAX_ROW_CROSSING_PROBES: usize = 4_096;
+/// Inline capacity for unmatched interior edge-endpoint Y heights while splitting a row into
+/// winding-independent x-groups. Overflowing keeps the remainder of the row in one group.
+const MAX_OPEN_Y: usize = 32;
+/// Uniform sub-row count used when a single overlapping x-group has too many edges and Y slabs
+/// to resolve every slab analytically. Power of two so `1 / N` is exact in `f32`.
+const DENSE_GROUP_SLABS: usize = 16;
+/// Product `edges * slabs` above which a group with more than [`DENSE_GROUP_SLABS`] slabs falls
+/// back to [`DENSE_GROUP_SLABS`] uniform sub-rows, keeping dense rows `O(n log n)`.
+const MAX_EXACT_GROUP_WORK: usize = 1_024;
 /// Maximum scanline accumulator / subpixel coverage length kept inline on the stack before
 /// spilling to [`ScanScratch::row_accum`] / [`ScanScratch::row_cov`].
 pub(super) const STACK_ROW_ACCUM: usize = 256;
@@ -43,8 +52,8 @@ impl ClipEdge {
 #[derive(Copy, Clone, Debug)]
 struct RowEdge {
     edge_idx: u32,
-    x0: f32,
-    x1: f32,
+    x_min: f32,
+    x_max: f32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -208,6 +217,217 @@ fn add_edge_to_row(accum: &mut [f32], grid_w: usize, x_top: f32, x_bot: f32, sdy
     }
 }
 
+#[inline]
+fn fill_inside(fill: Fill, winding: i32) -> bool {
+    match fill {
+        Fill::NonZero => winding != 0,
+        Fill::EvenOdd => (winding & 1) != 0,
+    }
+}
+
+#[inline]
+fn record_open_y(
+    open_y: &mut [(u32, i32); MAX_OPEN_Y],
+    open_len: &mut usize,
+    overflow: &mut bool,
+    y: f32,
+    delta: i32,
+) {
+    if *overflow {
+        return;
+    }
+    let bits = y.to_bits();
+    for i in 0..*open_len {
+        if open_y[i].0 == bits {
+            open_y[i].1 += delta;
+            if open_y[i].1 == 0 {
+                *open_len -= 1;
+                open_y[i] = open_y[*open_len];
+            }
+            return;
+        }
+    }
+    if *open_len < MAX_OPEN_Y {
+        open_y[*open_len] = (bits, delta);
+        *open_len += 1;
+    } else {
+        *overflow = true;
+    }
+}
+
+fn sort_dedup_slab_ys(slab_ys: &mut Vec<f32>, row1_f: f32) {
+    small_sort_unstable_by(slab_ys, |&a, &b| f32_sort_key(a) < f32_sort_key(b));
+    let mut unique_len = 0usize;
+    for i in 0..slab_ys.len() {
+        let y = slab_ys[i];
+        if unique_len == 0 || y - slab_ys[unique_len - 1] > 1e-5 {
+            slab_ys[unique_len] = y;
+            unique_len += 1;
+        }
+    }
+    slab_ys.truncate(unique_len);
+    if let Some(last) = slab_ys.last_mut() {
+        *last = row1_f;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_row_group(
+    edges: &[ClipEdge],
+    group: &[RowEdge],
+    row_f: f32,
+    row1_f: f32,
+    fill: Fill,
+    base_winding: i32,
+    is_last_group: bool,
+    padded_grid_w: usize,
+    slab_ys: &mut Vec<f32>,
+    slab_edges: &mut Vec<SlabEdge>,
+    accum: &mut [f32],
+) {
+    slab_ys.clear();
+    slab_ys.push(row_f);
+    slab_ys.push(row1_f);
+    for re in group {
+        let e = edges[re.edge_idx as usize];
+        if e.ay > row_f && e.ay < row1_f {
+            slab_ys.push(e.ay);
+        }
+        if e.by > row_f && e.by < row1_f {
+            slab_ys.push(e.by);
+        }
+    }
+    if slab_ys.len() > 2 {
+        sort_dedup_slab_ys(slab_ys, row1_f);
+    }
+
+    let is_dense = |ys_len: usize| {
+        ys_len > DENSE_GROUP_SLABS + 1
+            && group.len().saturating_mul(ys_len - 1) > MAX_EXACT_GROUP_WORK
+    };
+    let mut use_uniform = is_dense(slab_ys.len());
+
+    if !use_uniform {
+        let mut max_x_max = f32::NEG_INFINITY;
+        let mut crossing_events = 0usize;
+        let mut probes = 0usize;
+        for j in 0..group.len() {
+            if crossing_events >= MAX_ROW_Y_EVENTS || probes >= MAX_ROW_CROSSING_PROBES {
+                break;
+            }
+            let rj = group[j];
+            if rj.x_min < max_x_max {
+                let ej = edges[rj.edge_idx as usize];
+                for i in (0..j).rev() {
+                    if probes >= MAX_ROW_CROSSING_PROBES {
+                        break;
+                    }
+                    probes += 1;
+                    let ri = group[i];
+                    if ri.x_max <= rj.x_min {
+                        continue;
+                    }
+                    let ei = edges[ri.edge_idx as usize];
+                    let y_lo = ei.ay.max(ej.ay).max(row_f);
+                    let y_hi = ei.by.min(ej.by).min(row1_f);
+                    if y_hi <= y_lo {
+                        continue;
+                    }
+                    let d_lo = ej.x_at(y_lo) - ei.x_at(y_lo);
+                    let d_hi = ej.x_at(y_hi) - ei.x_at(y_hi);
+                    if (d_lo < 0.0 && d_hi > 0.0) || (d_lo > 0.0 && d_hi < 0.0) {
+                        let y_x = y_lo + (d_lo / (d_lo - d_hi)) * (y_hi - y_lo);
+                        if y_x > y_lo && y_x < y_hi {
+                            slab_ys.push(y_x);
+                            crossing_events += 1;
+                            if crossing_events >= MAX_ROW_Y_EVENTS {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            max_x_max = max_x_max.max(rj.x_max);
+        }
+        if crossing_events > 0 {
+            sort_dedup_slab_ys(slab_ys, row1_f);
+            use_uniform = is_dense(slab_ys.len());
+        }
+    }
+
+    if use_uniform {
+        slab_ys.clear();
+        let step = 1.0 / DENSE_GROUP_SLABS as f32;
+        for i in 0..DENSE_GROUP_SLABS {
+            slab_ys.push(row_f + i as f32 * step);
+        }
+        slab_ys.push(row1_f);
+    }
+
+    let base_inside = fill_inside(fill, base_winding);
+    for s in 0..slab_ys.len().saturating_sub(1) {
+        let ya = slab_ys[s];
+        let yb = slab_ys[s + 1];
+        let dy = yb - ya;
+        if dy <= 1e-6 {
+            continue;
+        }
+        let ym = 0.5 * (ya + yb);
+        slab_edges.clear();
+        for re in group {
+            let e = edges[re.edge_idx as usize];
+            if e.ay <= ym && e.by > ym {
+                let (x_top, x_bot, x_mid) = if use_uniform {
+                    (e.x_at(ya.max(e.ay)), e.x_at(yb.min(e.by)), e.x_at(ym))
+                } else {
+                    let xt = e.x_at(ya);
+                    let xb = e.x_at(yb);
+                    (xt, xb, 0.5 * (xt + xb))
+                };
+                slab_edges.push(SlabEdge {
+                    x_top,
+                    x_bot,
+                    x_mid,
+                    dir: e.dir,
+                });
+            }
+        }
+        if slab_edges.is_empty() {
+            continue;
+        }
+        small_sort_unstable_by(slab_edges, |a, b| {
+            (f32_sort_key(a.x_mid), f32_sort_key(a.x_top))
+                < (f32_sort_key(b.x_mid), f32_sort_key(b.x_top))
+        });
+
+        let mut winding = base_winding;
+        let mut inside = base_inside;
+        let mut has_left = false;
+        let mut left_top = 0.0f32;
+        let mut left_bot = 0.0f32;
+        for se in slab_edges.iter() {
+            winding += i32::from(se.dir);
+            let now_inside = fill_inside(fill, winding);
+            if !inside && now_inside {
+                inside = true;
+                has_left = true;
+                left_top = se.x_top;
+                left_bot = se.x_bot;
+            } else if inside && !now_inside {
+                inside = false;
+                if has_left {
+                    add_edge_to_row(accum, padded_grid_w, left_top, left_bot, dy);
+                    has_left = false;
+                }
+                add_edge_to_row(accum, padded_grid_w, se.x_top, se.x_bot, -dy);
+            }
+        }
+        if has_left && !is_last_group {
+            add_edge_to_row(accum, padded_grid_w, left_top, left_bot, dy);
+        }
+    }
+}
+
 pub(super) fn rasterize_segments(
     segments: &[[f32; 4]],
     plan: &RenderPlan,
@@ -357,138 +577,115 @@ pub(super) fn rasterize_segments(
             continue;
         }
 
-        scan.slab_ys.clear();
-        scan.slab_ys.push(row_f);
-        scan.slab_ys.push(row1_f);
         scan.row_edges.clear();
+        let mut row_top_winding: i32 = 0;
+        let mut row_bot_winding: i32 = 0;
         for &idx in &scan.active {
             let e = scan.edges[idx as usize];
-            if e.ay > row_f && e.ay < row1_f {
-                scan.slab_ys.push(e.ay);
+            let ry0 = e.ay.max(row_f);
+            let ry1 = e.by.min(row1_f);
+            if ry1 <= ry0 {
+                continue;
             }
-            if e.by > row_f && e.by < row1_f {
-                scan.slab_ys.push(e.by);
+            if e.ay <= row_f {
+                row_top_winding += i32::from(e.dir);
             }
+            if e.by >= row1_f {
+                row_bot_winding += i32::from(e.dir);
+            }
+            let xa = e.x_at(ry0);
+            let xb = e.x_at(ry1);
+            let (x_min, x_max) = if xa <= xb { (xa, xb) } else { (xb, xa) };
             scan.row_edges.push(RowEdge {
                 edge_idx: idx,
-                x0: e.x_at(row_f),
-                x1: e.x_at(row1_f),
+                x_min,
+                x_max,
             });
         }
         small_sort_unstable_by(&mut scan.row_edges, |a, b| {
-            (f32_sort_key(a.x0), f32_sort_key(a.x1)) < (f32_sort_key(b.x0), f32_sort_key(b.x1))
+            (f32_sort_key(a.x_min), f32_sort_key(a.x_max))
+                < (f32_sort_key(b.x_min), f32_sort_key(b.x_max))
         });
-
-        let mut max_x1 = f32::NEG_INFINITY;
-        let mut crossing_events = 0usize;
-        let mut probes = 0usize;
-        for j in 0..scan.row_edges.len() {
-            if crossing_events >= MAX_ROW_Y_EVENTS || probes >= MAX_ROW_CROSSING_PROBES {
-                break;
-            }
-            let rj = scan.row_edges[j];
-            if rj.x1 < max_x1 {
-                let ej = scan.edges[rj.edge_idx as usize];
-                for i in (0..j).rev() {
-                    if probes >= MAX_ROW_CROSSING_PROBES {
-                        break;
-                    }
-                    probes += 1;
-                    let ri = scan.row_edges[i];
-                    if ri.x1 <= rj.x1 {
-                        continue;
-                    }
-                    let ei = scan.edges[ri.edge_idx as usize];
-                    let y_lo = ei.ay.max(ej.ay).max(row_f);
-                    let y_hi = ei.by.min(ej.by).min(row1_f);
-                    if y_hi <= y_lo {
-                        continue;
-                    }
-                    let denom = (ri.x1 - ri.x0) - (rj.x1 - rj.x0);
-                    if denom.abs() > 1e-7 {
-                        let t = (rj.x0 - ri.x0) / denom;
-                        let y_x = row_f + t;
-                        if y_x > y_lo && y_x < y_hi {
-                            scan.slab_ys.push(y_x);
-                            crossing_events += 1;
-                            if crossing_events >= MAX_ROW_Y_EVENTS {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            max_x1 = max_x1.max(rj.x1);
-        }
-
-        small_sort_unstable_by(&mut scan.slab_ys, |&a, &b| {
-            f32_sort_key(a) < f32_sort_key(b)
-        });
-        let mut unique_len = 0usize;
-        for i in 0..scan.slab_ys.len() {
-            let y = scan.slab_ys[i];
-            if unique_len == 0 || y - scan.slab_ys[unique_len - 1] > 1e-5 {
-                scan.slab_ys[unique_len] = y;
-                unique_len += 1;
-            }
-        }
-        scan.slab_ys.truncate(unique_len);
-        if let Some(last) = scan.slab_ys.last_mut() {
-            *last = row1_f;
-        }
 
         accum.fill(0.0);
 
-        for s in 0..scan.slab_ys.len().saturating_sub(1) {
-            let ya = scan.slab_ys[s];
-            let yb = scan.slab_ys[s + 1];
-            let dy = yb - ya;
-            if dy <= 1e-6 {
-                continue;
+        // Split the row into x-disjoint groups whose net winding is constant across `[row_f,
+        // row1_f]` so interior edge endpoints and crossings only slice their own group.
+        let grid_w_f = padded_grid_w as f32;
+        let row_balanced = row_top_winding == 0 && row_bot_winding == 0;
+        let n_edges = scan.row_edges.len();
+        let mut base_winding: i32 = 0;
+        let mut g_start = 0usize;
+        while g_start < n_edges {
+            if scan.row_edges[g_start].x_min >= grid_w_f {
+                break;
             }
-            let ym = 0.5 * (ya + yb);
-            scan.slab_edges.clear();
-            for &idx in &scan.active {
-                let e = scan.edges[idx as usize];
-                if e.ay <= ym && e.by >= ym {
-                    let x_top = e.x_at(ya);
-                    let x_bot = e.x_at(yb);
-                    scan.slab_edges.push(SlabEdge {
-                        x_top,
-                        x_bot,
-                        x_mid: 0.5 * (x_top + x_bot),
-                        dir: e.dir,
-                    });
+            let mut g_end = g_start;
+            let mut group_top_delta: i32 = 0;
+            if !row_balanced {
+                g_end = n_edges;
+            } else {
+                let mut group_x_max = f32::NEG_INFINITY;
+                let mut open_y = [(0u32, 0i32); MAX_OPEN_Y];
+                let mut open_len = 0usize;
+                let mut open_overflow = false;
+                while g_end < n_edges {
+                    let re = scan.row_edges[g_end];
+                    if g_end > g_start && re.x_min > group_x_max && open_len == 0 {
+                        break;
+                    }
+                    let e = scan.edges[re.edge_idx as usize];
+                    let dir = i32::from(e.dir);
+                    if e.ay <= row_f {
+                        group_top_delta += dir;
+                    } else {
+                        record_open_y(&mut open_y, &mut open_len, &mut open_overflow, e.ay, dir);
+                    }
+                    if e.by < row1_f {
+                        record_open_y(&mut open_y, &mut open_len, &mut open_overflow, e.by, -dir);
+                    }
+                    group_x_max = group_x_max.max(re.x_max);
+                    g_end += 1;
+                    if open_overflow {
+                        g_end = n_edges;
+                        break;
+                    }
                 }
             }
-            if scan.slab_edges.len() < 2 {
-                continue;
-            }
-            small_sort_unstable_by(&mut scan.slab_edges, |a, b| {
-                (f32_sort_key(a.x_mid), f32_sort_key(a.x_top))
-                    < (f32_sort_key(b.x_mid), f32_sort_key(b.x_top))
-            });
 
-            let mut winding: i32 = 0;
-            let mut inside = false;
-            let mut left_top = 0.0f32;
-            let mut left_bot = 0.0f32;
-            for se in &scan.slab_edges {
-                winding += i32::from(se.dir);
-                let now_inside = match plan.fill {
-                    Fill::NonZero => winding != 0,
-                    Fill::EvenOdd => (winding & 1) != 0,
-                };
-                if !inside && now_inside {
-                    inside = true;
-                    left_top = se.x_top;
-                    left_bot = se.x_bot;
-                } else if inside && !now_inside {
-                    inside = false;
-                    add_edge_to_row(accum, padded_grid_w, left_top, left_bot, dy);
-                    add_edge_to_row(accum, padded_grid_w, se.x_top, se.x_bot, -dy);
+            let is_last_group = g_end == n_edges;
+            let group = &scan.row_edges[g_start..g_end];
+            if group.len() == 1 {
+                let e = scan.edges[group[0].edge_idx as usize];
+                if e.ay <= row_f && e.by >= row1_f {
+                    let was_inside = fill_inside(plan.fill, base_winding);
+                    let next_winding = base_winding + i32::from(e.dir);
+                    let now_inside = fill_inside(plan.fill, next_winding);
+                    if was_inside != now_inside && (!now_inside || !is_last_group) {
+                        let sdy = if now_inside { 1.0 } else { -1.0 };
+                        add_edge_to_row(accum, padded_grid_w, e.x_at(row_f), e.x_at(row1_f), sdy);
+                    }
+                    base_winding = next_winding;
+                    g_start = g_end;
+                    continue;
                 }
             }
+
+            rasterize_row_group(
+                &scan.edges,
+                group,
+                row_f,
+                row1_f,
+                plan.fill,
+                base_winding,
+                is_last_group,
+                padded_grid_w,
+                &mut scan.slab_ys,
+                &mut scan.slab_edges,
+                accum,
+            );
+            base_winding += group_top_delta;
+            g_start = g_end;
         }
 
         if !subpixel {
