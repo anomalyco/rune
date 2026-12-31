@@ -11,6 +11,7 @@ use rune_core::fx::FxHashMap;
 
 use crate::WindowHandle;
 
+#[doc(hidden)] pub mod a11y;
 #[doc(hidden)] pub mod backend;
 mod clipboard;
 #[doc(hidden)] pub mod content;
@@ -180,6 +181,7 @@ pub struct PopupHost {
     notifications: VecDeque<PopupNotification>,
     actions: Option<PopupActionQueue>,
     clipboard: clipboard::HostClipboard,
+    #[cfg(any(test, feature = "test-hooks"))] a11y: a11y::HostA11y,
     pointer_focus: HostPointerFocus,
     retry: FrameRetryState,
     clock: PopupClock,
@@ -262,6 +264,7 @@ impl PopupHost {
             notifications: VecDeque::new(),
             actions: None,
             clipboard: clipboard::HostClipboard::default(),
+            #[cfg(any(test, feature = "test-hooks"))] a11y: a11y::HostA11y::default(),
             pointer_focus: HostPointerFocus::Outside,
             retry: FrameRetryState::Idle,
             clock: PopupClock::System,
@@ -671,7 +674,9 @@ impl PopupHost {
         let now = self.clock.now();
         let deferred = self.drain_backend_events(now);
         self.poll_clipboard(now);
+        self.poll_a11y_receive(now);
         self.flush_dirty_popups(&deferred, now);
+        self.sync_a11y();
         if !self.has_retryable_frames() {
             self.reset_frame_retry();
         }
@@ -779,20 +784,15 @@ impl PopupHost {
         self.apply_effects(id, effects, Some(deferred), now);
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)] pub fn content_motion_state(&self, id: PopupId) -> Option<PopupMotionState> {
-        self.entries
-            .get(&id)?
-            .content
-            .as_deref()
-            .map(PopupContent::motion_state)
-    }
 }
 
 impl Drop for PopupHost {
     fn drop(&mut self) {
         self.dismiss_all(PopupDismissReason::HostShutdown);
         for id in self.order.drain(..).rev() {
+            if let Some(c) = self.entries.get_mut(&id).and_then(|e| e.content.as_deref_mut()) {
+                c.detach_a11y();
+            }
             self.backend.as_mut().destroy(id);
         }
         self.entries.clear();

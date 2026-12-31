@@ -542,6 +542,17 @@ impl PopupBackend for MacPopupBackend {
         self.entries.get(&id).map_or(0.0, |e| e.shadow_insets)
     }
 
+    fn create_a11y_adapter(
+        &mut self,
+        id: PopupId,
+        wake: crate::Waker,
+    ) -> Option<crate::a11y_host::Adapter> {
+        if !NSThread::is_main_thread() {
+            return None;
+        }
+        self.entries.get(&id)?.panel.create_a11y_adapter(wake)
+    }
+
     fn destroy(&mut self, id: PopupId) {
         self.run_close_lifecycle(id);
     }

@@ -47,6 +47,7 @@ use super::{PendingFrameWait, PopupHost, PresentOutcome};
     last_clock: Option<Instant>,
     autofocus_applied: bool,
     clipboard: crate::clipboard::Client,
+    pub(super) a11y: super::a11y::PopupA11y,
 }
 
 impl PopupContent {
@@ -107,6 +108,7 @@ impl PopupContent {
             last_clock: None,
             autofocus_applied: false,
             clipboard: crate::clipboard::Client::default(),
+            a11y: super::a11y::PopupA11y::default(),
         }
     }
 
@@ -429,6 +431,16 @@ impl PopupContent {
             self.clipboard.flush_core(self.inner.core_mut());
         }
         self.clipboard.receive_core(self.inner.core_mut())
+    }
+
+    pub(super) fn a11y_and_core_mut(
+        &mut self,
+    ) -> (&mut super::a11y::PopupA11y, &mut RuntimeCore) {
+        (&mut self.a11y, self.inner.core_mut())
+    }
+
+    pub(super) fn detach_a11y(&mut self) {
+        self.a11y.detach(self.inner.core_mut());
     }
 
     #[doc(hidden)] pub fn core_mut(&mut self) -> &mut RuntimeCore {

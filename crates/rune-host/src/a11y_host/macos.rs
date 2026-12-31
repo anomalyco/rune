@@ -118,10 +118,15 @@ mod native {
         }
     }
 
+    enum HandlerDetach {
+        RuneView(u64),
+        Custom(Option<Box<dyn FnOnce()>>),
+    }
+
     #[doc(hidden)] pub struct Adapter {
         #[doc(hidden)] pub state: Rc<RefCell<AdapterState>>,
         #[doc(hidden)] pub view: Weak<NSView>,
-        handler_token: u64,
+        detach: HandlerDetach,
         #[doc(hidden)] pub shared: Arc<Shared>,
         #[doc(hidden)] pub direct_view_active: Arc<AtomicBool>,
         workspace_options_dirty: Arc<AtomicBool>,
@@ -296,8 +301,32 @@ mod native {
             actions: Actions,
         ) -> Option<Self> {
             let ns_view = window.ns_view()?;
+            Self::for_view_inner(&ns_view, activation, actions, |handler| {
+                window
+                    .set_a11y_view_handler(Some(handler))
+                    .map(HandlerDetach::RuneView)
+            })
+        }
+
+        #[doc(hidden)] pub fn for_view(
+            ns_view: &Retained<NSView>,
+            activation: Activation,
+            actions: Actions,
+            install: impl FnOnce(Rc<dyn MacosA11yViewHandler>) -> Option<Box<dyn FnOnce()>>,
+        ) -> Option<Self> {
+            Self::for_view_inner(ns_view, activation, actions, |handler| {
+                install(handler).map(|detach| HandlerDetach::Custom(Some(detach)))
+            })
+        }
+
+        fn for_view_inner(
+            ns_view: &Retained<NSView>,
+            activation: Activation,
+            actions: Actions,
+            install: impl FnOnce(Rc<dyn MacosA11yViewHandler>) -> Option<HandlerDetach>,
+        ) -> Option<Self> {
             let view_ptr = ns_view.as_ptr();
-            let view = Weak::from_retained(&ns_view);
+            let view = Weak::from_retained(ns_view);
             app::install();
             let shared = activation.0.clone();
             let (registration, direct_view_active) = app::register_window(&shared);
@@ -320,11 +349,11 @@ mod native {
             }));
             let handler: Rc<dyn MacosA11yViewHandler> =
                 Rc::new(RuneViewA11yHandler { state: Rc::clone(&state) });
-            let handler_token = window.set_a11y_view_handler(Some(handler))?;
+            let detach = install(handler)?;
             Some(Adapter {
                 state,
                 view,
-                handler_token,
+                detach,
                 shared,
                 direct_view_active,
                 workspace_options_dirty,
@@ -339,8 +368,17 @@ mod native {
 
     impl Drop for Adapter {
         fn drop(&mut self) {
-            if let Some(view) = self.view.load() {
-                winit::platform::macos::clear_a11y_view_handler(&view, self.handler_token);
+            match &mut self.detach {
+                HandlerDetach::RuneView(token) => {
+                    if let Some(view) = self.view.load() {
+                        winit::platform::macos::clear_a11y_view_handler(&view, *token);
+                    }
+                }
+                HandlerDetach::Custom(detach) => {
+                    if let Some(f) = detach.take() {
+                        f();
+                    }
+                }
             }
             let dropped = self
                 .state

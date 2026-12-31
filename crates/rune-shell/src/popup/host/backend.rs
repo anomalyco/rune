@@ -298,6 +298,15 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
     fn effective_shadow_insets(&self, _id: PopupId) -> f32 {
         0.0
     }
+    /// Creates an OS accessibility adapter for mapped popup `id`, waking the parent host with
+    /// `wake`. Callers must drop the returned adapter strictly before [`Self::destroy`].
+    fn create_a11y_adapter(
+        &mut self,
+        _id: PopupId,
+        _wake: crate::Waker,
+    ) -> Option<crate::a11y_host::Adapter> {
+        None
+    }
     fn destroy(&mut self, id: PopupId);
     fn drain_events(&mut self) -> Vec<BackendEvent>;
     fn shutdown(&mut self);

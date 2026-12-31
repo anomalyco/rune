@@ -396,10 +396,16 @@ pub(super) fn emit_win_events_unlocked(
     armed_due
 }
 
+enum HookDetach {
+    RuneWindow,
+    Custom(Option<Box<dyn FnOnce()>>),
+}
+
 #[doc(hidden)] pub struct Adapter {
     #[doc(hidden)] pub hwnd: isize,
     #[doc(hidden)] pub shared: Arc<SharedState>,
     #[doc(hidden)] pub win_events: Arc<Mutex<RootWinEventState>>,
+    detach: HookDetach,
 }
 
 struct A11yHook(Arc<SharedState>);
@@ -470,15 +476,41 @@ impl Adapter {
         actions: Actions,
     ) -> Option<Self> {
         let hwnd = window.win32_hwnd()?;
-        let shared = Arc::new(SharedState::new(hwnd, sample_focus(hwnd), activation, actions));
-        let hook: Rc<dyn Win32A11yHook> = Rc::new(A11yHook(Arc::clone(&shared)));
-        if !window.set_win32_a11y_hook(Some(hook)) {
+        Self::for_hwnd_inner(hwnd, activation, actions, |hook| {
+            window
+                .set_win32_a11y_hook(Some(hook))
+                .then_some(HookDetach::RuneWindow)
+        })
+    }
+
+    #[doc(hidden)] pub fn for_hwnd(
+        hwnd: isize,
+        activation: Activation,
+        actions: Actions,
+        install: impl FnOnce(Rc<dyn Win32A11yHook>) -> Option<Box<dyn FnOnce()>>,
+    ) -> Option<Self> {
+        if hwnd == 0 {
             return None;
         }
+        Self::for_hwnd_inner(hwnd, activation, actions, |hook| {
+            install(hook).map(|detach| HookDetach::Custom(Some(detach)))
+        })
+    }
+
+    fn for_hwnd_inner(
+        hwnd: isize,
+        activation: Activation,
+        actions: Actions,
+        install: impl FnOnce(Rc<dyn Win32A11yHook>) -> Option<HookDetach>,
+    ) -> Option<Self> {
+        let shared = Arc::new(SharedState::new(hwnd, sample_focus(hwnd), activation, actions));
+        let hook: Rc<dyn Win32A11yHook> = Rc::new(A11yHook(Arc::clone(&shared)));
+        let detach = install(hook)?;
         Some(Adapter {
             hwnd,
             shared,
             win_events: Arc::new(Mutex::new(RootWinEventState::default())),
+            detach,
         })
     }
 
@@ -639,7 +671,16 @@ impl TreeCommitTarget for Adapter {
 impl Drop for Adapter {
     fn drop(&mut self) {
         if !self.shared.destroyed.load(Ordering::Acquire) {
-            let _ = set_hwnd_a11y_hook(self.hwnd, None);
+            match &mut self.detach {
+                HookDetach::RuneWindow => {
+                    let _ = set_hwnd_a11y_hook(self.hwnd, None);
+                }
+                HookDetach::Custom(detach) => {
+                    if let Some(f) = detach.take() {
+                        f();
+                    }
+                }
+            }
         }
     }
 }

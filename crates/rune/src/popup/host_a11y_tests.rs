@@ -1,0 +1,326 @@
+//! Unit tests verifying `PopupHost` exposes mapped popup runtimes to accessibility adapters,
+//! forwards focus and bounds, executes incoming accessibility actions, schedules deferred sync
+//! deadlines, and detaches adapters strictly before native surface destruction (#13726).
+
+use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use rune_a11y::{Action, NodeId, Role, TreeId, TreeUpdate};
+
+use crate::a11y::{AccessibilityLink, ActionRequest};
+use crate::popup::host::a11y::MockPopupA11y;
+use crate::runtime::RuntimeCore;
+use crate::time::Instant;
+use crate::{Cx, El, Env, Runtime, Tx, Waker, el, text};
+
+use super::*;
+
+#[derive(Default)]
+struct A11yLog {
+    attached: Vec<PopupId>,
+    dropped_before_destroy: Vec<(PopupId, bool)>,
+    focus: Vec<(PopupId, bool)>,
+    bounds: Vec<(PopupId, [f64; 4])>,
+    updates: Vec<(PopupId, TreeUpdate)>,
+    pending_actions: Vec<(PopupId, ActionRequest)>,
+    deadline: Option<Instant>,
+    activate_on_attach: bool,
+}
+
+struct RecordingA11y {
+    id: PopupId,
+    link: AccessibilityLink,
+    log: Rc<RefCell<A11yLog>>,
+    backend_shared: Rc<RefCell<MockShared>>,
+}
+
+impl MockPopupA11y for RecordingA11y {
+    fn focus(&mut self, focused: bool) {
+        self.log.borrow_mut().focus.push((self.id, focused));
+    }
+
+    fn bounds(&mut self, _outer: [f64; 4], inner: [f64; 4]) {
+        self.log.borrow_mut().bounds.push((self.id, inner));
+    }
+
+    fn receive_core(&mut self, rt: &mut RuntimeCore, name: &str) -> bool {
+        let actions: Vec<ActionRequest> = {
+            let mut log = self.log.borrow_mut();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < log.pending_actions.len() {
+                if log.pending_actions[i].0 == self.id {
+                    out.push(log.pending_actions.remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        };
+        for req in actions {
+            self.link.queue_action(req);
+        }
+        self.link.receive_core(rt, name)
+    }
+
+    fn sync_core(&mut self, rt: &mut RuntimeCore) {
+        if let Some(update) = self.link.update(rt) {
+            self.log.borrow_mut().updates.push((self.id, update));
+        }
+    }
+
+    fn sync_deadline(&self) -> Option<Instant> {
+        self.log.borrow().deadline
+    }
+}
+
+impl Drop for RecordingA11y {
+    fn drop(&mut self) {
+        let already_destroyed = self
+            .backend_shared
+            .borrow()
+            .ops
+            .iter()
+            .any(|op| matches!(op, MockOp::Destroy(did) if *did == self.id));
+        self.log
+            .borrow_mut()
+            .dropped_before_destroy
+            .push((self.id, !already_destroyed));
+    }
+}
+
+fn install_recording_a11y(
+    host: &mut PopupHost,
+    shared: &Rc<RefCell<MockShared>>,
+    activate_on_attach: bool,
+) -> Rc<RefCell<A11yLog>> {
+    let log = Rc::new(RefCell::new(A11yLog {
+        activate_on_attach,
+        ..A11yLog::default()
+    }));
+    let log_cb = Rc::clone(&log);
+    let shared_cb = Rc::clone(shared);
+    host.set_a11y_factory_for_test(move |id: PopupId, wake: Waker| {
+        let activate = {
+            let mut l = log_cb.borrow_mut();
+            l.attached.push(id);
+            l.activate_on_attach
+        };
+        let link = AccessibilityLink::with_wake(wake);
+        if activate {
+            link.activate();
+        }
+        Some(Box::new(RecordingA11y {
+            id,
+            link,
+            log: Rc::clone(&log_cb),
+            backend_shared: Rc::clone(&shared_cb),
+        }))
+    });
+    log
+}
+
+fn find_node(
+    updates: &[(PopupId, TreeUpdate)],
+    id: PopupId,
+    role: Role,
+    label: &str,
+) -> Option<NodeId> {
+    updates
+        .iter()
+        .rev()
+        .filter(|(pid, _)| *pid == id)
+        .find_map(|(_, update)| {
+            update.nodes.iter().find_map(|(nid, node)| {
+                if node.role() != role {
+                    return None;
+                }
+                let direct = node.label() == Some(label);
+                let from_child_label = node.children().iter().any(|cid| {
+                    update.nodes.iter().any(|(other_id, child)| {
+                        other_id == cid
+                            && child.role() == Role::Label
+                            && child.value() == Some(label)
+                    })
+                });
+                (direct || from_child_label).then_some(*nid)
+            })
+        })
+}
+
+fn has_role(updates: &[(PopupId, TreeUpdate)], id: PopupId, role: Role) -> bool {
+    updates
+        .iter()
+        .filter(|(pid, _)| *pid == id)
+        .any(|(_, update)| update.nodes.iter().any(|(_, node)| node.role() == role))
+}
+
+#[test]
+fn popup_a11y_exposes_menu_forwards_focus_runs_action_and_detaches_before_destroy() {
+    struct State {
+        cuts: Rc<Cell<u32>>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full()
+            .h_full()
+            .role("menu")
+            .child(
+                el().key("Cut")
+                    .role("menuitem")
+                    .absolute(10.0, 10.0)
+                    .size(120.0, 30.0)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.cuts.set(s.cuts.get() + 1);
+                        tx.close_window();
+                    })
+                    .child(text("Cut")),
+            )
+    }
+
+    let (mut host, shared) = host_with_mock();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    host.set_clipboard_waker_for_test(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    let log = install_recording_a11y(&mut host, &shared, true);
+
+    let cuts = Rc::new(Cell::new(0));
+    let cuts_init = Rc::clone(&cuts);
+    let rect = PopupAnchorRect::new(20.0, 70.0, 200.0, 100.0);
+    let spec = PopupSpec::new(PopupPlacement::at_point(20.0, 70.0, (200.0, 100.0)));
+    let id = host
+        .open_stateful(&spec, move |_| State { cuts: cuts_init }, view)
+        .into_handle()
+        .expect("native popup")
+        .id();
+
+    // Not attached until the popup commits its first mapped frame.
+    let _ = host.poll_events();
+    assert!(log.borrow().attached.is_empty());
+
+    map_popup(&mut host, &shared, id, rect, 1);
+    assert_eq!(log.borrow().attached, vec![id]);
+    assert!(wakes.load(Ordering::SeqCst) >= 1, "activation must wake parent host");
+    assert_eq!(log.borrow().focus, vec![(id, false)]);
+    assert_eq!(log.borrow().bounds, vec![(id, [20.0, 70.0, 200.0, 100.0])]);
+    assert!(has_role(&log.borrow().updates, id, Role::Menu));
+    let cut_node = find_node(&log.borrow().updates, id, Role::MenuItem, "Cut")
+        .expect("menuitem 'Cut' must be published in popup accessibility tree");
+
+    // Focus transitions are forwarded and deduplicated across idle polls.
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::KeyboardFocus { id, focused: true });
+    let _ = host.poll_events();
+    let _ = host.poll_events();
+    assert_eq!(log.borrow().focus, vec![(id, false), (id, true)]);
+    assert_eq!(log.borrow().attached.len(), 1, "adapter attaches only once");
+
+    // Triggering an accessibility Click action invokes the menuitem's on_press and closes cleanly.
+    log.borrow_mut().pending_actions.push((
+        id,
+        ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: cut_node,
+            data: None,
+        },
+    ));
+    let notes = host.poll_events();
+    assert_eq!(cuts.get(), 1, "a11y Click must run popup menuitem handler");
+    assert!(
+        notes
+            .iter()
+            .any(|n| matches!(n, PopupNotification::Dismissed { id: did, .. } if *did == id)),
+        "tx.close_window inside a11y action must dismiss the popup"
+    );
+    assert_eq!(
+        log.borrow().dropped_before_destroy,
+        vec![(id, true)],
+        "a11y adapter must drop strictly before backend destroy"
+    );
+}
+
+#[test]
+fn popup_a11y_scales_nested_bounds_reattaches_on_runtime_replace_and_schedules_deadline() {
+    let (mut host, shared, clock) = host_with_mock_and_clock();
+    host.set_scale_factor(2.0);
+    let log = install_recording_a11y(&mut host, &shared, true);
+
+    let parent_rect = PopupAnchorRect::new(10.0, 20.0, 100.0, 80.0);
+    let parent_spec = PopupSpec::new(PopupPlacement::at_point(10.0, 20.0, (100.0, 80.0)));
+    let parent_id = host
+        .open_stateful(&parent_spec, |_| (), |_, _| el().role("menu"))
+        .into_handle()
+        .expect("parent popup")
+        .id();
+    map_popup(&mut host, &shared, parent_id, parent_rect, 1);
+
+    let child_rect = PopupAnchorRect::new(50.0, 15.0, 60.0, 40.0);
+    let child_spec = PopupSpec::new(PopupPlacement::at_point(50.0, 15.0, (60.0, 40.0)))
+        .parent(PopupParent::Popup(parent_id));
+    let child_id = host
+        .open_with(&child_spec, |_, _| el().role("menu"))
+        .into_handle()
+        .expect("child popup")
+        .id();
+    map_popup(&mut host, &shared, child_id, child_rect, 2);
+
+    assert_eq!(
+        log.borrow().bounds,
+        vec![
+            (parent_id, [20.0, 40.0, 200.0, 160.0]),
+            (child_id, [120.0, 70.0, 120.0, 80.0]),
+        ]
+    );
+
+    // Deferred a11y sync deadline folds into schedule_retry_wake.
+    log.borrow_mut().deadline = Some(clock.get() + Duration::from_millis(50));
+    let mut parent_rt = Runtime::new((), |_, _| el(), (100.0, 100.0), Env::new(true, 1.0));
+    parent_rt.frame(0.0);
+    let mut scheduled = None;
+    parent_rt.update(|_, tx| {
+        scheduled = host.schedule_retry_wake(tx);
+    });
+    let due = scheduled.expect("a11y sync deadline should schedule a wake");
+    assert!((due - 0.05).abs() < 1e-3, "unexpected wake deadline: {due}");
+
+    // Replacing a stateful popup's runtime via set_content drops the old adapter and attaches a
+    // fresh one for the new runtime.
+    assert!(host.set_content(parent_id, el().role("dialog").child(text("Replaced"))));
+    let _ = host.poll_events();
+    assert_eq!(
+        log.borrow()
+            .attached
+            .iter()
+            .filter(|&&pid| pid == parent_id)
+            .count(),
+        2
+    );
+    assert!(has_role(&log.borrow().updates, parent_id, Role::Dialog));
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+#[test]
+fn macos_popup_view_class_registers_public_nsaccessibility_methods() {
+    use rune_objc::{BOOL, from_objc_bool, msg_send, sel};
+
+    let cls = crate::popup::macos::panel::classes::popup_view_class();
+    for selector in [
+        sel!(isAccessibilityElement),
+        sel!(accessibilityChildren),
+        sel!(accessibilityFocusedUIElement),
+        sel!(accessibilityHitTest:),
+    ] {
+        // SAFETY: `cls` is a registered Objective-C `NSView` subclass; `instancesRespondToSelector:`
+        // is a read-only `NSObject` class query.
+        let ok: BOOL = unsafe { msg_send![cls, instancesRespondToSelector: selector] };
+        assert!(from_objc_bool(ok), "RunePopupView must respond to {selector:?}");
+    }
+}
