@@ -74,6 +74,7 @@ rune-staging = { workspace = true }
 
 [dev-dependencies]
 rune-gpu = { workspace = true, features = ["test-shader-archives"] }
+rune-image = { workspace = true, features = ["runtime"] }
 rune-media-surface = { workspace = true, features = ["test-hooks"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
