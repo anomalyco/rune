@@ -412,11 +412,14 @@ pub(super) fn apply_event(
     event: Event<'_>,
 ) -> Effects<Effect> {
     let is_stream = matches!(event, Event::StreamFrame { .. });
+    let verifying = cfg!(debug_assertions) && rune::memo::is_verifying();
     let slot = latch_slot();
     let mut guard = slot.borrow_mut();
-    let mut st = guard.entries.get(&key).cloned().unwrap_or_default();
+    let mut st = (if verifying { guard.entries.peek(&key) } else { guard.entries.get(&key) })
+        .cloned()
+        .unwrap_or_default();
     let effects = step(&mut st, event);
-    if matches!(st, State::Empty) {
+    if verifying || matches!(st, State::Empty) {
         return effects;
     }
     let extra = match &st {
@@ -455,9 +458,10 @@ pub(in crate::markdown) fn advance_settled_doc(doc_id: u64, text_w: f32, pw: f32
     if !HAS_ANY_END_FIRST.load(Ordering::Relaxed) || rune::current_runtime_id() == 0 {
         return 0;
     }
+    let verifying = cfg!(debug_assertions) && rune::memo::is_verifying();
     let slot = latch_slot();
     let mut guard = slot.borrow_mut();
-    let Some(mut doc) = guard.by_doc.get(&doc_id).cloned() else {
+    let Some(mut doc) = (if verifying { guard.by_doc.peek(&doc_id) } else { guard.by_doc.get(&doc_id) }).cloned() else {
         return 0;
     };
     let had_stream_blocks = !doc.stream_blocks.is_empty();
@@ -470,7 +474,7 @@ pub(in crate::markdown) fn advance_settled_doc(doc_id: u64, text_w: f32, pw: f32
     let orig_len = doc.keys.len();
     let mut kept = Vec::with_capacity(orig_len);
     for key in doc.keys {
-        let Some(st) = guard.entries.get(&key).cloned() else {
+        let Some(st) = (if verifying { guard.entries.peek(&key) } else { guard.entries.get(&key) }).cloned() else {
             continue;
         };
         match st {
@@ -489,7 +493,9 @@ pub(in crate::markdown) fn advance_settled_doc(doc_id: u64, text_w: f32, pw: f32
                 } else {
                     proposed
                 };
-                if next != regime || (last_text_w - text_w).abs() > 0.01 || (last_pw - pw).abs() > 0.01 {
+                if !verifying
+                    && (next != regime || (last_text_w - text_w).abs() > 0.01 || (last_pw - pw).abs() > 0.01)
+                {
                     guard.entries.insert(
                         key,
                         State::Settled { regime: next, compact, ideal_w, last_text_w: text_w, last_pw: pw },
@@ -519,6 +525,9 @@ pub(in crate::markdown) fn advance_settled_doc(doc_id: u64, text_w: f32, pw: f32
     } else {
         0
     };
+    if verifying {
+        return stamp;
+    }
     if kept.is_empty() {
         guard.by_doc.remove(&doc_id);
     } else if kept.len() != orig_len || doc.override_stamp != stamp || had_stream_blocks {

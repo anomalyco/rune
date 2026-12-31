@@ -524,7 +524,7 @@ impl Renderer<'_> {
         } else {
             #[cfg(feature = "mermaid")]
             {
-                let fence = self.fence_doc.map(|document| rune_mermaid::FenceId {
+                let fence = self.fence_doc.filter(|_| !(cfg!(debug_assertions) && rune::memo::is_verifying())).map(|document| rune_mermaid::FenceId {
                     document,
                     index,
                     offset: map.and_then(|m| m.0.first()).map_or(0, |entry| entry.src_start as usize),

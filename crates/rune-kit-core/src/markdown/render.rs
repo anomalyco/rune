@@ -353,20 +353,33 @@ fn collapsed_bottom(mut b: &Block, s: &MarkdownStyle, mut i: usize, mut in_item:
 
 pub(super) use crate::syntax::hash_of;
 
+type FenceDocCounts = std::collections::HashMap<
+    (u64, u64),
+    u32,
+    std::hash::BuildHasherDefault<rune_motion::Fx>,
+>;
+
 #[derive(Default)]
 struct UnkeyedFenceDocs {
     pass: u64,
-    counts: std::collections::HashMap<
-        (u64, u64),
-        u32,
-        std::hash::BuildHasherDefault<rune_motion::Fx>,
-    >,
+    counts: FenceDocCounts,
+    #[cfg(debug_assertions)]
+    verify_pass: u64,
+    #[cfg(debug_assertions)]
+    verify_counts: FenceDocCounts,
 }
 
 fn rest_unkeyed_fence_docs(docs: &mut UnkeyedFenceDocs, _commit_gen: u64) {
     docs.counts.clear();
     if docs.counts.capacity() > 32 {
         docs.counts.shrink_to(0);
+    }
+    #[cfg(debug_assertions)]
+    {
+        docs.verify_counts.clear();
+        if docs.verify_counts.capacity() > 32 {
+            docs.verify_counts.shrink_to(0);
+        }
     }
 }
 
@@ -386,16 +399,24 @@ pub(super) fn next_view_doc_slot() -> Option<(u64, u64, u32)> {
     }
     let (pass, scope, row) = rune::memo::build_scope_pass()?;
     let slot = unkeyed_fence_docs_slot();
-    let mut docs = slot.borrow_mut();
-    if docs.pass != pass {
-        docs.pass = pass;
-        docs.counts.clear();
-        if docs.counts.capacity() > 32 {
-            docs.counts.shrink_to(32);
+    let mut guard = slot.borrow_mut();
+    let docs = &mut *guard;
+    #[cfg(debug_assertions)]
+    let (cur_pass, counts) = if rune::memo::is_verifying() {
+        (&mut docs.verify_pass, &mut docs.verify_counts)
+    } else {
+        (&mut docs.pass, &mut docs.counts)
+    };
+    #[cfg(not(debug_assertions))]
+    let (cur_pass, counts) = (&mut docs.pass, &mut docs.counts);
+    if *cur_pass != pass {
+        *cur_pass = pass;
+        counts.clear();
+        if counts.capacity() > 32 {
+            counts.shrink_to(32);
         }
     }
-    let ord = *docs
-        .counts
+    let ord = *counts
         .entry((scope, row))
         .and_modify(|n| *n = n.saturating_add(1))
         .or_insert(0);

@@ -331,8 +331,12 @@ fn sync_mirrored_blocks(
     };
 
     let settled_blocks = if streaming { blocks.len().saturating_sub(1) } else { blocks.len() };
+    let verifying = cfg!(debug_assertions) && rune::memo::is_verifying();
     let cache = slot_key.map(|_| window_plan_cache_slot());
-    let prev = slot_key.and_then(|k| cache.as_ref()?.borrow_mut().docs.get(&k).cloned());
+    let prev = slot_key.and_then(|k| {
+        let c = cache.as_ref()?;
+        if verifying { c.borrow().docs.peek(&k).cloned() } else { c.borrow_mut().docs.get(&k).cloned() }
+    });
 
     let mut reuse_count = 0usize;
     let mut keys_unchanged = false;
@@ -507,7 +511,7 @@ fn sync_mirrored_blocks(
         chunks: out_chunks, tail, len: blocks.len(), settled_blocks, has_custom_keys, streaming, has_math,
         prefix_epoch, est_epoch, doc_edit_epoch, est_cache, heap_bytes,
     });
-    if let (Some(k), Some(cache)) = (slot_key, cache) {
+    if !verifying && let (Some(k), Some(cache)) = (slot_key, cache) {
         cache.borrow_mut().docs.insert(k, Rc::clone(&mirrored), mirrored.heap_bytes);
     }
     mirrored
