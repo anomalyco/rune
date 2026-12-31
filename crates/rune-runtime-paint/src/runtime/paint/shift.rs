@@ -416,6 +416,7 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
         || !old_cold.scroll_rigid_err.is_finite()
         || !f32_same(old_cold.snap_phase, pcold.snap_phase)
         || !f64_same(old_cold.snap_phase_err, pcold.snap_phase_err)
+        || !f64_same(old_cold.snap_phase_exact, pcold.snap_phase_exact)
     {
         return None;
     }
