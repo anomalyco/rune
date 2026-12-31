@@ -40,6 +40,44 @@ const BOUNDS_EPS: f32 = 1e-4;
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Returns `true` when any currently exiting node in `tree` overlaps `container_slot` /
+/// `region_path` (inside, equal to, or an ancestor of the dirty region) or still collapses/holds
+/// layout space directly under an ancestor on the dirty region's spine (including an enclosing
+/// `growth` container).
+#[cold]
+#[inline(never)]
+pub(super) fn exiting_blocks_region(
+    tree: &types::TreeState,
+    container_slot: usize,
+    region_path: &str,
+) -> bool {
+    for &es in tree.exiting_slots_slice() {
+        let Some(n) = tree.get_node(es) else {
+            return true;
+        };
+        if !n.geom_flags.is_exiting() {
+            return true;
+        }
+        let ep = n.path.as_str();
+        if tree.contains_descendant(container_slot, es)
+            || tree.contains_descendant(es, container_slot)
+            || (!ep.is_empty()
+                && !region_path.is_empty()
+                && (path_eq_or_under(ep, region_path) || path_eq_or_under(region_path, ep)))
+        {
+            return true;
+        }
+        if let Some(p) = n.parent()
+            && (n.collapsing()
+                || (n.in_flow() && tree.get_node(p).is_some_and(|pn| pn.growth.is_some())))
+            && tree.contains_descendant(p, container_slot)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether `slot` has an enclosing `.scroll()` viewport strictly inside `container_slot`.
 #[doc(hidden)] pub fn has_interior_scrollport(tree: &types::TreeState, container_slot: usize, slot: usize) -> bool {
     let mut cur = tree.parent_of(slot);
@@ -398,7 +436,14 @@ impl RuntimeCore {
         {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
-        if self.tree.has_exiting() || self.commit.layout.live_count() != self.tree.live_len() {
+        // Unrelated exterior exits stay detached from `LayoutStore` (`STATE_EXITING`), so allow
+        // splicing when mounted counts match and no exiting node interacts with matched/flight
+        // motion. Per-region overlap and spine-collapse checks run in `plan_splice`.
+        let present_count = self.tree.present_count();
+        if self.commit.layout.live_count() != present_count
+            || present_count.saturating_add(self.tree.exiting_count()) != self.tree.live_len()
+            || (self.tree.has_exiting() && self.exiting_blocks_retained_globally())
+        {
             return Some(RetainedFallbackReason::ExitingNodesActive);
         }
         if self.commit.reuse.read_moved {
@@ -422,6 +467,32 @@ impl RuntimeCore {
             return Some(RetainedFallbackReason::UnsupportedSubtree);
         }
         None
+    }
+
+    /// Global fail-closed guard while `self.tree.has_exiting()` is true: ensures every exiting slot
+    /// is also marked `EXITING` in `LayoutStore` and rejects active flights, pending launches, or
+    /// exiting matched-geometry participants.
+    #[cold]
+    #[inline(never)]
+    fn exiting_blocks_retained_globally(&self) -> bool {
+        if !self.motion.flying.is_empty() || self.motion.launches().pending() {
+            return true;
+        }
+        for &es in self.tree.exiting_slots_slice() {
+            let Some(n) = self.tree.get_node(es) else {
+                return true;
+            };
+            if !n.geom_flags.is_exiting()
+                || !self.commit.layout.is_slot_exiting(SlotId(es as u32))
+                || n.cold
+                    .get()
+                    .and_then(|c| c.rare.get())
+                    .is_some_and(|r| r.matched.is_some())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Explicitly checks every mounted [`RetainedRegion`](crate::RetainedRegion) in debug builds

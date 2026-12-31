@@ -133,7 +133,7 @@ pub enum RetainedFallbackReason {
     FocusOrIme,
     /// Display scale, dark mode, theme blend, chrome, viewport, text epoch, or a11y changed.
     EnvironmentChanged,
-    /// One or more removed nodes are still animating out in the retained exit tail.
+    /// A removed node is still exiting inside or along a dirty region's spine, or in a matched flight.
     ExitingNodesActive,
     /// The dirty region's host container or an ancestor is missing from the committed tree.
     ParentMissing,

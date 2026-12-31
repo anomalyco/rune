@@ -10,8 +10,8 @@
 use std::cell::RefCell;
 
 use super::eligibility::{
-    has_interior_scrollport, node_base_spliceable, node_has_external_layout_dep,
-    node_input_eligible, node_subtree_spliceable, path_eq_or_under,
+    exiting_blocks_region, has_interior_scrollport, node_base_spliceable,
+    node_has_external_layout_dep, node_input_eligible, node_subtree_spliceable, path_eq_or_under,
 };
 use super::*;
 use crate::runtime::commit::measure::scratch::{
@@ -358,7 +358,11 @@ impl Measurement<'_> {
             return Err(RetainedFallbackReason::ParentMissing);
         };
         if container_slot == root_slot || !tree.is_present(container_slot) {
-            return Err(RetainedFallbackReason::ParentMissing);
+            return Err(if container_slot != root_slot && tree.is_exiting(container_slot) {
+                RetainedFallbackReason::ExitingNodesActive
+            } else {
+                RetainedFallbackReason::ParentMissing
+            });
         }
         let container = tree.node(container_slot);
         if container.id != node_id || container.path != entry.path {
@@ -377,13 +381,20 @@ impl Measurement<'_> {
                 return Err(RetainedFallbackReason::ParentMissing);
             };
             if p == cur || !tree.is_present(p) {
-                return Err(RetainedFallbackReason::ParentMissing);
+                return Err(if p != cur && tree.is_exiting(p) {
+                    RetainedFallbackReason::ExitingNodesActive
+                } else {
+                    RetainedFallbackReason::ParentMissing
+                });
             }
             let pn = tree.node(p);
             container_input_blocked |=
                 pn.is_secure() || pn.in_secure() || pn.inert() || pn.focus.disabled || pn.hidden();
             cur = p;
             limit -= 1;
+        }
+        if tree.has_exiting() && exiting_blocks_region(tree, container_slot, &entry.path) {
+            return Err(RetainedFallbackReason::ExitingNodesActive);
         }
         let direct_in_growth = container.in_row() == RowLayout::Free
             && container.parent().is_some_and(|p| tree.node(p).growth.is_some());
