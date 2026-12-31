@@ -486,11 +486,11 @@ impl El {
         /// [`El::text_box_trim`] trims the first and/or last line, matching CSS `text-box-edge`.
         ///
         /// `over` chooses [`TextBoxOver::Text`](crate::text::TextBoxOver::Text) (ascent),
-        /// [`Cap`](crate::text::TextBoxOver::Cap) (cap height), or
-        /// [`Ex`](crate::text::TextBoxOver::Ex) (x-height); `under` chooses
-        /// [`TextBoxUnder::Text`](crate::text::TextBoxUnder::Text) (descent) or
-        /// [`Alphabetic`](crate::text::TextBoxUnder::Alphabetic) (baseline). Passing
-        /// `(Text, Text)` avoids allocating cold text state on plain text.
+        /// [`Cap`](crate::text::TextBoxOver::Cap), [`Ex`](crate::text::TextBoxOver::Ex), or
+        /// [`Content`](crate::text::TextBoxOver::Content) (tallest run/inline box); `under` chooses
+        /// [`TextBoxUnder::Text`](crate::text::TextBoxUnder::Text),
+        /// [`Alphabetic`](crate::text::TextBoxUnder::Alphabetic), or
+        /// [`Content`](crate::text::TextBoxUnder::Content). `(Text, Text)` avoids cold allocation.
         [fn(e)] text_box_edge / set_text_box_edge(over: crate::text::TextBoxOver, under: crate::text::TextBoxUnder) => {
             let edge = crate::text::TextBoxEdge::new(over, under);
             if let Some(t) = &mut e.text && t.cold.text_box_edge != edge {

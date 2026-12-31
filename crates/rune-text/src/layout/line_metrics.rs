@@ -189,12 +189,81 @@ pub(crate) fn seed_empty_trim_metrics(
     }
 }
 
-/// Distance (device px) below a line's baseline for `edge` given its primary font metrics `fm`.
+/// Maximum unrounded font-metric and in-flow inline-box reach `(over, under)` relative to
+/// `line_idx`'s baseline, in device px. Returns `(0.0, 0.0)` when the line has no items.
+fn line_content_edges(target: &BrokenParagraph, line_idx: usize) -> (f32, f32) {
+    use crate::engine::spans::{SPAN_FLAG_VA_BOTTOM, SPAN_FLAG_VA_TOP};
+    use rune_text_types::engine_types::InlineBoxKind;
+
+    let shaped = &target.shaped;
+    let mut over = 0.0f32;
+    let mut under = 0.0f32;
+    for item_idx in target.line_item_range(line_idx) {
+        let item = target.items[item_idx];
+        if item.is_inline_box() {
+            let Some(sb) = shaped.inline_boxes.get(item.index as usize) else {
+                continue;
+            };
+            if sb.inline_box.kind == InlineBoxKind::OutOfFlow {
+                continue;
+            }
+            let box_over = sb.ascent + sb.baseline_offset;
+            let box_under = (sb.inline_box.height - sb.ascent).max(sb.descent) - sb.baseline_offset;
+            if box_over.is_finite() {
+                over = over.max(box_over);
+            }
+            if box_under.is_finite() {
+                under = under.max(box_under);
+            }
+            continue;
+        }
+        let Some(slice) = target.glyph_slices.get(item.index as usize) else {
+            continue;
+        };
+        let ri = slice.run_index as usize;
+        let Some(run) = shaped.runs.get(ri) else {
+            continue;
+        };
+        let fm = shaped
+            .font_metrics
+            .get(run.metrics_index as usize)
+            .copied()
+            .unwrap_or_else(|| FontMetrics::fallback(run.font_size));
+        let si = if slice.cluster_start < slice.cluster_end {
+            shaped.cluster_style_index(ri, slice.cluster_start as usize)
+        } else {
+            shaped.run_style_indices.get(ri).copied().unwrap_or(0)
+        } as usize;
+        let sf = shaped.span_flags.get(si).copied().unwrap_or(0);
+        let shift = if (sf & (SPAN_FLAG_VA_TOP | SPAN_FLAG_VA_BOTTOM)) != 0 {
+            0.0
+        } else {
+            shaped.span_metrics.get(si).map_or(0.0, |m| m.baseline_offset)
+        };
+        let run_over = fm.ascent.max(0.0) + shift;
+        let run_under = fm.descent.abs() - shift;
+        if run_over.is_finite() {
+            over = over.max(run_over);
+        }
+        if run_under.is_finite() {
+            under = under.max(run_under);
+        }
+    }
+    (over, under)
+}
+
+/// Distance (device px) below `line_idx`'s baseline for `edge` given its primary font metrics `fm`.
 #[inline]
-fn under_edge_px(fm: FontMetrics, edge: TextBoxUnder) -> f32 {
+fn under_edge_px(
+    target: &BrokenParagraph,
+    line_idx: usize,
+    fm: FontMetrics,
+    edge: TextBoxUnder,
+) -> f32 {
     match edge {
         TextBoxUnder::Text => fm.descent.abs(),
         TextBoxUnder::Alphabetic => 0.0,
+        TextBoxUnder::Content => line_content_edges(target, line_idx).1.max(fm.descent.abs()),
     }
 }
 
@@ -212,7 +281,7 @@ pub fn trimmed_height_to_line(
 ) -> Option<f32> {
     let line = l.lines.get(last).filter(|_| trim.trims_end())?;
     let fm = line_primary_metrics(l, last, font_size_px).0;
-    let h = (line.baseline + under_edge_px(fm, edge.under)).max(0.0);
+    let h = (line.baseline + under_edge_px(l, last, fm, edge.under)).max(0.0);
     Some(if exact { (h * 64.0).round() / 64.0 } else { h.ceil() })
 }
 
@@ -248,8 +317,9 @@ pub(crate) fn apply_text_box_trim(
             .x_height
             .filter(|&v| v.is_finite() && v > 0.0)
             .unwrap_or(first_fm.ascent.max(0.0) * 0.56),
+        TextBoxOver::Content => line_content_edges(target, 0).0.max(first_fm.ascent.max(0.0)),
     };
-    let under_px = under_edge_px(last_fm, edge.under);
+    let under_px = under_edge_px(target, n - 1, last_fm, edge.under);
     let first = target.lines[0];
     let last = target.lines[n - 1];
     // Negative trims happen on tight lines whose chosen metric extends past the line box; allowing

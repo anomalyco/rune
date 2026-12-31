@@ -1,0 +1,1 @@
+- Added `TextBoxOver::Content`, `TextBoxUnder::Content`, and `TextBoxEdge::CONTENT` so `El::text_box_trim` can keep taller or baseline-shifted spans and in-flow inline boxes inside the first and last visible lines (floored at the primary font's ascent and descent) while preserving inter-line spacing (#13806).

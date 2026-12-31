@@ -484,3 +484,128 @@ fn text_box_trim_expands_tight_lines_and_trims_max_lines() {
         assert!(h("clamp_roomy_end") < h("clamp_roomy_raw") - 1.0, "{scale}x: end={} raw={}", h("clamp_roomy_end"), h("clamp_roomy_raw"));
     }
 }
+
+#[test]
+fn text_box_trim_content_edge_keeps_tall_runs_and_inline_boxes() {
+    use crate::el::{el, rich};
+    use crate::{InlineBox, Span, SpanStyle};
+
+    assert_eq!(TextBoxEdge::CONTENT, TextBoxEdge::new(TextBoxOver::Content, TextBoxUnder::Content));
+
+    // Every (over, under) combination fits cleanly in the 2-bit shape-key slots without collisions.
+    let mut keys = std::collections::HashSet::new();
+    for trim in [TextBoxTrim::Start, TextBoxTrim::End, TextBoxTrim::Both] {
+        for over in [TextBoxOver::Text, TextBoxOver::Cap, TextBoxOver::Ex, TextBoxOver::Content] {
+            for under in [TextBoxUnder::Text, TextBoxUnder::Alphabetic, TextBoxUnder::Content] {
+                let k = crate::text::mix_text_box_trim(0x1234_5678, trim, TextBoxEdge::new(over, under));
+                assert!(keys.insert(k), "collision for ({trim:?}, {over:?}, {under:?})");
+            }
+        }
+    }
+
+    const WRAP_TEXT: &str = "Big words come first, then the small ones follow, and an icon  ends it";
+    const ICON_AT: usize = 62;
+    fn wrapped(style: TextStyle, icon_key: &'static str) -> El {
+        rich(WRAP_TEXT, vec![Span::new(0, 3).size(26.0)])
+            .font(style)
+            .wrap()
+            .w(150.0)
+            .inline(ICON_AT, InlineBox::new(30.0, 30.0), el().key(icon_key).size(30.0, 30.0))
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let base = TextStyle::new(13.0, 400.0);
+        let lh24 = base.lh(24.0);
+        let lh40 = base.lh(40.0);
+        let big = TextStyle::new(26.0, 400.0).lh(40.0);
+        let trim_content = |e: El| {
+            e.text_box_trim(TextBoxTrim::Both)
+                .text_box_edge(TextBoxOver::Content, TextBoxUnder::Content)
+        };
+        let clamp_src = |k: &'static str, ik: &'static str| {
+            rich("line one\nline two  here\nline three\nline four", vec![])
+                .key(k)
+                .font(lh24)
+                .wrap()
+                .w(240.0)
+                .max_lines(2)
+                .inline(18, InlineBox::new(16.0, 24.0).baseline(4.0), el().key(ik).size(16.0, 24.0))
+        };
+        col()
+            .items_start()
+            .child(trim_content(text("Small").key("plain_24").font(lh24)))
+            .child(trim_content(text("Small").key("plain_40").font(lh40)))
+            .child(trim_content(text("Big").key("big_only").font(big)))
+            .child(trim_content(rich("Big and small", vec![Span::new(0, 3).size(26.0)]).key("big_span_content").font(lh40)))
+            .child(rich("Big and small", vec![Span::new(0, 3).size(26.0)]).key("big_span_text").font(lh40).text_box_trim(TextBoxTrim::Both))
+            .child(trim_content(
+                rich("a  b", vec![])
+                    .key("box_above")
+                    .font(base.lh(17.0))
+                    .inline(2, InlineBox::new(30.0, 30.0), el().key("box_above_child").size(30.0, 30.0)),
+            ))
+            .child(trim_content(
+                rich("a  b", vec![])
+                    .key("box_below")
+                    .font(base.lh(17.0))
+                    .inline(2, InlineBox::new(20.0, 30.0).baseline(10.0), el().key("box_below_child").size(20.0, 30.0)),
+            ))
+            .child(trim_content(
+                text("Up and down")
+                    .key("shifted")
+                    .font(lh40)
+                    .span_style(SpanStyle::new(0, 2).baseline_offset(8.0)),
+            ))
+            .child(wrapped(lh24, "wrap_raw_icon").key("wrap_raw"))
+            .child(trim_content(wrapped(lh24, "wrap_content_icon").key("wrap_content")))
+            .child(clamp_src("clamp_text", "clamp_text_icon").text_box_trim(TextBoxTrim::Both))
+            .child(trim_content(clamp_src("clamp_content", "clamp_content_icon")))
+    }
+
+    for scale in [1.0, 1.5, 2.0] {
+        let mut rt = Runtime::with_text((), view, (400.0, 1200.0), Env::new(true, scale), make_text_system());
+        rt.frame(0.0);
+        let h = |k: &str| rect_of(&rt, k)[3] * scale;
+
+        assert!((h("plain_24") - h("plain_40")).abs() <= 1.0, "{scale}x: {} vs {}", h("plain_24"), h("plain_40"));
+        assert!((h("big_span_content") - h("big_only")).abs() <= 1.0, "{scale}x: {} vs {}", h("big_span_content"), h("big_only"));
+        assert!(h("big_span_content") > h("big_span_text") + 5.0 * scale, "{scale}x: content should keep larger span");
+
+        for (parent, child) in [("box_above", "box_above_child"), ("box_below", "box_below_child")] {
+            let pr = rect_of(&rt, parent);
+            let cr = rect_of(&rt, child);
+            let tol = 1.0 / scale;
+            assert!(cr[1] >= pr[1] - tol && cr[1] + cr[3] <= pr[1] + pr[3] + tol,
+                "{scale}x {parent}: child {cr:?} outside parent {pr:?}");
+            assert!(pr[3] >= 30.0 - tol, "{scale}x {parent}: height {} < 30", pr[3]);
+        }
+
+        assert!(h("shifted") > h("plain_40") + 4.0 * scale, "{scale}x: shifted={} plain={}", h("shifted"), h("plain_40"));
+
+        // Multi-line wrapped text preserves inter-line baseline spacing and keeps both ends inside.
+        let l_raw = single_layout(&rt, "wrap_raw");
+        let l_cnt = single_layout(&rt, "wrap_content");
+        assert!(l_raw.len() >= 3 && l_raw.len() == l_cnt.len(), "{scale}x: lines {} vs {}", l_raw.len(), l_cnt.len());
+        for i in 1..l_raw.len() {
+            let sr = l_raw.line(i).unwrap().baseline() - l_raw.line(i - 1).unwrap().baseline();
+            let sc = l_cnt.line(i).unwrap().baseline() - l_cnt.line(i - 1).unwrap().baseline();
+            assert!((sr - sc).abs() <= 1e-3, "{scale}x line {i}: step {sr} vs {sc}");
+        }
+        assert!(h("wrap_content") < h("wrap_raw"), "{scale}x: expected outer leading trimmed");
+        let big_ascent = single_layout(&rt, "big_only").line(0).unwrap().glyph_runs().next().unwrap().metrics().ascent;
+        let first_base = l_cnt.line(0).unwrap().baseline();
+        assert!(first_base + 1e-3 >= big_ascent, "{scale}x: first baseline {first_base} < big ascent {big_ascent}");
+        let wr = rect_of(&rt, "wrap_content");
+        let ir = rect_of(&rt, "wrap_content_icon");
+        let tol = 1.0 / scale;
+        assert!(ir[1] >= wr[1] - tol && ir[1] + ir[3] <= wr[1] + wr[3] + tol,
+            "{scale}x wrap icon {ir:?} outside {wr:?}");
+
+        // `max_lines` respects `TextBoxUnder::Content` on the last visible line.
+        assert!(h("clamp_content") > h("clamp_text") + 10.0 * scale,
+            "{scale}x: clamp_content={} clamp_text={}", h("clamp_content"), h("clamp_text"));
+        let cr = rect_of(&rt, "clamp_content");
+        let cir = rect_of(&rt, "clamp_content_icon");
+        assert!(cir[1] + cir[3] <= cr[1] + cr[3] + tol, "{scale}x clamp icon {cir:?} outside {cr:?}");
+    }
+}
