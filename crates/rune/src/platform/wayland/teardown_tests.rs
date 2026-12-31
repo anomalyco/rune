@@ -434,7 +434,7 @@ mod wire_tests {
 
         use super::super::{mark_display_dead, mark_display_live, shutdown_globals};
         use crate::open_url::Link;
-        use crate::platform::activation::{Activator, ActivatorSlot};
+        use crate::platform::activation::{Activator, ActivatorSlot, ExternalLaunch};
         use crate::platform::wayland::{presentation, primary_selection};
 
         #[derive(Default)]
@@ -497,7 +497,7 @@ mod wire_tests {
         let guest_surf_1 = WlSurface::from_id(&guest_act, surf_id_1).expect("guest surf 1");
         let mut activator = Activator::from_connection(guest_act, guest_surf_1).expect("activator bound");
         let pending_launch = activator.request_external_link(
-            Link { url: "https://example.com/teardown".into(), same_tab: false, in_app: false, redact_logs: false, opened: None },
+            ExternalLaunch::Link(Link { url: "https://example.com/teardown".into(), same_tab: false, in_app: false, redact_logs: false, opened: None }),
             None,
             true,
             crate::time::now(),

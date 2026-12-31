@@ -49,6 +49,13 @@ mod links;
     RequestAttention,
 }
 
+/// An outgoing external-app launch waiting on a Wayland `xdg_activation_v1` token.
+#[doc(hidden)] pub enum ExternalLaunch {
+    Link(Link),
+    #[cfg(feature = "desktop-shell")]
+    Path(rune_el::open_path::PathRequest),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum TokenOwner {
     Window(Attempt),
@@ -189,7 +196,7 @@ struct BoundParts {
     #[doc(hidden)] pub machine: ActivationState,
     #[doc(hidden)] pub seq: Seq,
     #[doc(hidden)] pub pending_token: Option<(Attempt, XdgActivationTokenV1)>,
-    #[doc(hidden)] pub link_queue: ExternalLinkQueue<Link>,
+    #[doc(hidden)] pub link_queue: ExternalLinkQueue<ExternalLaunch>,
     #[doc(hidden)] pub pending_link_tokens: Vec<(Attempt, XdgActivationTokenV1)>,
     #[doc(hidden)] pub flash_machine: crate::platform::wayland::flash::State,
     #[doc(hidden)] pub pending_flash_token: Option<(Attempt, XdgActivationTokenV1)>,

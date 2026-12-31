@@ -394,12 +394,12 @@ impl Host {
         }
     }
 
-    /// Wayland: drains any deferred `Tx::open_url` links queued on the runtime and starts
-    /// non-blocking `xdg_activation_v1` token requests when the window is live, or falls back to
-    /// launching `xdg-open` immediately without a token.
+    /// Wayland: drains deferred `Tx::open_url`, `Tx::open_path`, and `Tx::reveal_path` requests and
+    /// starts non-blocking `xdg_activation_v1` token requests when the window is live, or launches
+    /// immediately without a token.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub fn flush_deferred_open_urls(&mut self, event_loop: Option<&ActiveEventLoop>) {
-        let links = self.app.rt_mut().host.take_pending_open_urls();
+        let links = crate::platform::activation::ExternalLaunch::take_pending(self.app.rt_mut());
         if links.is_empty() {
             return;
         }
@@ -444,7 +444,7 @@ impl Host {
         if let Some(w) = self.win.as_mut() {
             ready.extend(w.native.activator.flush_external_links());
         }
-        for link in self.app.rt_mut().host.take_pending_open_urls() {
+        for link in crate::platform::activation::ExternalLaunch::take_pending(self.app.rt_mut()) {
             ready.push((link, None));
         }
         self.launch_external_links(ready, event_loop);
@@ -453,7 +453,7 @@ impl Host {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn launch_external_links(
         &mut self,
-        links: Vec<(rune_el::open_url::Link, Option<String>)>,
+        links: Vec<(crate::platform::activation::ExternalLaunch, Option<String>)>,
         event_loop: Option<&ActiveEventLoop>,
     ) {
         if links.is_empty() {
@@ -461,7 +461,7 @@ impl Host {
         }
         let mut queued_callbacks = false;
         for (link, token) in links {
-            queued_callbacks |= self.app.rt_mut().open_url_with_token(link, token.as_deref());
+            queued_callbacks |= link.dispatch(self.app.rt_mut(), token.as_deref());
         }
         if queued_callbacks {
             self.deliver_url_opened_callbacks(event_loop);

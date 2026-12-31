@@ -24,6 +24,25 @@
     EXTERNAL_TOKEN_TIMEOUT, ExternalLinkEffect, ExternalLinkEvent, ExternalLinkQueue, MAX_IN_FLIGHT,
 };
 
+/// Applies an optional Wayland `xdg_activation_v1` token solely to `cmd`'s child environment,
+/// stripping any stale `DESKTOP_STARTUP_ID` when a fresh token is set and any inherited
+/// `XDG_ACTIVATION_TOKEN` otherwise. Never mutates Rune's own process environment.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn apply_xdg_activation_env(
+    cmd: &mut std::process::Command,
+    activation_token: Option<&str>,
+) {
+    match activation_token.filter(|t| !t.is_empty()) {
+        Some(token) => {
+            cmd.env("XDG_ACTIVATION_TOKEN", token)
+                .env_remove("DESKTOP_STARTUP_ID");
+        }
+        None => {
+            cmd.env_remove("XDG_ACTIVATION_TOKEN");
+        }
+    }
+}
+
 /// Builds the `xdg-open` child command for `url`, setting `XDG_ACTIVATION_TOKEN` solely on the
 /// child process when a non-empty token is supplied and stripping any inherited startup token
 /// otherwise. Never mutates Rune's own process environment.
@@ -39,15 +58,7 @@
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    match activation_token.filter(|t| !t.is_empty()) {
-        Some(token) => {
-            cmd.env("XDG_ACTIVATION_TOKEN", token)
-                .env_remove("DESKTOP_STARTUP_ID");
-        }
-        None => {
-            cmd.env_remove("XDG_ACTIVATION_TOKEN");
-        }
-    }
+    apply_xdg_activation_env(&mut cmd, activation_token);
     cmd
 }
 

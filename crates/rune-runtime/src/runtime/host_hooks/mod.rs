@@ -134,6 +134,12 @@ mod defaults;
     #[doc(hidden)] pub url_scheme_dispatch_headless: fn(&mut HostState, crate::open_url::scheme::Request),
     #[cfg(feature = "desktop-shell")]
     #[doc(hidden)] pub open_path_native: fn(PathRequest) -> Result<(), OpenPathError>,
+    #[cfg(all(
+        feature = "desktop-shell",
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+    ))]
+    #[doc(hidden)] pub open_path_native_with_token: fn(PathRequest, Option<&str>) -> Result<(), OpenPathError>,
     #[cfg(feature = "desktop-shell")]
     #[doc(hidden)] pub open_with_path_native: fn(OpenWithRequest, Option<OpenWithReply>) -> Result<(), OpenPathError>,
     #[cfg(feature = "desktop-shell")]
@@ -663,6 +669,20 @@ pub fn url_scheme_dispatch_headless(
 #[doc(hidden)]
 pub fn open_path_native(request: PathRequest) -> Result<(), OpenPathError> {
     (platform().open_path_native)(request)
+}
+
+#[cfg(all(
+    feature = "desktop-shell",
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+))]
+#[inline]
+#[doc(hidden)]
+pub fn open_path_native_with_token(
+    request: PathRequest,
+    token: Option<&str>,
+) -> Result<(), OpenPathError> {
+    (platform().open_path_native_with_token)(request, token)
 }
 
 #[cfg(feature = "desktop-shell")]

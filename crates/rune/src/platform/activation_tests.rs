@@ -15,7 +15,7 @@ use crate::open_url::wayland::EXTERNAL_TOKEN_TIMEOUT;
 use crate::platform::wayland::activation::InputContext;
 use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
 
-use super::{Activator, ActivatorSlot};
+use super::{Activator, ActivatorSlot, ExternalLaunch};
 
 #[derive(Default)]
 struct SurfaceSetup;
@@ -66,8 +66,22 @@ enum TokenWireOp {
     Destroy { token_id: u32 },
 }
 
-fn link(url: &str) -> Link {
-    Link { url: url.into(), same_tab: false, in_app: false, redact_logs: false, opened: None }
+fn link(url: &str) -> ExternalLaunch {
+    ExternalLaunch::Link(Link {
+        url: url.into(),
+        same_tab: false,
+        in_app: false,
+        redact_logs: false,
+        opened: None,
+    })
+}
+
+fn expect_link_url(launch: &ExternalLaunch) -> &str {
+    match launch {
+        ExternalLaunch::Link(link) => &link.url,
+        #[cfg(feature = "desktop-shell")]
+        ExternalLaunch::Path(req) => panic!("expected ExternalLaunch::Link, got Path({req:?})"),
+    }
 }
 
 fn create_test_surface(conn: &Connection) -> (rune_wayland::globals::GlobalList, rune_wayland::EventQueue<SurfaceSetup>, WlCompositor, WlSurface) {
@@ -180,7 +194,7 @@ fn external_link_wire_sends_serial_surface_without_app_id_destroys_on_done_timeo
     assert!(activator.has_pending_events());
     let launched = activator.poll_external_links(t0 + Duration::from_millis(5));
     assert_eq!(launched.len(), 1);
-    assert_eq!(launched[0].0.url, "https://example.com/1");
+    assert_eq!(expect_link_url(&launched[0].0), "https://example.com/1");
     assert_eq!(launched[0].1.as_deref(), Some("live-kwin-token"));
     assert_eq!(
         op_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -188,6 +202,43 @@ fn external_link_wire_sends_serial_surface_without_app_id_destroys_on_done_timeo
         "token proxy must be destroyed after done"
     );
     assert!(!activator.needs_wake_on_read());
+
+    // 1b. Path reveal shares the same token queue: sends set_serial + set_surface + commit
+    //     (no set_app_id), delivers the token on done, and destroys the token proxy.
+    #[cfg(feature = "desktop-shell")]
+    {
+        use rune_el::open_path::{PathAction, PathRequest};
+        let req = PathRequest { path: "/tmp/notes.txt".into(), action: PathAction::Reveal };
+        assert!(activator.request_external_link(ExternalLaunch::Path(req.clone()), input.clone(), true, t0).is_empty());
+        let op1 = op_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let op2 = op_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let op3 = op_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let tok_path = match op1 {
+            TokenWireOp::SetSerial { token_id, serial } => {
+                assert_eq!(serial, 77);
+                token_id
+            }
+            other => panic!("expected SetSerial for reveal_path, got {other:?}"),
+        };
+        assert_eq!(op2, TokenWireOp::SetSurface { token_id: tok_path });
+        assert_eq!(op3, TokenWireOp::Commit { token_id: tok_path });
+        let mut done = Vec::new();
+        push_str(&mut done, "reveal-kwin-token");
+        send_msg(&mut server_tx, tok_path, 0, &done)?;
+        host_read_once(&conn);
+        let launched = activator.poll_external_links(t0 + Duration::from_millis(5));
+        assert_eq!(launched.len(), 1);
+        match &launched[0].0 {
+            ExternalLaunch::Path(got) => assert_eq!(got, &req),
+            ExternalLaunch::Link(l) => panic!("expected Path, got Link({})", l.url),
+        }
+        assert_eq!(launched[0].1.as_deref(), Some("reveal-kwin-token"));
+        assert_eq!(
+            op_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            TokenWireOp::Destroy { token_id: tok_path },
+        );
+        assert!(!activator.needs_wake_on_read());
+    }
 
     // 2. Timeout fallback: compositor never answers -> timeout delivers link without token AND
     //    destroys the unanswered token proxy on the wire.
@@ -201,7 +252,7 @@ fn external_link_wire_sends_serial_surface_without_app_id_destroys_on_done_timeo
     };
     let timed_out = activator.poll_external_links(t0 + EXTERNAL_TOKEN_TIMEOUT);
     assert_eq!(timed_out.len(), 1);
-    assert_eq!(timed_out[0].0.url, "https://example.com/timeout");
+    assert_eq!(expect_link_url(&timed_out[0].0), "https://example.com/timeout");
     assert_eq!(timed_out[0].1, None);
     assert_eq!(
         op_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -220,7 +271,7 @@ fn external_link_wire_sends_serial_surface_without_app_id_destroys_on_done_timeo
     };
     let flushed = activator.flush_external_links();
     assert_eq!(flushed.len(), 1);
-    assert_eq!(flushed[0].0.url, "https://example.com/flush");
+    assert_eq!(expect_link_url(&flushed[0].0), "https://example.com/flush");
     assert_eq!(flushed[0].1, None);
     assert_eq!(
         op_rx.recv_timeout(Duration::from_secs(2)).unwrap(),

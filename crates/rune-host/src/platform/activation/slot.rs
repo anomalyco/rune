@@ -7,13 +7,12 @@ use rune_wayland::Connection;
 use rune_wayland::protocol::wl_surface::WlSurface;
 use winit::window::Window;
 
-use rune_el::open_url::Link;
 use crate::platform::wayland::activation::InputContext;
 use crate::platform::wayland::flash::Latch;
 use crate::time::Instant;
 
 use super::bind::{BindPoll, PendingBind, wayland_connection_from_window};
-use super::{Activator, Outcome};
+use super::{Activator, ExternalLaunch, Outcome};
 
 /// Per-window Wayland `xdg_activation_v1` slot: unbound until first use, bound asynchronously on
 /// `flash(true)` so initial registry discovery stays inside `flash_wait`, then either ready or
@@ -96,11 +95,11 @@ impl ActivatorSlot {
     #[doc(hidden)] pub fn request_external_link(
         &mut self,
         window: &Window,
-        link: Link,
+        link: ExternalLaunch,
         input: Option<(InputContext, Option<ObjectId>)>,
         allow_async_token: bool,
         now: Instant,
-    ) -> Vec<(Link, Option<String>)> {
+    ) -> Vec<(ExternalLaunch, Option<String>)> {
         if !allow_async_token {
             return vec![(link, None)];
         }
@@ -180,7 +179,7 @@ impl ActivatorSlot {
         }
     }
 
-    #[doc(hidden)] pub fn poll_external_links(&mut self, now: Instant) -> Vec<(Link, Option<String>)> {
+    #[doc(hidden)] pub fn poll_external_links(&mut self, now: Instant) -> Vec<(ExternalLaunch, Option<String>)> {
         match self {
             Self::Ready(activator) => activator.poll_external_links(now),
             Self::Unbound | Self::UnboundTimedOut | Self::Binding(_) | Self::Unavailable => {
@@ -197,7 +196,7 @@ impl ActivatorSlot {
         }
     }
 
-    #[doc(hidden)] pub fn flush_external_links(&mut self) -> Vec<(Link, Option<String>)> {
+    #[doc(hidden)] pub fn flush_external_links(&mut self) -> Vec<(ExternalLaunch, Option<String>)> {
         match self {
             Self::Ready(activator) => activator.flush_external_links(),
             Self::Unbound | Self::UnboundTimedOut | Self::Binding(_) | Self::Unavailable => {

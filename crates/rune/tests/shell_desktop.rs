@@ -261,6 +261,8 @@ pub mod open_path {
     };
     #[path = "open_path_tests.rs"]
     mod tests;
+    #[path = "open_path_wayland_tests.rs"]
+    mod wayland_tests;
     #[path = "quick_look_tests.rs"]
     mod quick_look_tests;
 }
