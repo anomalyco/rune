@@ -303,7 +303,7 @@ unsafe extern "system" fn unhandled_exception_filter(info: *mut ExceptionPointer
     EXCEPTION_CONTINUE_SEARCH
 }
 
-fn snapshot_modules() -> Vec<ModuleEntry> {
+pub(super) fn snapshot_modules() -> Vec<ModuleEntry> {
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the current process.
     let proc_handle = unsafe { GetCurrentProcess() };
     let mut handles = vec![ptr::null_mut(); 1024];

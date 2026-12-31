@@ -45,6 +45,15 @@ use rune_core::sync::{Condvar, Mutex};
 use rune_runtime::runtime::watchdog::ArmOutcome;
 use rune_runtime::runtime::watchdog::{self as rt_watchdog, PhaseGuard, UiPhase};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::app::StallReport;
+
+/// Callback registered via [`App::on_stall`](crate::App::on_stall), invoked on the watchdog thread
+/// when a UI-thread turn exceeds [`App::stall_watchdog`](crate::App::stall_watchdog).
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub type OnStall = Arc<dyn Fn(&StallReport) + Send + Sync + 'static>;
+
 /// Maximum total time [`StallWatchdog::drop`] waits for the worker thread to exit before detaching
 /// it (for example, when a diagnostic callback blocks waiting on the UI thread).
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,6 +65,7 @@ static SPAWN_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(not(target_arch = "wasm32"))]
 enum PendingEvent {
     Stalled {
+        seq: u64,
         phase: UiPhase,
         window: Option<String>,
         elapsed: Duration,
@@ -96,6 +106,8 @@ struct Shared {
     gen_id: u64,
     threshold: Duration,
     ui_thread_id: ThreadId,
+    on_stall: Option<OnStall>,
+    sampler: Option<crate::watchdog_stack::SampleTarget>,
     /// Serializes shutdown/exit flags, active stall episode tracking, and the ordered diagnostic
     /// queue. Never held while invoking diagnostic callbacks.
     dispatch: Mutex<WatchdogState>,
@@ -112,6 +124,8 @@ struct Shared {
     park_wakes: AtomicUsize,
     #[cfg(test)]
     timeout_wakes: AtomicUsize,
+    #[cfg(test)]
+    sample_attempts: AtomicUsize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -169,14 +183,25 @@ impl StallWatchdog {
     /// Returns `None` without spawning a thread when `threshold` is zero, another watchdog is
     /// already active in this process, or OS thread creation fails.
     pub fn start(threshold: Duration) -> Option<Self> {
+        Self::start_with_hook(threshold, None)
+    }
+
+    /// Starts a watchdog watching the calling (UI) thread with `threshold` and an optional
+    /// [`App::on_stall`](crate::App::on_stall) stack-sampling callback.
+    pub fn start_with_hook(threshold: Duration, on_stall: Option<OnStall>) -> Option<Self> {
         if threshold.is_zero() {
             return None;
         }
         let gen_id = rt_watchdog::attach_current_thread()?;
+        let sampler = on_stall
+            .as_ref()
+            .and_then(|_| crate::watchdog_stack::SampleTarget::current());
         let shared = Arc::new(Shared {
             gen_id,
             threshold,
             ui_thread_id: std::thread::current().id(),
+            on_stall,
+            sampler,
             dispatch: Mutex::new(WatchdogState::default()),
             cv: Condvar::new(),
             exit_cv: Condvar::new(),
@@ -186,6 +211,8 @@ impl StallWatchdog {
             park_wakes: AtomicUsize::new(0),
             #[cfg(test)]
             timeout_wakes: AtomicUsize::new(0),
+            #[cfg(test)]
+            sample_attempts: AtomicUsize::new(0),
         });
         set_local_watchdog(gen_id, Arc::clone(&shared));
         let worker_shared = Arc::clone(&shared);
@@ -224,6 +251,16 @@ impl StallWatchdog {
     #[cfg(test)]
     pub(crate) fn timeout_wakes(&self) -> usize {
         self.shared.timeout_wakes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_sampler(&self) -> bool {
+        self.shared.sampler.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample_attempts(&self) -> usize {
+        self.shared.sample_attempts.load(Ordering::Relaxed)
     }
 }
 
@@ -383,6 +420,7 @@ fn queue_stall(
     state.episode.stalled_phase = phase;
     state.episode.stalled_start_ns = start_ns;
     state.queue.push_back(PendingEvent::Stalled {
+        seq,
         phase,
         window,
         elapsed,
@@ -414,10 +452,25 @@ fn enqueue_resumed(shared: &Shared, seq: u64, resumed_ns: u64) {
 fn emit_pending(shared: &Shared, event: PendingEvent) {
     match event {
         PendingEvent::Stalled {
+            seq,
             phase,
             window,
             elapsed,
         } => {
+            let frames = match (&shared.on_stall, &shared.sampler) {
+                (Some(_), Some(sampler)) => {
+                    #[cfg(test)]
+                    shared.sample_attempts.fetch_add(1, Ordering::Relaxed);
+                    sampler.sample_frames(|| {
+                        let (cur_seq, cur_phase) =
+                            rt_watchdog::unpack(rt_watchdog::read_packed_seqcst());
+                        cur_phase != UiPhase::Idle
+                            && cur_seq == seq
+                            && rt_watchdog::is_generation_active(shared.gen_id)
+                    })
+                }
+                _ => Vec::new(),
+            };
             let msg = format_stalled(
                 shared.ui_thread_id,
                 phase,
@@ -432,6 +485,20 @@ fn emit_pending(shared: &Shared, event: PendingEvent) {
                 window.as_deref(),
                 msg,
             );
+            if let Some(hook) = &shared.on_stall {
+                let report = StallReport {
+                    phase: phase.as_str(),
+                    window,
+                    elapsed,
+                    threshold: shared.threshold,
+                    thread_id: shared.ui_thread_id,
+                    frames,
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(&report))).is_err()
+                {
+                    // Swallow user hook panics so the watchdog stays alive to emit `UiResumed`.
+                }
+            }
         }
         PendingEvent::Resumed {
             phase,

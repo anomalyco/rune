@@ -394,6 +394,53 @@ fn take_crash_reports_inner(dir: &Path) -> Vec<CrashReport> {
     reports
 }
 
+/// Resolves raw instruction addresses (innermost first) into [`CrashFrame`]s using a fresh
+/// snapshot of currently loaded modules (including libraries loaded after launch).
+///
+/// Must only be called on a normal thread while no target thread is suspended (never inside a
+/// signal or exception handler), because enumerating loaded modules may allocate or acquire the
+/// OS loader lock.
+#[cfg(any(
+    all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
+    all(target_os = "windows", target_arch = "x86_64"),
+))]
+pub(crate) fn resolve_frames(pcs: &[usize]) -> Vec<CrashFrame> {
+    if pcs.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(target_os = "macos")]
+    let entries = modules_unix::snapshot_modules();
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let entries = platform::snapshot_modules();
+    let snapshot = format::ModuleSnapshot::from_vec(entries);
+    pcs.iter()
+        .enumerate()
+        .filter(|&(_, &pc)| pc != 0)
+        .map(|(idx, &pc)| {
+            // Return addresses after frame 0 point just past the call instruction; step back one
+            // byte so calls at the end of a function (or `noreturn` calls) resolve to the caller.
+            let lookup = if idx == 0 { pc } else { pc.saturating_sub(1) };
+            if let Some(entry) = snapshot.find(lookup) {
+                let module = String::from_utf8_lossy(entry.name_bytes()).into_owned();
+                let id = entry.build_id_bytes();
+                let build_id =
+                    (!id.is_empty()).then(|| String::from_utf8_lossy(id).into_owned());
+                CrashFrame {
+                    module,
+                    build_id,
+                    offset: lookup.saturating_sub(entry.base) as u64,
+                }
+            } else {
+                CrashFrame {
+                    module: String::new(),
+                    build_id: None,
+                    offset: lookup as u64,
+                }
+            }
+        })
+        .collect()
+}
+
 /// Records the active surface-drawing GPU backend for crash reports and refreshes the module
 /// snapshot once so lazily loaded GPU driver libraries carry module names and build IDs.
 pub(crate) fn record_backend(backend: rune_core::adapter_info::Backend) {
