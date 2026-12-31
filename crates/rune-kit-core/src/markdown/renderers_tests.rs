@@ -644,3 +644,116 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
     let recorded = log.borrow();
     assert!(recorded.len() >= 2 && recorded.iter().all(|&pair| pair == (0, 1)));
 }
+
+#[test]
+fn wide_inline_math_clips_horizontally_to_column_and_keeps_vertical_open() {
+    fn wide_inline_math(raw: &str, _ctx: &InlineMathContext<'_>) -> Option<InlineImage> {
+        let w = if raw.contains("short") { 20u32 } else { 900u32 };
+        let h = 12u32;
+        let pixels = Pixels::new();
+        pixels.set(w, h, vec![255u8; (w * h * 4) as usize]);
+        Some(InlineImage::new(pixels, w as f32, 10.0, 2.0).bleed(2.0))
+    }
+
+    // 1. Plain paragraph stays unwrapped; heading and paragraph with wide inline math clip X to
+    //    the 240 pt column (offset at x = 20, y = 40) while keeping Y bounds open and preserving
+    //    `trailing_on_last_line`.
+    let doc = "Plain text.\n\n# Head $wide$\n\nLong formula: $wide$ end".to_owned();
+    let mut rt = Runtime::new(
+        doc,
+        |src, _| {
+            let st = MarkdownStyle::neutral(false);
+            col().size(800.0, 400.0).pl(20.0).pt(40.0).child(
+                col().w(240.0).child(
+                    Markdown::new(src)
+                        .inline_math_renderer(wide_inline_math)
+                        .trailing_on_last_line(8.0, text("12:34").key("stamp"))
+                        .render(&st)
+                        .key("md"),
+                ),
+            )
+        },
+        (800.0, 400.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+
+    let els = rt.elements();
+    let plain = els.iter().find(|e| e.path.ends_with("md/b0")).expect("plain b0");
+    assert_eq!(plain.text.as_deref(), Some("Plain text."), "plain paragraph stays unwrapped");
+    assert!(els.iter().any(|e| e.key.as_deref() == Some("stamp")), "trailing_on_last_line stays attached");
+
+    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == rune::render::KIND_IMAGE).collect();
+    assert_eq!(imgs.len(), 2, "expected heading and paragraph inline math images");
+    for img in imgs {
+        assert!(img.rect[2] > 500.0, "expected wide inline math quad: {:?}", img.rect);
+        assert!(img.clip[0] >= 19.5 && img.clip[2] <= 260.5, "inline math must clip to [20, 260]: {:?}", img.clip);
+        assert!(img.clip[1] <= 0.0 && img.clip[3] >= 400.0, "vertical clip must stay open: {:?}", img.clip);
+    }
+
+    // 2. Centered prose measure caps the clip to the 240 pt prose column, not the 600 pt outer box.
+    let mut rt_prose = Runtime::new(
+        "Long $wide$ end".to_owned(),
+        |src, _| {
+            let st = MarkdownStyle::neutral(false).prose_width(240.0).prose_center(true);
+            col().w(600.0).child(
+                Markdown::new(src).inline_math_renderer(wide_inline_math).render(&st).key("md"),
+            )
+        },
+        (600.0, 200.0),
+        Env::new(false, 1.0),
+    );
+    rt_prose.frame(0.0);
+    let img = rt_prose.instances.iter().find(|i| i.params[1] == rune::render::KIND_IMAGE).expect("prose image");
+    assert!(img.clip[2] - img.clip[0] <= 240.5, "prose-capped clip width must be <= 240: {:?}", img.clip);
+    assert!(img.clip[0] >= 179.5 && img.clip[2] <= 420.5, "centered prose clip: {:?}", img.clip);
+
+    // 3. Shrink-to-fit bubble (`max_w(240)`): wide math stays <= 240 and short math does not collapse.
+    for (src, expect_wide) in [("Hi $wide$", true), ("Hi $short$", false)] {
+        let mut rt_bubble = Runtime::new(
+            src.to_owned(),
+            |s, _| {
+                let st = MarkdownStyle::neutral(false);
+                col().size(600.0, 200.0).child(
+                    col().max_w(240.0).key("bubble").child(
+                        Markdown::new(s).inline_math_renderer(wide_inline_math).render(&st).key("md"),
+                    ),
+                )
+            },
+            (600.0, 200.0),
+            Env::new(false, 1.0),
+        );
+        rt_bubble.frame(0.0);
+        let bubble = rt_bubble.elements().into_iter().find(|e| e.key.as_deref() == Some("bubble")).expect("bubble");
+        assert!(bubble.rect[2] <= 240.5, "{src}: bubble widened past max_w: {:?}", bubble.rect);
+        assert!(bubble.rect[2] >= 20.0, "{src}: bubble collapsed: {:?}", bubble.rect);
+        let img = rt_bubble.instances.iter().find(|i| i.params[1] == rune::render::KIND_IMAGE).expect("bubble image");
+        if expect_wide {
+            assert!(img.clip[2] <= bubble.rect[0] + bubble.rect[2] + 0.5, "{src}: clip {:?}", img.clip);
+        } else {
+            assert!(img.rect[0] + img.rect[2] <= img.clip[2] + 2.5, "{src}: short math clipped: rect={:?} clip={:?}", img.rect, img.clip);
+        }
+    }
+
+    // 4. Windowed Markdown also clips wide inline math horizontally.
+    let mut win_doc = String::from("First $wide$ end\n\n");
+    for i in 0..40 {
+        win_doc.push_str(&format!("Paragraph {i}.\n\n"));
+    }
+    let mut rt_win = Runtime::new(
+        win_doc,
+        |src, _| {
+            let st = MarkdownStyle::neutral(false);
+            col().size(600.0, 300.0).scroll(rune::ScrollSpec::default()).child(
+                col().w(240.0).child(
+                    Markdown::new(src).windowed(true).inline_math_renderer(wide_inline_math).render(&st).key("md"),
+                ),
+            )
+        },
+        (600.0, 300.0),
+        Env::new(false, 1.0),
+    );
+    rt_win.frame(0.0);
+    let win_img = rt_win.instances.iter().find(|i| i.params[1] == rune::render::KIND_IMAGE).expect("windowed image");
+    assert!(win_img.clip[2] <= 240.5, "windowed inline math must clip to 240: {:?}", win_img.clip);
+}

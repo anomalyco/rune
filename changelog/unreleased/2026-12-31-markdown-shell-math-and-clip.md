@@ -1,0 +1,1 @@
+- Reject `(` and `{` immediately after a closing inline `$` in `Markdown`'s default (`math_allow_suffix(false)`) math rule so shell expansions such as `$(...)`, `$((...))`, and `${...}` stay plain text, and clip paragraphs and headings containing inline math horizontally (`clip_x`) so oversized inline formulas cannot paint past their column or bubble.

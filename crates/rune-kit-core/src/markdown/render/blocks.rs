@@ -589,6 +589,18 @@ pub(super) fn cap_prose_width(el: El, s: &MarkdownStyle, capped: bool, prose: bo
     }
 }
 
+/// Clips a paragraph or heading containing inline math horizontally to its own box while leaving
+/// vertical bounds open for ascenders, descenders, and raster bleed, so an oversized single-bitmap
+/// formula cannot paint past the enclosing column or message bubble.
+#[inline]
+pub(super) fn clip_inline_math(b: &Block, el: El) -> El {
+    let has_math = match b {
+        Block::Para(inl) | Block::Heading(_, inl) => inl.spans.iter().any(|&(_, _, st)| st == Style::Math),
+        _ => false,
+    };
+    if has_math { col().w_full().min_w(0.0).clip_x().child(el) } else { el }
+}
+
 /// Applies `cap` to a rendered block `drawn`.
 pub(super) fn apply_prose_cap(
     drawn: El,

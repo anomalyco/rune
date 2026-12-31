@@ -656,7 +656,7 @@ impl WindowedBlocks {
                     if let (true, Block::Para(_), Some(lines)) = (child_open_tail, b, r.reveal_lines) {
                         el = r.revealing(el, lines);
                     }
-                    el
+                    super::clip_inline_math(b, el)
                 }
             };
             finish_windowed_block_el(child_el, dir, r.s, cap, top)
@@ -673,7 +673,7 @@ impl WindowedBlocks {
             let cap = block_cap(b, pb, r.s, true, 0.0);
             let dir = blk.inherited_dir.or(r.tentative);
             let child_el = r.leaf_block(b, pb, map, true, false, &blk.key).trailing_on_last_line(gap, trailing_child);
-            finish_windowed_block_el(child_el, dir, r.s, cap, top)
+            finish_windowed_block_el(super::clip_inline_math(b, child_el), dir, r.s, cap, top)
         })
     }
 

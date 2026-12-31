@@ -8,7 +8,7 @@ use super::Markdown;
 ///
 /// Defaults match [`Markdown::new`]: bare URL autolinking on (`autolink(true)`), CommonMark soft
 /// breaks (`hard_breaks(false)`), raw HTML dropped (`html_as_text(false)`), and inline `$…$`
-/// math rejecting any following ASCII word character (`math_allow_suffix(false)`).
+/// math rejecting any following ASCII word character, `(`, or `{` (`math_allow_suffix(false)`).
 ///
 /// ```
 /// # use rune_kit_core::markdown::{Case, Dialect, find_with};
@@ -194,8 +194,9 @@ impl Markdown {
     /// Uses Pandoc's `tex_math_dollars` closing-delimiter rule for inline `$…$` math (`false` by
     /// default; applies with the `math` feature).
     ///
-    /// Off (the default), a closing `$` rejects any immediately following ASCII word character
-    /// (`[A-Za-z0-9_]`), keeping shell variables like `$HOME/$USER` and `$PATH:$HOME` literal.
+    /// Off (the default), a closing `$` rejects any immediately following ASCII word character,
+    /// `(`, or `{` (`[A-Za-z0-9_({]`), keeping shell variables and expansions like `$HOME/$USER`,
+    /// `$PATH:$HOME`, `$(…)`, `$((…))`, and `${…}` literal.
     /// On, only a following ASCII digit (`[0-9]`) blocks the closing `$`, so ASCII suffixes such
     /// as `$(2+1)$D`, `$n$th`, and `$x$s` parse as inline math with the suffix immediately
     /// adjacent (and stay rendered while streaming), while currency (`$5 and $6`, `$5.00/$6.00`),
