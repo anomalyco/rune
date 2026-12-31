@@ -173,6 +173,7 @@ impl PopupGpuSurface {
             vsync: true,
             present_mode: None,
             retain_large_damage: false,
+            layer_cache_budget: None,
             frame_latency: crate::window::frame_latency(None),
             prewarm_effects: crate::PrewarmEffects::NONE,
             prewarm_shaders: &[],

@@ -167,6 +167,7 @@ impl<S: 'static> HeadlessStepper<S> {
         let (chrome, titlebar, borderless) = (app.chrome, app.titlebar, app.window_options.borderless);
         let (fit_height, resize_anchor, color_scheme) =
             (app.fit_content_height, app.resize_anchor, app.color_scheme);
+        let layer_cache_budget = app.layer_cache_budget;
         let frame_sink = app.frame_sink.take();
         let comp = app.compositor.take();
         let settle_ready = app.settle_ready.take();
@@ -207,6 +208,7 @@ impl<S: 'static> HeadlessStepper<S> {
                 fit_height,
                 color_scheme,
                 resize_anchor,
+                layer_cache_budget,
                 has_comp: comp.is_some(),
                 wp,
                 hp,

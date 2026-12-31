@@ -660,3 +660,52 @@ fn shared_window_rest_after_inherits_primary_and_allows_override() {
         .options(WindowOptions::default().rest_after(ten_s));
     assert_eq!(take_shared_frame_config(&mut via_opts, &defaults_default, "s4").rest_after, ten_s);
 }
+
+#[test]
+fn layer_cache_budget_defaults_none_and_propagates_across_specs() {
+    use crate::WindowSpec;
+    use rune_host::overlay::{OverlayHost, OverlaySpec};
+
+    let spec = || AppSpec::new("main", (200.0, 120.0), || (), unit_view);
+    let big = 96u64 << 20;
+
+    let default_app = App::new(spec());
+    assert_eq!(default_app.layer_cache_budget, None);
+    let custom_app = App::new(spec()).layer_cache_budget(big);
+    assert_eq!(custom_app.layer_cache_budget, Some(big));
+    assert_eq!(App::new(spec()).layer_cache_budget(0).layer_cache_budget, Some(0));
+    assert_eq!(App::new(spec()).layer_cache_budget(u64::MAX).layer_cache_budget, Some(u64::MAX));
+
+    let from_app = WindowSpec::from_app("editor", App::new(spec()).layer_cache_budget(big));
+    assert_eq!(from_app.app.layer_cache_budget, Some(big));
+    let via_spec = WindowSpec::new("editor", spec()).layer_cache_budget(big);
+    assert_eq!(via_spec.app.layer_cache_budget, Some(big));
+    assert_eq!(via_spec.layer_cache_budget(0).app.layer_cache_budget, Some(0));
+
+    let defaults_none = SharedWindowDefaults::from_app(&default_app);
+    let defaults_big = SharedWindowDefaults::from_app(&custom_app);
+    assert_eq!(defaults_none.layer_cache_budget, None);
+    assert_eq!(defaults_big.layer_cache_budget, Some(big));
+
+    let mut plain = SharedWindowSpec::new("s1", "S1", (100.0, 80.0), unit_view);
+    assert_eq!(take_shared_frame_config(&mut plain, &defaults_none, "s1").layer_cache_budget, None);
+    let mut inherited = SharedWindowSpec::new("s2", "S2", (100.0, 80.0), unit_view);
+    assert_eq!(take_shared_frame_config(&mut inherited, &defaults_big, "s2").layer_cache_budget, Some(big));
+    let mut zero = SharedWindowSpec::new("s3", "S3", (100.0, 80.0), unit_view).layer_cache_budget(0);
+    assert_eq!(take_shared_frame_config(&mut zero, &defaults_big, "s3").layer_cache_budget, Some(0));
+    let mut max = SharedWindowSpec::new("s4", "S4", (100.0, 80.0), unit_view).layer_cache_budget(u64::MAX);
+    assert_eq!(take_shared_frame_config(&mut max, &defaults_none, "s4").layer_cache_budget, Some(u64::MAX));
+
+    let app_spec = spec();
+    let ov_default = OverlaySpec::new("ov-default", app_spec.size, unit_view);
+    assert_eq!(ov_default.layer_cache_budget, None);
+    let (ov_default_host, _) = OverlayHost::new(ov_default, (), &app_spec, Default::default());
+    assert_eq!(ov_default_host.core.layer_cache_budget, None);
+
+    for bytes in [0, big, u64::MAX] {
+        let ov = OverlaySpec::new("ov-custom", app_spec.size, unit_view).layer_cache_budget(bytes);
+        assert_eq!(ov.layer_cache_budget, Some(bytes));
+        let (ov_host, _) = OverlayHost::new(ov, (), &app_spec, Default::default());
+        assert_eq!(ov_host.core.layer_cache_budget, Some(bytes));
+    }
+}

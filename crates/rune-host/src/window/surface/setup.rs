@@ -23,6 +23,8 @@ use super::{
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     /// Per-surface opt-in lifting Apple Silicon's default `8 MiB` retained-damage cap.
     #[doc(hidden)] pub retain_large_damage: bool,
+    /// Optional per-surface `El::cache` offscreen GPU layer budget override in bytes.
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     /// `desired_maximum_frame_latency` (`window::frame_latency`).
     #[doc(hidden)] pub frame_latency: u32,
     #[doc(hidden)] pub prewarm_effects: crate::PrewarmEffects,
@@ -107,6 +109,9 @@ use super::{
         );
     }
     renderer.set_srgb_blend(effective_srgb_blend);
+    if let Some(bytes) = params.layer_cache_budget {
+        renderer.set_cache_budget(bytes);
+    }
     renderer.core.set_prewarm_effects_if_hooked(host_prewarm_effects(
         params.prewarm_effects,
         gpu.adapter.get_info().device_type,

@@ -111,6 +111,7 @@ impl HostWaker {
     #[doc(hidden)] pub vsync: bool,
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     #[doc(hidden)] pub retain_large_damage: bool,
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     #[doc(hidden)] pub native_handle: WindowHandle,
     #[doc(hidden)] pub hooks: crate::window::geometry::WindowHooks,
     #[doc(hidden)] pub on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -256,6 +257,7 @@ impl Host {
             vsync: app.vsync,
             present_mode: app.present_mode,
             retain_large_damage: app.retain_large_damage,
+            layer_cache_budget: app.layer_cache_budget,
             #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             ambient_period: app.ambient_period,
             #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
@@ -420,6 +422,7 @@ impl Host {
             vsync,
             present_mode,
             retain_large_damage,
+            layer_cache_budget,
             native_handle,
             hooks,
             on_frame_encoded,
@@ -633,6 +636,7 @@ impl Host {
             vsync,
             present_mode,
             retain_large_damage,
+            layer_cache_budget,
             applied_theme: None,
             native_handle,
             hooks,

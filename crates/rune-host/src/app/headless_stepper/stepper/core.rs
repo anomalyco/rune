@@ -31,6 +31,7 @@ use super::{bad_resize, bad_viewport, resolve_stepper_capture_plan};
     #[doc(hidden)] pub fit_height: bool,
     #[doc(hidden)] pub color_scheme: crate::ColorScheme,
     #[doc(hidden)] pub resize_anchor: crate::ResizeAnchor,
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     #[doc(hidden)] pub has_comp: bool,
     #[doc(hidden)] pub wp: u32,
     #[doc(hidden)] pub hp: u32,
@@ -287,6 +288,9 @@ fn run_on_stepper_init_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     };
     renderer.attach_gpu(gpu);
     renderer.set_srgb_blend(srgb_blend);
+    if let Some(bytes) = args.layer_cache_budget {
+        renderer.set_cache_budget(bytes);
+    }
     renderer.attach_text(&mut rt_core.text.atlas);
 
     let has_gpu_sink = gpu_sink.is_some();

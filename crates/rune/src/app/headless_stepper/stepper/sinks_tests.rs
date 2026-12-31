@@ -688,4 +688,88 @@ mod gpu_tests {
             "recovered timestamp staging buffer must produce no validation errors",
         );
     }
+
+    #[test]
+    fn stepper_and_build_renderer_apply_layer_cache_budget() {
+        use rune_render_core::layers_core::policy::default_cache_budget_for_bpp;
+
+        let Some(gpu) = Gpu::test_headless() else { return };
+        let sdr_default = default_cache_budget_for_bpp(4);
+        let hdr_default = default_cache_budget_for_bpp(8);
+        let big = 96u64 << 20;
+
+        let config = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: OFFSCREEN_FORMAT,
+            width: 64,
+            height: 64,
+            present_mode: rune_gpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        let base_params = rune_host::window::SurfaceParams {
+            srgb_blend: true,
+            frame_callback_paced: false,
+            wide_color: false,
+            wide_color_blend: crate::WideColorBlend::Linear,
+            wide_color_depth: crate::WideColorDepth::Float16,
+            vsync: true,
+            present_mode: None,
+            retain_large_damage: false,
+            layer_cache_budget: None,
+            frame_latency: 2,
+            prewarm_effects: crate::PrewarmEffects::NONE,
+            prewarm_shaders: &[],
+        };
+        let mut renderer = rune_host::window::build_renderer(&gpu, &config, None, &base_params, false)
+            .expect("build default renderer");
+        assert_eq!(renderer.cache_budget(), sdr_default);
+        for bytes in [0, big, u64::MAX] {
+            let params = rune_host::window::SurfaceParams {
+                layer_cache_budget: Some(bytes),
+                ..base_params
+            };
+            renderer = rune_host::window::build_renderer(&gpu, &config, Some(renderer), &params, false)
+                .expect("re-attach renderer with explicit cache budget");
+            assert_eq!(renderer.cache_budget(), bytes);
+        }
+
+        fn cached_view(tick: &u32, _: &mut Cx<u32>) -> El {
+            crate::col()
+                .w_full()
+                .h_full()
+                .child(el().size(64.0, 64.0).fill(Color::BLACK).cache())
+                .child(el().absolute((*tick % 16) as f32, 0.0).size(8.0, 8.0).fill(Color::WHITE))
+        }
+        let make_app = || App::new(AppSpec::new("cache-budget", (128.0, 128.0), || 0u32, cached_view));
+
+        for (fmt, expected_default) in [
+            (HeadlessPixelFormat::SrgbRgba8, sdr_default),
+            (HeadlessPixelFormat::LinearRgba16F, hdr_default),
+        ] {
+            let cfg = HeadlessStepperConfig::default().size(128.0, 128.0).scale(1.0).pixel_format(fmt);
+            let default_stepper = HeadlessStepper::new(make_app(), cfg.clone()).expect("default stepper");
+            assert_eq!(default_stepper.renderer().cache_budget(), expected_default);
+
+            let big_stepper = HeadlessStepper::new(make_app().layer_cache_budget(big), cfg).expect("big stepper");
+            assert_eq!(big_stepper.renderer().cache_budget(), big);
+        }
+
+        let cfg = HeadlessStepperConfig::default().size(128.0, 128.0).scale(1.0);
+        let mut zero_stepper = HeadlessStepper::new(make_app().layer_cache_budget(0), cfg.clone())
+            .expect("zero-budget stepper");
+        assert_eq!(zero_stepper.renderer().cache_budget(), 0);
+        let zero_t = zero_stepper.step_frame().expect("step zero-budget");
+        assert_eq!(zero_t.layer_bytes, 0);
+
+        let mut max_stepper = HeadlessStepper::new(make_app().layer_cache_budget(u64::MAX), cfg)
+            .expect("max-budget stepper");
+        assert_eq!(max_stepper.renderer().cache_budget(), u64::MAX);
+        let _ = max_stepper.step_frame().expect("step max-budget frame 1");
+        max_stepper.update(|tick, _| *tick += 1);
+        let max_t = max_stepper.step_frame().expect("step max-budget frame 2");
+        assert!(max_t.layer_bytes > 0, "expected cached layer retained under u64::MAX budget");
+    }
 }

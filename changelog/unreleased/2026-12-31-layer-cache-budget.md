@@ -1,0 +1,1 @@
+- Add `layer_cache_budget(bytes: u64)` to `App`, `WindowSpec`, `SharedWindowSpec` (inheriting from the primary `App`), and `OverlaySpec` to configure the per-surface `El::cache` offscreen GPU layer budget (including Win32 CPU-first GPU handover and `HeadlessStepper`), leaving the default budget unchanged when unset (#13842).

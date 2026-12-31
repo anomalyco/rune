@@ -189,6 +189,18 @@ impl<S: 'static> App<S> {
     }
 
     app_setters! { @opt
+        /// Sets the maximum bytes of offscreen GPU layer textures this window retains between
+        /// frames for [`El::cache`](crate::El::cache) subtrees, forwarding to
+        /// `Renderer::set_cache_budget`.
+        ///
+        /// Unset by default, keeping the renderer's format-scaled default (`16 MiB` on 8-bit SDR
+        /// targets and `32 MiB` on `Rgba16Float` HDR/10-bit targets; `14 MiB` and `28 MiB` on
+        /// `wasm32`). A cached subtree that exceeds the budget is redrawn inline; a full-window
+        /// backdrop needs `width * height * 4` bytes in device pixels (`8` on `Rgba16Float`).
+        /// Passing `0` disables retaining cached layer targets between frames; target-count and
+        /// per-target dimension caps still apply for large values. Applied on native GPU windows,
+        /// overlays, and `HeadlessStepper`.
+        layer_cache_budget(bytes: u64) => layer_cache_budget;
         /// Render on an app-owned [`Gpu`](crate::Gpu) (built via [`Gpu::try_from_wgpu`](crate::Gpu::try_from_wgpu))
         /// instead of opening a new wgpu device, so textures rendered by the app can be drawn live in
         /// a [`Compositor`](crate::Compositor) without CPU copies.

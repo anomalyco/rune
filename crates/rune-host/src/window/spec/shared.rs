@@ -83,6 +83,8 @@ pub struct SharedWindowSpec<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub retain_large_damage: Option<bool>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub ambient_period: Option<Option<std::time::Duration>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub unfocused_period: Option<Option<std::time::Duration>>,
@@ -207,7 +209,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             transient: TransientSpec::default(), chrome: crate::app::Chrome::DEFAULT, titlebar: None,
             color_scheme: None, in_window_popup_menus: None, modifier_keys: None, tab_visits_controls: None, wheel_glide: None,
             inhibit_shortcuts: false, window_backdrop: WindowBackdrop::None,
-            srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, retain_large_damage: None, ambient_period: None,
+            srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, retain_large_damage: None, layer_cache_budget: None, ambient_period: None,
             unfocused_period: None, rest_after: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
             fit_content_height: false, open_inactive: false, keep_running: false, keep_app_alive: false,
             on_created: None, on_ready: None, on_window: None, on_window_released: None,
@@ -272,6 +274,8 @@ impl<S: 'static> SharedWindowSpec<S> {
         srgb_blend(enabled: bool) => srgb_blend;
         /// Overrides [`App::retain_large_damage`](crate::App::retain_large_damage) for this window (defaults to the primary app's setting).
         retain_large_damage(enabled: bool) => retain_large_damage;
+        /// Overrides [`App::layer_cache_budget`](crate::App::layer_cache_budget) for this window (defaults to the primary app's setting).
+        layer_cache_budget(bytes: u64) => layer_cache_budget;
         /// Overrides font smoothing for this window (defaults to the primary app's setting).
         font_smoothing(mode: FontSmoothing) => font_smoothing;
         /// Overrides the light/dark appearance for this window (defaults to the primary app's setting).
