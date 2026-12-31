@@ -96,6 +96,7 @@ impl Glides {
                 id,
                 RigidTrack::new(raw, rest_corr, [RigidPhase::Rest; 2], frame),
             );
+            self.reserve_rigid_snapshot();
         }
     }
 
@@ -230,6 +231,7 @@ impl Glides {
                 (active, next, prev, prev_moving, Some(frame));
             (tr.direct, tr.direct_prev, tr.last_raw_prev) = (next_direct, prev_direct, prev_raw);
             self.rigid_tracks.insert(id, tr);
+            self.reserve_rigid_snapshot();
         }
         active
     }
@@ -248,5 +250,33 @@ impl Glides {
                 .rigid_tracks
                 .get(&id)
                 .is_some_and(|tr| tr.snapped_y_frame == Some(self.frame))
+    }
+
+    /// Keeps `rigid_frame_start` capacity at least `rigid_tracks.len()` when a track is inserted so
+    /// [`Self::begin_frame`] never allocates on the following steady frame.
+    #[inline]
+    pub(super) fn reserve_rigid_snapshot(&mut self) {
+        let need = self.rigid_tracks.len();
+        if self.rigid_frame_start.capacity() < need {
+            self.rigid_frame_start.reserve(need - self.rigid_frame_start.len());
+        }
+    }
+
+    /// Restores `rigid_tracks` to the snapshot captured in [`Self::begin_frame`] before a
+    /// same-frame paint retry, keeping `snapped_y_frame == Some(self.frame)` for owners that
+    /// already snapped Y on this frame.
+    #[cold]
+    #[inline(never)]
+    pub(in super::super) fn restore_rigid_pass(&mut self) {
+        let frame = self.frame;
+        if self.snapped_y_this_frame {
+            for (id, prev) in &mut self.rigid_frame_start {
+                if self.rigid_tracks.get(id).is_some_and(|tr| tr.snapped_y_frame == Some(frame)) {
+                    prev.snapped_y_frame = Some(frame);
+                }
+            }
+        }
+        self.rigid_tracks.clear();
+        self.rigid_tracks.extend(self.rigid_frame_start.iter().copied());
     }
 }

@@ -235,6 +235,10 @@ impl RigidSnap {
     #[doc(hidden)] pub layers: HashMap<NodeId, Layer>,
     /// Per-scroll-viewport / growth-stack continuous rigid-translation glide tracks.
     rigid_tracks: HashMap<NodeId, rigid::RigidTrack>,
+    /// Start-of-frame snapshot of `rigid_tracks` captured in [`Self::begin_frame`] so same-frame
+    /// fallback retries ([`Self::reset_pass`]) re-evaluate rigid movement from the prior frame
+    /// instead of seeing zero delta against the aborted pass.
+    rigid_frame_start: Vec<(NodeId, rigid::RigidTrack)>,
     /// This frame's layers, which `Inherit::layer` indexes from 1.
     #[doc(hidden)] pub now: Vec<LayerSnap>,
     /// Previous paint pass's layers, to confirm a settled layer snapped identically (`layer_steady`).
@@ -282,15 +286,21 @@ impl Glides {
         if self.rigid_tracks.len() > 64 {
             self.rigid_tracks.retain(|_, r| frame.wrapping_sub(r.seen) < KEEP);
         }
+        self.rigid_frame_start.clear();
+        if !self.rigid_tracks.is_empty() {
+            self.rigid_frame_start.extend(self.rigid_tracks.iter().map(|(&id, &tr)| (id, tr)));
+        }
     }
 
-    /// Resets per-pass layer scratch before a same-frame fresh fallback paint retry without
-    /// advancing `frame`, pruning glide tracks, or clearing `snapped_y_this_frame` (so a retry
-    /// still observes scrollports that snapped on this frame).
+    /// Resets per-pass layer scratch and restores `rigid_tracks` to their start-of-frame snapshot
+    /// before a same-frame fresh fallback paint retry without advancing `frame`, pruning glide
+    /// tracks, or clearing `snapped_y_this_frame` (so a retry re-evaluates rigid scroll and growth
+    /// movement identically while still observing scrollports that snapped on this frame).
     #[inline]
     #[doc(hidden)] pub fn reset_pass(&mut self) {
         self.now.clear();
         self.easing = false;
+        self.restore_rigid_pass();
     }
 
     #[doc(hidden)] pub fn rest(&mut self, tree: &crate::runtime::types::TreeState) {
@@ -298,9 +308,11 @@ impl Glides {
         self.gliding = self.glides.keys().fold(0, |bits, &id| bits | glide_bit(id));
         self.layers.retain(|&id, _| tree.slot_of_id(id).is_some());
         self.rigid_tracks.retain(|&id, _| tree.slot_of_id(id).is_some());
+        self.rigid_frame_start.clear();
         crate::runtime::rest::shrink_map(&mut self.glides, 16);
         crate::runtime::rest::shrink_map(&mut self.layers, 16);
         crate::runtime::rest::shrink_map(&mut self.rigid_tracks, 16);
+        crate::runtime::rest::shrink_vec(&mut self.rigid_frame_start, self.rigid_tracks.len().max(16));
         crate::runtime::rest::shrink_vec(&mut self.now, 16);
         crate::runtime::rest::shrink_vec(&mut self.prev_now, 16);
     }
