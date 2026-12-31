@@ -194,6 +194,12 @@ enum FlexStep {
         wait: HypCrossWait,
         any_main_changed: bool,
     },
+    StretchRemeasure {
+        i: u32,
+        line_cross: f32,
+        wait: HypCrossWait,
+        any_main_changed: bool,
+    },
     Baselines {
         li: u32,
         i: u32,
@@ -485,26 +491,30 @@ pub(crate) fn step_flex(
                     FlexStep::HypCross { any_main_changed, .. } => *any_main_changed,
                     _ => unreachable!(),
                 };
-                if !s.cross_remeasured && any_main_changed {
-                    s.cross_remeasured = true;
-                    if s.input.known_dimensions.main_axis(s.constants.dir).is_none() {
-                        basis::recompute_container_main_after_remeasure(solver, s);
-                        finish_container_main_size(solver, s);
-                    }
-                    if let Some(early) = maybe_return_main_only(solver, s) {
-                        return early;
-                    }
-                    for it in &mut solver.store.scratch.flex_items[s.item_base as usize..s.item_end as usize] {
-                        it.set_frozen(false);
-                    }
-                    s.step = start_resolve_flex(solver, s.line_base);
-                } else {
-                    s.step = FlexStep::Baselines {
-                        li: s.line_base,
-                        i: 0,
-                        waiting: false,
-                        line_checked: false,
+                let want_main = !(s.input.run_mode == RunMode::ComputeSize
+                    && s.input.axis == RequestedAxis::Horizontal);
+                if want_main && flexible::needs_stretch_remeasure_check(solver.store, s) {
+                    let line_cross = flexible::single_line_column_cross(solver.store, s);
+                    s.step = FlexStep::StretchRemeasure {
+                        i: s.item_base,
+                        line_cross,
+                        wait: HypCrossWait::None,
+                        any_main_changed,
                     };
+                } else if let Some(early) = finish_hyp_cross(solver, s, any_main_changed) {
+                    return early;
+                }
+            }
+            FlexStep::StretchRemeasure { .. } => {
+                if let Some(push) = flexible::step_stretch_remeasure(solver, s, &mut child_out) {
+                    return push;
+                }
+                let any_main_changed = match &s.step {
+                    FlexStep::StretchRemeasure { any_main_changed, .. } => *any_main_changed,
+                    _ => unreachable!(),
+                };
+                if let Some(early) = finish_hyp_cross(solver, s, any_main_changed) {
+                    return early;
                 }
             }
             FlexStep::Baselines { .. } => {
@@ -620,15 +630,45 @@ fn maybe_return_main_only(solver: &mut LayoutSolver<'_, '_>, s: &FlexResumeState
     if !s.cross_remeasured
         && s.constants.is_column
         && !s.constants.is_wrap
-        && solver.store.scratch.flex_items[s.item_base as usize..s.item_end as usize]
+        && (solver.store.scratch.flex_items[s.item_base as usize..s.item_end as usize]
             .iter()
             .any(|it| flexible::can_remeasure_clamped_cross(&s.constants, it))
+            || flexible::needs_stretch_remeasure_check(solver.store, s))
     {
         return None;
     }
     let size = Size::ZERO.with_main_axis(s.constants.dir, s.constants.container_size.main_axis(s.constants.dir));
     cleanup_scratch(solver, s);
     Some(StepOutcome::Done(LayoutOutput::from_outer_size(size)))
+}
+
+#[inline]
+fn finish_hyp_cross(
+    solver: &mut LayoutSolver<'_, '_>,
+    s: &mut FlexResumeState,
+    any_main_changed: bool,
+) -> Option<StepOutcome> {
+    if !s.cross_remeasured && any_main_changed {
+        s.cross_remeasured = true;
+        if s.input.known_dimensions.main_axis(s.constants.dir).is_none() {
+            basis::recompute_container_main_after_remeasure(solver, s);
+            finish_container_main_size(solver, s);
+        }
+        if let Some(early) = maybe_return_main_only(solver, s) {
+            return Some(early);
+        }
+        for it in &mut solver.store.scratch.flex_items[s.item_base as usize..s.item_end as usize] {
+            it.set_frozen(false);
+        }
+        s.step = start_resolve_flex(solver, s.line_base);
+    } else {
+        s.cross_remeasured = true;
+        if let Some(early) = maybe_return_main_only(solver, s) {
+            return Some(early);
+        }
+        s.step = FlexStep::Baselines { li: s.line_base, i: 0, waiting: false, line_checked: false };
+    }
+    None
 }
 
 #[inline]
