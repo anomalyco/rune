@@ -340,6 +340,9 @@ impl PopupHost {
                 BackendEvent::ParentMoved => {
                     self.dismiss_all(PopupDismissReason::ParentMoved);
                 }
+                BackendEvent::ParentMovedPopup { id } => {
+                    self.dismiss(id, PopupDismissReason::ParentMoved);
+                }
                 BackendEvent::ParentMinimized => {
                     let focused_ids: Vec<PopupId> = self
                         .order

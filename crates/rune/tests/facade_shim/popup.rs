@@ -372,5 +372,7 @@ pub mod x11 {
         use super::geometry::{X11Rect, physical_to_logical};
         #[path = "x11/machine_tests.rs"]
         mod tests;
+        #[path = "x11/reactive_tests.rs"]
+        mod reactive_tests;
     }
 }

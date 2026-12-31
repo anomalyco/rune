@@ -1,0 +1,1 @@
+- Keep X11 native popups configured with `PopupPlacement::reactive(true)` open when the parent window moves and re-apply their placement rules against the new window origin and monitor work area, while still dismissing non-reactive popups (and descendants of dismissed popups) with `PopupDismissReason::ParentMoved`.

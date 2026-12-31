@@ -37,6 +37,7 @@ const MAX_X11_EVENTS: usize = 512;
     #[doc(hidden)] pub state: X11PopupState,
     #[doc(hidden)] pub xwindow: u32,
     #[doc(hidden)] pub parent_popup: Option<PopupId>,
+    #[doc(hidden)] pub placement: PopupPlacement,
     #[doc(hidden)] pub translucent: bool,
     #[doc(hidden)] pub requested_shadow_insets: f32,
     #[doc(hidden)] pub effective_shadow_insets: f32,
@@ -44,7 +45,7 @@ const MAX_X11_EVENTS: usize = 512;
 }
 
 impl X11PopupEntry {
-    fn max_dim(&self) -> u32 {
+    pub(super) fn max_dim(&self) -> u32 {
         self.surface
             .as_ref()
             .map_or_else(live_max_texture_dim, X11PopupSurface::max_texture_dim)
@@ -99,7 +100,7 @@ impl X11PopupBackend {
         }
     }
 
-    fn alloc_configure_serial(&mut self) -> u32 {
+    pub(super) fn alloc_configure_serial(&mut self) -> u32 {
         let s = self.next_configure_serial;
         self.next_configure_serial = s.wrapping_add(1).max(1);
         s
@@ -209,7 +210,7 @@ impl X11PopupBackend {
         }
     }
 
-    fn resolve_parent_xid_and_origin(
+    pub(super) fn resolve_parent_xid_and_origin(
         &self,
         root_xid: u32,
         parent_popup: Option<PopupId>,
@@ -526,6 +527,7 @@ impl PopupBackend for X11PopupBackend {
                 state,
                 xwindow,
                 parent_popup: req.parent_popup,
+                placement: *req.placement,
                 translucent,
                 requested_shadow_insets: req.shadow_insets,
                 effective_shadow_insets,
@@ -630,6 +632,7 @@ impl PopupBackend for X11PopupBackend {
                 .popups
                 .get_mut(&id)
                 .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+            entry.placement = *placement;
             entry.effective_shadow_insets = effective_bleed;
             let eff = step_lifecycle(
                 &mut entry.state,

@@ -810,6 +810,30 @@ fn backend_parent_move_deactivate_and_close_dismiss_with_exact_reasons() {
         "nested popup must dismiss before parent"
     );
 
+    // 1b. ParentMovedPopup dismisses only the targeted popup and keeps a reactive sibling open.
+    let reactive = host
+        .open(&PopupSpec::new(sample_placement().reactive(true)))
+        .into_handle()
+        .expect("reactive");
+    map_popup(&mut host, &shared, reactive.id(), PopupAnchorRect::new(0.0, 0.0, 120.0, 80.0), 10);
+    let non_reactive = host
+        .open(&PopupSpec::new(sample_placement()))
+        .into_handle()
+        .expect("non_reactive");
+    map_popup(&mut host, &shared, non_reactive.id(), PopupAnchorRect::new(0.0, 90.0, 120.0, 80.0), 11);
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::ParentMovedPopup { id: non_reactive.id() });
+    let notes = host.poll_events();
+    assert_eq!(host.live_ids(), vec![reactive.id()]);
+    assert!(notes.iter().any(|n| matches!(
+        n,
+        PopupNotification::Dismissed { id, reason: PopupDismissReason::ParentMoved }
+            if *id == non_reactive.id()
+    )));
+    host.dismiss_all(PopupDismissReason::Programmatic);
+    let _ = host.take_notifications();
     // 2. ParentDeactivated clears popup keyboard focus, invalidates serials, and respects
     // dismiss_on_parent_deactivate without falsely restoring parent focus.
     let s1 = host.record_input_serial(1, 50, PopupInputKind::Pointer);
