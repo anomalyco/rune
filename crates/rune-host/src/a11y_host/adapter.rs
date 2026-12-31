@@ -29,6 +29,9 @@ use super::windows;
     link: AccessibilityLink,
     throttle: throttle::State,
     last_sync_dur: std::time::Duration,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    os_focused: bool,
+    focus_suppressed: bool,
     #[cfg(target_os = "windows")]
     inner: windows::Adapter,
     #[cfg(target_os = "macos")]
@@ -64,6 +67,7 @@ impl Adapter {
                 link,
                 throttle: throttle::State::default(),
                 last_sync_dur: std::time::Duration::ZERO,
+                focus_suppressed: false,
                 inner,
             });
         #[cfg(target_os = "macos")]
@@ -73,10 +77,15 @@ impl Adapter {
                 link,
                 throttle: throttle::State::default(),
                 last_sync_dur: std::time::Duration::ZERO,
+                os_focused: window.has_focus(),
+                focus_suppressed: false,
                 inner,
             });
         #[cfg(target_os = "linux")]
-        return Self::surface(link);
+        return Self::surface(link).map(|mut adapter| {
+            adapter.os_focused = window.has_focus();
+            adapter
+        });
     }
 
     /// An adapter for a caller-owned macOS `NSView` (such as a native popup `NSPanel` content
@@ -103,6 +112,8 @@ impl Adapter {
             link,
             throttle: throttle::State::default(),
             last_sync_dur: std::time::Duration::ZERO,
+            os_focused: false,
+            focus_suppressed: false,
             inner,
         })
     }
@@ -132,6 +143,7 @@ impl Adapter {
             link,
             throttle: throttle::State::default(),
             last_sync_dur: std::time::Duration::ZERO,
+            focus_suppressed: false,
             inner,
         })
     }
@@ -161,6 +173,8 @@ impl Adapter {
             link,
             throttle: throttle::State::default(),
             last_sync_dur: std::time::Duration::ZERO,
+            os_focused: false,
+            focus_suppressed: false,
             inner,
         })
     }
@@ -256,9 +270,8 @@ impl Adapter {
         }
     }
 
-    /// The window gained or lost key focus. Windows tracks it from the window's own messages.
-    #[allow(unused_variables)]
-    #[doc(hidden)] pub fn focus(&mut self, focused: bool) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn send_effective_focus(&mut self, focused: bool) {
         #[cfg(target_os = "macos")]
         {
             self.inner.set_view_focused(focused);
@@ -270,6 +283,37 @@ impl Adapter {
         if !self.worker.submit_host_focus(focused) {
             self.inner.focus(focused);
         }
+    }
+
+    /// The window gained or lost key focus. Windows tracks it from the window's own messages
+    /// (subject to [`Self::set_focus_suppressed`] and [`Self::set_focus_override`]).
+    #[allow(unused_variables)]
+    #[doc(hidden)] pub fn focus(&mut self, focused: bool) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.os_focused = focused;
+            self.send_effective_focus(focused && !self.focus_suppressed);
+        }
+    }
+
+    /// Suppresses or restores this window's reported accessibility host focus while a child
+    /// shared-state popup owns logical focus without taking OS keyboard focus.
+    #[doc(hidden)] pub fn set_focus_suppressed(&mut self, suppressed: bool) {
+        if self.focus_suppressed == suppressed {
+            return;
+        }
+        self.focus_suppressed = suppressed;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.send_effective_focus(self.os_focused && !suppressed);
+        #[cfg(target_os = "windows")]
+        self.inner.set_focus_override(suppressed.then_some(false));
+    }
+
+    /// Overrides the Win32 `GetForegroundWindow`/`GetFocus` reading for a surface whose logical
+    /// focus is coordinated across a shared-popup group (for example a `WS_EX_NOACTIVATE` popup).
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn set_focus_override(&mut self, override_focus: Option<bool>) {
+        self.inner.set_focus_override(override_focus);
     }
 
     /// Where the surface is on screen, outer frame and content, in physical pixels: AT-SPI
@@ -510,6 +554,9 @@ impl Adapter {
     #[inline(always)] #[doc(hidden)] pub fn windowless(_wake: crate::Waker) -> Option<Self> { None }
     #[inline(always)] #[doc(hidden)] pub fn windowless_gated(_wake: crate::Waker, _env_disabled: bool) -> Option<Self> { None }
     #[inline(always)] #[doc(hidden)] pub fn focus(&mut self, _focused: bool) { match *self {} }
+    #[inline(always)] #[doc(hidden)] pub fn set_focus_suppressed(&mut self, _suppressed: bool) { match *self {} }
+    #[cfg(target_os = "windows")]
+    #[inline(always)] #[doc(hidden)] pub fn set_focus_override(&mut self, _override_focus: Option<bool>) { match *self {} }
     #[inline(always)] #[doc(hidden)] pub fn bounds(&mut self, _outer: [f64; 4], _inner: [f64; 4]) { match *self {} }
     #[inline(always)] #[doc(hidden)] pub fn service_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
     #[inline(always)] #[doc(hidden)] pub fn service_paced_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }

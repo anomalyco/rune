@@ -50,9 +50,17 @@ enum PopupA11yBackend {
 
 #[allow(unreachable_code, unreachable_patterns)]
 impl PopupA11yBackend {
-    fn focus(&mut self, focused: bool) {
+    fn focus(&mut self, focused: bool, is_shared: bool) {
+        #[cfg(not(target_os = "windows"))]
+        let _ = is_shared;
         match self {
-            Self::Native(adapter) => adapter.focus(focused),
+            Self::Native(adapter) => {
+                adapter.focus(focused);
+                #[cfg(target_os = "windows")]
+                if is_shared {
+                    adapter.set_focus_override(Some(focused));
+                }
+            }
             #[cfg(any(test, feature = "test-hooks"))]
             Self::Mock(mock) => mock.focus(focused),
         }
@@ -210,7 +218,12 @@ impl PopupHost {
             }
         }
         for id in ready {
-            if let Some((rect, scale)) = self.mapped_geometry(id) {
+            let is_shared = self
+                .entries
+                .get(&id)
+                .and_then(|e| e.content.as_deref())
+                .is_some_and(|c| c.is_shared());
+            if !is_shared && let Some((rect, scale)) = self.mapped_geometry(id) {
                 self.finish_content_input(id, rect, scale, now);
             } else if let Some(entry) = self.entries.get_mut(&id)
                 && let Some(content) = entry.content.as_deref_mut()
@@ -231,17 +244,27 @@ impl PopupHost {
         let ids = self.order.clone();
         let mut reset_retry = false;
         for id in ids {
-            let Some((focused, scale, needs_attach)) = self.entries.get(&id).and_then(|e| {
-                if !e.state.is_mapped() {
-                    return None;
-                }
-                let content = e.content.as_deref()?;
-                Some((
-                    e.state.holds_keyboard_focus(),
-                    e.effective_scale(self.scale_factor),
-                    matches!(content.a11y, PopupA11y::Unattached),
-                ))
-            }) else {
+            let Some((focused, is_shared, scale, needs_attach)) =
+                self.entries.get(&id).and_then(|e| {
+                    if !e.state.is_mapped() {
+                        return None;
+                    }
+                    let content = e.content.as_deref()?;
+                    let is_shared = content.is_shared();
+                    let os_focused = e.state.holds_keyboard_focus();
+                    let focused = if is_shared {
+                        self.shared_popup_a11y_focused(id, os_focused)
+                    } else {
+                        os_focused
+                    };
+                    Some((
+                        focused,
+                        is_shared,
+                        e.effective_scale(self.scale_factor),
+                        matches!(content.a11y, PopupA11y::Unattached),
+                    ))
+                })
+            else {
                 continue;
             };
 
@@ -305,9 +328,10 @@ impl PopupHost {
                 let sr_queued = crate::a11y_host::refresh_screen_reader_if_woken(woken, rt);
                 needs_redraw = backend.receive_core(rt, "") || sr_queued;
             }
-            if *last_focused != Some(focused) {
-                backend.focus(focused);
-                *last_focused = Some(focused);
+            let focus_changed = *last_focused != Some(focused);
+            if focus_changed && !focused {
+                backend.focus(false, is_shared);
+                *last_focused = Some(false);
             }
             #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
             if let Some(bounds) = bounds
@@ -317,6 +341,10 @@ impl PopupHost {
                 *last_bounds = Some(bounds);
             }
             backend.sync_core(rt);
+            if focus_changed && focused {
+                backend.focus(true, is_shared);
+                *last_focused = Some(true);
+            }
             if needs_redraw {
                 content.mark_deferred_dirty();
                 entry.frame_wait.on_new_work();

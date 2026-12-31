@@ -65,6 +65,24 @@ impl SharedFocusState {
     }
 }
 
+/// Returns whether shared popup `id` should report host keyboard focus to its accessibility
+/// adapter, following unified logical focus while the parent window (or any popup in the group)
+/// is active.
+pub(super) fn shared_popup_a11y_focused(host: &PopupHost, id: PopupId, os_focused: bool) -> bool {
+    let Some(shared) = host.shared.as_deref() else {
+        return os_focused;
+    };
+    match shared.focus.owner {
+        SharedFocusOwner::Popup(owner) if owner == id => {
+            os_focused
+                || shared.focus.parent_window_focused
+                || host.entries.values().any(|e| e.state.holds_keyboard_focus())
+        }
+        SharedFocusOwner::Popup(_) | SharedFocusOwner::Parent => false,
+        SharedFocusOwner::Unassigned => os_focused,
+    }
+}
+
 /// Returns `true` when a key delivered to popup `id` (typically via an OS grab) should be
 /// forwarded to the parent window because logical focus was moved back to the parent.
 pub(super) fn should_forward_popup_key_to_parent(

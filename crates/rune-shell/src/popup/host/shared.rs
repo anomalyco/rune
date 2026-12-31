@@ -355,6 +355,18 @@ impl PopupHost {
         }
         any_mutated
     }
+
+    pub(super) fn shared_popup_a11y_focused(&self, id: PopupId, os_focused: bool) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            focus::shared_popup_a11y_focused(self, id, os_focused)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = id;
+            os_focused
+        }
+    }
 }
 
 impl rune_host::app::SharedPopupHost for PopupHost {
