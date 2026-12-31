@@ -1,0 +1,1 @@
+- Reduce Vulkan pinned-pipeline memory and startup work by folding `PINNED_KIND` branches and stripping unreachable code from precompiled pinned SPIR-V modules in `uber_vulkan.spv`, and by compiling Vulkan pinned slots on demand as each primitive kind is first prepared instead of building all 12 slots up front.

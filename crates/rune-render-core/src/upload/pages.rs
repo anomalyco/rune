@@ -401,10 +401,19 @@ impl Renderer {
         self.uploads.bump_prepare_seq();
         let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
-        if self.pinned.is_none() && !self.pinned_building.is_building() {
-            self.start_pinned(device);
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            self.take_pinned();
+            self.sync_vulkan_pinned_demand(device);
+            self.take_pinned();
         }
-        self.take_pinned();
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        {
+            if self.pinned.is_none() && !self.pinned_building.is_building() {
+                self.start_pinned(device);
+            }
+            self.take_pinned();
+        }
         self.poll_effect_warm();
         #[cfg(not(target_arch = "wasm32"))]
         self.maybe_drop_startup_shader_modules(device);

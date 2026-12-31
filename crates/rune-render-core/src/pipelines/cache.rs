@@ -544,7 +544,7 @@ impl DevicePipelineCache {
         let mut value = Some(value);
         match self.write(|s| {
             s.note_compiled();
-            s.pinned.insert((format, precompiled, windfoil), value.take().expect("value taken once"))
+            s.pinned.merge_pinned_slots((format, precompiled, windfoil), value.take().expect("value taken once"))
         }) {
             Some(displaced) => crate::variant::coord::PublishOutcome::Published(displaced),
             None => crate::variant::coord::PublishOutcome::Rejected(

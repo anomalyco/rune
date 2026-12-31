@@ -7,6 +7,20 @@ use crate::{Blend, dxbc, variant};
 /// are cycled on one device.
 pub const MAX_PIPELINES_PER_FAMILY: usize = 16;
 
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
+impl<K: PartialEq, T: Clone> super::BoundedList<K, Vec<Option<T>>> {
+    /// Inserts `incoming` or merges its `Some` slots into an existing entry, returning any
+    /// duplicate or FIFO-evicted handles so callers drop GPU objects outside the cache lock.
+    pub(super) fn merge_pinned_slots(&mut self, key: K, incoming: Vec<Option<T>>) -> Option<Vec<Option<T>>> {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            let displaced = crate::variant::demand::merge_pinned_slots(existing, incoming);
+            (!displaced.is_empty()).then_some(displaced)
+        } else {
+            self.insert(key, incoming)
+        }
+    }
+}
+
 /// Stable process-unique identity of a live `rune_gpu::Device`, distinct across separate
 /// instances and device recreations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -40,6 +40,8 @@ pub(crate) struct PinnedKey {
     pub(crate) format: rune_gpu::TextureFormat,
     pub(crate) precompiled: bool,
     pub(crate) windfoil: bool,
+    /// Bitmask of `PINNED_SLOT_*` entries requested by this build.
+    pub(crate) mask: u16,
 }
 
 /// Outcome of [`PinnedWork::publish`], distinguishing a successful cache write from a write

@@ -641,6 +641,10 @@ impl Renderer {
             {
                 self.uploads.sync_gauge();
             }
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            if !was_batched {
+                self.note_vulkan_pinned_kinds(device);
+            }
         }
         let unchanged_len = if buffer_reallocated || self.uploads.buffer_gen != gen_before {
             0

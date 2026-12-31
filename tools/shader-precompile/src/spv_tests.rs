@@ -173,3 +173,60 @@ fn glyph_compact_unfaded_drops_image_query_capability() {
     assert_eq!(count_opcode(&words, OP_IMAGE_QUERY_SIZE_LOD), 0);
     assert!(!has_capability(&words, CAP_IMAGE_QUERY));
 }
+
+#[test]
+fn prune_pinned_kind_shrinks_every_pinned_uber_variant_and_keeps_unpinned_intact() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let clip = inventory::read_lf(&root, "crates/rune-render-core/src/shaders/clip.wgsl");
+    let shader = inventory::read_lf(&root, "crates/rune-render-core/src/shaders/shader.wgsl");
+    let outline = inventory::read_lf(&root, "crates/rune-render-core/src/shaders/outline.wgsl");
+    let classic = format!("{clip}\n{shader}");
+    let windfoil = inventory::windfoil_wgsl(&clip, &shader, &outline);
+
+    let mut unpinned = naga::front::wgsl::parse_str(&classic).expect("parse classic");
+    assert!(
+        !super::prune::prune_pinned_kind(&mut unpinned),
+        "unpinned uber (PINNED_KIND = -1.0) must remain untouched"
+    );
+
+    let emit = |src: &str, label: &str, prune: bool| -> Vec<u32> {
+        let mut module = naga::front::wgsl::parse_str(src).expect(label);
+        let expected_entries = collect_entry_points(&module);
+        let expected_bindings = collect_bindings(&module);
+        if prune {
+            assert!(super::prune::prune_pinned_kind(&mut module), "{label} must prune");
+        }
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .expect(label);
+        let mut words = spv::write_vec(&module, &info, &spv_options(), None).expect(label);
+        spirv_fix::sanitize_vulkan_array_strides(&mut words).expect(label);
+        validate_spirv_roundtrip(label, &expected_entries, &expected_bindings, &words, None)
+            .expect(label);
+        words
+    };
+
+    let classic_len = emit(&classic, "classic", false).len();
+    for kind in [0u32, 1, 2, 4, 7, 8] {
+        let src = inventory::pinned_wgsl(&classic, kind);
+        let label = format!("pinned_classic k{kind}");
+        let pruned = emit(&src, &label, true);
+        assert!(
+            pruned.len() * 4 < classic_len * 3,
+            "{label}: expected at least 25% shrink vs classic ({} vs {classic_len} words)",
+            pruned.len()
+        );
+    }
+
+    let windfoil_len = emit(&windfoil, "windfoil", false).len();
+    for kind in [2u32, 6] {
+        let src = inventory::pinned_wgsl(&windfoil, kind);
+        let label = format!("pinned_windfoil k{kind}");
+        let pruned = emit(&src, &label, true);
+        assert!(
+            pruned.len() * 4 < windfoil_len * 3,
+            "{label}: expected at least 25% shrink vs windfoil ({} vs {windfoil_len} words)",
+            pruned.len()
+        );
+    }
+}
