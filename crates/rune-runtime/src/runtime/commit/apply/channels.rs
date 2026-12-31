@@ -46,68 +46,92 @@ fn set_or_anim_scene<T: rune_motion::Animatable>(
     }
 }
 
-/// Returns the pre-commit fill visible through any `group_fill`, `hover_fill`, or `press_fill`
-/// replacement layer that this commit drops while changing the node's base `fill`.
-///
-/// Only dropped layers are folded in so replacement layers that stay authored on the new node are
-/// not blended twice. Returns `None` when no dropped layer had a non-zero active weight.
-#[cold]
-#[inline(never)]
-fn dropped_replacement_fill(
+#[inline]
+fn commit_seeded_paint<T: rune_motion::Animatable + PartialEq>(
+    scene: &mut Scene,
+    id: NodeId,
+    p: Prop<T>,
+    from: T,
+    to: T,
+    anim: impl Into<Anim>,
+) {
+    if from == to {
+        if scene.store().has(id, p) {
+            scene_access::snap_mounted(scene, id, p, to);
+        }
+    } else {
+        scene_access::snap_mounted(scene, id, p, from);
+        scene_access::animate_mounted(scene, id, p, to, anim);
+    }
+}
+
+#[inline]
+fn focus_within_path(focus_path: Option<&str>, path: &str) -> bool {
+    focus_path.is_some_and(|f| {
+        f.strip_prefix(path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+fn old_ancestor_group(
     scene: &Scene,
     old_view: &types::OldTreeView<'_>,
     old_slot: usize,
-    old_node: &Node,
-    new_node: &Node,
-    focus_keyboard: bool,
-    focus_path: Option<&str>,
-) -> Option<Color> {
-    if old_node.material.is_some() || new_node.material.is_some() {
-        return None;
+) -> f32 {
+    let mut cur = old_view.old_parent_of(old_slot);
+    while let Some(p) = cur {
+        let Some(an) = old_view.old_node(p) else { break };
+        if an.vis.tracks_hover_paint() || an.vis_flags.hover_group() {
+            return scene_access::get_custom(scene, an.id, P_HOVER)
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+        }
+        cur = an.parent();
     }
-    let old_cold = old_node.vis.cold.get()?;
-    let new_cold = new_node.vis.cold.get();
-    let within = |path: &str| {
-        focus_path.is_some_and(|f| {
-            f.strip_prefix(path)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
-    };
-    let old_focus_flat = old_node.focus.flat_within && within(old_node.path.as_str());
-    let new_focus_flat = new_node.focus.flat_within && within(new_node.path.as_str());
+    0.0
+}
 
-    let dropped_group = old_cold
-        .group_fill
-        .filter(|_| new_cold.is_none_or(|c| c.group_fill.is_none()));
+type ReplacementTracks = ((Option<Color>, f32), (Option<Color>, f32), (Option<Color>, f32));
+
+/// Pre-commit `(group, hover, press)` replacement layers and active weights that this commit drops
+/// while changing the node's base fill or border colour.
+///
+/// Only dropped layers are returned so replacement layers that stay authored on the new node are
+/// not blended twice. Returns `None` when no dropped layer had a non-zero active weight.
+#[cold]
+#[inline(never)]
+fn dropped_replacement_tracks(
+    scene: &Scene,
+    old_view: &types::OldTreeView<'_>,
+    old_slot: usize,
+    nodes: (&Node, &Node),
+    old_layers: [Option<Color>; 3],
+    new_layers: [Option<Color>; 3],
+    focus: (bool, Option<&str>),
+) -> Option<ReplacementTracks> {
+    let (old_node, new_node) = nodes;
+    let (focus_keyboard, focus_path) = focus;
+    let old_focus_flat =
+        old_node.focus.flat_within && focus_within_path(focus_path, old_node.path.as_str());
+    let new_focus_flat =
+        new_node.focus.flat_within && focus_within_path(focus_path, new_node.path.as_str());
+
+    let dropped_group = old_layers[0].filter(|_| new_layers[0].is_none());
     let dropped_hover = (!old_focus_flat)
-        .then_some(old_cold.hover_fill)
+        .then_some(old_layers[1])
         .flatten()
-        .filter(|_| new_focus_flat || new_cold.is_none_or(|c| c.hover_fill.is_none()));
-    let dropped_press = old_cold
-        .press_fill
-        .filter(|_| new_cold.is_none_or(|c| c.press_fill.is_none()));
+        .filter(|_| new_focus_flat || new_layers[1].is_none());
+    let dropped_press = old_layers[2].filter(|_| new_layers[2].is_none());
     if dropped_group.is_none() && dropped_hover.is_none() && dropped_press.is_none() {
         return None;
     }
 
     let id = old_node.id;
     let grp_v = if dropped_group.is_some() {
-        let parent_group = if old_cold.group_motion.is_some() {
+        let parent_group = if old_node.vis.group_motion.is_some() {
             0.0
         } else {
-            let mut cur = old_view.old_parent_of(old_slot);
-            let mut g = 0.0;
-            while let Some(p) = cur {
-                let Some(an) = old_view.old_node(p) else { break };
-                if an.vis.tracks_hover_paint() || an.vis_flags.hover_group() {
-                    g = scene_access::get_custom(scene, an.id, P_HOVER)
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 1.0);
-                    break;
-                }
-                cur = an.parent();
-            }
-            g
+            old_ancestor_group(scene, old_view, old_slot)
         };
         group_paint_lit(scene, focus_keyboard, focus_path, old_node, parent_group)
     } else {
@@ -127,14 +151,136 @@ fn dropped_replacement_fill(
     } else {
         0.0
     };
-    let rest = scene_access::get_custom(scene, id, P_FILL).unwrap_or(old_node.vis.fill);
-    let (resolved, weight) = paint_tracks::replace_color(
-        rest,
-        (dropped_group, grp_v),
-        (dropped_hover, hov_v),
-        (dropped_press, prs_v),
-    );
-    (weight > 0.0).then_some(resolved)
+    if grp_v <= 0.0 && hov_v <= 0.0 && prs_v <= 0.0 {
+        return None;
+    }
+    Some(((dropped_group, grp_v), (dropped_hover, hov_v), (dropped_press, prs_v)))
+}
+
+/// Returns the pre-commit text or icon colour visible through any `group_color` (on the node) or
+/// `press_color` (on the node or its nearest ancestor) that this commit drops while changing the
+/// node's base `P_TEXT` colour.
+#[cold]
+#[inline(never)]
+fn dropped_text_color(
+    scene: &Scene,
+    tree: &types::TreeState,
+    old_view: &types::OldTreeView<'_>,
+    old_slot: usize,
+    new_slot: usize,
+    old_node: &Node,
+    prev_text: Color,
+) -> Option<Color> {
+    let new_node = tree.node(new_slot);
+    let dropped_group = old_node
+        .vis
+        .cold
+        .get()
+        .and_then(|c| c.group_color)
+        .filter(|_| new_node.vis.cold.get().is_none_or(|c| c.group_color.is_none()));
+    let grp_v = if dropped_group.is_some() {
+        let parent_group = if old_node.vis.group_motion.is_some() {
+            0.0
+        } else {
+            old_ancestor_group(scene, old_view, old_slot)
+        };
+        group_lit(scene, old_node, parent_group)
+    } else {
+        0.0
+    };
+
+    let mut dropped_press = None;
+    if scene.store().has_prop_bucket(P_PRESS.id) {
+        let mut cur = Some(old_slot);
+        let mut old_press = None;
+        while let Some(s) = cur {
+            let Some(an) = old_view.old_node(s) else { break };
+            if let Some(pc) = an.vis.cold.get().and_then(|c| c.press_color) {
+                old_press = Some((an.id, pc));
+                break;
+            }
+            cur = an.parent();
+        }
+        if let Some((owner_id, pc)) = old_press {
+            let prs_v = scene_access::get_custom(scene, owner_id, P_PRESS)
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            if prs_v > 0.0 {
+                let mut ncur = Some(new_slot);
+                let mut new_keeps_press = false;
+                while let Some(s) = ncur {
+                    let an = tree.node(s);
+                    if an.vis.cold.get().is_some_and(|c| c.press_color.is_some()) {
+                        new_keeps_press =
+                            scene_access::get_custom(scene, an.id, P_PRESS).unwrap_or(0.0) > 0.0;
+                        break;
+                    }
+                    ncur = an.parent();
+                }
+                if !new_keeps_press {
+                    dropped_press = Some((pc, prs_v));
+                }
+            }
+        }
+    }
+
+    if grp_v <= 0.0 && dropped_press.is_none() {
+        return None;
+    }
+    let mut c = scene_access::get_custom(scene, old_node.id, P_TEXT).unwrap_or(prev_text);
+    if let Some(g) = dropped_group && grp_v > 0.0 {
+        c = if grp_v >= 1.0 { g } else { c.mix(g, grp_v) };
+    }
+    if let Some((p, prs_v)) = dropped_press {
+        c = if prs_v >= 1.0 { p } else { c.mix(p, prs_v) };
+    }
+    Some(c)
+}
+
+/// Returns the pre-commit brightness visible through any `hover_brightness` or `press_brightness`
+/// that this commit drops while changing the node's base `brightness`.
+#[cold]
+#[inline(never)]
+fn dropped_replacement_brightness(
+    scene: &Scene,
+    old_node: &Node,
+    new_node: &Node,
+    focus_path: Option<&str>,
+) -> Option<f32> {
+    let old_cold = old_node.vis.cold.get()?;
+    let new_cold = new_node.vis.cold.get();
+    let old_focus_flat =
+        old_node.focus.flat_within && focus_within_path(focus_path, old_node.path.as_str());
+    let new_focus_flat =
+        new_node.focus.flat_within && focus_within_path(focus_path, new_node.path.as_str());
+    let dropped_hover = (!old_focus_flat)
+        .then_some(old_cold.hover_brightness)
+        .flatten()
+        .filter(|_| new_focus_flat || new_cold.is_none_or(|c| c.hover_brightness.is_none()));
+    let dropped_press = old_cold
+        .press_brightness
+        .filter(|_| new_cold.is_none_or(|c| c.press_brightness.is_none()));
+    if dropped_hover.is_none() && dropped_press.is_none() {
+        return None;
+    }
+    let id = old_node.id;
+    let mut b = scene_access::get_custom(scene, id, P_BRIGHTNESS).unwrap_or(old_node.vis.brightness);
+    let mut applied = false;
+    if let Some(hb) = dropped_hover {
+        let hov_v = scene_access::get_custom(scene, id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0);
+        if hov_v > 0.0 {
+            b = if hov_v >= 1.0 { hb } else { b + (hb - b) * hov_v };
+            applied = true;
+        }
+    }
+    if let Some(pb) = dropped_press {
+        let prs_v = scene_access::get_custom(scene, id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0);
+        if prs_v > 0.0 {
+            b = if prs_v >= 1.0 { pb } else { b + (pb - b) * prs_v };
+            applied = true;
+        }
+    }
+    applied.then_some(b)
 }
 
 impl RuntimeCore {
@@ -212,55 +358,130 @@ impl RuntimeCore {
                     None => (None, None, None, None, None, false),
                 };
             let live_colors = paint_tracks::live_colors(node);
+            let focus = (kbd.focus.keyboard(), kbd.focus.path());
             if !live_colors.fill {
                 let seeded = if !instant
                     && prev_cold
                     && prev_fill != Some(vis.fill)
+                    && node.material.is_none()
                     && let (Some(old_slot), Some(o)) = (old, old_node)
+                    && o.material.is_none()
+                    && let Some(oc) = o.vis.cold.get()
                 {
-                    dropped_replacement_fill(
+                    let nc = vis.cold.get();
+                    dropped_replacement_tracks(
                         scene,
                         &old_view,
                         old_slot,
-                        o,
-                        node,
-                        kbd.focus.keyboard(),
-                        kbd.focus.path(),
+                        (o, node),
+                        [oc.group_fill, oc.hover_fill, oc.press_fill],
+                        [
+                            nc.and_then(|c| c.group_fill),
+                            nc.and_then(|c| c.hover_fill),
+                            nc.and_then(|c| c.press_fill),
+                        ],
+                        focus,
                     )
+                    .map(|tracks| {
+                        let rest = scene_access::get_custom(scene, id, P_FILL).unwrap_or(o.vis.fill);
+                        paint_tracks::replace_color(rest, tracks.0, tracks.1, tracks.2).0
+                    })
                 } else {
                     None
                 };
                 if let Some(from) = seeded {
-                    if from == vis.fill {
-                        if scene.store().has(id, P_FILL) {
-                            scene_access::snap_mounted(scene, id, P_FILL, vis.fill);
-                        }
-                    } else {
-                        scene_access::snap_mounted(scene, id, P_FILL, from);
-                        scene_access::animate_mounted(scene, id, P_FILL, vis.fill, spring_c);
-                    }
+                    commit_seeded_paint(scene, id, P_FILL, from, vis.fill, spring_c);
                 } else {
                     paint_tracks::commit_paint(scene, id, P_FILL, prev_fill, vis.fill, spring_c, instant);
                 }
             }
             if vis.border_width() > 0.0 {
                 let had_bottom = was_present && scene.store().has(id, P_BORDER_BOTTOM);
-                if vis.border_bottom.is_some()
-                    && !had_bottom
-                    && let Some(c) = scene_access::get_custom(scene, id, P_BORDER).or(prev_border)
+                let to_border = vis.border();
+                let to_bottom = vis.border_bottom.unwrap_or(to_border);
+                let prev_bottom =
+                    old_node.map(|o| o.vis.border_bottom.unwrap_or_else(|| o.vis.border()));
+                let border_changed = !live_colors.border && prev_border != Some(to_border);
+                let bottom_changed =
+                    (vis.border_bottom.is_some() || had_bottom) && prev_bottom != Some(to_bottom);
+                let dropped_border = if !instant
+                    && prev_cold
+                    && (border_changed || bottom_changed)
+                    && let (Some(old_slot), Some(o)) = (old, old_node)
+                    && o.vis.border_width() > 0.0
+                    && let Some(oc) = o.vis.cold.get()
                 {
-                    // A solid border's bottom springs into the gradient rather than jumping.
-                    scene_access::set_mounted(scene, id, P_BORDER_BOTTOM, c);
-                }
+                    let nc = vis.cold.get();
+                    dropped_replacement_tracks(
+                        scene,
+                        &old_view,
+                        old_slot,
+                        (o, node),
+                        [oc.group_border, oc.hover_border, oc.press_border],
+                        [
+                            nc.and_then(|c| c.group_border),
+                            nc.and_then(|c| c.hover_border),
+                            nc.and_then(|c| c.press_border),
+                        ],
+                        focus,
+                    )
+                } else {
+                    None
+                };
+                let prev_border_live = (vis.border_bottom.is_some() && !had_bottom)
+                    .then(|| scene_access::get_custom(scene, id, P_BORDER).or(prev_border))
+                    .flatten();
                 if !live_colors.border {
-                    paint_tracks::commit_paint(scene, id, P_BORDER, prev_border, vis.border(), spring_c, instant);
+                    if border_changed && let Some(tracks) = dropped_border {
+                        let rest = scene_access::get_custom(scene, id, P_BORDER)
+                            .or(prev_border)
+                            .unwrap_or(to_border);
+                        let from =
+                            paint_tracks::replace_color(rest, tracks.0, tracks.1, tracks.2).0;
+                        commit_seeded_paint(scene, id, P_BORDER, from, to_border, spring_c);
+                    } else {
+                        paint_tracks::commit_paint(scene, id, P_BORDER, prev_border, to_border, spring_c, instant);
+                    }
                 }
                 if vis.border_bottom.is_some() || had_bottom {
-                    set_or_anim_scene(scene, id, P_BORDER_BOTTOM, vis.border_bottom.unwrap_or(vis.border()), spring_c, instant);
+                    if bottom_changed && let Some(tracks) = dropped_border {
+                        let rest_bot = if had_bottom {
+                            scene_access::get_custom(scene, id, P_BORDER_BOTTOM).or(prev_bottom)
+                        } else {
+                            prev_border_live
+                        }
+                        .unwrap_or(to_bottom);
+                        let from_bot =
+                            paint_tracks::replace_color(rest_bot, tracks.0, tracks.1, tracks.2).0;
+                        commit_seeded_paint(scene, id, P_BORDER_BOTTOM, from_bot, to_bottom, spring_c);
+                    } else {
+                        if let Some(c) = prev_border_live {
+                            // A solid border's bottom springs into the gradient rather than jumping.
+                            scene_access::set_mounted(scene, id, P_BORDER_BOTTOM, c);
+                        }
+                        set_or_anim_scene(scene, id, P_BORDER_BOTTOM, to_bottom, spring_c, instant);
+                    }
                 }
             }
             if !live_colors.text && let Some(c) = paint_tracks::text_color(node) {
-                if let Some(&anim) = vis.text_color_motion.as_deref() {
+                let seeded = if !instant
+                    && let Some(pt) = prev_text
+                    && pt != c
+                    && (prev_cold || scene.store().has_prop_bucket(P_PRESS.id))
+                    && let (Some(old_slot), Some(o)) = (old, old_node)
+                {
+                    dropped_text_color(scene, tree, &old_view, old_slot, i, o, pt)
+                } else {
+                    None
+                };
+                if let Some(from) = seeded {
+                    let anim = vis
+                        .text_color_motion
+                        .as_deref()
+                        .copied()
+                        .unwrap_or_else(|| spring_tc.into());
+                    commit_seeded_paint(scene, id, P_TEXT, from, c, anim);
+                } else if let Some(&anim) = vis.text_color_motion.as_deref() {
                     paint_tracks::commit_paint_anim(scene, id, P_TEXT, prev_text, c, anim, instant);
                 } else {
                     paint_tracks::commit_paint(scene, id, P_TEXT, prev_text, c, spring_tc, instant);
@@ -317,8 +538,23 @@ impl RuntimeCore {
                     old,
                 ));
             }
-            let Self { tree, scene, motion, paint, reduced_motion, .. } = self;
+            let Self { tree, scene, motion, paint, kbd, reduced_motion, .. } = self;
             let old_view = tree.old_tree_view(old_scratch, undo);
+            if !instant
+                && prev_cold
+                && let Some(o) = old.and_then(|s| old_view.old_node(s))
+                && o.vis.brightness != tree.node(i).vis.brightness
+                && !tree
+                    .node(i)
+                    .vis
+                    .brightness_motion
+                    .as_deref()
+                    .is_some_and(|a| matches!(a.curve, rune_motion::Curve::Instant))
+                && let Some(from_b) =
+                    dropped_replacement_brightness(scene, o, tree.node(i), kbd.focus.path())
+            {
+                scene_access::snap_mounted(scene, id, P_BRIGHTNESS, from_b);
+            }
             if paint_tracks::commit_cold_paint_old(
                 scene,
                 &mut motion.retreating_shadows,

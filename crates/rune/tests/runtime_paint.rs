@@ -135,6 +135,8 @@ pub mod runtime {
                 mod group_paint_tests;
                 #[path = "paint/build/hover_radius_tests.rs"]
                 mod hover_radius_tests;
+                #[path = "paint/build/promotion_tests.rs"]
+                mod promotion_tests;
                 #[path = "paint/build/shadow_outside_tests.rs"]
                 mod shadow_outside_tests;
                 #[path = "paint/build/slant_tests.rs"]
