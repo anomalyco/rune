@@ -1,7 +1,7 @@
 use super::escape::EscapeMonitor;
 use super::{Muted, unmute};
 use crate::drag_out::{DragItem, DragOperation, DragOutcome};
-use rune_objc::app_kit::{NSDragOperation, NSDraggingContext};
+use rune_objc::app_kit::{NSDragOperation, NSDraggingContext, NSWindow};
 use rune_objc::runtime::objc_getProtocol;
 use rune_objc::{
     AnyObject, BOOL, Class, Imp, NSPoint, Retained, Sel, class, ivar_ptr_mut, msg_send,
@@ -33,6 +33,66 @@ pub(super) enum SessionPhase {
     Ended,
 }
 
+/// Tracks a window held in `ignoresMouseEvents = true` mode for an outgoing drag session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PassthroughState {
+    pub(super) window_addr: usize,
+    pub(super) restore_ignores_mouse: bool,
+}
+
+impl PassthroughState {
+    /// Returns `true` when `phase` is still live and `query_addr` matches this held window,
+    /// recording `desired_ignore` as the value to restore when the session settles.
+    pub(super) fn hold(
+        &mut self,
+        phase: SessionPhase,
+        query_addr: usize,
+        desired_ignore: bool,
+    ) -> bool {
+        if phase == SessionPhase::Ended || self.window_addr != query_addr {
+            return false;
+        }
+        self.restore_ignores_mouse = desired_ignore;
+        true
+    }
+}
+
+/// A non-activating source panel whose `ignoresMouseEvents` was temporarily set to `true` while
+/// an outgoing drag session runs, preventing macOS's ~0.75 s drag-hover auto-raise from bringing
+/// the panel's app to the front during a slow drag.
+pub(super) struct PanelPassthrough {
+    window: Retained<NSWindow>,
+    state: PassthroughState,
+}
+
+impl PanelPassthrough {
+    pub(super) fn new(window: Retained<NSWindow>) -> Self {
+        let window_addr = window.as_objc_ptr().addr();
+        Self {
+            window,
+            state: PassthroughState {
+                window_addr,
+                restore_ignores_mouse: false,
+            },
+        }
+    }
+
+    pub(super) fn hold(
+        &mut self,
+        phase: SessionPhase,
+        window: &NSWindow,
+        desired_ignore: bool,
+    ) -> bool {
+        self.state
+            .hold(phase, window.as_objc_ptr().addr(), desired_ignore)
+    }
+
+    pub(super) fn restore(self) {
+        self.window
+            .set_ignores_mouse_events(self.state.restore_ignores_mouse);
+    }
+}
+
 pub(super) struct Ivars {
     pub(super) done: RefCell<Option<Done>>,
     pub(super) mask: Cell<NSDragOperation>,
@@ -41,6 +101,8 @@ pub(super) struct Ivars {
     /// The app's windows that stop taking drops while this session runs, with the types each
     /// had registered.
     pub(super) muted: RefCell<Muted>,
+    /// Non-activating source panel temporarily ignoring mouse events for this session.
+    pub(super) passthrough: RefCell<Option<PanelPassthrough>>,
     /// Explicit lifecycle phase (`Active` -> `Escaped` -> `Ended`).
     pub(super) phase: Cell<SessionPhase>,
     /// Shared cancellation flag checked by `RuneFilePromiseDelegate` on its background
@@ -61,9 +123,13 @@ impl Ivars {
     fn settle(&self, out: Option<DragOutcome>) {
         let monitor = std::mem::take(&mut *self.monitor.borrow_mut());
         let muted = std::mem::take(&mut *self.muted.borrow_mut());
+        let passthrough = self.passthrough.borrow_mut().take();
         let done = self.done.borrow_mut().take();
         drop(monitor);
         unmute(muted);
+        if let Some(passthrough) = passthrough {
+            passthrough.restore();
+        }
         if let (Some(done), Some(out)) = (done, out) {
             report(done, out);
         }
@@ -103,6 +169,9 @@ impl Drop for Ivars {
         self.phase.set(phase);
         drop(std::mem::take(self.monitor.get_mut()));
         unmute(std::mem::take(self.muted.get_mut()));
+        if let Some(passthrough) = self.passthrough.get_mut().take() {
+            passthrough.restore();
+        }
         if let (Some(done), Some(out)) = (self.done.get_mut().take(), out) {
             report(done, out);
         }
@@ -312,6 +381,26 @@ thread_local! {
     // AppKit's session doesn't document retaining its source; one drag runs at a time, so the
     // newest source is kept until the next drag replaces it.
     pub(super) static LIVE: RefCell<Option<Source>> = const { RefCell::new(None) };
+}
+
+pub(super) fn hold_mouse_passthrough_on(
+    slot: &RefCell<Option<impl AsIvars>>,
+    window: &NSWindow,
+    desired_ignore: bool,
+) -> bool {
+    let Ok(guard) = slot.try_borrow() else {
+        return false;
+    };
+    let Some(source) = guard.as_ref() else {
+        return false;
+    };
+    let ivars = source.as_ivars();
+    let Ok(mut passthrough) = ivars.passthrough.try_borrow_mut() else {
+        return false;
+    };
+    passthrough
+        .as_mut()
+        .is_some_and(|p| p.hold(ivars.phase.get(), window, desired_ignore))
 }
 
 pub(super) fn outcome(operation: NSDragOperation) -> DragOutcome {

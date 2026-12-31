@@ -96,6 +96,7 @@ fn ivars(log: &Rc<RefCell<Vec<DragOutcome>>>) -> Ivars {
         mask: Cell::new(NSDragOperation::Copy),
         within_app: Cell::new(false),
         muted: RefCell::default(),
+        passthrough: RefCell::default(),
         phase: Cell::new(SessionPhase::Active),
         cancelled: Arc::new(AtomicBool::new(false)),
         monitor: RefCell::default(),

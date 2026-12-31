@@ -275,7 +275,9 @@ impl PointerState {
             self.display_changed.set(true);
         }
         let moved = self.read(buttons, crate::time::now(), (x, y), inside, display_changed);
-        let ignore = !self.hit(x, y);
+        let wanted_ignore = !self.hit(x, y);
+        let held = rune_transfer::drag_out::macos::hold_mouse_passthrough(panel, wanted_ignore);
+        let ignore = wanted_ignore || held;
         if ignores_mouse_events(panel) != ignore {
             panel.set_ignores_mouse_events(ignore);
             self.trace(panel, "flip", None);

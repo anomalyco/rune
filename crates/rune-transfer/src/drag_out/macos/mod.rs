@@ -11,6 +11,8 @@ mod session;
 mod uti;
 
 #[cfg(test)]
+mod panel_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod url_tests;
@@ -19,11 +21,14 @@ pub use escape::consume_escape;
 
 use self::escape::{install_escape_monitor, primary_mouse_button_down, reset_escape_state};
 use self::pasteboard::dragging_writers;
-use self::session::{Done, Ivars, LIVE, SessionPhase, Source, mask, report};
+use self::session::{
+    Done, Ivars, LIVE, PanelPassthrough, SessionPhase, Source, hold_mouse_passthrough_on, mask,
+    report,
+};
 use super::{DragImage, DragOutStart, DragOutcome, path_text};
 use rune_objc::app_kit::{
     NSApplication, NSDraggingFormation, NSDraggingItem, NSEvent, NSEventModifierFlags,
-    NSEventType, NSGraphicsContext, NSImage, NSView, NSWindow, NSWorkspace,
+    NSEventType, NSGraphicsContext, NSImage, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use rune_objc::foundation::{NSArray, NSData, NSThread};
 use rune_objc::{
@@ -106,6 +111,59 @@ pub(self) fn unmute(windows: Muted) {
     }
 }
 
+/// Whether an outgoing drag session should temporarily set `ignoresMouseEvents = true` on its
+/// source window so macOS's ~0.75 s drag-hover auto-raise does not bring a non-activating panel's
+/// app to the front during a slow drag.
+///
+/// `within_app` drags stay hit-testable because the user may drop back onto the panel itself.
+/// Windows that already ignore mouse events are left untouched so settling the drag never flips
+/// them hit-testable.
+fn should_pass_through_panel(
+    phase: SessionPhase,
+    style_mask: NSWindowStyleMask,
+    within_app: bool,
+    already_ignores_mouse: bool,
+) -> bool {
+    phase != SessionPhase::Ended
+        && !within_app
+        && !already_ignores_mouse
+        && style_mask.contains(NSWindowStyleMask::NonactivatingPanel)
+}
+
+fn window_ignores_mouse_events(window: &NSWindow) -> bool {
+    // SAFETY: `window` is a live `NSWindow` on the macOS main thread; `ignoresMouseEvents`
+    // returns `BOOL`.
+    let ignores: BOOL = unsafe { msg_send![window, ignoresMouseEvents] };
+    from_objc_bool(ignores)
+}
+
+fn arm_panel_passthrough(
+    window: Retained<NSWindow>,
+    phase: SessionPhase,
+    within_app: bool,
+) -> Option<PanelPassthrough> {
+    if !should_pass_through_panel(
+        phase,
+        window.style_mask(),
+        within_app,
+        window_ignores_mouse_events(&window),
+    ) {
+        return None;
+    }
+    window.set_ignores_mouse_events(true);
+    Some(PanelPassthrough::new(window))
+}
+
+/// Returns `true` when the active outgoing drag session is holding `window` with
+/// `ignoresMouseEvents = true` so macOS's drag-hover auto-raise cannot bring a non-activating
+/// panel's app forward. Records `desired_ignore` as the value to restore when the session ends.
+pub fn hold_mouse_passthrough(window: &NSWindow, desired_ignore: bool) -> bool {
+    if !NSThread::is_main_thread() {
+        return false;
+    }
+    LIVE.with(|live| hold_mouse_passthrough_on(live, window, desired_ignore))
+}
+
 /// `begin` with the window's content view looked up by `content_view`, on the main thread only.
 /// It runs inside winit's `mouseDragged:`, so every way out reports through `report`: an end
 /// callback that panics must not unwind into AppKit.
@@ -166,6 +224,7 @@ pub fn begin_in(
         mask: Cell::new(mask(&start.item)),
         within_app: Cell::new(within_app),
         muted: RefCell::new(muted),
+        passthrough: RefCell::new(None),
         phase: Cell::new(SessionPhase::Active),
         cancelled,
         monitor: RefCell::new(monitor),
@@ -184,6 +243,15 @@ pub fn begin_in(
     // A drop nowhere or Escape cancel slides the image back over the element.
     session.set_animates_to_starting_positions_on_cancel_or_fail(true);
     session.set_dragging_formation(NSDraggingFormation::None);
+    // Let the pointer pass through a non-activating source panel for the rest of its own
+    // external drag session so lingering over the panel does not trigger macOS's ~0.75 s
+    // drag-hover auto-raise and bring the app's windows forward.
+    if let Some(passthrough) = view
+        .window()
+        .and_then(|window| arm_panel_passthrough(window, source.ivars().phase.get(), within_app))
+    {
+        *source.ivars().passthrough.borrow_mut() = Some(passthrough);
+    }
 }
 
 /// The mouse event the session starts from: the event being dispatched when it's a left-button
