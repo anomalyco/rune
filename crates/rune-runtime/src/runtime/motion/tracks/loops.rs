@@ -180,6 +180,7 @@ impl MotionState {
         reduced_motion: bool,
     ) {
         self.catch_loops_up(scene, t, clock, time_scale);
+        self.completions.clear_sequence_end_watchers();
         if !any_loop && self.loops.is_empty() {
             return;
         }
@@ -237,6 +238,16 @@ impl MotionState {
                     });
                 if lands || track.held(reduced_motion) {
                     track.finish();
+                }
+                if tree.is_present(i)
+                    && track.is_one_shot_sequence()
+                    && !track.sequence_end_reported()
+                    && n.handlers
+                        .get()
+                        .and_then(|h| h.rare_get())
+                        .is_some_and(|r| r.on_sequence_end.is_some())
+                {
+                    self.completions.watch_sequence_end(n.id);
                 }
             }
         }

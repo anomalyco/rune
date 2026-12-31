@@ -239,6 +239,8 @@ impl El {
         [handlers] on_mount_handler(handler: TxHandler) => on_mount;
         /// [`El::on_unmount`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
         [handlers] on_unmount_handler(handler: TxHandler) => on_unmount;
+        /// [`El::on_sequence_end`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
+        [handlers] on_sequence_end_handler(handler: TxHandler) => on_sequence_end;
         /// [`El::on_growth_settled_tx`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
         [@iso handlers] on_growth_settled_handler(handler: TxHandler) => on_growth_settled;
         /// [`El::on_focus_lost`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
@@ -626,8 +628,38 @@ impl El {
         self.handlers.on_anim_complete = Some(f);
         self
     }
+
+    /// Runs `f` once when this element's one-shot [`El::sequence`] finishes, including when
+    /// Reduce Motion or an explicit settle lands it immediately.
+    ///
+    /// Queued on the frame the sequence reaches its end and delivered on the next frame in the
+    /// UI thread's action queue, matching [`El::on_anim_complete`]. Repeating sequences
+    /// ([`Sequence::repeating`](rune_motion::Sequence::repeating)) never invoke `f`. Dropping or
+    /// replacing the sequence, or removing the element (including during an exit transition),
+    /// skips the call; a replacement sequence (or a new element key) reports its own end.
+    #[inline] pub fn on_sequence_end<S: 'static>(
+        self,
+        f: impl Fn(&mut S, &mut Tx) + 'static,
+    ) -> Self {
+        self.set_on_sequence_end_inner(<PressFn as CachedHandler>::get_or_init::<OnSequenceEnd, S, _>(f, |f| -> PressFn {
+            Rc::new(move |s, tx| f(crate::el::downcast::<S>(s), tx))
+        }))
+    }
+
+    /// [`El::on_sequence_end`] for a component that doesn't read the app's state, so it works in
+    /// any app.
+    #[inline] pub fn on_sequence_end_any(self, f: impl Fn(&mut Tx) + 'static) -> Self {
+        self.on_sequence_end_handler(TxHandler::any(f))
+    }
+
+    #[inline(never)]
+    fn set_on_sequence_end_inner(mut self, f: PressFn) -> Self {
+        self.handlers.on_sequence_end = Some(f);
+        self
+    }
 }
 
 struct OnAnimComplete;
 struct OnAnimCompleteHandler;
 struct OnAnimCompleteAny;
+struct OnSequenceEnd;

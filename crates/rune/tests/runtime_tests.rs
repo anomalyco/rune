@@ -37,6 +37,8 @@ pub mod runtime {
         pub use rune_runtime::runtime::motion::*;
         #[path = "motion/completion_tests.rs"]
         mod completion_tests;
+        #[path = "motion/sequence_end_tests.rs"]
+        mod sequence_end_tests;
         #[path = "motion/rest_within_tests.rs"]
         mod rest_within_tests;
         #[path = "motion/shape_links_tests.rs"]

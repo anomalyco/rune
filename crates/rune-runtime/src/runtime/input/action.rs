@@ -59,6 +59,8 @@ use queue::{handler_name_for, stall_path};
         token: u64,
         finished: bool,
     },
+    /// `El::on_sequence_end`: a one-shot `El::sequence` on `(path, id)` finished.
+    SequenceEnd(types::NodePath, NodeId),
     FarFromBottom(types::NodePath, bool),
     NearTop(types::NodePath, bool),
     VisibleRows(types::NodePath, std::ops::Range<usize>),

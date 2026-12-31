@@ -131,6 +131,7 @@ impl RuntimeCore {
                 token,
                 finished,
             } => self.run_anim_complete(app, path, token, finished, one),
+            Action::SequenceEnd(path, id) => self.run_sequence_end(app, &path, id, one),
             Action::FarFromBottom(path, far) => self
                 .node(&path)
                 .and_then(|n| n.handlers.on_far_from_bottom.clone())
