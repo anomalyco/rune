@@ -231,6 +231,129 @@ impl RuntimeCore {
         cap_selectable_drag_content(plain, html, cap)
     }
 
+    /// Nearest ancestor covering both `n0` and `n1` that carries `El::selection_drag_image`.
+    fn selection_drag_image_provider(&self, n0: usize, n1: usize) -> Option<usize> {
+        std::iter::successors(Some(n0), |&p| self.tree.parent_of(p)).find(|&p| {
+            self.tree
+                .node(p)
+                .handlers
+                .get()
+                .is_some_and(|h| h.selection_drag_image.is_some())
+                && self.tree.contains_descendant(p, n1)
+        })
+    }
+
+    /// Evaluates the nearest enclosing `El::selection_drag_image` hook for the active read-only
+    /// selection when OS drag-out is enabled. Returns `None` when no hook applies, on secure or
+    /// redacted text, or when the hook returns `None` (keeping the default element snapshot).
+    #[inline(never)]
+    pub(super) fn resolve_selectable_drag_image(
+        &self,
+        app: &dyn ViewDriver,
+        source_path: &str,
+    ) -> Option<crate::drag_out::DragImage> {
+        if !self.pointer.os_drag {
+            return None;
+        }
+        let si = self.live_index(source_path)?;
+        let ranges = self.selection_ranges_impl();
+        if ranges.iter().any(|&(j, _, _)| {
+            self.tree.node_is_secure(j)
+                || self.tree.node(j).text().is_some_and(|t| t.redacted)
+        }) {
+            return None;
+        }
+        let (n0, n1) = if self.is_host_selection() {
+            let g = self.group_of(si).unwrap_or(si);
+            (g, g)
+        } else if self.selection_spans_unmounted() {
+            use super::super::selectable::virtual_selection::EndRef;
+            let node_for = |e: EndRef| match e {
+                EndRef::Mounted(i) => Some(i),
+                EndRef::Offscreen(vi, ti) => {
+                    self.selection_live(&self.offscreen_text(vi, ti).list_path)
+                }
+            };
+            self.selection_holder_end()
+                .and_then(|h| Some((node_for(h)?, node_for(self.focus_holder_end(h)?)?)))
+                .unwrap_or_else(|| {
+                    let g = self.group_of(si).unwrap_or(si);
+                    (g, g)
+                })
+        } else {
+            let (&(first, ..), &(last, ..)) = (ranges.first()?, ranges.last()?);
+            (first, last)
+        };
+        let p = self.selection_drag_image_provider(n0, n1)?;
+        let hook = self
+            .tree
+            .node(p)
+            .handlers
+            .get()
+            .and_then(|h| h.selection_drag_image.clone())?;
+        let sel = self.selection(app)?;
+        hook(app.states_ref(), &sel)
+    }
+
+    /// Evaluates the nearest enclosing `El::selection_drag_image` hook for a `text_input`
+    /// selection drag when OS drag-out is enabled.
+    #[inline(never)]
+    pub(super) fn resolve_input_drag_image(
+        &self,
+        app: &dyn ViewDriver,
+        source_path: &str,
+    ) -> Option<crate::drag_out::DragImage> {
+        if !self.pointer.os_drag {
+            return None;
+        }
+        let si = self.live_index(source_path)?;
+        let n = self.tree.node(si);
+        let inp = n.input.as_deref()?;
+        if self.node_disabled(si)
+            || inp.edit.is_secure()
+            || self.tree.node_is_secure(si)
+            || n.text().is_some_and(|t| t.redacted)
+        {
+            return None;
+        }
+        let p = self.selection_drag_image_provider(si, si)?;
+        let hook = self
+            .tree
+            .node(p)
+            .handlers
+            .get()
+            .and_then(|h| h.selection_drag_image.clone())?;
+        let (a, b) = inp.edit.range();
+        if a >= b {
+            return None;
+        }
+        let plain = match &inp.pill_copy_text {
+            Some(f) => inp.edit.selected_with_pills(|id| f(id)),
+            None => inp.edit.selected().to_owned(),
+        };
+        if plain.is_empty() {
+            return None;
+        }
+        let len = inp.edit.text.len();
+        let content = inp.edit.text.get(a..b).unwrap_or_default().to_owned();
+        let piece = crate::runtime::selectable::SelectedText {
+            path: n.path.to_string(),
+            key: n.key.as_deref().map(str::to_owned),
+            range: a..b,
+            len,
+            whole: len > 0 && a == 0 && b >= len,
+            text: plain.clone(),
+            content,
+        };
+        let sel = crate::runtime::selectable::TextSelection {
+            texts: vec![piece],
+            text: plain,
+            backward: inp.edit.focus < inp.edit.anchor,
+            truncated: false,
+        };
+        hook(app.states_ref(), &sel)
+    }
+
     /// Collapses or clears the selection for a pending read-only text drag that released below the
     /// drag threshold (or yielded empty drag content).
     pub(super) fn collapse_pending_selectable_drag(

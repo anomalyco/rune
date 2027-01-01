@@ -21,7 +21,7 @@ use crate::el::{
     DragOutFn, DropSpec, InputKeyFn, LanguagesFn, LayoutTxFn, MagicTapFn, ModalSpec, PasteFn,
     PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollOffsetTxFn, ScrollSnapFn,
     SelectionChangeFn,
-    SelectionCopy, SelectionMenuBuildFn, SelectionMenuPickFn, SystemContextMenuActionFn,
+    SelectionCopy, SelectionDragImageFn, SelectionMenuBuildFn, SelectionMenuPickFn, SystemContextMenuActionFn,
     SystemContextMenuBuildFn, VirtualDocumentCopy,
     VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
 };
@@ -316,7 +316,7 @@ impl DerefMut for HandlersMid {
     pub on_scroll_offset: Option<ScrollOffsetFn>,
     pub on_scroll_offset_tx: Option<ScrollOffsetTxFn>, pub on_scroll_end: Option<ScrollOffsetFn>, pub on_scroll_end_tx: Option<ScrollOffsetTxFn>,
     pub selection_copy: Option<SelectionCopy>,
-    pub selection_copy_html: Option<SelectionCopy>,
+    pub selection_copy_html: Option<SelectionCopy>, pub selection_drag_image: Option<SelectionDragImageFn>,
     pub virtual_document_copy: Option<VirtualDocumentCopy>,
     pub on_selection_change: Option<SelectionChangeFn>,
     /// `El::local_only`: `Some(true)` keeps handlers and edits on this element (and descendants
@@ -777,7 +777,7 @@ impl Empty for HandlersRare {
         on_scroll_offset: None,
         on_scroll_offset_tx: None, on_scroll_end: None, on_scroll_end_tx: None,
         selection_copy: None,
-        selection_copy_html: None,
+        selection_copy_html: None, selection_drag_image: None,
         virtual_document_copy: None,
         on_selection_change: None,
         local_only: None,

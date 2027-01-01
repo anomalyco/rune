@@ -238,6 +238,7 @@ impl RuntimeCore {
                 return;
             }
             PendingAction::StartInput { source_path, read_only, selection } => {
+                let drag_image = self.resolve_input_drag_image(app, &source_path).map(Box::new);
                 self.edit.input_click.clear_last();
                 self.pointer.long_press.disarm_mouse();
                 self.pointer.scroll_drag.clear_pending();
@@ -246,6 +247,7 @@ impl RuntimeCore {
                     source: ActiveSource::Input { read_only, selection },
                     target: None,
                     outside_attempted: false,
+                    drag_image,
                 };
             }
             PendingAction::StartSelectable { source_path, down, revision, on_link, wait_slop } => {
@@ -268,11 +270,13 @@ impl RuntimeCore {
                 if let Some(held) = self.pointer.press.held_mut() {
                     held.moved = true;
                 }
+                let drag_image = self.resolve_selectable_drag_image(app, &source_path).map(Box::new);
                 self.edit.text_drag.phase = TextDragPhase::Active {
                     source_path,
                     source: ActiveSource::Selectable { revision, plain, html },
                     target: None,
                     outside_attempted: false,
+                    drag_image,
                 };
             }
             PendingAction::None => {}
@@ -411,6 +415,7 @@ impl RuntimeCore {
             let TextDragPhase::Active {
                 source_path,
                 source: ActiveSource::Selectable { plain, html, .. },
+                drag_image,
                 ..
             } = std::mem::take(&mut self.edit.text_drag.phase)
             else {
@@ -419,6 +424,9 @@ impl RuntimeCore {
             let mut item = crate::DragItem::new().text(plain);
             if let Some(html) = html && !html.is_empty() {
                 item = item.data("text/html", html.into_bytes());
+            }
+            if let Some(image) = drag_image {
+                item = item.image(*image);
             }
             self.edit.text_drag.pending_os_move = None;
             self.edit.selectable.presses.clear();
@@ -463,7 +471,11 @@ impl RuntimeCore {
         if !read_only {
             item = item.allow_move();
         }
-        self.edit.text_drag.phase = TextDragPhase::Idle;
+        if let TextDragPhase::Active { drag_image: Some(image), .. } =
+            std::mem::take(&mut self.edit.text_drag.phase)
+        {
+            item = item.image(*image);
+        }
         self.edit.text_drag.pending_os_move = (!read_only).then(|| PendingOsMove {
             path: source_path.clone(),
             range: selection,
