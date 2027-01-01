@@ -327,7 +327,7 @@ impl VulkanDevice {
                 return Err(err);
             }
         };
-        let allocator = VulkanAllocator::new(adapter.memory_properties, adapter.physical_properties.non_coherent_atom_size, adapter.physical_properties.max_memory_allocation_count, has_dedicated);
+        let allocator = VulkanAllocator::with_memory_hints(adapter.memory_properties, adapter.physical_properties.non_coherent_atom_size, adapter.physical_properties.max_memory_allocation_count, has_dedicated, &desc.memory_hints);
 
         let features = super::format_features::resolve_device_features(
             desc.required_features,

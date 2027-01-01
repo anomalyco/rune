@@ -87,11 +87,11 @@ pub fn prewarm_gpu_on(backend: crate::GpuBackend) {
 /// is restarted (macOS) or discarded (Windows/Linux) so the next window or overlay creates its
 /// device under the new policy. Does not affect devices that are already live.
 ///
-/// None of Rune's current GPU backends read `DeviceDescriptor::memory_hints`, so this currently
-/// has no effect on allocator block sizes: DX12 (Windows) uses fixed `4 MiB` placed `DEFAULT`
-/// heaps, Vulkan (Linux/Android) uses fixed `4 MiB` TLSF slabs under `256 KiB` with dedicated
-/// allocations at or above `256 KiB`, and Metal, WebGPU, WebGL2, and Noop ignore it. See
-/// [`crate::GpuMemoryPolicy`] for full per-backend details.
+/// Vulkan (Linux/Android) reads `DeviceDescriptor::memory_hints` for Tier-1 TLSF slabs
+/// (`MemoryUsage` grows `256 KiB..=4 MiB`, `Performance` uses fixed `4 MiB`, and `Manual` honors
+/// the requested range clamped to `64 KiB..=256 MiB` with mapped host slabs capped at `4 MiB`).
+/// DX12 (Windows) currently uses fixed `4 MiB` placed `DEFAULT` heaps, and Metal, WebGPU, WebGL2,
+/// and Noop ignore it. See [`crate::GpuMemoryPolicy`] for full per-backend details.
 ///
 /// # Example
 ///

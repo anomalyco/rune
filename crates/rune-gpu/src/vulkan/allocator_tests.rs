@@ -1,9 +1,10 @@
 use super::{
     AllocStrategy, AllocationKind, DEDICATED_THRESHOLD, DedicatedRequirement, GPU_ONLY_SLAB_SIZE,
     HOST_SLAB_SIZE, MemoryClass, SAMPLED_IMAGE_POOL_MAX, SAMPLED_IMAGE_SLAB_SIZE,
-    SAMPLED_IMAGE_SLABS_KEPT, Slab, SlabPoolKey, TLSF_FL_COUNT, TLSF_SL_COUNT, TextureUsages,
-    TlsfAlloc, TlsfPool, VulkanAllocator, align_up, choose_strategy, compute_non_coherent_range,
-    count_empty_sampled_slabs, is_sampled_only_usage, lock_unpoison, tlsf, vk,
+    MemoryHints, SAMPLED_IMAGE_SLABS_KEPT, Slab, SlabPoolKey, SlabSizing, TLSF_FL_COUNT,
+    TLSF_SL_COUNT, TextureUsages, TlsfAlloc, TlsfPool, VulkanAllocator, align_up, choose_strategy,
+    compute_non_coherent_range, count_empty_sampled_slabs, is_sampled_only_usage, lock_unpoison,
+    sizing, tlsf, vk,
 };
 
 const GIB: u64 = 1 << 30;
@@ -344,54 +345,104 @@ fn choose_strategy_pools_sampled_images_and_honors_bounds_and_dedicated_reqs() {
         DedicatedRequirement::Required,
     );
 
+    let perf = SlabSizing::PERFORMANCE;
     // Sampled-only images in `256 KiB..=2 MiB` with normal alignment enter the 8 MiB pool.
     for size in [DEDICATED_THRESHOLD, 900 * 1024, SAMPLED_IMAGE_POOL_MAX] {
         assert_eq!(
-            choose_strategy(size, 64 * 1024, false, img, true, DedicatedRequirement::None, true),
+            choose_strategy(size, 64 * 1024, false, img, true, DedicatedRequirement::None, true, perf),
             AllocStrategy::Slab { slab_cap: SAMPLED_IMAGE_SLAB_SIZE, sampled_pool: true },
         );
     }
-    // Smaller images stay on the 4 MiB Tier-1 slab so tiny icons do not allocate an 8 MiB slab.
+    // Smaller images stay on the Tier-1 slab so tiny icons do not allocate an 8 MiB slab.
     assert_eq!(
-        choose_strategy(DEDICATED_THRESHOLD - 1, 4096, false, img, true, DedicatedRequirement::None, true),
+        choose_strategy(DEDICATED_THRESHOLD - 1, 4096, false, img, true, DedicatedRequirement::None, true, perf),
         AllocStrategy::Slab { slab_cap: GPU_ONLY_SLAB_SIZE, sampled_pool: false },
     );
     // Larger images and oversized alignments stay dedicated.
     assert_eq!(
-        choose_strategy(SAMPLED_IMAGE_POOL_MAX + 1, 4096, false, img, true, DedicatedRequirement::None, true),
+        choose_strategy(SAMPLED_IMAGE_POOL_MAX + 1, 4096, false, img, true, DedicatedRequirement::None, true, perf),
         AllocStrategy::PreferDedicated { host_buf: false, dev_img: true, slab_cap: GPU_ONLY_SLAB_SIZE },
     );
     assert_eq!(
-        choose_strategy(512 * 1024, 4 * 1024 * 1024, false, img, true, DedicatedRequirement::None, true),
+        choose_strategy(512 * 1024, 4 * 1024 * 1024, false, img, true, DedicatedRequirement::None, true, perf),
         AllocStrategy::PreferDedicated { host_buf: false, dev_img: true, slab_cap: GPU_ONLY_SLAB_SIZE },
     );
     // Driver-reported `VkMemoryDedicatedRequirements` overrides pooling.
     assert_eq!(
-        choose_strategy(512 * 1024, 4096, false, img, true, DedicatedRequirement::Preferred, true),
+        choose_strategy(512 * 1024, 4096, false, img, true, DedicatedRequirement::Preferred, true, perf),
         AllocStrategy::PreferDedicated { host_buf: false, dev_img: true, slab_cap: GPU_ONLY_SLAB_SIZE },
     );
     assert_eq!(
-        choose_strategy(512 * 1024, 4096, false, img, true, DedicatedRequirement::Required, true),
+        choose_strategy(512 * 1024, 4096, false, img, true, DedicatedRequirement::Required, true, perf),
         AllocStrategy::RequiredDedicated,
     );
     assert_eq!(
-        choose_strategy(4096, 4096, false, img, true, DedicatedRequirement::Required, true),
+        choose_strategy(4096, 4096, false, img, true, DedicatedRequirement::Required, true, perf),
         AllocStrategy::RequiredDedicated,
     );
     // Non-pooled targets (Linux, render targets, storage images) and host buffers stay unchanged.
     assert_eq!(
-        choose_strategy(512 * 1024, 4096, false, img, false, DedicatedRequirement::None, true),
+        choose_strategy(512 * 1024, 4096, false, img, false, DedicatedRequirement::None, true, perf),
         AllocStrategy::PreferDedicated { host_buf: false, dev_img: true, slab_cap: GPU_ONLY_SLAB_SIZE },
     );
     assert_eq!(
-        choose_strategy(DEDICATED_THRESHOLD, 256, true, buf, true, DedicatedRequirement::None, true),
+        choose_strategy(DEDICATED_THRESHOLD, 256, true, buf, true, DedicatedRequirement::None, true, perf),
         AllocStrategy::PreferDedicated { host_buf: true, dev_img: false, slab_cap: HOST_SLAB_SIZE },
     );
     // Vulkan 1.0 without `VK_KHR_dedicated_allocation` still pools eligible sampled images.
     assert_eq!(
-        choose_strategy(512 * 1024, 64 * 1024, false, img, true, DedicatedRequirement::None, false),
+        choose_strategy(512 * 1024, 64 * 1024, false, img, true, DedicatedRequirement::None, false, perf),
         AllocStrategy::Slab { slab_cap: SAMPLED_IMAGE_SLAB_SIZE, sampled_pool: true },
     );
+}
+
+#[test]
+fn with_memory_hints_wires_slab_sizing_and_fresh_tlsf_pools_fit() {
+    let props = vk::PhysicalDeviceMemoryProperties::default();
+    let default_alloc = VulkanAllocator::new(props, 64, 4096, true);
+    assert_eq!(default_alloc.slab_sizing, SlabSizing::PERFORMANCE);
+
+    let low_mem = VulkanAllocator::with_memory_hints(props, 64, 4096, true, &MemoryHints::MemoryUsage);
+    assert_eq!(low_mem.slab_sizing, SlabSizing::MEMORY_USAGE);
+
+    let manual_hints = MemoryHints::Manual {
+        suballocated_device_memory_block_size: (512 * 1024)..(1024 * 1024),
+    };
+    let manual = VulkanAllocator::with_memory_hints(props, 64, 4096, true, &manual_hints);
+    let buf = AllocationKind::Buffer(vk::Buffer::null());
+    let img = AllocationKind::Image(vk::Image::null());
+    assert_eq!(
+        choose_strategy(4096, 256, false, buf, false, DedicatedRequirement::None, true, manual.slab_sizing),
+        AllocStrategy::Slab { slab_cap: 1024 * 1024, sampled_pool: false },
+    );
+    assert_eq!(
+        choose_strategy(4096, 256, true, buf, false, DedicatedRequirement::None, true, manual.slab_sizing),
+        AllocStrategy::Slab { slab_cap: 1024 * 1024, sampled_pool: false },
+    );
+    // Android sampled-image pool keeps its dedicated 8 MiB slab size.
+    assert_eq!(
+        choose_strategy(512 * 1024, 64 * 1024, false, img, true, DedicatedRequirement::None, true, manual.slab_sizing),
+        AllocStrategy::Slab { slab_cap: SAMPLED_IMAGE_SLAB_SIZE, sampled_pool: true },
+    );
+
+    // Every capacity chosen by `next_capacity` (including non-power-of-two `Manual` floors and
+    // aligned Tier-1 allocations) satisfies `TlsfPool::allocate` on a fresh slab.
+    for (range, size, align) in [
+        (low_mem.slab_sizing.gpu_only, 4096, 256),
+        (low_mem.slab_sizing.gpu_only, 4096, 64 * 1024),
+        (low_mem.slab_sizing.gpu_only, 4096, 256 * 1024),
+        (low_mem.slab_sizing.gpu_only, 200 * 1024, 256),
+        (low_mem.slab_sizing.gpu_only, DEDICATED_THRESHOLD - 1, 64 * 1024),
+        (sizing::SlabRange { min: 3 * 1024 * 1024, max: 3 * 1024 * 1024 }, 1024 * 1024, 64 * 1024),
+    ] {
+        let needed = sizing::min_fresh_slab_capacity(size, align).expect("needed");
+        assert!(needed <= range.max);
+        let cap = range.next_capacity(needed, 0, false);
+        let mut pool = TlsfPool::new(cap);
+        let alloc = pool.allocate(size, align).expect("fresh slab must fit");
+        assert_eq!(alloc.offset % align, 0);
+        assert!(alloc.offset + alloc.size <= cap);
+    }
 }
 
 #[test]

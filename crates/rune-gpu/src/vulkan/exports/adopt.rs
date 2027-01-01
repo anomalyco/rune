@@ -370,11 +370,12 @@ unsafe fn adopt_vulkan_device(
     // SAFETY: `raw` is live and outlives `sync`; on error we intentionally do NOT destroy `raw`
     // because the caller owns its teardown.
     let sync = unsafe { VulkanSync::new(&raw, use_timeline) }?;
-    let allocator = VulkanAllocator::new(
+    let allocator = VulkanAllocator::with_memory_hints(
         adapter.memory_properties,
         adapter.physical_properties.non_coherent_atom_size,
         adapter.physical_properties.max_memory_allocation_count,
         has_dedicated,
+        &desc.memory_hints,
     );
     let features = format_features::resolve_device_features(
         desc.required_features,

@@ -27,9 +27,11 @@ use rune_core::FxHashMap;
 use super::vk_ffi as vk;
 
 use super::{VulkanError, lock_unpoison};
-use crate::types::TextureUsages;
+use crate::types::{MemoryHints, TextureUsages};
 
+mod sizing;
 mod tlsf;
+use sizing::SlabSizing;
 #[cfg(test)]
 use tlsf::{TLSF_FL_COUNT, TLSF_SL_COUNT};
 pub use tlsf::{TlsfAlloc, TlsfPool};
@@ -38,8 +40,10 @@ pub const DEDICATED_THRESHOLD: u64 = 256 * 1024;
 pub const MAX_DEDICATED_HOST_BUFFERS: u32 = 512;
 pub const MAX_DEDICATED_DEVICE_IMAGES: u32 = 1024;
 
-const GPU_ONLY_SLAB_SIZE: u64 = 4 * 1024 * 1024;
-const HOST_SLAB_SIZE: u64 = 4 * 1024 * 1024;
+#[cfg(test)]
+const GPU_ONLY_SLAB_SIZE: u64 = sizing::DEFAULT_MAX_SLAB_SIZE;
+#[cfg(test)]
+const HOST_SLAB_SIZE: u64 = sizing::DEFAULT_MAX_SLAB_SIZE;
 /// Slab size for pooled Android sampled-only images (`256 KiB..=2 MiB`).
 pub(crate) const SAMPLED_IMAGE_SLAB_SIZE: u64 = 8 * 1024 * 1024;
 /// Largest sampled-only image (and alignment) routed into the shared `8 MiB` image pool.
@@ -152,6 +156,7 @@ enum AllocStrategy {
     Slab { slab_cap: u64, sampled_pool: bool },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose_strategy(
     size: u64,
     align: u64,
@@ -160,6 +165,7 @@ fn choose_strategy(
     allow_sampled_pool: bool,
     dedicated_req: DedicatedRequirement,
     supports_dedicated: bool,
+    slab_sizing: SlabSizing,
 ) -> AllocStrategy {
     if supports_dedicated && dedicated_req == DedicatedRequirement::Required {
         return AllocStrategy::RequiredDedicated;
@@ -175,10 +181,8 @@ fn choose_strategy(
         && tlsf::fits_in_fresh_slab(size, align, SAMPLED_IMAGE_SLAB_SIZE);
     let slab_cap = if sampled_pool {
         SAMPLED_IMAGE_SLAB_SIZE
-    } else if wants_map {
-        HOST_SLAB_SIZE
     } else {
-        GPU_ONLY_SLAB_SIZE
+        slab_sizing.range(wants_map).max
     };
     if supports_dedicated && !sampled_pool {
         let host_buf = wants_map && !is_image && size >= DEDICATED_THRESHOLD;
@@ -304,6 +308,7 @@ pub struct VulkanAllocator {
     mem_props: vk::PhysicalDeviceMemoryProperties,
     non_coherent_atom_size: u64,
     supports_dedicated: bool,
+    slab_sizing: SlabSizing,
     max_memory_allocations: u32,
     live_vk_allocations: AtomicU32,
     dedicated_host_buffers: AtomicU32,
@@ -321,11 +326,27 @@ impl VulkanAllocator {
         max_memory_allocation_count: u32,
         supports_dedicated: bool,
     ) -> Self {
+        Self::with_memory_hints(
+            mem_props, non_coherent_atom_size, max_memory_allocation_count,
+            supports_dedicated, &MemoryHints::default(),
+        )
+    }
+
+    /// Creates an allocator whose Tier-1 TLSF slab-size bounds follow `memory_hints`.
+    #[must_use]
+    pub fn with_memory_hints(
+        mem_props: vk::PhysicalDeviceMemoryProperties,
+        non_coherent_atom_size: u64,
+        max_memory_allocation_count: u32,
+        supports_dedicated: bool,
+        memory_hints: &MemoryHints,
+    ) -> Self {
         let max_alloc = max_memory_allocation_count.max(1);
         Self {
             mem_props,
             non_coherent_atom_size: non_coherent_atom_size.max(1),
             supports_dedicated,
+            slab_sizing: SlabSizing::from_memory_hints(memory_hints),
             max_memory_allocations: max_alloc,
             live_vk_allocations: AtomicU32::new(0),
             dedicated_host_buffers: AtomicU32::new(0),
@@ -430,7 +451,8 @@ impl VulkanAllocator {
         let align = reqs.alignment.max(1);
 
         let (slab_cap, sampled_pool) = match choose_strategy(
-            size, align, wants_map, kind, allow_sampled_pool, dedicated_req, self.supports_dedicated,
+            size, align, wants_map, kind, allow_sampled_pool, dedicated_req,
+            self.supports_dedicated, self.slab_sizing,
         ) {
             AllocStrategy::RequiredDedicated => {
                 let is_dev_img = !wants_map && matches!(kind, AllocationKind::Image(_));
@@ -463,19 +485,21 @@ impl VulkanAllocator {
             AllocStrategy::Slab { slab_cap, sampled_pool } => (slab_cap, sampled_pool),
         };
 
-        if !tlsf::fits_in_fresh_slab(size, align, slab_cap) {
+        let Some(needed) = sizing::min_fresh_slab_capacity(size, align).filter(|&n| n <= slab_cap) else {
             return self.alloc_dedicated(
                 raw, size, memory_type_index, is_coherent, wants_map,
                 self.supports_dedicated.then_some(kind), false, false,
             );
-        }
+        };
 
         // Tier 1 / sampled-image pool: scan existing slabs lowest-address-first (ascending creation order).
         let key = SlabPoolKey { memory_type_index, linear: kind.is_linear(), host_mapped: wants_map, sampled_pool };
+        let mut prev_max_cap = 0u64;
         {
             let mut state = lock_unpoison(&self.state);
             if let Some(slabs) = state.pools.get_mut(&key) {
                 for slab in slabs.iter_mut() {
+                    prev_max_cap = prev_max_cap.max(slab.pool.capacity());
                     if let Some(tlsf) = slab.pool.allocate(size, align) {
                         let mapped_ptr = slab.mapped_ptr.map(|base| {
                             // SAFETY: `tlsf.offset + tlsf.size <= slab.pool.capacity()`.
@@ -495,12 +519,21 @@ impl VulkanAllocator {
             }
         }
 
+        let new_slab_cap = if sampled_pool {
+            SAMPLED_IMAGE_SLAB_SIZE
+        } else {
+            let conserve = sizing::should_conserve_slots(
+                self.live_vk_allocations.load(Ordering::Relaxed), self.max_memory_allocations,
+            );
+            self.slab_sizing.range(wants_map).next_capacity(needed, prev_max_cap, conserve)
+        };
+
         // Allocate fresh slab under global allocation budget with RAII rollback guard.
-        let (guard, mapped_ptr) = self.alloc_raw_guarded(raw, slab_cap, memory_type_index, wants_map, None)?;
-        let mut pool = TlsfPool::new(slab_cap);
+        let (guard, mapped_ptr) = self.alloc_raw_guarded(raw, new_slab_cap, memory_type_index, wants_map, None)?;
+        let mut pool = TlsfPool::new(new_slab_cap);
         let tlsf = pool.allocate(size, align).ok_or(VulkanError::OutOfMemory)?;
         let sub_ptr = mapped_ptr.map(|base| {
-            // SAFETY: `tlsf.offset + tlsf.size <= slab_cap` within `mapped_ptr`.
+            // SAFETY: `tlsf.offset + tlsf.size <= new_slab_cap` within `mapped_ptr`.
             unsafe { NonNull::new_unchecked(base.as_ptr().add(tlsf.offset as usize)) }
         });
         let memory = guard.disarm();
@@ -514,7 +547,7 @@ impl VulkanAllocator {
             memory,
             offset: tlsf.offset,
             size: tlsf.size,
-            backing_size: slab_cap,
+            backing_size: new_slab_cap,
             mapped_ptr: sub_ptr,
             is_coherent,
             backing: BackingKind::Slab { key, slab_id, tlsf },
