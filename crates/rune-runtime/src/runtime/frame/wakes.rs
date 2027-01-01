@@ -70,6 +70,7 @@ impl RuntimeCore {
     /// ([`Cx::zoom`]), at the scale times the zoom.
     pub fn set_viewport(&mut self, viewport: (f32, f32), scale: f32) {
         (self.host.zoom.window, self.host.zoom.window_scale) = (viewport, scale);
+        self.text.set_platform_scale(scale, self.host.zoom.k);
         let (viewport, scale) = self.host.zoom.view();
         if self.fit_resized(viewport.1) {
             self.commit.relayout = true;
@@ -83,6 +84,7 @@ impl RuntimeCore {
     /// springs keep going.
     #[doc(hidden)] pub fn step_viewport(&mut self, viewport: (f32, f32), scale: f32) {
         (self.host.zoom.window, self.host.zoom.window_scale) = (viewport, scale);
+        self.text.set_platform_scale(scale, self.host.zoom.k);
         let (viewport, scale) = self.host.zoom.view();
         let fresh = !self.commit.relayout;
         if self.change_viewport(viewport, scale) && fresh { self.commit.set_viewport_stepped(true); }

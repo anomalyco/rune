@@ -33,7 +33,7 @@ impl RuntimeCore {
         Self::new_inner(viewport, env, text, true)
     }
 
-    fn new_inner(viewport: (f32, f32), env: Env, text: TextSystem, scratch: bool) -> Self {
+    fn new_inner(viewport: (f32, f32), env: Env, mut text: TextSystem, scratch: bool) -> Self {
         crate::runtime::host_hooks::ensure_el_hooks();
         if !scratch {
             crate::runtime::host_hooks::install_text_profile_hook();
@@ -45,6 +45,7 @@ impl RuntimeCore {
         scene.set_pixel_scale(env.scale);
         scene.store_mut().set_touch_log_filter(crate::runtime::motion::props::is_spatial_prop);
         scene.set_changed_snapshot_limit(Some(256));
+        text.set_platform_scale(env.scale, 1.0);
         let host = window_requests::HostState::new(viewport, &env);
         let mut edit = caret::TextInputState::new();
         if scratch {

@@ -464,6 +464,10 @@ impl TextSystem {
     pub fn emit_key_alpha_atlas(&self) -> u64 { self.atlas.page_epoch(0) }
     pub fn set_glyph_effect(&mut self, _effect: Option<GlyphEffect>) {}
     pub fn set_calibrate_baseline(&mut self, _on: bool) {}
+    #[doc(hidden)]
+    pub fn set_platform_scale(&mut self, _window_scale: f32, _zoom: f32) {}
+    #[doc(hidden)]
+    pub fn platform_scale_for(&self, layout_scale: f32) -> f32 { layout_scale }
     pub fn touch_quad(&mut self, _page: u16, _texels: u32) {}
     pub fn glyph_shifts(&self) -> HashMap<[u32; 3], f32> { HashMap::new() }
     pub fn coverage_exponent(&self, _fill: [f32; 4]) -> f32 { 1.0 }

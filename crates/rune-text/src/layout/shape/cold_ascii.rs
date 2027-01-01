@@ -572,6 +572,7 @@ impl TextSystem {
                     ext_punct_mask: ui_punct_mask,
                     compact: !no_wrap_analysis && (byte_order || base != BaseDirection::Rtl),
                 };
+                let platform_scale = self.platform_scale_for(scale);
                 let es = &mut *self.engine_scratch;
                 es.analyzer.analyze_with_hint(
                     text,
@@ -582,7 +583,7 @@ impl TextSystem {
                     Some(hint),
                     &mut es.analysis,
                 );
-                crate::fonts::web_fallback::with_platform_scale(scale, || {
+                crate::fonts::web_fallback::with_platform_scale(platform_scale, || {
                     es.shape_analyzed_paragraph_with_recycled(
                         text,
                         &default_span,

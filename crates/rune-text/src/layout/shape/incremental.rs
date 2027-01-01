@@ -585,7 +585,7 @@ impl TextSystem {
                 old_certified_ascii_table: slot.certified_ascii_table,
             };
             self.engine_scratch.shaper.ascii_font_hint = slot.default_span.ascii_font_hint;
-            let res = crate::fonts::web_fallback::with_platform_scale(scale, || {
+            let res = crate::fonts::web_fallback::with_platform_scale(self.platform_scale_for(scale), || {
                 self.engine_scratch.try_shape_incremental(&self.font_state.fonts, &params)
             });
             self.engine_scratch.shaper.ascii_font_hint = None;

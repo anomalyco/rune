@@ -963,4 +963,18 @@ fn shape_with_keeps_logical_font_size_and_isolates_scale_in_caches() {
     shape_with_families(&run, "system-ui", Some(&chunks), 0, &mut scratch, &mut store, |font, _, _, _| { fonts.push(font.to_owned()); vec![9.0] }, &mut out);
     assert_eq!(fonts, vec!["400 14px system-ui", "400 14px ui-monospace"]);
     assert!(out.iter().all(|g| units.get(g.id).unwrap().scale_bits == 1.5f32.to_bits()));
+
+    // Zoomed layout sizes divided by window_scale (not window_scale * zoom) keep zoom in CSS px.
+    for (ws, size, zoom, want) in [
+        (1.0_f32, 12.0_f32, 1.125_f32, "440 13.5px system-ui, sans-serif"),
+        (2.0, 12.0, 1.125, "440 13.5px system-ui, sans-serif"),
+        (1.0, 22.0, 0.875, "440 19.25px system-ui, sans-serif"),
+        (2.0, 22.0, 0.875, "440 19.25px system-ui, sans-serif"),
+    ] {
+        let zrun = PlatformText { text: "T", size: size * (ws * zoom), scale: ws, weight: 440.0, italic: false, rtl: false, language: Some("en"), units: &[0], graphemes: &[0] };
+        let (mut seen, mut zout, mut zstore) = (None, Vec::new(), DirectStore { cache: &mut cache, units: &mut units });
+        shape_with(&zrun, "system-ui, sans-serif", 0, &mut scratch, &mut zstore, |font, _, _| { seen = Some(font.to_owned()); vec![10.0] }, &mut zout);
+        assert_eq!(seen.as_deref(), Some(want), "ws={ws} size={size} zoom={zoom}");
+        assert_eq!(units.get(zout[0].id).unwrap().scale_bits, ws.to_bits());
+    }
 }

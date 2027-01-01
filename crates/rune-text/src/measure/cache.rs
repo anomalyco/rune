@@ -277,7 +277,7 @@ impl TextSystem {
         self.font_state.on_demand_reg_epoch.hash(&mut h);
         self.font_state.on_demand_fallback_epoch.hash(&mut h);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-        self.font_state.platform_font_gen.hash(&mut h);
+        (self.font_state.platform_font_gen, self.platform_zoom.to_bits()).hash(&mut h);
         let hash = h.finish();
         self.measure_config.set(Some(CachedMeasureConfig {
             invalidation_epoch,

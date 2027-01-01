@@ -389,7 +389,7 @@ impl TextSystem {
             mono_span_feats: mono_span_feats.as_ref(), default_vars: default_vars.as_slice(),
             extra_emoji_stacks: &extra_emoji_stacks, extra_emoji_routed: &extra_emoji_routed,
             pua_stacks: &pua_stacks, pua_routed: &pua_routed, resized_ranges: &resized_ranges,
-            widen: &widen, given_map: &given_map, span_ls: &span_ls, scratch, scale, max_width,
+            widen: &widen, given_map: &given_map, span_ls: &span_ls, scratch, scale, platform_scale: self.platform_scale_for(scale), max_width,
             align, indented, has_indented_blocks, fit, pretty, mono_style, has_mono_span, stripped,
             selected_emoji_sans: &selected_emoji_sans, selected_emoji_mono: &selected_emoji_mono,
             explicit_trak, line_px, rel_ratio, base_spacing, engine_lang, scan, can_record_incr,

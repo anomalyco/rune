@@ -224,3 +224,52 @@ fn all_wasm_bindgen_js_snippets_are_gated_by_web_browser() {
         );
     }
 }
+
+#[cfg(feature = "text-full")]
+#[test]
+fn platform_scale_for_divides_out_window_scale_and_keeps_zoom() {
+    let mut ts = crate::TextSystem::with_config(crate::FontConfig::new().system_fonts(false));
+    // Standalone default: zoom 1.0 returns layout_scale unchanged.
+    assert_eq!(ts.platform_scale_for(1.0), 1.0);
+    assert_eq!(ts.platform_scale_for(2.0), 2.0);
+
+    // Unzoomed 2x DPR: 12px @ 2x divides by 2.0; lent scale=1.0 measure stays 1.0 (not 2.0).
+    let epoch0 = ts.text_epoch();
+    ts.set_platform_scale(2.0, 1.0);
+    assert_eq!(ts.platform_scale_for(2.0), 2.0);
+    assert_eq!(ts.platform_scale_for(1.0), 1.0);
+    assert_eq!(ts.text_epoch(), epoch0);
+
+    // Zoomed 1x and 2x (#13958): device-px font size divided by platform_scale keeps zoom in CSS px.
+    for ws in [1.0_f32, 2.0] {
+        for (size, zoom, expected_css) in [(12.0_f32, 1.125_f32, 13.5_f32), (22.0, 0.875, 19.25)] {
+            ts.set_platform_scale(ws, zoom);
+            let layout_scale = ws * zoom;
+            let ps = ts.platform_scale_for(layout_scale);
+            assert_eq!(ps, ws, "ws={ws} zoom={zoom}");
+            assert_eq!((size * layout_scale) / ps, expected_css, "ws={ws} zoom={zoom} size={size}");
+        }
+    }
+
+    // Fractional window_scale * zoom returns exact window_scale without f32 round-trip drift.
+    let (ws, zoom) = (1.5_f32, 1.1_f32);
+    ts.set_platform_scale(ws, zoom);
+    assert_eq!(ts.platform_scale_for(ws * zoom).to_bits(), ws.to_bits());
+
+    // Lent scale=1.0 measurement and oversampled ink probes preserve the zoomed CSS optical size.
+    ts.set_platform_scale(2.0, 1.125);
+    let meas_ps = ts.platform_scale_for(1.0);
+    assert!(((12.0 / meas_ps) - 13.5).abs() < 1e-4);
+    let ink_ps = ts.platform_scale_for(4.0);
+    assert!((((12.0 * 4.0) / ink_ps) - 13.5).abs() < 1e-4);
+
+    // Invalid window_scale / zoom sanitize safely.
+    for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+        ts.set_platform_scale(bad, bad);
+        assert_eq!(ts.platform_scale_for(2.0), 2.0, "bad={bad:?}");
+    }
+
+    // Native targets never drop shaped caches when platform zoom changes.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+    assert_eq!(ts.text_epoch(), epoch0);
+}

@@ -310,6 +310,8 @@ impl TextSystem {
             frame_counter: 0,
             last_unicode_line_breaks: crate::engine::break_table::unicode_line_breaks(),
             calibrate_baseline: false,
+            platform_window_scale: 0.0,
+            platform_zoom: 1.0,
             instance_id: next_instance_id(),
             measurer: None,
             measure_config: std::cell::Cell::new(None),
