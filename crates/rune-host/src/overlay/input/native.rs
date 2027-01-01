@@ -109,8 +109,16 @@ impl OverlayCore {
 
     /// Starts the OS drag a pointer move asked for, before the move event returns.
     #[doc(hidden)] pub fn begin_drag_out(&mut self, rt: &mut RuntimeCore) {
-        let Some(start) = rt.take_drag_out() else { return };
+        let Some(mut start) = rt.take_drag_out() else { return };
         self.dirty = true;
+        let resolve_scale = self.surface.live().map_or(rt.env.scale, |l| l.scale);
+        crate::render::offscreen::resolve_drag_item_image(
+            &mut start.item,
+            rt,
+            start.bounds,
+            resolve_scale,
+            self.gpu.as_deref().zip(self.renderer.as_mut()),
+        );
         let source = match (self.surface.live(), &self.gpu, &self.renderer) {
             (Some(live), Some(gpu), Some(renderer)) => Some(crate::overlay::runtime_hooks::shell_presenters::SnapshotSource {
                 gpu, renderer, size: (live.config.width, live.config.height), scale: live.scale,

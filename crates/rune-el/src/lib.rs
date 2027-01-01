@@ -14,6 +14,7 @@ macro_rules! eprintln {
 #[doc(hidden)] pub mod auth_session;
 #[doc(hidden)] pub mod chrome;
 #[doc(hidden)] pub mod clipboard;
+#[doc(hidden)] pub mod drag_image;
 #[cfg(not(feature = "text-edit"))]
 #[doc(hidden)] pub mod edit_stub;
 #[doc(hidden)] pub mod el;
@@ -196,7 +197,7 @@ pub use rune_transfer::clipboard::{
     CopyError, CopyImageError, SecretCopy, SecretState, WebFile,
 };
 pub use rune_transfer::drag_out::{
-    DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile,
+    DragImage, DragImageEl, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile,
 };
 pub use rune_transfer::file_handle::{FileHandle, FileHandleProvider};
 pub use auth_session::{AuthResult, AuthSessionOptions};
