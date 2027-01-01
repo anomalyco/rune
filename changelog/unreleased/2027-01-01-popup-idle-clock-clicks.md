@@ -1,0 +1,1 @@
+- Fix native and shared `PopupHost` popups counting slow clicks as double clicks by advancing the popup runtime's idle logical clock before input layout, focus changes, and idle redraw frames without jumping newly started animations (#13917).

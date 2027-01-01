@@ -408,7 +408,6 @@ pub(super) fn dispatch_shared_event<S: 'static>(
             };
             let res = with_taken_content(state, get_host, id, |s, content| {
                 let m1 = content.ensure_laid_out_shared(s, rect, scale, dark, srgb, now);
-                content.sync_idle_clock(now);
                 let (delivered, m2) = content.pointer_wheel_shared(s, x, y, wheel);
                 (delivered, m1 || m2)
             });
@@ -445,7 +444,6 @@ pub(super) fn dispatch_shared_event<S: 'static>(
             };
             let res = with_taken_content(state, get_host, id, |s, content| {
                 let m1 = content.ensure_laid_out_shared(s, rect, scale, dark, srgb, now);
-                content.sync_idle_clock(now);
                 let (delivered, m2) = content.touch_shared(s, touch_id, phase, x, y);
                 (delivered, m1 || m2)
             });
@@ -466,6 +464,7 @@ pub(super) fn dispatch_shared_event<S: 'static>(
                 mapped_surface_geom(h, id)
             };
             let m = with_taken_content(state, get_host, id, |s, content| {
+                content.sync_idle_clock(now);
                 content.window_focus_shared(s, focused)
             })
             .unwrap_or(false);
