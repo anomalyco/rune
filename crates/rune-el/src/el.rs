@@ -401,6 +401,8 @@ pub type FieldMenuBuildFn = Rc<dyn Fn(crate::states::States<'_>, &crate::FieldMe
 #[doc(hidden)] pub type FieldMenuPickFn = Rc<dyn Fn(crate::states::States<'_>, &str, &crate::FieldMenuContext, &mut Tx)>;
 /// What an `El::selection_copy` element copies for a selection inside it.
 #[doc(hidden)] pub type SelectionCopy = Rc<dyn Fn(&crate::TextSelection) -> Option<String>>;
+/// `El::selection_drag_image`.
+#[doc(hidden)] pub type SelectionDragImageFn = Rc<dyn Fn(crate::states::StatesRef<'_>, &crate::TextSelection) -> Option<crate::DragImage>>;
 /// What an `El::virtual_document_copy` element copies from logical virtual-row endpoints.
 #[doc(hidden)] pub type VirtualDocumentCopyFn = Rc<dyn Fn(&crate::VirtualDocumentCopyRange) -> Option<String>>;
 /// `El::virtual_document_copy` registration: the caller's backing-document revision plus its

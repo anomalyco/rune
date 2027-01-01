@@ -74,6 +74,7 @@ pub(super) enum TextDragPhase {
         source: ActiveSource,
         target: Option<DropCaret>,
         outside_attempted: bool,
+        drag_image: Option<Box<crate::drag_out::DragImage>>,
     },
 }
 

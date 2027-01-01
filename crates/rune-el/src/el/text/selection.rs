@@ -170,6 +170,82 @@ impl El {
         self.handlers.selection_copy_html = Some(Rc::new(f));
         self
     }
+    /// Chooses the [`DragImage`](crate::DragImage) shown under the pointer when a text selection
+    /// inside this element is dragged out of the window to another app (without disabling
+    /// selection dragging the way [`El::drag_out`] does).
+    ///
+    /// May be attached to an [`El::selectable`] text element, a [`text_input`](crate::text_input)
+    /// field, or an enclosing container such as an [`El::selection_group`]. The nearest element
+    /// covering both ends of the selection answers. `f` runs once when the pointer crosses the
+    /// drag threshold on a host that supports OS drag-out, receiving read-only app state `&S` and
+    /// the [`TextSelection`](crate::TextSelection) (as [`Tx::text_selection`] reports it, or a
+    /// single-entry selection for a `text_input`).
+    ///
+    /// Returning `Some(image)` attaches it with [`DragItem::image`](crate::DragItem::image) when
+    /// the drag hands off to the OS. Returning `None` keeps the default snapshot of the pressed
+    /// element unchanged. Never runs for [`El::secure`] or [`El::redacted`] text.
+    ///
+    /// ```
+    /// # use rune::{DragImage, col};
+    /// # struct App { badge: Option<DragImage> }
+    /// # let _ =
+    /// col().selection_group(true)
+    ///     .selection_drag_image(|s: &App, _sel| s.badge.clone())
+    /// # ;
+    /// ```
+    #[inline]
+    pub fn selection_drag_image<S: 'static>(
+        self,
+        f: impl Fn(&S, &crate::TextSelection) -> Option<crate::DragImage> + 'static,
+    ) -> Self {
+        use crate::el::handlers::zst_cache::CachedHandler;
+        self.selection_drag_image_inner(
+            <SelectionDragImageFn as CachedHandler>::get_or_init::<SelectionDragImageTag, S, _>(
+                f,
+                |f| -> SelectionDragImageFn {
+                    Rc::new(move |s, sel| f(crate::states::downcast_ref::<S>(s), sel))
+                },
+            ),
+        )
+    }
+    /// [`El::selection_drag_image`] delivering read-only state via
+    /// [`StateRef`](crate::states::StateRef) so non-generic component builders can supply a
+    /// selection drag image without naming the app's state type `S`.
+    #[inline]
+    pub fn selection_drag_image_handler(
+        self,
+        f: impl Fn(crate::states::StateRef<'_>, &crate::TextSelection) -> Option<crate::DragImage> + 'static,
+    ) -> Self {
+        use crate::el::handlers::zst_cache::CachedHandler;
+        self.selection_drag_image_inner(
+            <SelectionDragImageFn as CachedHandler>::get_or_init::<SelectionDragImageHandlerTag, (), _>(
+                f,
+                |f| -> SelectionDragImageFn {
+                    Rc::new(move |s, sel| f(crate::states::StateRef::new(s), sel))
+                },
+            ),
+        )
+    }
+    /// [`El::selection_drag_image`] for a component that does not read the app's state.
+    #[inline]
+    pub fn selection_drag_image_any(
+        self,
+        f: impl Fn(&crate::TextSelection) -> Option<crate::DragImage> + 'static,
+    ) -> Self {
+        use crate::el::handlers::zst_cache::CachedHandler;
+        self.selection_drag_image_inner(
+            <SelectionDragImageFn as CachedHandler>::get_or_init::<SelectionDragImageAnyTag, (), _>(
+                f,
+                |f| -> SelectionDragImageFn { Rc::new(move |_, sel| f(sel)) },
+            ),
+        )
+    }
+    #[inline(never)]
+    fn selection_drag_image_inner(mut self, handler: SelectionDragImageFn) -> Self {
+        crate::el::used::mark_selection();
+        self.handlers.selection_drag_image = Some(handler);
+        self
+    }
     /// Endpoint-based clipboard copy for a virtualized [`El::selection_group`] container
     /// ([`El::virtual_rows`](crate::El::virtual_rows) or [`El::virtualize`](crate::El::virtualize)):
     /// tracks the logical `(row_index, row_key, child_path, byte_offset)` of both selection
@@ -383,6 +459,10 @@ impl El {
         self
     }
 }
+
+struct SelectionDragImageTag;
+struct SelectionDragImageHandlerTag;
+struct SelectionDragImageAnyTag;
 
 /// Pins a fallible edit-access closure to the signature [`El::on_edit_opt`] and
 /// [`EditLens::new_opt`] need, so Rust ties the returned borrow to the state:

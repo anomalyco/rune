@@ -391,6 +391,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_scroll_end_tx,
         selection_copy,
         selection_copy_html,
+        selection_drag_image,
         virtual_document_copy,
         on_selection_change,
         local_only,
@@ -518,6 +519,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.on_scroll_end_tx.is_some() == on_scroll_end_tx.is_some()
         && a.selection_copy.is_some() == selection_copy.is_some()
         && a.selection_copy_html.is_some() == selection_copy_html.is_some()
+        && a.selection_drag_image.is_some() == selection_drag_image.is_some()
         && a.virtual_document_copy.as_ref().map(|v| v.revision)
             == virtual_document_copy.as_ref().map(|v| v.revision)
         && a.on_selection_change.is_some() == on_selection_change.is_some()

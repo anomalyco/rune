@@ -432,10 +432,13 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     fn e_sm_build(_: StateRef<'_>, _: &SelectionMenuContext, m: PopupMenu) -> PopupMenu { m }
     fn s_sm_pick(_: &mut App, _: &str, _: &SelectionMenuContext, _: &mut Tx) {}
     fn s_scm_build(_: &App) -> PopupMenu { PopupMenu::new() }
+    fn s_sdi(_: &App, _: &crate::TextSelection) -> Option<crate::DragImage> { None }
+    fn e_sdi(_: StateRef<'_>, _: &crate::TextSelection) -> Option<crate::DragImage> { None }
+    fn a_sdi(_: &crate::TextSelection) -> Option<crate::DragImage> { None }
     fn g_allow(_: (f32, f32), _: bool) -> bool { true }
 
     clear_caches();
-    assert_eq!(all_slot_stats().len(), 45);
+    assert_eq!(all_slot_stats().len(), 46);
     assert!(all_slot_stats().iter().all(|&s| s == (0, 0)));
 
     // Populate the remaining 8 handles from handles.rs
@@ -694,6 +697,20 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     assert!(Rc::ptr_eq(&scms1.build, &scms2.build) && Rc::ptr_eq(&scms1.on_action, &scms2.on_action));
     assert!(!Rc::ptr_eq(&scms1.build, &scm_b.0));
     assert_distinct(&[&lk_h.0, &scm_a.0, &scms1.on_action]);
+    let sdi1 = el().selection_drag_image(s_sdi);
+    let sdi2 = el().selection_drag_image(s_sdi);
+    let sdi_e1 = el().selection_drag_image_handler(e_sdi);
+    let sdi_e2 = el().selection_drag_image_handler(e_sdi);
+    let sdi_a1 = el().selection_drag_image_any(a_sdi);
+    let sdi_a2 = el().selection_drag_image_any(a_sdi);
+    assert!(Rc::ptr_eq(sdi1.handlers.selection_drag_image.as_ref().unwrap(), sdi2.handlers.selection_drag_image.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(sdi_e1.handlers.selection_drag_image.as_ref().unwrap(), sdi_e2.handlers.selection_drag_image.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(sdi_a1.handlers.selection_drag_image.as_ref().unwrap(), sdi_a2.handlers.selection_drag_image.as_ref().unwrap()));
+    assert_distinct(&[
+        sdi1.handlers.selection_drag_image.as_ref().unwrap(),
+        sdi_e1.handlers.selection_drag_image.as_ref().unwrap(),
+        sdi_a1.handlers.selection_drag_image.as_ref().unwrap(),
+    ]);
 
     // long_press.rs, press_drag.rs, setters.rs, observers.rs, and empty-slot chain_on_* setters
     let lp1 = el().on_long_press(s_ptr).on_long_press_drag(s_drag);
@@ -792,11 +809,11 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     }
     assert_eq!(ZST_DROPS.with(Cell::get), 12);
 
-    // Populate the remaining original slots so rest() is verified against all 45/45 caches
+    // Populate the remaining original slots so rest() is verified against all 46/46 caches
     fn a_edit(_: StateAccess<'_>) -> Option<&mut TextEdit> { None }
     let _ = (make_drawn_layout_tx(), EditLens::from_erased_opt(a_edit));
 
-    // rest() drains all 45 handler types (including shared overflow capacity) back to (0, 0)
+    // rest() drains all 46 handler types (including shared overflow capacity) back to (0, 0)
     assert!(all_slot_stats().iter().all(|&(len, _)| len > 0));
     run_thread_rest_hooks();
     assert!(all_slot_stats().iter().all(|&s| s == (0, 0)));

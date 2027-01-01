@@ -31,7 +31,7 @@ use crate::el::{
     DragOutFn, EditFn, FieldMenuBuildFn, FieldMenuPickFn, HoverOffsetHandlerFn, InputCopyFn,
     InputKeyFn, InputPasteFn, InputPressFn, LanguagesFn, LayoutTxFn, LinkHandlerFn,
     LinkHoverHandlerFn, LinkSecondaryHandlerFn, MagicTapFn, PillPressFn, PointerEvent, PointerFn,
-    PointerMotionFn, PointerPress, PressFn, ScrollSnapFn, SelectionChangeFn, SelectionMenuBuildFn,
+    PointerMotionFn, PointerPress, PressFn, ScrollSnapFn, SelectionChangeFn, SelectionDragImageFn, SelectionMenuBuildFn,
     SelectionMenuPickFn, SetValueFn, StepFn, SystemContextMenuBuildFn, Tx, VisibleRowsDetailFn,
     VisibleRowsFn, WindowFocusFn,
 };
@@ -312,7 +312,7 @@ define_cached_handlers! {
     TouchFn, GestureArenaFn, GestureArenaSetupFn, InputPasteFn, InputCopyFn, InputPressFn,
     LinkHandlerFn, LinkSecondaryHandlerFn, LinkHoverHandlerFn, HoverOffsetHandlerFn, PillPressFn,
     FieldMenuBuildFn, FieldMenuPickFn, DragOutFn, AnimCompleteFn, SelectionMenuBuildFn,
-    SelectionMenuPickFn, SystemContextMenuBuildFn,
+    SelectionMenuPickFn, SelectionDragImageFn, SystemContextMenuBuildFn,
 }
 
 const _: () = assert!(std::mem::size_of::<CachedValue>() <= std::mem::size_of::<PressFn>() + std::mem::align_of::<PressFn>());

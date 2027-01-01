@@ -1,0 +1,1 @@
+- Add `El::selection_drag_image`, `El::selection_drag_image_handler`, and `El::selection_drag_image_any` so apps can supply a custom `DragImage` when dragging selected text out of a window (on `El::selectable` text, `text_input`, or an enclosing `El::selection_group`) while keeping the default element snapshot unchanged when unset or returning `None` (#13923).
