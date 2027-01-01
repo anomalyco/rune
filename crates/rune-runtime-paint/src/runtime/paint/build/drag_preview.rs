@@ -194,6 +194,9 @@ fn populate_preview_scene(
                 }
             }
         }
+        if !n.vis.cutouts.is_empty() {
+            crate::runtime::motion::props::copy_live_cutouts(src_scene.zip(live_id), n, &mut scene);
+        }
     }
     let _ = scene.frame();
     scene

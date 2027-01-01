@@ -244,7 +244,9 @@ fn clear_node_seen(n: &mut Node) {
                 return;
             }
             let Some(old_rare) = old_n.cold.get().and_then(|c| c.rare.get()) else { return };
-            if old_rare.live.is_empty() && old_rare.retired_size_frac == 0 {
+            let old_exiting_cutouts = old_n.geom_flags.is_exiting()
+                && old_n.vis.cold.rare_extra_get().is_some_and(|e| !e.cutouts.is_empty());
+            if old_rare.live.is_empty() && old_rare.retired_size_frac == 0 && !old_exiting_cutouts {
                 return;
             }
             let Some(i) = tree.index_of_id(old_n.id).filter(|&i| tree.is_present(i)) else { return };
@@ -252,6 +254,7 @@ fn clear_node_seen(n: &mut Node) {
                 && oi == i
                 && types::NodeColdSlot::cold_ptr_eq(&old_n.cold, &tree.node(i).cold)
                 && old_rare.retired_size_frac == 0
+                && !old_exiting_cutouts
             {
                 return;
             }
@@ -342,6 +345,7 @@ fn clear_node_seen(n: &mut Node) {
                     crate::live::Property::ConicAngle => { scene.store_mut().remove(old.id, P_CONIC_ANGLE); }
                     crate::live::Property::DashPhase => { scene.store_mut().remove(old.id, P_DASH_PHASE); }
                     crate::live::Property::EffectData(lane) => { scene.store_mut().remove(old.id, P_EFFECT_DATA[usize::from(lane & 3)]); }
+                    crate::live::Property::CutoutCircle(slot) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_cutout_circle(slot)); }
                     crate::live::Property::ShaderF32(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_f32(off)); }
                     crate::live::Property::ShaderVec2(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_vec2(off)); }
                     crate::live::Property::ShaderVec4(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_vec4(off)); }
@@ -365,6 +369,19 @@ fn clear_node_seen(n: &mut Node) {
             && !new_n.live.iter().any(|b| b.property == crate::live::Property::HeightFrac)
         {
             scene.store_mut().remove(old.id, P_H_FRAC);
+        }
+        // Likewise drop retained live-cutout tracks when resurrecting an exiting node whose
+        // `live` list was cleared on retire, if the new node no longer binds that slot.
+        if old.geom_flags.is_exiting()
+            && let Some(e) = old.vis.cold.rare_extra_get()
+            && !e.cutouts.is_empty()
+        {
+            for slot in 0..e.cutouts.len().min(crate::live::MAX_LIVE_CUTOUTS) {
+                let slot = slot as u8;
+                if !new_n.live.iter().any(|b| b.property == crate::live::Property::CutoutCircle(slot)) {
+                    scene.store_mut().remove(old.id, crate::runtime::motion::props::p_cutout_circle(slot));
+                }
+            }
         }
     }
 }

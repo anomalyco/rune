@@ -439,6 +439,7 @@ pub enum Property {
     ConicAngle,
     DashPhase,
     EffectData(u8),
+    CutoutCircle(u8),
     RangeValue,
     IconProgress,
     WidthFrac,
@@ -483,6 +484,9 @@ impl Property {
 /// Upper clamp (logical points) for `live_width`, `live_height`, and declarative animated sizes.
 #[doc(hidden)]
 pub const MAX_LIVE_SIZE: f32 = 1_000_000.0;
+/// Maximum cutout slot index (exclusive) supported by `El::live_cutout_circle`.
+#[doc(hidden)]
+pub const MAX_LIVE_CUTOUTS: usize = 64;
 
 #[inline]
 fn encode_declarative_size(value: f32) -> u128 {
@@ -654,6 +658,13 @@ impl Bound {
             .linear
             .is_none()
             .then(|| f32::decode(self.source.load_value()))
+    }
+    /// Current resting `[f32; 4]` value for a non-tween binding, without advancing `seen`.
+    pub fn peek_vec4(&self) -> Option<[f32; 4]> {
+        self.source
+            .linear
+            .is_none()
+            .then(|| <[f32; 4]>::decode(self.source.load_value()))
     }
     /// Current scalar value for an `f32` binding, sampling linear tweens at `now` without
     /// mutating start times or advancing `seen`.

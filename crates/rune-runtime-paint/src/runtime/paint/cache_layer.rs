@@ -19,6 +19,7 @@ const CACHE_TAG_BROWSE: u8 = 5;
 const CACHE_TAG_SCROLL: u8 = 6;
 const CACHE_TAG_INPUT_SCROLL: u8 = 7;
 const CACHE_TAG_PIXELS: u8 = 8;
+const CACHE_TAG_CUTOUT: u8 = 9;
 
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct FocusFrame<'a> {
@@ -347,6 +348,13 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                     });
                     // Avalanche before additive sibling folding so shared revisions/high bits cannot cancel.
                     fold_cache_hash(&mut self.paint.cache_paint_scratch, i, raw);
+                }
+                if let Some(e) = n.vis.cold.rare_extra_get()
+                    && !e.cutouts.is_empty()
+                    && let Some(raw) = crate::runtime::motion::props::live_cutouts_hash(&self.scene, n.id, e.cutouts.len())
+                {
+                    let tagged = tagged_hash(CACHE_TAG_CUTOUT, n.id.0, |ch| ch.write_u64(raw));
+                    fold_cache_hash(&mut self.paint.cache_paint_scratch, i, tagged);
                 }
                 if let Some(Some((px_id, px_gen))) = pixels_sig {
                     let raw = tagged_hash(CACHE_TAG_PIXELS, n.id.0, |ph| {

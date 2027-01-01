@@ -590,6 +590,9 @@ impl El {
     /// punch several holes.
     pub fn cutout_circle(mut self, center: [f32; 2], inner: f32, outer: f32) -> Self {
         rune_core::render_used::mark_layer_effects(); let inner = inner.max(0.0);
+        if let Some(cold) = self.cold.get_mut_if_some() {
+            cold.live.retain(|b| !matches!(b.property, crate::live::Property::CutoutCircle(_)));
+        }
         let cutouts = &mut self.vis.cold_mut().cutouts;
         cutouts.clear();
         cutouts.push([center[0], center[1], inner, outer.max(inner)]);
@@ -627,6 +630,38 @@ impl El {
                 cutouts.push([center[0], center[1], inner, outer.max(inner)]);
             }
         }
+        self
+    }
+
+    /// Bind a circular cutout `[x, y, inner, outer]` (in points from this element's top-left, as in
+    /// [`Self::cutout_circle`]) directly to a latest-wins [`Live`](crate::Live) value, smoothed
+    /// [`Live::smooth`](crate::Live::smooth) binding, or [`Tween`](crate::Tween) without rebuilding
+    /// or laying out the view.
+    ///
+    /// Calling this more than once appends another hole, as [`Self::cutout_circles`] does (up to 64
+    /// cutout slots per element); a later [`Self::cutout_circle`] replaces both static and live
+    /// holes. Negative radii clamp to `0.0`, `outer` clamps to at least `inner`, `NaN` is rejected
+    /// by [`Live::set`](crate::Live::set) (and becomes an empty hole in
+    /// [`Live::new`](crate::Live::new)), and `±inf` clamps to finite bounds so device-pixel radii
+    /// never overflow. An empty hole (`outer <= 0.0`) emits a zero-radius layer marker (folded away
+    /// on simple leaves) and leaves the element intact. Hit testing ignores cutouts.
+    pub fn live_cutout_circle(self, value: impl Into<crate::live::Binding<[f32; 4]>>) -> Self {
+        self.live_cutout_circle_inner(value.into())
+    }
+
+    fn live_cutout_circle_inner(mut self, value: crate::live::Binding<[f32; 4]>) -> Self {
+        let slot = self.vis.cold.rare_extra_get().map_or(0, |e| e.cutouts.len());
+        if slot >= crate::live::MAX_LIVE_CUTOUTS {
+            debug_assert!(
+                slot < crate::live::MAX_LIVE_CUTOUTS,
+                "El::live_cutout_circle supports cutout indices below {}",
+                crate::live::MAX_LIVE_CUTOUTS,
+            );
+            return self;
+        }
+        rune_core::render_used::mark_layer_effects();
+        self.vis.cold_mut().cutouts.push([0.0; 4]);
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::CutoutCircle(slot as u8)));
         self
     }
 

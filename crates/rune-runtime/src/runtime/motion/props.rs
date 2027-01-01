@@ -80,6 +80,7 @@ use super::*;
         113 => "shape-mix",
         114 => "press-scale-y",
         115..=118 => "effect-data",
+        384..=447 => "cutout-circle",
         _ => "custom",
     }
 }
@@ -149,6 +150,110 @@ use super::*;
 #[inline]
 #[doc(hidden)] pub const fn p_shader_color(offset: u8) -> Prop<Color> {
     Prop::custom(320 + (offset & 63) as u16, PropClass::Color)
+}
+/// `El::live_cutout_circle`'s presented `[x, y, inner, outer]` slot (`slot` in `0..64`), in
+/// logical points. Uses `PropClass::Shape` for sub-pixel settling and instant Reduce Motion.
+#[inline]
+#[doc(hidden)] pub const fn p_cutout_circle(slot: u8) -> Prop<rune_motion::Corners> {
+    Prop::custom(384 + (slot & 63) as u16, PropClass::Shape)
+}
+
+/// Finite coordinate/radius ceiling for `El::live_cutout_circle` (logical points), keeping
+/// `c * scale` and shader `inner + outer` finite even when `Live` clamps `±inf` to `±f32::MAX`.
+const MAX_CUTOUT_COORD: f32 = 1e9;
+
+/// Normalizes a live circular cutout `[x, y, inner, outer]` in logical points: non-finite lanes
+/// collapse to `[0.0; 4]`, coordinates/radii clamp to `±1e9`, `inner >= 0.0`, and `outer >= inner`.
+#[inline]
+#[doc(hidden)] pub fn sanitize_cutout(c: [f32; 4]) -> [f32; 4] {
+    if !c[0].is_finite() || !c[1].is_finite() || !c[2].is_finite() || !c[3].is_finite() {
+        return [0.0; 4];
+    }
+    let x = c[0].clamp(-MAX_CUTOUT_COORD, MAX_CUTOUT_COORD) + 0.0;
+    let y = c[1].clamp(-MAX_CUTOUT_COORD, MAX_CUTOUT_COORD) + 0.0;
+    let inner = c[2].clamp(0.0, MAX_CUTOUT_COORD) + 0.0;
+    let outer = c[3].clamp(inner, MAX_CUTOUT_COORD) + 0.0;
+    [x, y, inner, outer]
+}
+
+/// Resolves cutout slot `idx` in logical points, overlaying any active `El::live_cutout_circle`
+/// track onto the authored static `fallback`.
+#[inline]
+#[doc(hidden)] pub fn resolve_cutout(scene: &Scene, id: NodeId, idx: usize, fallback: [f32; 4]) -> [f32; 4] {
+    if idx < crate::live::MAX_LIVE_CUTOUTS
+        && let Some(v) = scene_access::get_custom(scene, id, p_cutout_circle(idx as u8))
+    {
+        return sanitize_cutout(v.0);
+    }
+    fallback
+}
+
+/// Resolves cutout slot `idx` into device-pixel `Kind::Layer` `radii` (`[cx, cy, inner, outer]`).
+/// Live slots with `outer <= 0.0` (or overflowing device-pixel coordinates) emit `[0.0; 4]` so
+/// an empty bound hole keeps its layer marker without storing an untranslated centre.
+#[inline]
+#[doc(hidden)] pub fn resolve_cutout_radii(
+    scene: &Scene,
+    id: NodeId,
+    idx: usize,
+    fallback: [f32; 4],
+    r: [f32; 4],
+    k: f32,
+) -> [f32; 4] {
+    if idx < crate::live::MAX_LIVE_CUTOUTS
+        && let Some(v) = scene_access::get_custom(scene, id, p_cutout_circle(idx as u8))
+    {
+        let c = sanitize_cutout(v.0);
+        if c[3] <= 0.0 {
+            return [0.0; 4];
+        }
+        let out = [r[0] + c[0] * k, r[1] + c[1] * k, c[2] * k, c[3] * k];
+        return if out.iter().all(|x| x.is_finite()) { out } else { [0.0; 4] };
+    }
+    [r[0] + fallback[0] * k, r[1] + fallback[1] * k, fallback[2] * k, fallback[3] * k]
+}
+
+/// Hashes any presented `El::live_cutout_circle` tracks on `id` for `El::cache` invalidation.
+/// Returns `None` when `id` has no live cutout tracks.
+#[doc(hidden)] pub fn live_cutouts_hash(scene: &Scene, id: NodeId, count: usize) -> Option<u64> {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut any = false;
+    for slot in 0..count.min(crate::live::MAX_LIVE_CUTOUTS) {
+        if let Some(v) = scene_access::get_custom(scene, id, p_cutout_circle(slot as u8)) {
+            any = true;
+            let c = sanitize_cutout(v.0);
+            h = (h ^ slot as u64).wrapping_mul(0x100_0000_01b3);
+            for lane in c {
+                h = (h ^ u64::from(lane.to_bits())).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    any.then_some(h)
+}
+
+/// Copies presented `El::live_cutout_circle` tracks (or initial resting values for a custom
+/// preview element) onto a drag-preview `Scene`.
+#[doc(hidden)] pub fn copy_live_cutouts(
+    src: Option<(&Scene, NodeId)>,
+    n: &Node,
+    dst: &mut Scene,
+) {
+    if let Some((s, id)) = src {
+        for slot in 0..n.vis.cutouts.len().min(crate::live::MAX_LIVE_CUTOUTS) {
+            let p = p_cutout_circle(slot as u8);
+            if let Some(v) = scene_access::get_custom(s, id, p) {
+                dst.set(n.id, p, v);
+            }
+        }
+    } else {
+        for b in n.live.iter() {
+            if let crate::live::Property::CutoutCircle(slot) = b.property
+                && let Some(v) = b.peek_vec4()
+            {
+                dst.set(n.id, p_cutout_circle(slot), rune_motion::Corners(sanitize_cutout(v)));
+            }
+        }
+    }
 }
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 #[doc(hidden)] pub const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
