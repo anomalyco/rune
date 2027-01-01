@@ -1,23 +1,25 @@
-//! Bodymovin animated property decoding (`Track<T>`, cubic Bézier easings, hold keyframes,
-//! split dimensions, spatial motion paths, gradients, and decomposed `Transform2D` tracks).
+//! Bodymovin animated property decoding (`Track<T>`, cubic Bézier easings, per-axis easings,
+//! hold keyframes, split dimensions, 3D spatial motion paths, sRGB colours, and Bézier paths).
 
-use rune_motion::Easing;
+use std::sync::Arc;
+
+use rune_core::color::{Color, srgb_encode};
 use rune_json::Value;
-
-use rune_core::color::Color;
+use rune_motion::Easing;
 use rune_shape::Path;
 
-use super::compose::combine_pair_tracks;
+use super::super::track::eval::{
+    SpatialKey, SpatialTrack, SrgbColorKey, build_cubic_arc_table_3d, pair_vec2_track,
+    spatial_vec2_track, split_easing_subrange, srgb_color_track,
+};
+use super::super::track::{PreStart, Track, TrackEasing, TrackKey, VectorLerp};
 use super::limits::{LottieError, LottieLimits, LottieWarning, LottieWarningKind};
 use super::parse::{
     JsonObj, RawBezier, field_array, field_bool, field_f64, field_obj, flatten_raw_bezier,
-    flatten_raw_bezier_uniform, obj_get, obj_has, parse_bezier_path, parse_raw_bezier, parse_vec2,
-    srgb_array_to_color, val_f32,
+    flatten_raw_bezier_uniform, obj_get, obj_has, parse_raw_bezier, parse_vec2, parse_vec3,
+    srgb_array_to_color, srgb_array_to_raw, val_f32,
 };
-use super::super::track::{Track, TrackEasing, TrackKey, VectorLerp};
 
-const SPATIAL_SUBDIVS: usize = 24;
-const ARC_LEN_SAMPLES: usize = 64;
 pub(super) const EPS_T: f64 = 1e-6;
 
 /// Maps local composition/precomp frames into root scene seconds.
@@ -55,6 +57,9 @@ pub(super) struct LowerCtx<'a> {
     pub shapes_seen: usize,
     pub keys_seen: usize,
     pub vertices_seen: usize,
+    /// Accumulated ancestor maximum scale factor (`>= 1.0`) for scale-aware curve flattening.
+    pub flatten_scale: f32,
+    pub drawable_image_ids: Vec<String>,
     walk_steps: usize,
     max_walk_steps: usize,
     warnings: Vec<LottieWarning>,
@@ -73,9 +78,17 @@ impl<'a> LowerCtx<'a> {
             shapes_seen: 0,
             keys_seen: 0,
             vertices_seen: 0,
+            flatten_scale: 1.0,
+            drawable_image_ids: Vec::new(),
             walk_steps: 0,
             max_walk_steps,
             warnings: Vec::new(),
+        }
+    }
+
+    pub(super) fn record_drawable_image(&mut self, id: &str) {
+        if !self.drawable_image_ids.iter().any(|s| s == id) {
+            self.drawable_image_ids.push(id.to_owned());
         }
     }
 
@@ -155,8 +168,8 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn into_warnings(self) -> Vec<LottieWarning> {
-        self.warnings
+    pub(super) fn into_parts(self) -> (Vec<LottieWarning>, Vec<String>) {
+        (self.warnings, self.drawable_image_ids)
     }
 }
 
@@ -197,36 +210,35 @@ pub(super) fn is_animated_prop(prop: &JsonObj) -> bool {
     false
 }
 
-fn first_handle_f32(v: &Value) -> Option<f32> {
+#[inline]
+fn f64_sort_key(v: f64) -> u64 {
+    let bits = v.to_bits();
+    let mask = if bits & (1u64 << 63) != 0 { u64::MAX } else { 1u64 << 63 };
+    bits ^ mask
+}
+
+fn handle_f32_at(v: &Value, axis: usize) -> Option<f32> {
     match v {
         Value::Int(_) | Value::Uint(_) | Value::Float(_) => val_f32(v),
-        Value::Array(arr) => arr.first().and_then(val_f32),
+        Value::Array(arr) => arr.get(axis).or_else(|| arr.last()).and_then(val_f32),
         _ => None,
     }
 }
 
 pub(super) fn parse_keyframe_easing(kf: &JsonObj) -> TrackEasing {
+    parse_keyframe_easing_axis(kf, 0)
+}
+
+pub(super) fn parse_keyframe_easing_axis(kf: &JsonObj, axis: usize) -> TrackEasing {
     if field_bool(kf, "h") {
         return TrackEasing::Hold;
     }
-    let Some(o) = field_obj(kf, "o") else {
-        return TrackEasing::Linear;
-    };
-    let Some(i) = field_obj(kf, "i") else {
-        return TrackEasing::Linear;
-    };
-    let Some(ox) = obj_get(o, "x").and_then(first_handle_f32) else {
-        return TrackEasing::Linear;
-    };
-    let Some(oy) = obj_get(o, "y").and_then(first_handle_f32) else {
-        return TrackEasing::Linear;
-    };
-    let Some(ix) = obj_get(i, "x").and_then(first_handle_f32) else {
-        return TrackEasing::Linear;
-    };
-    let Some(iy) = obj_get(i, "y").and_then(first_handle_f32) else {
-        return TrackEasing::Linear;
-    };
+    let Some(o) = field_obj(kf, "o") else { return TrackEasing::Linear };
+    let Some(i) = field_obj(kf, "i") else { return TrackEasing::Linear };
+    let Some(ox) = obj_get(o, "x").and_then(|v| handle_f32_at(v, axis)) else { return TrackEasing::Linear };
+    let Some(oy) = obj_get(o, "y").and_then(|v| handle_f32_at(v, axis)) else { return TrackEasing::Linear };
+    let Some(ix) = obj_get(i, "x").and_then(|v| handle_f32_at(v, axis)) else { return TrackEasing::Linear };
+    let Some(iy) = obj_get(i, "y").and_then(|v| handle_f32_at(v, axis)) else { return TrackEasing::Linear };
     let ox = ox.clamp(0.0, 1.0);
     let ix = ix.clamp(0.0, 1.0);
     if (ox - oy).abs() <= 1e-4 && (ix - iy).abs() <= 1e-4 {
@@ -242,23 +254,16 @@ struct RawKey<T> {
     easing: TrackEasing,
 }
 
-/// Converts raw signed-second keyframes into a non-negative [`Track<T>`], preserving exact
-/// interpolated values across `t = 0.0` when keyframes precede the composition `ip`.
+/// Converts raw signed-second keyframes into a non-negative [`Track<T>`], splitting any eased
+/// segment that began before `t = 0.0` (`ip`) via de Casteljau (or wrapping in `PreStart` when
+/// the remaining output delta is near zero) so the ease never restarts at `t = 0`.
 fn build_track_from_raw<T: VectorLerp>(mut keys: Vec<RawKey<T>>, default: T) -> Track<T> {
     if keys.len() <= 1 {
         return Track::constant(keys.pop().map_or(default, |k| k.value));
     }
-    // Keep stable sort so equal-timestamp keyframes preserve step-discontinuity order.
-    rune_core::sort::sort_by_u64_key_stable(&mut keys, |k| {
-        let bits = k.time.to_bits();
-        let mask = if bits & (1u64 << 63) != 0 {
-            u64::MAX
-        } else {
-            1u64 << 63
-        };
-        bits ^ mask
-    });
+    rune_core::sort::sort_by_u64_key_stable(&mut keys, |k| f64_sort_key(k.time));
     let mut out: Vec<TrackKey<T>> = Vec::with_capacity(keys.len());
+    let mut pre_start: Option<(f64, T, TrackEasing, f64, T)> = None;
     let mut started = false;
     for idx in 0..keys.len() {
         let cur = &keys[idx];
@@ -270,7 +275,17 @@ fn build_track_from_raw<T: VectorLerp>(mut keys: Vec<RawKey<T>>, default: T) -> 
                     let u = (-prev.time / span).clamp(0.0, 1.0);
                     let eased = prev.easing.eval(u, span);
                     let v0 = prev.value.lerp(&cur.value, eased);
-                    out.push(TrackKey::with_easing(0.0, v0, prev.easing));
+                    if let Some(sub_ease) = split_easing_subrange(prev.easing, u, 1.0) {
+                        out.push(TrackKey::with_easing(0.0, v0, sub_ease));
+                    } else {
+                        pre_start = Some((
+                            prev.time,
+                            prev.value.clone(),
+                            prev.easing,
+                            cur.time,
+                            cur.value.clone(),
+                        ));
+                    }
                 }
             }
             started = true;
@@ -287,7 +302,13 @@ fn build_track_from_raw<T: VectorLerp>(mut keys: Vec<RawKey<T>>, default: T) -> 
             None => Track::constant(default),
         };
     }
-    Track::try_from_keys(out).unwrap_or_else(|| Track::constant(default))
+    let rest = Track::try_from_keys(out).unwrap_or_else(|| Track::constant(default));
+    match pre_start {
+        Some((prev_t, prev_v, prev_easing, cur_t, cur_v)) => {
+            Track::from_pre_start(PreStart { prev_t, prev_v, prev_easing, cur_t, cur_v, rest })
+        }
+        None => rest,
+    }
 }
 
 fn extract_scalar(v: &Value) -> Option<f32> {
@@ -296,6 +317,10 @@ fn extract_scalar(v: &Value) -> Option<f32> {
         Value::Array(arr) => arr.first().and_then(val_f32),
         _ => None,
     }
+}
+
+fn extract_axis(v: &Value, axis: usize) -> Option<f32> {
+    v.as_array()?.get(axis).and_then(val_f32)
 }
 
 /// Decodes a static or animated Bodymovin scalar property into `Track<f32>`, multiplying by `scale`.
@@ -344,76 +369,81 @@ pub(super) fn parse_scalar_track(
                     .and_then(extract_scalar)
             })
             .unwrap_or(default);
-        let easing = parse_keyframe_easing(kf);
         raw.push(RawKey {
             time: time.frame_to_raw_secs(frame),
             value: start_val * scale,
-            easing,
+            easing: parse_keyframe_easing(kf),
         });
     }
     Ok(build_track_from_raw(raw, default * scale))
 }
 
-fn eval_cubic_2d(p0: [f32; 2], c1: [f32; 2], c2: [f32; 2], p1: [f32; 2], u: f32) -> [f32; 2] {
-    let inv = 1.0 - u;
-    let b0 = inv * inv * inv;
-    let b1 = 3.0 * inv * inv * u;
-    let b2 = 3.0 * inv * u * u;
-    let b3 = u * u * u;
-    [
-        b0 * p0[0] + b1 * c1[0] + b2 * c2[0] + b3 * p1[0],
-        b0 * p0[1] + b1 * c1[1] + b2 * c2[1] + b3 * p1[1],
-    ]
+/// Decodes a single component `axis` (e.g. `z = 2`, or `or` axes `0, 1, 2`) from a multi-component
+/// Bodymovin property, honoring per-axis easing.
+pub(super) fn parse_vec_axis_track(
+    prop_val: Option<&Value>,
+    axis: usize,
+    default: f32,
+    scale: f32,
+    time: TimeMap,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Track<f32>, LottieError> {
+    let Some(prop_val) = prop_val else {
+        return Ok(Track::constant(default * scale));
+    };
+    if let Some(v) = extract_axis(prop_val, axis) {
+        return Ok(Track::constant(v * scale));
+    }
+    let Some(prop) = prop_val.as_object() else {
+        return Ok(Track::constant(default * scale));
+    };
+    if field_bool(prop, "s") {
+        let key = match axis { 0 => "x", 1 => "y", _ => "z" };
+        return parse_scalar_track(obj_get(prop, key), default, scale, time, ctx);
+    }
+    let Some(k) = obj_get(prop, "k") else {
+        return Ok(Track::constant(default * scale));
+    };
+    if !is_animated_prop(prop) {
+        return Ok(Track::constant(extract_axis(k, axis).unwrap_or(default) * scale));
+    }
+    let Some(arr) = k.as_array() else {
+        return Ok(Track::constant(default * scale));
+    };
+    if arr.len() > ctx.limits.max_keyframes {
+        return Err(LottieError::KeyframeLimitExceeded { max: ctx.limits.max_keyframes });
+    }
+    ctx.count_keyframes(arr.len())?;
+    let mut raw = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(kf) = item.as_object() else { continue };
+        let Some(frame) = field_f64(kf, "t") else { continue };
+        let v = obj_get(kf, "s")
+            .and_then(|s| extract_axis(s, axis))
+            .or_else(|| {
+                idx.checked_sub(1)
+                    .and_then(|p| arr.get(p))
+                    .and_then(Value::as_object)
+                    .and_then(|p| obj_get(p, "e"))
+                    .and_then(|e| extract_axis(e, axis))
+            })
+            .unwrap_or(default);
+        raw.push(RawKey {
+            time: time.frame_to_raw_secs(frame),
+            value: v * scale,
+            easing: parse_keyframe_easing_axis(kf, axis),
+        });
+    }
+    Ok(build_track_from_raw(raw, default * scale))
 }
 
-fn build_cubic_arc_table(
-    p0: [f32; 2],
-    c1: [f32; 2],
-    c2: [f32; 2],
-    p1: [f32; 2],
-) -> [f32; ARC_LEN_SAMPLES + 1] {
-    let mut cum = [0.0f32; ARC_LEN_SAMPLES + 1];
-    let mut prev = p0;
-    for (i, slot) in cum.iter_mut().enumerate().skip(1) {
-        let u = i as f32 / ARC_LEN_SAMPLES as f32;
-        let cur = eval_cubic_2d(p0, c1, c2, p1, u);
-        let d = (cur[0] - prev[0]).hypot(cur[1] - prev[1]);
-        *slot = if d.is_finite() { d } else { 0.0 };
-        prev = cur;
-    }
-    for i in 1..=ARC_LEN_SAMPLES {
-        cum[i] += cum[i - 1];
-    }
-    cum
-}
-
-/// Maps normalized arc-length fraction `s` in `0.0..=1.0` to the cubic Bézier parameter `u`,
-/// matching lottie-web's constant-speed spatial motion-path parameterization.
-fn arc_len_to_u(cum: &[f32; ARC_LEN_SAMPLES + 1], s: f32) -> f32 {
-    let total = cum[ARC_LEN_SAMPLES];
-    if !total.is_finite() || total <= 1e-6 {
-        return s.clamp(0.0, 1.0);
-    }
-    if s <= 0.0 {
-        return 0.0;
-    }
-    if s >= 1.0 {
-        return 1.0;
-    }
-    let target = s * total;
-    let hi = cum.partition_point(|&d| d < target).clamp(1, ARC_LEN_SAMPLES);
-    let lo = hi - 1;
-    let seg = cum[hi] - cum[lo];
-    let frac = if seg > 1e-6 { ((target - cum[lo]) / seg).clamp(0.0, 1.0) } else { 0.0 };
-    (lo as f32 + frac) / ARC_LEN_SAMPLES as f32
-}
-
-fn is_nonzero_vec2(v: [f32; 2]) -> bool {
-    v[0].abs() > 1e-4 || v[1].abs() > 1e-4
+#[inline]
+fn is_nonzero_vec3(v: [f32; 3]) -> bool {
+    v[0].abs() > 1e-4 || v[1].abs() > 1e-4 || v[2].abs() > 1e-4
 }
 
 /// Decodes a static, animated, or split-dimension (`s: true`) Bodymovin 2D property into
-/// `Track<[f32; 2]>`, multiplying components by `scale`.
+/// `Track<[f32; 2]>`, preserving exact per-axis easing and 3D spatial Bézier arc-length timing.
 pub(super) fn parse_vec2_track(
     prop_val: Option<&Value>,
     default: [f32; 2],
@@ -421,97 +451,146 @@ pub(super) fn parse_vec2_track(
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Track<[f32; 2]>, LottieError> {
+    Ok(parse_vec2_with_spatial(prop_val, default, scale, time, ctx)?.0)
+}
+
+/// Like [`parse_vec2_track`], also returning the shared 3D [`SpatialTrack`] when the property has
+/// spatial Bézier tangents (`to` / `ti`) so 3D layers and `ao: 1` auto-orient can sample `z` and
+/// exact path tangents.
+pub(super) fn parse_vec2_with_spatial(
+    prop_val: Option<&Value>,
+    default: [f32; 2],
+    scale: f32,
+    time: TimeMap,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<(Track<[f32; 2]>, Option<Arc<SpatialTrack>>), LottieError> {
     let scaled_default = [default[0] * scale, default[1] * scale];
     let Some(prop_val) = prop_val else {
-        return Ok(Track::constant(scaled_default));
+        return Ok((Track::constant(scaled_default), None));
     };
     if let Some(v) = parse_vec2(prop_val) {
-        return Ok(Track::constant([v[0] * scale, v[1] * scale]));
+        return Ok((Track::constant([v[0] * scale, v[1] * scale]), None));
     }
     let Some(prop) = prop_val.as_object() else {
-        return Ok(Track::constant(scaled_default));
+        return Ok((Track::constant(scaled_default), None));
     };
     check_expression(prop, ctx);
     if field_bool(prop, "s") && (obj_has(prop, "x") || obj_has(prop, "y")) {
         let tx = parse_scalar_track(obj_get(prop, "x"), default[0], scale, time, ctx)?;
         let ty = parse_scalar_track(obj_get(prop, "y"), default[1], scale, time, ctx)?;
-        return combine_pair_tracks(&tx, &ty, ctx);
+        if tx.is_constant() && ty.is_constant() {
+            return Ok((Track::constant([tx.sample(0.0), ty.sample(0.0)]), None));
+        }
+        return Ok((pair_vec2_track(tx, ty), None));
     }
     let Some(k) = obj_get(prop, "k") else {
-        return Ok(Track::constant(scaled_default));
+        return Ok((Track::constant(scaled_default), None));
     };
     if !is_animated_prop(prop) {
         let v = parse_vec2(k).unwrap_or(default);
-        return Ok(Track::constant([v[0] * scale, v[1] * scale]));
+        return Ok((Track::constant([v[0] * scale, v[1] * scale]), None));
     }
     let Some(arr) = k.as_array() else {
-        return Ok(Track::constant(scaled_default));
+        return Ok((Track::constant(scaled_default), None));
     };
     if arr.len() > ctx.limits.max_keyframes {
         return Err(LottieError::KeyframeLimitExceeded { max: ctx.limits.max_keyframes });
     }
     ctx.count_keyframes(arr.len())?;
-    let mut keys: Vec<(f64, [f32; 2], TrackEasing, [f32; 2], [f32; 2])> =
+
+    let mut keys: Vec<(f64, [f32; 3], TrackEasing, TrackEasing, [f32; 3], [f32; 3])> =
         Vec::with_capacity(arr.len());
+    let mut any_spatial = false;
+    let mut any_split_ease = false;
     for (idx, item) in arr.iter().enumerate() {
         let Some(kf) = item.as_object() else { continue };
         let Some(frame) = field_f64(kf, "t") else { continue };
         let start = obj_get(kf, "s")
-            .and_then(parse_vec2)
+            .and_then(parse_vec3)
             .or_else(|| {
                 idx.checked_sub(1)
                     .and_then(|p| arr.get(p))
                     .and_then(Value::as_object)
                     .and_then(|p| obj_get(p, "e"))
-                    .and_then(parse_vec2)
+                    .and_then(parse_vec3)
             })
-            .unwrap_or(default);
-        let to = obj_get(kf, "to").and_then(parse_vec2).unwrap_or([0.0, 0.0]);
-        let ti = obj_get(kf, "ti").and_then(parse_vec2).unwrap_or([0.0, 0.0]);
+            .unwrap_or([default[0], default[1], 0.0]);
+        let to = obj_get(kf, "to").and_then(parse_vec3).unwrap_or([0.0; 3]);
+        let ti = obj_get(kf, "ti").and_then(parse_vec3).unwrap_or([0.0; 3]);
+        let ex = parse_keyframe_easing_axis(kf, 0);
+        let ey = parse_keyframe_easing_axis(kf, 1);
+        if ex != ey {
+            any_split_ease = true;
+        }
+        let to_s = [to[0] * scale, to[1] * scale, to[2] * scale];
+        let ti_s = [ti[0] * scale, ti[1] * scale, ti[2] * scale];
+        if !matches!(ex, TrackEasing::Hold) && (is_nonzero_vec3(to_s) || is_nonzero_vec3(ti_s)) {
+            any_spatial = true;
+        }
         keys.push((
             time.frame_to_raw_secs(frame),
-            [start[0] * scale, start[1] * scale],
-            parse_keyframe_easing(kf),
-            [to[0] * scale, to[1] * scale],
-            [ti[0] * scale, ti[1] * scale],
+            [start[0] * scale, start[1] * scale, start[2] * scale],
+            ex,
+            ey,
+            to_s,
+            ti_s,
         ));
     }
 
-    let mut raw: Vec<RawKey<[f32; 2]>> = Vec::with_capacity(keys.len());
-    let max_keys = ctx.limits.max_keyframes;
-    for idx in 0..keys.len() {
-        let (t0, p0, easing, to, ti) = keys[idx];
-        let has_spatial = idx + 1 < keys.len()
-            && !matches!(easing, TrackEasing::Hold)
-            && (is_nonzero_vec2(to) || is_nonzero_vec2(ti));
-        if has_spatial && raw.len() + SPATIAL_SUBDIVS < max_keys {
-            let (t1, p1, _, _, _) = keys[idx + 1];
-            let span = t1 - t0;
-            if span > EPS_T {
-                ctx.count_keyframes(SPATIAL_SUBDIVS - 1)?;
-                let c1 = [p0[0] + to[0], p0[1] + to[1]];
-                let c2 = [p1[0] + ti[0], p1[1] + ti[1]];
-                let arc = build_cubic_arc_table(p0, c1, c2, p1);
-                raw.push(RawKey { time: t0, value: p0, easing: TrackEasing::Linear });
-                for step in 1..SPATIAL_SUBDIVS {
-                    let frac = step as f64 / SPATIAL_SUBDIVS as f64;
-                    let eased = easing.eval(frac, span).clamp(0.0, 1.0);
-                    let u = arc_len_to_u(&arc, eased);
-                    raw.push(RawKey {
-                        time: t0 + frac * span,
-                        value: eval_cubic_2d(p0, c1, c2, p1, u),
-                        easing: TrackEasing::Linear,
-                    });
-                }
-                continue;
-            }
-        }
-        raw.push(RawKey { time: t0, value: p0, easing });
+    if keys.len() <= 1 {
+        let v = keys.first().map_or(scaled_default, |k| [k.1[0], k.1[1]]);
+        return Ok((Track::constant(v), None));
     }
-    Ok(build_track_from_raw(raw, scaled_default))
+
+    if any_spatial {
+        rune_core::sort::sort_by_u64_key_stable(&mut keys, |k| f64_sort_key(k.0));
+        let mut skeys = Vec::with_capacity(keys.len());
+        for i in 0..keys.len() {
+            let (t0, p0, ex, _, to, ti) = keys[i];
+            let arc = if i + 1 < keys.len()
+                && !matches!(ex, TrackEasing::Hold)
+                && (is_nonzero_vec3(to) || is_nonzero_vec3(ti))
+                && keys[i + 1].0 - t0 > EPS_T
+            {
+                let p1 = keys[i + 1].1;
+                let c1 = [p0[0] + to[0], p0[1] + to[1], p0[2] + to[2]];
+                let c2 = [p1[0] + ti[0], p1[1] + ti[1], p1[2] + ti[2]];
+                // Charge a modest budget weight for the 151-float arc-length table.
+                ctx.count_keyframes(4)?;
+                Some(build_cubic_arc_table_3d(p0, c1, c2, p1))
+            } else {
+                None
+            };
+            skeys.push(SpatialKey { time: t0, pos: p0, easing: ex, to, ti, arc });
+        }
+        let spatial = SpatialTrack { keys: skeys };
+        let shared = Arc::new(spatial.clone());
+        return Ok((spatial_vec2_track(spatial), Some(shared)));
+    }
+
+    if any_split_ease {
+        let rx: Vec<RawKey<f32>> = keys
+            .iter()
+            .map(|&(t, p, ex, _, _, _)| RawKey { time: t, value: p[0], easing: ex })
+            .collect();
+        let ry: Vec<RawKey<f32>> = keys
+            .iter()
+            .map(|&(t, p, _, ey, _, _)| RawKey { time: t, value: p[1], easing: ey })
+            .collect();
+        let tx = build_track_from_raw(rx, scaled_default[0]);
+        let ty = build_track_from_raw(ry, scaled_default[1]);
+        return Ok((pair_vec2_track(tx, ty), None));
+    }
+
+    let raw: Vec<RawKey<[f32; 2]>> = keys
+        .into_iter()
+        .map(|(t, p, ex, _, _, _)| RawKey { time: t, value: [p[0], p[1]], easing: ex })
+        .collect();
+    Ok((build_track_from_raw(raw, scaled_default), None))
 }
 
-/// Decodes a static or animated Bodymovin sRGB colour property into `Track<Color>`.
+/// Decodes a static or animated Bodymovin sRGB colour property into `Track<Color>`, interpolating
+/// animated colours linearly in sRGB to match After Effects and lottie-web.
 pub(super) fn parse_color_track(
     prop_val: Option<&Value>,
     default: Color,
@@ -544,29 +623,43 @@ pub(super) fn parse_color_track(
         return Err(LottieError::KeyframeLimitExceeded { max: ctx.limits.max_keyframes });
     }
     ctx.count_keyframes(arr.len())?;
-    let mut raw: Vec<RawKey<Color>> = Vec::with_capacity(arr.len());
+    let def_srgb = [
+        srgb_encode(default.r.clamp(0.0, 1.0)),
+        srgb_encode(default.g.clamp(0.0, 1.0)),
+        srgb_encode(default.b.clamp(0.0, 1.0)),
+        default.a.clamp(0.0, 1.0),
+    ];
+    let mut keys: Vec<SrgbColorKey> = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
         let Some(kf) = item.as_object() else { continue };
         let Some(frame) = field_f64(kf, "t") else { continue };
-        let c = obj_get(kf, "s")
+        let srgb = obj_get(kf, "s")
             .and_then(Value::as_array)
-            .and_then(srgb_array_to_color)
+            .and_then(srgb_array_to_raw)
             .or_else(|| {
                 idx.checked_sub(1)
                     .and_then(|p| arr.get(p))
                     .and_then(Value::as_object)
                     .and_then(|p| obj_get(p, "e"))
                     .and_then(Value::as_array)
-                    .and_then(srgb_array_to_color)
+                    .and_then(srgb_array_to_raw)
             })
-            .unwrap_or(default);
-        raw.push(RawKey {
+            .unwrap_or(def_srgb);
+        keys.push(SrgbColorKey {
             time: time.frame_to_raw_secs(frame),
-            value: c,
+            srgb,
             easing: parse_keyframe_easing(kf),
         });
     }
-    Ok(build_track_from_raw(raw, default))
+    if keys.is_empty() {
+        return Ok(Track::constant(default));
+    }
+    rune_core::sort::sort_by_u64_key_stable(&mut keys, |k| f64_sort_key(k.time));
+    if keys.len() == 1 {
+        let t = srgb_color_track(keys);
+        return Ok(Track::constant(t.sample(0.0)));
+    }
+    Ok(srgb_color_track(keys))
 }
 
 /// Decodes a static or animated Bodymovin Bézier shape (`ks` / `pt`) into `Track<Path>`.
@@ -576,19 +669,55 @@ pub(super) fn parse_path_track(
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Track<Path>, LottieError> {
-    let Some(prop_val) = prop_val else {
-        return Ok(Track::constant(Path::new()));
-    };
-    let Some(prop) = prop_val.as_object() else {
+    parse_path_track_rounded(prop_val, reverse, None, time, ctx)
+}
+
+/// Like [`parse_path_track`], optionally applying a Bodymovin `rd` (round corners) radius track
+/// to sharp Bézier anchors before flattening.
+pub(super) fn parse_path_track_rounded(
+    prop_val: Option<&Value>,
+    reverse: bool,
+    round_radius: Option<&Track<f32>>,
+    time: TimeMap,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Track<Path>, LottieError> {
+    let Some(prop) = prop_val.and_then(Value::as_object) else {
         return Ok(Track::constant(Path::new()));
     };
     check_expression(prop, ctx);
     let Some(k) = obj_get(prop, "k") else {
         return Ok(Track::constant(Path::new()));
     };
+    let sc = ctx.flatten_scale.clamp(1.0, 256.0);
     if !is_animated_prop(prop) {
-        let p = parse_bezier_path(k, reverse, ctx)?;
-        return Ok(Track::constant(p));
+        let Some(raw) = parse_raw_bezier(k, reverse, ctx)? else {
+            return Ok(Track::constant(Path::new()));
+        };
+        if let Some(rr) = round_radius {
+            if rr.is_constant() {
+                let r = rr.sample(0.0);
+                let b = if r > 1e-4 { raw.rounded(r) } else { raw };
+                return Ok(Track::constant(flatten_raw_bezier(&b, ctx)?));
+            }
+            let mut times = Vec::new();
+            rr.collect_key_times(&mut times);
+            rune_core::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
+            times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+            super::lower::masks::cap_times_preserving_span(&mut times, ctx.limits.max_keyframes);
+            let mut keys = Vec::with_capacity(times.len());
+            for (i, &t) in times.iter().enumerate() {
+                let r = rr.sample(t as f64).max(0.0);
+                let b = if r > 1e-4 { raw.rounded(r) } else { raw.rounded(0.0) };
+                let p = flatten_raw_bezier(&b, ctx)?;
+                let ease = times
+                    .get(i + 1)
+                    .and_then(|&nt| super::lower::masks::segment_easing_at(rr, t as f64, nt as f64))
+                    .unwrap_or(TrackEasing::Linear);
+                keys.push(TrackKey::with_easing(t, p, ease));
+            }
+            return Ok(Track::try_from_keys(keys).unwrap_or_else(|| Track::constant(Path::new())));
+        }
+        return Ok(Track::constant(flatten_raw_bezier(&raw, ctx)?));
     }
     let Some(arr) = k.as_array() else {
         return Ok(Track::constant(Path::new()));
@@ -601,21 +730,25 @@ pub(super) fn parse_path_track(
     for (idx, item) in arr.iter().enumerate() {
         let Some(kf) = item.as_object() else { continue };
         let Some(frame) = field_f64(kf, "t") else { continue };
+        let t = time.frame_to_raw_secs(frame);
         let shape_val = obj_get(kf, "s").or_else(|| {
             idx.checked_sub(1)
                 .and_then(|p| arr.get(p))
                 .and_then(Value::as_object)
                 .and_then(|p| obj_get(p, "e"))
         });
-        let bez = match shape_val {
+        let mut bez = match shape_val {
             Some(v) => parse_raw_bezier(v, reverse, ctx)?,
             None => None,
         };
-        parsed.push((time.frame_to_raw_secs(frame), bez, parse_keyframe_easing(kf)));
+        if let (Some(b), Some(rr)) = (&bez, round_radius) {
+            let r = rr.sample(t.max(0.0));
+            if r > 1e-4 {
+                bez = Some(b.rounded(r));
+            }
+        }
+        parsed.push((t, bez, parse_keyframe_easing(kf)));
     }
-    // When all keyframes share the same anchor count and closure and at least one segment curves,
-    // flatten every keyframe with identical per-segment uniform parameter steps so vertex blending
-    // reproduces exact Bézier control-point interpolation without chopping corners.
     let uniform_steps: Option<Vec<usize>> = if parsed.len() >= 2
         && let Some((_, Some(first), _)) = parsed.first()
         && first.verts.len() >= 2
@@ -630,7 +763,7 @@ pub(super) fn parse_path_track(
         for (_, b, _) in &parsed {
             if let Some(r) = b {
                 for (i, slot) in steps.iter_mut().enumerate() {
-                    let s = r.seg_steps(i);
+                    let s = r.seg_steps(i, sc);
                     if s > 1 {
                         any_curved = true;
                         *slot = (*slot).max(s);

@@ -201,7 +201,8 @@ fn lottie_concave_two_bar_and_inverted_mattes_render_without_seams() {
       "layers":[
         {"ind":1,"ty":4,"td":1,"ip":0,"op":30,"shapes":[
           {"ty":"rc","p":{"a":0,"k":[20,50]},"s":{"a":0,"k":[20,80]},"r":{"a":0,"k":0}},
-          {"ty":"rc","p":{"a":0,"k":[80,50]},"s":{"a":0,"k":[20,80]},"r":{"a":0,"k":0}}
+          {"ty":"rc","p":{"a":0,"k":[80,50]},"s":{"a":0,"k":[20,80]},"r":{"a":0,"k":0}},
+          {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}}
         ]},
         {"ind":2,"ty":1,"sw":100,"sh":100,"sc":"#ffffff","tt":1,"ip":0,"op":30}
       ]
@@ -211,5 +212,129 @@ fn lottie_concave_two_bar_and_inverted_mattes_render_without_seams() {
         assert_eq!(a(buf, 20, 50), 255, "{tag}: left bar center (on diagonal) must be solid");
         assert_eq!(a(buf, 80, 50), 255, "{tag}: right bar center (on diagonal) must be solid");
         assert_eq!(a(buf, 50, 50), 0, "{tag}: gap between bars must be empty");
+    }
+}
+
+#[test]
+fn lottie_parity_13883_mattes_masks_effects_images_and_strokes_render() {
+    let (w, h) = (100u32, 100u32);
+    let gpu = Gpu::test_headless();
+    let render = |json: &str| {
+        let anim = rune::LottieAnimation::from_json_str(json).expect("valid lottie");
+        let shape = anim.sample_shape(0.0);
+        let mut rt = Runtime::new(
+            shape,
+            |s: &Shape, _: &mut Cx<Shape>| {
+                el().size(100.0, 100.0).child(canvas(s.clone()).size(100.0, 100.0))
+            },
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let cpu = render_cpu_buf(&rt, w, h);
+        let g = gpu.as_ref().map(|g| render_gpu_buf(g, &mut rt, w, h));
+        (cpu, g)
+    };
+    let rgba = |tag: &str, buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        if tag == "cpu" {
+            [buf[i + 2], buf[i + 1], buf[i], buf[i + 3]]
+        } else {
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        }
+    };
+
+    // 14 + 22: Stroke-only matte cuts by the stroked ribbon, NOT its hollow interior.
+    let stroke_matte = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[
+        {"ind":1,"ty":4,"td":1,"ip":0,"op":30,"shapes":[
+          {"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[60,60]},"r":{"a":0,"k":0}},
+          {"ty":"st","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":12}}
+        ]},
+        {"ind":2,"ty":1,"sw":100,"sh":100,"sc":"#ffffff","tt":1,"ip":0,"op":30}
+      ]
+    }"##;
+    let (cpu, g) = render(stroke_matte);
+    for (tag, buf) in std::iter::once(("cpu", cpu.as_slice())).chain(g.as_deref().map(|b| ("gpu", b))) {
+        assert_eq!(rgba(tag, buf, 20, 50)[3], 255, "{tag}: on stroke matte edge");
+        assert_eq!(rgba(tag, buf, 50, 50)[3], 0, "{tag}: hollow interior of stroke-only matte");
+        assert_eq!(rgba(tag, buf, 5, 50)[3], 0, "{tag}: outside stroke matte");
+    }
+
+    // 15: Embedded 1x1 red PNG image layer scaled to 40x40 at (20, 20).
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let img_json = format!(
+        r##"{{"w":100,"h":100,"fr":30,"ip":0,"op":30,
+          "assets":[{{"id":"i0","w":40,"h":40,"u":"","e":1,"p":"data:image/png;base64,{png_b64}"}}],
+          "layers":[{{"ind":1,"ty":2,"refId":"i0","ip":0,"op":30,"ks":{{"p":{{"a":0,"k":[20,20]}}}}}}]
+        }}"##
+    );
+    let (cpu, g) = render(&img_json);
+    for (tag, buf) in std::iter::once(("cpu", cpu.as_slice())).chain(g.as_deref().map(|b| ("gpu", b))) {
+        let p = rgba(tag, buf, 40, 40);
+        // The 1x1 fixture is rgba(255, 0, 0, 127) -> premultiplied [127, 0, 0, 127].
+        assert!((120..=135).contains(&p[0]) && p[1] < 5 && p[2] < 5 && (120..=135).contains(&p[3]), "{tag}: expected red PNG pixel, got {p:?}");
+        assert_eq!(rgba(tag, buf, 10, 10)[3], 0, "{tag}: outside image");
+    }
+
+    // 16: Subtract mask + 40% opacity add mask.
+    let mask_json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":1,"sw":100,"sh":100,"sc":"#ffffff","ip":0,"op":30,"masksProperties":[
+        {"mode":"s","inv":false,"o":{"a":0,"k":100},"pt":{"a":0,"k":{"c":true,"v":[[30,30],[70,30],[70,70],[30,70]],"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]]}}}
+      ]}]
+    }"##;
+    let (cpu, g) = render(mask_json);
+    for (tag, buf) in std::iter::once(("cpu", cpu.as_slice())).chain(g.as_deref().map(|b| ("gpu", b))) {
+        assert_eq!(rgba(tag, buf, 10, 10)[3], 255, "{tag}: outside subtract mask");
+        assert_eq!(rgba(tag, buf, 50, 50)[3], 0, "{tag}: inside subtract mask");
+    }
+
+    // 17: Fill effect (ty: 21) replaces red with green.
+    let fill_ef = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":1,"sw":60,"sh":60,"sc":"#ff0000","ip":0,"op":30,"ef":[
+        {"ty":21,"en":1,"ef":[{},{},{"v":{"a":0,"k":[0,1,0,1]}},{},{},{},{"v":{"a":0,"k":1}}]}
+      ]}]
+    }"##;
+    let (cpu, g) = render(fill_ef);
+    for (tag, buf) in std::iter::once(("cpu", cpu.as_slice())).chain(g.as_deref().map(|b| ("gpu", b))) {
+        let p = rgba(tag, buf, 30, 30);
+        assert!(p[0] < 10 && p[1] > 240 && p[3] > 240, "{tag}: expected green Fill effect, got {p:?}");
+        assert_eq!(rgba(tag, buf, 80, 80)[3], 0, "{tag}: Fill effect must stay inside layer alpha");
+    }
+
+    // 30: Thick stroke whose centerline runs just OUTSIDE the matte still shows its overlapping half.
+    let clipped_stroke = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[
+        {"ind":1,"ty":1,"sw":50,"sh":100,"sc":"#fff","td":1,"ip":0,"op":30},
+        {"ind":2,"ty":4,"tt":1,"ip":0,"op":30,"shapes":[
+          {"ty":"sh","ks":{"a":0,"k":{"c":false,"v":[[54,10],[54,90]],"i":[[0,0],[0,0]],"o":[[0,0],[0,0]]}}},
+          {"ty":"st","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":20}}
+        ]}
+      ]
+    }"##;
+    let (cpu, g) = render(clipped_stroke);
+    for (tag, buf) in std::iter::once(("cpu", cpu.as_slice())).chain(g.as_deref().map(|b| ("gpu", b))) {
+        assert_eq!(rgba(tag, buf, 47, 50)[3], 255, "{tag}: stroke side inside matte must render");
+        assert_eq!(rgba(tag, buf, 54, 50)[3], 0, "{tag}: stroke centerline outside matte must be clipped");
+    }
+
+    // 37: Radial gradient highlight (focal point shifted to x=80, y=50 is brighter than x=20, y=50).
+    let focal_json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0}},
+        {"ty":"gf","t":2,"s":{"a":0,"k":[50,50]},"e":{"a":0,"k":[100,50]},"h":{"a":0,"k":60},"a":{"a":0,"k":0},
+          "g":{"p":2,"k":{"a":0,"k":[0,1,1,1, 1,0,0,0]}},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let (cpu, g) = render(focal_json);
+    for (tag, buf) in std::iter::once(("cpu", cpu.as_slice())).chain(g.as_deref().map(|b| ("gpu", b))) {
+        let near_f = rgba(tag, buf, 80, 50)[0];
+        let far_f = rgba(tag, buf, 20, 50)[0];
+        assert!(near_f > far_f + 100, "{tag}: focal (80,50)={near_f} must be much brighter than (20,50)={far_f}");
     }
 }

@@ -103,6 +103,7 @@ pub struct VectorShape {
     pub visible: bool,
     /// When `true`, paint stroke beneath fill (`paint-order: stroke fill`).
     pub stroke_first: bool,
+    pub(crate) ext: Option<Box<crate::scene::ext::ShapeExt>>,
 }
 
 impl VectorShape {
@@ -116,6 +117,7 @@ impl VectorShape {
             opacity: Track::constant(1.0),
             visible: true,
             stroke_first: false,
+            ext: None,
         }
     }
 
@@ -252,7 +254,8 @@ impl VectorShape {
         let (transform, opacity) = (self.transform.duration(), self.opacity.duration());
         let fill = self.fill.as_ref().map_or(0.0, VectorFill::duration);
         let stroke = self.stroke.as_ref().map_or(0.0, VectorStroke::duration);
-        [transform, opacity, fill, stroke]
+        let ext_d = self.ext.as_deref().map_or(0.0, crate::scene::ext::ShapeExt::duration);
+        [transform, opacity, fill, stroke, ext_d]
             .into_iter()
             .fold(self.geometry.duration(), max_dur)
     }
@@ -266,10 +269,12 @@ impl VectorShape {
             && self.opacity.is_constant()
             && self.fill.as_ref().is_none_or(VectorFill::is_constant)
             && self.stroke.as_ref().is_none_or(VectorStroke::is_constant)
+            && self.ext.as_deref().is_none_or(crate::scene::ext::ShapeExt::is_constant)
     }
 
     pub(super) fn activity_at(&self, t: f64, forward: bool) -> TrackActivity {
-        if !self.visible || (self.fill.is_none() && self.stroke.is_none()) {
+        let has_image = self.ext.as_deref().is_some_and(|e| e.image.is_some());
+        if !self.visible || (self.fill.is_none() && self.stroke.is_none() && !has_image) {
             return TrackActivity::Static;
         }
         let mut act = self
@@ -282,6 +287,9 @@ impl VectorShape {
         }
         if let Some(stroke) = &self.stroke {
             act = act.merge(stroke.activity_at(t, forward), forward);
+        }
+        if let Some(ext) = self.ext.as_deref() {
+            act = act.merge(ext.activity_at(t, forward), forward);
         }
         act
     }

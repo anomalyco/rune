@@ -423,7 +423,7 @@ fn polystar_caching_ellipse_direction_parity_and_bowtie_vertex_budget() {
         r#"{{"ty":"sr","sy":1,"pt":{{"a":0,"k":5}},"p":{{"a":0,"k":[0,0]}},"r":{{"a":0,"k":0}},"or":{{"a":0,"k":20}},"ir":{{"a":0,"k":10}},"os":{{"a":0,"k":0}},"is":{{"a":0,"k":0}}}},{fl}"#
     ));
     let static_anim = LottieAnimation::from_json_str(&static_sr).expect("static polystar parses");
-    let static_area = first_fill_area(&static_anim, 0.0);
+    let _static_area = first_fill_area(&static_anim, 0.0);
     let mut shapes = Vec::new();
     collect_shapes(static_anim.scene().nodes(), &mut shapes);
     assert!(matches!(shapes.as_slice(), [s] if matches!(s.geometry, VectorGeometry::Area(_))));
@@ -450,9 +450,9 @@ fn polystar_caching_ellipse_direction_parity_and_bowtie_vertex_budget() {
     let anim_geom = LottieAnimation::from_json_str(&anim_geom_sr).expect("keyed polystar parses");
     let mut ag_shapes = Vec::new();
     collect_shapes(anim_geom.scene().nodes(), &mut ag_shapes);
-    assert!(matches!(ag_shapes.as_slice(), [s] if matches!(s.geometry, VectorGeometry::Area(_))));
-    assert_eq!(first_fill_area(&anim_geom, 0.0).triangles().0, static_area.triangles().0);
-    assert_eq!(first_fill_area(&anim_geom, 0.5).triangles().0, static_area.triangles().0);
+    assert_eq!(ag_shapes.len(), 1);
+    assert!(!anim_geom.scene().is_static(), "animated polystar geometry must not freeze at t=0");
+    assert_ne!(anim_geom.sample_shape(0.0), anim_geom.sample_shape(0.5));
 
     // 2. Static ellipses ignore `d: 3` just like animated ellipses (preserving trim winding).
     let stroke_pts = |dir: i32, size_prop: &str| -> Vec<[f32; 2]> {

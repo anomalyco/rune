@@ -424,6 +424,38 @@ pub trait VectorSink {
         self.stroke_path(path, width, style.cap(), color, scale_width, world_transform, opacity);
     }
 
+    /// Strokes a flattened [`Path`] with a gradient paint and full [`StrokeStyle`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_path_gradient(
+        &mut self,
+        path: &Path,
+        width: f32,
+        style: &StrokeStyle,
+        gradient: &ShapeGradient,
+        scale_width: bool,
+        world_transform: Affine2,
+        opacity: f32,
+    ) {
+        self.stroke_path_styled(path, width, style, gradient.sample(0.5), scale_width, world_transform, opacity);
+    }
+
+    /// Opens an isolated compositing layer with explicit blend mode and Gaussian blur sigma.
+    #[doc(hidden)]
+    fn begin_layer(&mut self, _opacity: f32, _blend: rune_core::BlendMode, _blur: f32, _isolated: bool) {}
+
+    /// Closes the innermost layer opened by [`Self::begin_layer`].
+    #[doc(hidden)]
+    fn end_layer(&mut self) {}
+
+    /// Fills the innermost open layer's destination/scope bounds with `color` under `blend`.
+    #[doc(hidden)]
+    fn fill_layer(&mut self, _color: Color, _blend: rune_core::BlendMode) {}
+
+    /// Draws an embedded encoded raster image mapped from `[0..size[0], 0..size[1]]` by `world_transform`.
+    #[doc(hidden)]
+    fn draw_image(&mut self, _bytes: &std::sync::Arc<[u8]>, _size: [f32; 2], _world_transform: Affine2, _opacity: f32) {}
+
     /// Called once after all scene nodes have been emitted.
     fn end_scene(&mut self) {}
 }

@@ -1,29 +1,39 @@
-//! Lower additive masks and track-matte geometry into animated paths.
-
-use rune_json::Value;
+//! Lower Bodymovin layer mask stacks (`masksProperties`) and path-track combination helpers.
 
 use rune_shape::Path;
-use crate::{
-    MAX_GROUP_DEPTH, Track, TrackEasing, TrackKey, Transform2D, VectorClip, ellipse_path,
-    rounded_rect_path, transform_path,
-};
-use crate::lottie::anim::{
-    LowerCtx, TimeMap, parse_path_track, parse_scalar_track, parse_vec2_track, path_vertex_count,
-};
-use crate::lottie::compose::parse_transform;
-use crate::lottie::limits::{LottieError, LottieWarningKind};
-use crate::lottie::parse::{JsonObj, field_array, field_bool, field_f32, field_i64, field_str, obj_get};
 
-use super::find_group_transform;
+use crate::lottie::anim::{LowerCtx, TimeMap, parse_path_track, parse_scalar_track, path_vertex_count};
+use crate::lottie::limits::{LottieError, LottieWarningKind};
+use crate::lottie::parse::{JsonObj, field_array, field_bool, field_str, obj_get};
+use crate::scene::ext::{
+    MaskItem, MaskMode, ellipse_path_scaled, orient_lottie_rect_points, rounded_rect_points_scaled,
+};
+use crate::track::eval::split_easing_subrange;
+use crate::{Track, TrackEasing, TrackKey, Transform2D, transform_path};
 
 const KEY_TIME_EPS: f64 = 1e-4;
 
-/// Classifies how `track` behaves on the half-open interval `[t0, t1)` (`t1 > t0`).
-///
-/// - `Some(TrackEasing::Hold)` when `track` is constant across `[t0, t1)` (it may still jump at `t1`).
-/// - `Some(TrackEasing::Linear)` when `track` varies linearly across `[t0, t1)`.
-/// - `Some(e)` when `[t0, t1]` matches an exact keyframe span of `track` with outgoing easing `e`.
-/// - `None` when `[t0, t1)` is a strict sub-interval of a non-linear keyframe span.
+/// Caps a sorted timestamp list to at most `max` entries while preserving both the first and last
+/// timestamp (evenly subsampling interior keys instead of dropping the tail of the animation).
+pub(in crate::lottie) fn cap_times_preserving_span(times: &mut Vec<f32>, max: usize) {
+    if times.len() <= max {
+        return;
+    }
+    if max <= 1 {
+        times.truncate(max);
+        return;
+    }
+    let last_idx = times.len() - 1;
+    let mut kept = Vec::with_capacity(max);
+    for i in 0..max {
+        let src = (i * last_idx) / (max - 1);
+        kept.push(times[src]);
+    }
+    *times = kept;
+}
+
+/// Classifies how `track` behaves on the half-open interval `[t0, t1)` (`t1 > t0`), splitting
+/// partial cubic-Bézier spans via de Casteljau so interior keys do not discard easing.
 pub(in crate::lottie) fn segment_easing_at<T: PartialEq>(
     track: &Track<T>,
     t0: f64,
@@ -31,6 +41,9 @@ pub(in crate::lottie) fn segment_easing_at<T: PartialEq>(
 ) -> Option<TrackEasing> {
     if track.is_constant() {
         return Some(TrackEasing::Hold);
+    }
+    if track.is_eval() {
+        return None;
     }
     let mut iter = track.iter_keys();
     let first = iter.next()?;
@@ -56,19 +69,19 @@ pub(in crate::lottie) fn segment_easing_at<T: PartialEq>(
     if matches!(prev.easing, TrackEasing::Linear) {
         return Some(TrackEasing::Linear);
     }
-    if (prev.time as f64 - t0).abs() <= KEY_TIME_EPS
-        && (next.time as f64 - t1).abs() <= KEY_TIME_EPS
-    {
+    let (pt, nt) = (prev.time as f64, next.time as f64);
+    if (pt - t0).abs() <= KEY_TIME_EPS && (nt - t1).abs() <= KEY_TIME_EPS {
         Some(prev.easing)
+    } else if nt > pt + KEY_TIME_EPS {
+        let u0 = ((t0 - pt) / (nt - pt)).clamp(0.0, 1.0);
+        let u1 = ((t1 - pt) / (nt - pt)).clamp(0.0, 1.0);
+        split_easing_subrange(prev.easing, u0, u1)
     } else {
         None
     }
 }
 
 /// Combines per-channel `segment_easing_at` results across one interval `[t0, t1)`.
-///
-/// Returns `Some(Hold)` when every channel holds, `Some(e)` when every non-holding channel agrees
-/// on `e`, and `None` when channels disagree or any channel is a partial non-linear span.
 pub(in crate::lottie) fn merge_segment_easings(
     easings: impl IntoIterator<Item = Option<TrackEasing>>,
 ) -> Option<TrackEasing> {
@@ -87,116 +100,38 @@ pub(in crate::lottie) fn merge_segment_easings(
     Some(active.unwrap_or(TrackEasing::Hold))
 }
 
-pub(super) fn extract_layer_mask(
+/// Extracts the full `masksProperties` stack of a layer (add, subtract, intersect, inverted,
+/// opacity `o`, and expansion `x`; `l`/`d`/`f` map to additive like lottie-web's SVG renderer).
+pub(super) fn extract_layer_masks(
     layer: &JsonObj,
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
-) -> Result<Option<VectorClip>, LottieError> {
+) -> Result<Vec<MaskItem>, LottieError> {
     let Some(masks) = field_array(layer, "masksProperties") else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     ctx.count_walk_steps(masks.len())?;
-    let mut first_clip: Option<VectorClip> = None;
+    let mut out = Vec::with_capacity(masks.len());
     for mv in masks {
         let Some(m) = mv.as_object() else { continue };
-        let mode = field_str(m, "mode").unwrap_or("a");
-        if mode == "n" {
-            continue;
-        }
-        let inv = field_bool(m, "inv");
-        if mode == "a" && !inv && first_clip.is_none() {
-            let path = parse_path_track(obj_get(m, "pt"), false, time, ctx)?;
-            first_clip = Some(VectorClip::new(path));
-        } else {
-            ctx.warn(
-                LottieWarningKind::UnsupportedMaskMode,
-                "non-additive, inverted, or stacked masks degrade to primary additive clip",
-            );
-        }
+        let mode_str = field_str(m, "mode").unwrap_or("a");
+        let mode = match mode_str {
+            "n" => continue,
+            "a" | "l" | "d" | "f" => MaskMode::Add,
+            "s" => MaskMode::Subtract,
+            "i" => MaskMode::Intersect,
+            _ => {
+                ctx.warn(LottieWarningKind::UnsupportedMaskMode, "unknown mask mode treated as additive");
+                MaskMode::Add
+            }
+        };
+        let inverted = field_bool(m, "inv");
+        let path = parse_path_track(obj_get(m, "pt"), false, time, ctx)?;
+        let opacity = parse_scalar_track(obj_get(m, "o"), 100.0, 0.01, time, ctx)?;
+        let expansion = parse_scalar_track(obj_get(m, "x"), 0.0, 1.0, time, ctx)?;
+        out.push(MaskItem { mode, inverted, path, opacity, expansion });
     }
-    Ok(first_clip)
-}
-
-/// Extracts all outlines from a track-matte source layer transformed by its own `ks` transform
-/// (callers then apply the matte layer's parent chain to reach composition space).
-pub(super) fn extract_matte_path(
-    matte_layer: &JsonObj,
-    time: TimeMap,
-    ctx: &mut LowerCtx<'_>,
-) -> Result<Option<Track<Path>>, LottieError> {
-    let (matte_xform, _) = parse_transform(obj_get(matte_layer, "ks"), time, ctx)?;
-    let ty = field_i64(matte_layer, "ty").unwrap_or(-1);
-    let local_path: Option<Track<Path>> = match ty {
-        1 => {
-            let sw = field_f32(matte_layer, "sw").unwrap_or(0.0);
-            let sh = field_f32(matte_layer, "sh").unwrap_or(0.0);
-            if sw > 0.0 && sh > 0.0 {
-                Some(Track::constant(rounded_rect_path([0.0, 0.0, sw, sh], [0.0; 4])))
-            } else {
-                None
-            }
-        }
-        4 => {
-            if let Some(shapes) = field_array(matte_layer, "shapes") {
-                extract_shape_paths(shapes, time, 0, ctx)?
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    let Some(local) = local_path else {
-        return Ok(None);
-    };
-    Ok(Some(transform_path_track(&local, &matte_xform, ctx)?))
-}
-
-fn extract_shape_paths(
-    items: &[Value],
-    time: TimeMap,
-    depth: usize,
-    ctx: &mut LowerCtx<'_>,
-) -> Result<Option<Track<Path>>, LottieError> {
-    if depth >= MAX_GROUP_DEPTH / 2 {
-        return Ok(None);
-    }
-    ctx.count_walk_steps(items.len())?;
-    let mut tracks: Vec<Track<Path>> = Vec::new();
-    for iv in items {
-        let Some(item) = iv.as_object() else { continue };
-        if field_bool(item, "hd") {
-            continue;
-        }
-        match field_str(item, "ty").unwrap_or("") {
-            "sh" => {
-                let rev = field_i64(item, "d").unwrap_or(1) == 3;
-                tracks.push(parse_path_track(obj_get(item, "ks"), rev, time, ctx)?);
-            }
-            "rc" => {
-                let c = parse_vec2_track(obj_get(item, "p"), [0.0, 0.0], 1.0, time, ctx)?;
-                let s = parse_vec2_track(obj_get(item, "s"), [0.0, 0.0], 1.0, time, ctx)?;
-                let r = parse_scalar_track(obj_get(item, "r"), 0.0, 1.0, time, ctx)?;
-                let rev = field_i64(item, "d").unwrap_or(1) == 3;
-                tracks.push(sample_rect_to_path(&c, &s, &r, rev, ctx)?);
-            }
-            "el" => {
-                let c = parse_vec2_track(obj_get(item, "p"), [0.0, 0.0], 1.0, time, ctx)?;
-                let r = parse_vec2_track(obj_get(item, "s"), [0.0, 0.0], 0.5, time, ctx)?;
-                let rev = field_i64(item, "d").unwrap_or(1) == 3;
-                tracks.push(sample_ellipse_to_path(&c, &r, rev, ctx)?);
-            }
-            "gr" => {
-                if let Some(sub) = field_array(item, "it") {
-                    let group_xform = find_group_transform(sub, time, ctx)?.0;
-                    if let Some(inner) = extract_shape_paths(sub, time, depth + 1, ctx)? {
-                        tracks.push(transform_path_track(&inner, &group_xform, ctx)?);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    combine_path_tracks(tracks, ctx)
+    Ok(out)
 }
 
 #[inline]
@@ -207,7 +142,7 @@ pub(in crate::lottie) fn reverse_path_winding(path: &mut Path) {
 }
 
 /// Concatenates multiple `Track<Path>` outlines into a single compound `Track<Path>`, preserving
-/// hold keyframes and shared segment easings.
+/// hold keyframes and shared/split segment easings.
 pub(in crate::lottie) fn combine_path_tracks(
     mut tracks: Vec<Track<Path>>,
     ctx: &mut LowerCtx<'_>,
@@ -228,16 +163,16 @@ pub(in crate::lottie) fn combine_path_tracks(
     if tracks.iter().all(Track::is_constant) {
         return Ok(Some(Track::constant(eval_at(0.0))));
     }
-    let mut times: Vec<f32> = tracks
-        .iter()
-        .flat_map(|tr| tr.iter_keys().map(|k| k.time))
-        .collect();
+    let mut times: Vec<f32> = Vec::new();
+    for tr in &tracks {
+        tr.collect_key_times(&mut times);
+    }
     if times.is_empty() {
         times.push(0.0);
     }
     rune_core::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
-    times.truncate(ctx.limits.max_keyframes);
+    cap_times_preserving_span(&mut times, ctx.limits.max_keyframes);
     let mut keys: Vec<TrackKey<Path>> = Vec::with_capacity(times.len());
     for (idx, &t) in times.iter().enumerate() {
         let t0 = t as f64;
@@ -282,30 +217,35 @@ pub(in crate::lottie) fn sample_rect_to_path(
     reverse: bool,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Track<Path>, LottieError> {
+    let sc = ctx.flatten_scale;
     let eval = |t: f64| {
         let c = center.sample(t);
         let s = size.sample(t);
         let r = radius.sample(t).max(0.0);
-        let mut p = rounded_rect_path([c[0] - s[0] * 0.5, c[1] - s[1] * 0.5, s[0], s[1]], [r; 4]);
-        if reverse {
-            reverse_path_winding(&mut p);
+        let rect = [c[0] - s[0] * 0.5, c[1] - s[1] * 0.5, s[0], s[1]];
+        let mut pts = rounded_rect_points_scaled(rect, [r; 4], sc);
+        orient_lottie_rect_points(&mut pts, rect, r, reverse);
+        if pts.len() >= 3 {
+            Path { subpaths: vec![rune_shape::Subpath { points: pts, closed: true }] }
+        } else {
+            Path::new()
         }
-        p
     };
     if center.is_constant() && size.is_constant() && radius.is_constant() {
         let p = eval(0.0);
         ctx.count_vertices(path_vertex_count(&p))?;
         return Ok(Track::constant(p));
     }
-    let mut times: Vec<f32> = center
-        .iter_keys()
-        .map(|k| k.time)
-        .chain(size.iter_keys().map(|k| k.time))
-        .chain(radius.iter_keys().map(|k| k.time))
-        .collect();
+    let mut times = Vec::new();
+    center.collect_key_times(&mut times);
+    size.collect_key_times(&mut times);
+    radius.collect_key_times(&mut times);
+    if times.is_empty() {
+        times.push(0.0);
+    }
     rune_core::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
-    times.truncate(ctx.limits.max_keyframes);
+    cap_times_preserving_span(&mut times, ctx.limits.max_keyframes);
     let mut keys: Vec<TrackKey<Path>> = Vec::with_capacity(times.len());
     for (idx, &t) in times.iter().enumerate() {
         let p = eval(t as f64);
@@ -332,8 +272,9 @@ pub(in crate::lottie) fn sample_ellipse_to_path(
     reverse: bool,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Track<Path>, LottieError> {
+    let sc = ctx.flatten_scale;
     let eval = |t: f64| {
-        let mut p = ellipse_path(center.sample(t), radius.sample(t));
+        let mut p = ellipse_path_scaled(center.sample(t), radius.sample(t), sc);
         if reverse {
             reverse_path_winding(&mut p);
         }
@@ -344,14 +285,15 @@ pub(in crate::lottie) fn sample_ellipse_to_path(
         ctx.count_vertices(path_vertex_count(&p))?;
         return Ok(Track::constant(p));
     }
-    let mut times: Vec<f32> = center
-        .iter_keys()
-        .map(|k| k.time)
-        .chain(radius.iter_keys().map(|k| k.time))
-        .collect();
+    let mut times = Vec::new();
+    center.collect_key_times(&mut times);
+    radius.collect_key_times(&mut times);
+    if times.is_empty() {
+        times.push(0.0);
+    }
     rune_core::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
-    times.truncate(ctx.limits.max_keyframes);
+    cap_times_preserving_span(&mut times, ctx.limits.max_keyframes);
     let mut keys: Vec<TrackKey<Path>> = Vec::with_capacity(times.len());
     for (idx, &t) in times.iter().enumerate() {
         let p = eval(t as f64);
@@ -384,14 +326,16 @@ pub(in crate::lottie) fn transform_path_track(
         if path.is_constant() {
             return Ok(Track::constant(transform_path(&path.sample(0.0), m)));
         }
-        let keys: Vec<TrackKey<Path>> = path
-            .iter_keys()
-            .map(|k| TrackKey::with_easing(k.time, transform_path(&k.value, m), k.easing))
-            .collect();
-        return Ok(Track::try_from_keys(keys)
-            .unwrap_or_else(|| Track::constant(transform_path(&path.sample(0.0), m))));
+        if !path.is_eval() {
+            let keys: Vec<TrackKey<Path>> = path
+                .iter_keys()
+                .map(|k| TrackKey::with_easing(k.time, transform_path(&k.value, m), k.easing))
+                .collect();
+            return Ok(Track::try_from_keys(keys)
+                .unwrap_or_else(|| Track::constant(transform_path(&path.sample(0.0), m))));
+        }
     }
-    if path.is_constant() {
+    if path.is_constant() && !xform.is_eval() {
         let p = path.sample(0.0);
         let p_verts = path_vertex_count(&p);
         let mut keys: Vec<TrackKey<Path>> = Vec::with_capacity(xform.key_count());
@@ -409,17 +353,15 @@ pub(in crate::lottie) fn transform_path_track(
             Track::constant(transform_path(&p, xform.sample(0.0).to_affine()))
         }));
     }
-    let mut times: Vec<f32> = path
-        .iter_keys()
-        .map(|k| k.time)
-        .chain(xform.iter_keys().map(|k| k.time))
-        .collect();
+    let mut times = Vec::new();
+    path.collect_key_times(&mut times);
+    xform.collect_key_times(&mut times);
     if times.is_empty() {
         times.push(0.0);
     }
     rune_core::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
-    times.truncate(ctx.limits.max_keyframes);
+    cap_times_preserving_span(&mut times, ctx.limits.max_keyframes);
     let extra_keys = times.len().saturating_sub(path.key_count() + xform.key_count());
     if extra_keys > 0 {
         ctx.count_keyframes(extra_keys)?;
@@ -453,11 +395,7 @@ pub(in crate::lottie) fn transform_path_track(
                 if m1 != m0 {
                     let p1 = path.sample(t1);
                     ctx.count_vertices(path_vertex_count(&p1))?;
-                    keys.push(TrackKey::with_easing(
-                        next_t,
-                        transform_path(&p1, m0),
-                        TrackEasing::Hold,
-                    ));
+                    keys.push(TrackKey::with_easing(next_t, transform_path(&p1, m0), TrackEasing::Hold));
                 }
             }
         }

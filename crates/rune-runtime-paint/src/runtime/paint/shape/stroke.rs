@@ -573,6 +573,9 @@ fn stroke_exceeds_clip(pts: &[[f32; 2]], width_px: f32, style: &StrokeStyle, lc:
 /// Like [`push_expanded_stroke`], culling off-screen dashes against `cull_clip` (bypassing
 /// `STROKE_CACHE` whenever the padded dashed polyline exceeds `cull_clip`). Returns `true` when
 /// any dashed edge was trimmed or culled.
+mod aa;
+pub(super) use aa::{has_curved_round_joints, push_expanded_shape_stroke};
+
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn push_expanded_stroke_culled(
     out: &mut Vec<Instance>,
@@ -589,6 +592,30 @@ fn stroke_exceeds_clip(pts: &[[f32; 2]], width_px: f32, style: &StrokeStyle, lc:
     clip: [f32; 4],
     cull_clip: [f32; 4],
     fade: [f32; 4],
+) -> bool {
+    let mut dummy = false;
+    push_expanded_stroke_inner(out, points, closed, width, style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, cull_clip, fade, None, None, &mut dummy)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_expanded_stroke_inner(
+    out: &mut Vec<Instance>,
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    origin: [f32; 2],
+    k: [f32; 2],
+    stroke_k_px: f32,
+    quantize: bool,
+    turn_sc: Option<(f32, f32, [f32; 2])>,
+    fill: [f32; 4],
+    clip: [f32; 4],
+    cull_clip: [f32; 4],
+    fade: [f32; 4],
+    mask_ctx: Option<&super::ShapeCtx>,
+    mut images: Option<&mut crate::pixels::ImageAtlas>,
+    needs_images: &mut bool,
 ) -> bool {
     let raw_width_px = width * stroke_k_px;
     if !raw_width_px.is_finite()
@@ -654,6 +681,7 @@ fn stroke_exceeds_clip(pts: &[[f32; 2]], width_px: f32, style: &StrokeStyle, lc:
         };
 
         if cacheable {
+            let mut hit_masked = false;
             let hit = STROKE_CACHE.with(|cell| {
                 let Ok(mut cache) = cell.try_borrow_mut() else {
                     return false;
@@ -673,6 +701,10 @@ fn stroke_exceeds_clip(pts: &[[f32; 2]], width_px: f32, style: &StrokeStyle, lc:
                     cache.frame_hits = cache.frame_hits.saturating_add(1);
                     let entry = &mut cache.entries[last];
                     entry.last_frame = frame_gen;
+                    if let Some(mctx) = mask_ctx && aa::try_push_stroke_sliver_mask(out, &scratch.local_px, closed, width_px, dev_style, &entry.verts, &entry.tris, eff_fill, mctx, images.as_deref_mut(), needs_images) {
+                        hit_masked = true;
+                        return true;
+                    }
                     super::push_triangles(out, &entry.verts, &entry.tris, true, to_window, |_| eff_fill, clip, fade);
                     return true;
                 }
@@ -680,7 +712,7 @@ fn stroke_exceeds_clip(pts: &[[f32; 2]], width_px: f32, style: &StrokeStyle, lc:
                 false
             });
             if hit {
-                return false;
+                return hit_masked;
             }
         }
 
@@ -696,7 +728,10 @@ fn stroke_exceeds_clip(pts: &[[f32; 2]], width_px: f32, style: &StrokeStyle, lc:
         if scratch.tris.is_empty() {
             return clip_culled;
         }
-        super::push_triangles(out, &scratch.verts, &scratch.tris, true, to_window, |_| eff_fill, clip, fade);
+        let masked = mask_ctx.is_some_and(|mctx| aa::try_push_stroke_sliver_mask(out, &scratch.local_px, closed, width_px, dev_style, &scratch.verts, &scratch.tris, eff_fill, mctx, images, needs_images));
+        if !masked {
+            super::push_triangles(out, &scratch.verts, &scratch.tris, true, to_window, |_| eff_fill, clip, fade);
+        }
 
         if cacheable {
             STROKE_CACHE.with(|cell| {
@@ -713,6 +748,6 @@ fn stroke_exceeds_clip(pts: &[[f32; 2]], width_px: f32, style: &StrokeStyle, lc:
                 }
             });
         }
-        clip_culled
+        clip_culled || masked
     })
 }

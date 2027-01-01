@@ -53,6 +53,8 @@ enum Stops {
     Empty,
     Pair([(f32, Color); 2]),
     Heap(Arc<[(f32, Color)]>),
+    /// Radial gradient stops paired with an explicit focal/highlight point (fits in 48 B).
+    Focal { focal: [f32; 2], stops: Arc<[(f32, Color)]> },
 }
 
 impl Stops {
@@ -61,7 +63,26 @@ impl Stops {
         match self {
             Self::Empty => &[],
             Self::Pair(pair) => pair.as_slice(),
-            Self::Heap(v) => v,
+            Self::Heap(v) | Self::Focal { stops: v, .. } => v,
+        }
+    }
+
+    #[inline]
+    fn focal(&self) -> Option<[f32; 2]> {
+        match self {
+            Self::Focal { focal, .. } => Some(*focal),
+            _ => None,
+        }
+    }
+
+    fn with_focal(self, focal: [f32; 2]) -> Self {
+        if !focal[0].is_finite() || !focal[1].is_finite() {
+            return self;
+        }
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Pair(pair) => Self::Focal { focal, stops: Arc::from(pair.as_slice()) },
+            Self::Heap(stops) | Self::Focal { stops, .. } => Self::Focal { focal, stops },
         }
     }
 
@@ -79,12 +100,13 @@ impl Stops {
             Self::Empty => Self::Empty,
             Self::Pair([s0, s1]) => Self::Pair([scale(*s0), scale(*s1)]),
             Self::Heap(v) => Self::Heap(v.iter().copied().map(scale).collect()),
+            Self::Focal { focal, stops } => Self::Focal { focal: *focal, stops: stops.iter().copied().map(scale).collect() },
         }
     }
 
     #[cfg(test)]
     fn is_inline(&self) -> bool {
-        !matches!(self, Self::Heap(_))
+        !matches!(self, Self::Heap(_) | Self::Focal { .. })
     }
 }
 
@@ -95,6 +117,7 @@ impl Clone for Stops {
             Self::Empty => Self::Empty,
             Self::Pair(pair) => Self::Pair(*pair),
             Self::Heap(v) => Self::Heap(Arc::clone(v)),
+            Self::Focal { focal, stops } => Self::Focal { focal: *focal, stops: Arc::clone(stops) },
         }
     }
 }
@@ -105,10 +128,14 @@ impl PartialEq for Stops {
         // Stop positions `t` are filtered to finite `0.0..=1.0`; `Color` channels are kept as
         // passed, so a shared `Heap` ramp containing a `NaN` channel equals its own clones
         // (matching `Area` and `DiagramPathSpec` and keeping `LiveShape::set` diffing `O(1)`).
-        if let (Self::Heap(a), Self::Heap(b)) = (self, other) && Arc::ptr_eq(a, b) {
-            return true;
+        if self.focal() != other.focal() {
+            return false;
         }
-        self.as_slice() == other.as_slice()
+        match (self, other) {
+            (Self::Heap(a), Self::Heap(b))
+            | (Self::Focal { stops: a, .. }, Self::Focal { stops: b, .. }) if Arc::ptr_eq(a, b) => true,
+            _ => self.as_slice() == other.as_slice(),
+        }
     }
 }
 
@@ -120,6 +147,13 @@ impl std::fmt::Debug for Stops {
 
 impl std::hash::Hash for Stops {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some([fx, fy]) = self.focal() {
+            true.hash(state);
+            rune_core::color::hash_bits(fx).hash(state);
+            rune_core::color::hash_bits(fy).hash(state);
+        } else {
+            false.hash(state);
+        }
         let slice = self.as_slice();
         slice.len().hash(state);
         for &(t, c) in slice {
@@ -256,7 +290,7 @@ impl Gradient {
     pub(super) fn heap_bytes(&self) -> usize {
         match &self.stops {
             Stops::Empty | Stops::Pair(_) => 0,
-            Stops::Heap(v) => v.len().saturating_mul(std::mem::size_of::<(f32, Color)>()),
+            Stops::Heap(v) | Stops::Focal { stops: v, .. } => v.len().saturating_mul(std::mem::size_of::<(f32, Color)>()),
         }
     }
 
@@ -269,6 +303,22 @@ impl Gradient {
     #[doc(hidden)]
     pub fn kind(&self) -> GradientKind {
         self.kind
+    }
+
+    /// Optional radial gradient focal (highlight) point in shape coordinates.
+    #[doc(hidden)]
+    #[inline]
+    pub fn focal(&self) -> Option<[f32; 2]> {
+        self.stops.focal()
+    }
+
+    /// Attaches a focal (highlight) point in shape coordinates to a radial gradient.
+    #[doc(hidden)]
+    pub fn with_focal(mut self, focal: [f32; 2]) -> Gradient {
+        if matches!(self.kind, GradientKind::Radial { .. }) {
+            self.stops = self.stops.with_focal(focal);
+        }
+        self
     }
 
     /// Samples the gradient at normalized position `t` (clamped to `0.0..=1.0`), interpolating
@@ -324,7 +374,11 @@ impl Gradient {
                 rotation: rotation + radians,
             },
         };
-        Gradient { kind, stops: self.stops.clone() }
+        let mut stops = self.stops.clone();
+        if let Some(f) = stops.focal() {
+            stops = stops.with_focal(rotate_point(f, pivot, sin, cos));
+        }
+        Gradient { kind, stops }
     }
 
     /// Constructs a gradient from a pre-validated [`GradientKind`] and raw stop list.
@@ -426,7 +480,14 @@ impl Gradient {
                 GradientKind::Radial { center: ctr, radius: [rx, ry], rotation: next_rot }
             }
         };
-        Gradient { kind, stops: self.stops.clone() }
+        let mut stops = self.stops.clone();
+        if let Some(f) = stops.focal() {
+            let tf = xform(f);
+            if tf[0].is_finite() && tf[1].is_finite() {
+                stops = stops.with_focal(tf);
+            }
+        }
+        Gradient { kind, stops }
     }
 }
 
@@ -681,7 +742,19 @@ impl super::Shape {
                 gradient: *gradient,
             },
             super::Op::BeginGroup { opacity } => super::Op::BeginGroup { opacity: *opacity },
+            super::Op::BeginLayer { opacity, blend, blur, isolated } => super::Op::BeginLayer { opacity: *opacity, blend: *blend, blur: *blur, isolated: *isolated },
+            super::Op::FillLayer { color, blend } => super::Op::FillLayer { color: *color, blend: *blend },
             super::Op::EndGroup => super::Op::EndGroup,
+            super::Op::Image(img) => {
+                let [a, b, c, d, tx, ty] = img.transform;
+                let [ntx, nty] = rot([tx, ty]);
+                super::Op::Image(Box::new(super::ImageOp {
+                    bytes: Arc::clone(&img.bytes),
+                    size: img.size,
+                    transform: [cos * a - sin * b, sin * a + cos * b, cos * c - sin * d, sin * c + cos * d, ntx, nty],
+                    opacity: img.opacity,
+                }))
+            }
         }).collect();
         super::Shape { ops, gradients, view_box: self.view_box, fixed_arity: self.fixed_arity }
     }

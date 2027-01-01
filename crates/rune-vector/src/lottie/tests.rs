@@ -218,7 +218,7 @@ fn lowers_gradients_strokes_dashes_trim_paths_polystar_and_parent_chains() {
     // Parent null has opacity=0, which must NOT hide child (AE/Lottie inherits transform only).
     assert!(
         shape0.ops.iter().any(|op| {
-            matches!(op, Op::FillCompoundGradient { .. } | Op::FillAreaGradient { .. })
+            matches!(op, Op::FillGradient { .. } | Op::FillCompoundGradient { .. } | Op::FillAreaGradient { .. })
         }),
         "gradient fill emitted"
     );
@@ -264,7 +264,8 @@ fn lowers_precomp_solid_mask_and_alpha_track_matte_clipping() {
           "op": 30,
           "ks": { "p": { "a": 0, "k": [25, 50] }, "a": { "a": 0, "k": [0, 0] }, "s": { "a": 0, "k": [100, 100] }, "r": { "a": 0, "k": 0 }, "o": { "a": 0, "k": 100 } },
           "shapes": [
-            { "ty": "rc", "p": { "a": 0, "k": [0, 0] }, "s": { "a": 0, "k": [50, 100] }, "r": { "a": 0, "k": 0 } }
+            { "ty": "rc", "p": { "a": 0, "k": [0, 0] }, "s": { "a": 0, "k": [50, 100] }, "r": { "a": 0, "k": 0 } },
+            { "ty": "fl", "c": { "a": 0, "k": [1, 1, 1, 1] }, "o": { "a": 0, "k": 100 } }
           ]
         },
         {
@@ -297,9 +298,10 @@ fn lowers_precomp_solid_mask_and_alpha_track_matte_clipping() {
     let anim = LottieAnimation::from_json_str(json).expect("valid matte + mask + precomp");
     let shape = anim.sample_shape(0.0);
     assert!(!shape.is_empty(), "clipped precomp solid should emit geometry");
-    // Matte clips x <= 50, mask clips x <= 40, so the 100px wide solid must be clipped to x <= 40.
-    let mx = max_x(&shape).expect("max_x");
-    assert!(mx <= 40.5, "expected solid clipped by matte & mask to x <= 40, got {mx}");
+    // Matte clips x <= 50, mask clips x <= 40, so the 100px wide solid is visible only for x <= 40.
+    assert!(super::parity_tests::shape_contains(&shape, [20.0, 50.0]), "x=20 must stay visible");
+    assert!(!super::parity_tests::shape_contains(&shape, [45.0, 50.0]), "x=45 must be masked out");
+    assert!(!super::parity_tests::shape_contains(&shape, [80.0, 50.0]), "x=80 must be matted out");
 }
 
 #[test]

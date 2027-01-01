@@ -302,7 +302,10 @@ impl VectorStroke {
 
     #[inline]
     pub(super) fn is_styled(&self) -> bool {
-        self.cap == LineCap::Square || self.join != LineJoin::Round || !self.dash_array.is_empty()
+        self.cap == LineCap::Square
+            || self.join != LineJoin::Round
+            || (self.cap == LineCap::Butt && self.join == LineJoin::Round)
+            || !self.dash_array.is_empty()
     }
 
     pub(super) fn resolved_style(&self, t: f64) -> StrokeStyle {

@@ -372,6 +372,51 @@ pub use decode::png_rgba8;
 pub use decode::png_rgba8_with_limits;
 #[cfg(feature = "png")]
 pub use decode::png_rgba8_with_options;
+
+/// Synchronously decodes an embedded still raster image (PNG, JPEG, WebP, GIF, BMP, ICO, EXR
+/// according to enabled codec features and target platform) into straight-alpha RGBA8 pixels under
+/// bounded `max_side` / `max_pixels` limits. Returns `None` when unsupported, invalid, or when
+/// raster codecs are disabled.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn decode_embedded_raster_rgba(bytes: &[u8], max_side: u32, max_pixels: u64) -> Option<(u32, u32, Vec<u8>)> {
+    #[cfg(all(
+        feature = "runtime",
+        any(
+            feature = "png",
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+            )
+        )
+    ))]
+    {
+        let limits = ImageLimits::new()
+            .with_max_side(max_side)
+            .with_max_pixels(max_pixels)
+            .with_first_frame_only(true);
+        let (w, h, rgba, _gamut) = decode::decode_still_raster(bytes, limits, Some(max_side)).ok()?;
+        if w == 0 || h == 0 || rgba.len() != (w as usize).checked_mul(h as usize)?.checked_mul(4)? {
+            return None;
+        }
+        Some((w, h, rgba))
+    }
+    #[cfg(not(all(
+        feature = "runtime",
+        any(
+            feature = "png",
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+            )
+        )
+    )))]
+    {
+        let _ = (bytes, max_side, max_pixels);
+        None
+    }
+}
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]

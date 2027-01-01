@@ -213,6 +213,11 @@ fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, ban
 
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn push_radial(out: &mut Vec<Instance>, scratch: &mut GradientScratch, tris: &[([usize; 3], u32)], center_px: [f32; 2], u_px: [f32; 2], v_px: [f32; 2], stops: &[(f32, [f32; 4])], clip: [f32; 4], packed_fade: [u32; 4]) {
+    push_radial_focal(out, scratch, tris, center_px, None, u_px, v_px, stops, clip, packed_fade);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_radial_focal(out: &mut Vec<Instance>, scratch: &mut GradientScratch, tris: &[([usize; 3], u32)], center_px: [f32; 2], focal_px: Option<[f32; 2]>, u_px: [f32; 2], v_px: [f32; 2], stops: &[(f32, [f32; 4])], clip: [f32; 4], packed_fade: [u32; 4]) {
     let pts_px = scratch.pts_px.as_slice();
     let det = u_px[0] * v_px[1] - u_px[1] * v_px[0];
     if !det.is_finite() || det.abs() <= 1e-6 {
@@ -252,9 +257,35 @@ fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, ban
         let (s, c) = a.sin_cos();
         *dir = [c * u_px[0] + s * v_px[0], c * u_px[1] + s * v_px[1]];
     }
+    let (focal_origin, has_focal) = match focal_px {
+        Some(fp) if fp[0].is_finite() && fp[1].is_finite() => {
+            let mut fn_pt = to_norm(fp);
+            let flen = fn_pt[0].hypot(fn_pt[1]);
+            if flen > 1e-4 && flen.is_finite() {
+                if flen > 0.99 {
+                    let s = 0.99 / flen;
+                    fn_pt = [fn_pt[0] * s, fn_pt[1] * s];
+                }
+                ([
+                    center_px[0] + fn_pt[0] * u_px[0] + fn_pt[1] * v_px[0],
+                    center_px[1] + fn_pt[0] * u_px[1] + fn_pt[1] * v_px[1],
+                ], true)
+            } else {
+                (center_px, false)
+            }
+        }
+        _ => (center_px, false),
+    };
     let ring_pt = |r: f32, j: usize| -> [f32; 2] {
         let d = dirs[j];
-        [center_px[0] + r * d[0], center_px[1] + r * d[1]]
+        if has_focal && r < 1.0 {
+            let fw = 1.0 - r;
+            let cx = center_px[0] + (focal_origin[0] - center_px[0]) * fw;
+            let cy = center_px[1] + (focal_origin[1] - center_px[1]) * fw;
+            [cx + r * d[0], cy + r * d[1]]
+        } else {
+            [center_px[0] + r * d[0], center_px[1] + r * d[1]]
+        }
     };
 
     let last_fill = stops[stops.len() - 1].1;
@@ -276,7 +307,7 @@ fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, ban
             ((aa & 1) != 0, (aa & 2) != 0, (aa & 4) != 0)
         };
         let tri_r_min = origin_dist_to_tri(qa, qb, qc);
-        if tri_r_min >= inner_end {
+        if tri_r_min >= (if has_focal { inner_end.max(1.0) } else { inner_end }) {
             let tri_aa = (aa_ab as u32) | ((aa_bc as u32) << 1) | ((aa_ca as u32) << 2);
             emit_tri(out, a, b, c, tri_aa, last_fill, clip, packed_fade);
             continue;
@@ -288,7 +319,7 @@ fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, ban
         for m in 0..cuts.len() - 1 {
             let r_in = cuts[m];
             let r_out = cuts[m + 1];
-            if tri_r_max < r_in || tri_r_min > r_out * inv_cos_half {
+            if !has_focal && (tri_r_max < r_in || tri_r_min > r_out * inv_cos_half) {
                 continue;
             }
             let fill = if r_in >= inner_end { last_fill } else { sample_premul(stops, (r_in + r_out) * 0.5) };
@@ -300,7 +331,7 @@ fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, ban
                 let (cell_buf, cell_len) = if r_in <= 1e-6 {
                     (
                         [
-                            PolyVert { p: center_px, edge_aa: false },
+                            PolyVert { p: focal_origin, edge_aa: false },
                             PolyVert { p: ring_pt(r_out, j), edge_aa: false },
                             PolyVert { p: ring_pt(r_out, jn), edge_aa: false },
                             PolyVert::default(),

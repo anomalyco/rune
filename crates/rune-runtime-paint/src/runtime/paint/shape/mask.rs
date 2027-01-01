@@ -233,6 +233,7 @@ pub fn shape_may_use_mask(shape: &Shape) -> bool {
         Op::Fill { points, .. } => contours_qualify_local(std::slice::from_ref(points)),
         Op::FillCompound { contours, .. } => contours_qualify_local(contours),
         Op::FillArea { area, .. } => contours_qualify_local(area.contours()),
+        Op::Image(..) => true,
         _ => false,
     })
 }
@@ -427,6 +428,11 @@ pub(super) fn try_push_sliver_mask(
 ) -> bool {
     if !anti_alias || !has_aa_sliver_triangle(verts, tris, ctx.k) { return false; }
     if images.is_none() { *needs_images = true; return false; }
+    try_push_fill_mask_inner(out, contours, [0.0; 2], rule, true, fill, ctx, images, true)
+}
+
+#[inline]
+pub(super) fn try_push_fill_mask_forced(out: &mut Vec<Instance>, contours: &[Vec<[f32; 2]>], rule: FillRule, fill: [f32; 4], ctx: &ShapeCtx, images: Option<&mut ImageAtlas>) -> bool {
     try_push_fill_mask_inner(out, contours, [0.0; 2], rule, true, fill, ctx, images, true)
 }
 

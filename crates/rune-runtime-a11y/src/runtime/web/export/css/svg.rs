@@ -181,6 +181,13 @@ fn write_stops(defs: &mut String, stops: &[(f32, Color)]) {
                 defs.push_str("\" r=\"");
                 write_num(&mut defs, r);
                 defs.push('"');
+                if let Some([fx, fy]) = g.focal() {
+                    defs.push_str(" fx=\"");
+                    write_num(&mut defs, fx);
+                    defs.push_str("\" fy=\"");
+                    write_num(&mut defs, fy);
+                    defs.push('"');
+                }
                 if rotation.abs() > 1e-6 || (rx - ry).abs() > 1e-4 {
                     defs.push_str(" gradientTransform=\"translate(");
                     write_num(&mut defs, cx);
@@ -267,7 +274,8 @@ fn write_stops(defs: &mut String, stops: &[(f32, Color)]) {
                 push_stroke(&mut body, &[*a, *b], false, *width, *cap, None, *c);
             }
             Op::Hidden => {}
-            Op::BeginGroup { opacity } => {
+            Op::FillLayer { .. } | Op::Image(..) => {}
+            Op::BeginGroup { opacity } | Op::BeginLayer { opacity, .. } => {
                 flush(&mut body, &mut fill, &mut fill_buf);
                 body.push_str("<g opacity=\"");
                 let o = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };

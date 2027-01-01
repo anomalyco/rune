@@ -161,6 +161,56 @@ fn copy_contours_into(
     }
 }
 
+fn trim_path_mode_into(
+    path: &Path,
+    ts: f32,
+    te: f32,
+    to: f32,
+    simultaneous: bool,
+    scratch: &mut TrimScratch<'_>,
+    out: &mut Path,
+) {
+    if !simultaneous || path.subpaths.len() <= 1 {
+        trim_path_into(path, ts, te, to, scratch, out);
+        return;
+    }
+    recycle_path(out, scratch.spare);
+    let mut single = Path::new();
+    let mut piece = Path::new();
+    for sub in &path.subpaths {
+        single.subpaths.clear();
+        single.subpaths.push(sub.clone());
+        trim_path_into(&single, ts, te, to, scratch, &mut piece);
+        out.subpaths.append(&mut piece.subpaths);
+    }
+}
+
+fn sample_rect_path_into(
+    rect: [f32; 4],
+    radii: [f32; 4],
+    world_scale: f32,
+    top_right: bool,
+    reverse: bool,
+    spare: &mut Vec<Vec<[f32; 2]>>,
+    out: &mut Path,
+) {
+    if world_scale > 1.05 && radii.iter().any(|&r| r.is_finite() && r > 0.0) {
+        recycle_path(out, spare);
+        let mut pts = crate::scene::ext::rounded_rect_points_scaled(rect, radii, world_scale);
+        if top_right {
+            crate::scene::ext::orient_lottie_rect_points(&mut pts, rect, radii[1], reverse);
+        }
+        if pts.len() >= 3 {
+            out.subpaths.push(Subpath { points: pts, closed: true });
+        }
+        return;
+    }
+    rounded_rect_path_into(rect, radii, spare, out);
+    if top_right && let Some(sub) = out.subpaths.first_mut() {
+        crate::scene::ext::orient_lottie_rect_points(&mut sub.points, rect, radii[1], reverse);
+    }
+}
+
 impl VectorShape {
     pub(in super::super) fn evaluate(
         &self,
@@ -169,7 +219,9 @@ impl VectorShape {
         parent_opacity: f32,
         sink: &mut impl VectorSink,
     ) {
-        if !self.visible || (self.fill.is_none() && self.stroke.is_none()) {
+        let ext = self.ext.as_deref();
+        let has_image = ext.is_some_and(|e| e.image.is_some());
+        if !self.visible || (self.fill.is_none() && self.stroke.is_none() && !has_image) {
             return;
         }
         let node_opacity = parent_opacity * clamp_alpha(self.opacity.sample(t));
@@ -180,7 +232,12 @@ impl VectorShape {
         if !world.is_finite() {
             return;
         }
-        if self.stroke.is_none() {
+        if let Some(img) = ext.and_then(|e| e.image.as_ref()) {
+            sink.draw_image(&img.bytes, img.size, world, node_opacity);
+            return;
+        }
+        let needs_ext_fill = ext.is_some_and(|e| e.fill_trim.is_some() || e.polystar.is_some());
+        if self.stroke.is_none() && !needs_ext_fill {
             match &self.geometry {
                 VectorGeometry::Path(path) => {
                     self.emit_fill(t, world, node_opacity, &Sampled::Path(path), sink);
@@ -204,8 +261,12 @@ impl VectorShape {
             }
         }
 
+        let world_scale = world.max_scale();
         with_eval_scratch(|scratch| {
-            let geometry = match &self.geometry {
+            let geometry = if let Some(ps) = ext.and_then(|e| e.polystar.as_deref()) {
+                scratch.geom = ps.sample_path(t, world_scale);
+                Sampled::Path(&scratch.geom)
+            } else { match &self.geometry {
                 VectorGeometry::Path(path) => Sampled::Path(path),
                 VectorGeometry::Area(area) => Sampled::Area(area),
                 VectorGeometry::Morph(m) => {
@@ -221,15 +282,15 @@ impl VectorShape {
                     Sampled::Rect([x, y, w, h], radii.sample(t))
                 }
                 VectorGeometry::Ellipse { center, radius } => {
-                    ellipse_path_into(
-                        center.sample(t),
-                        radius.sample(t),
-                        &mut scratch.spare_points,
-                        &mut scratch.geom,
-                    );
+                    let (c, r) = (center.sample(t), radius.sample(t));
+                    if world_scale > 1.05 {
+                        scratch.geom = crate::scene::ext::ellipse_path_scaled(c, r, world_scale);
+                    } else {
+                        ellipse_path_into(c, r, &mut scratch.spare_points, &mut scratch.geom);
+                    }
                     Sampled::Path(&scratch.geom)
                 }
-            };
+            } };
             let mut stroke_scratch = StrokeScratch {
                 base: &mut scratch.stroke_base,
                 trimmed: &mut scratch.trimmed,
@@ -240,7 +301,32 @@ impl VectorShape {
             if self.stroke_first {
                 self.emit_stroke(t, world, node_opacity, &geometry, &mut stroke_scratch, sink);
             }
-            self.emit_fill(t, world, node_opacity, &geometry, sink);
+            if let Some(ft) = ext.and_then(|e| e.fill_trim.as_ref()) {
+                let (ts, te, to) = (ft.start.sample(t), ft.end.sample(t), ft.offset.sample(t));
+                if VectorStroke::is_full_trim(ts, te) {
+                    self.emit_fill(t, world, node_opacity, &geometry, sink);
+                } else {
+                    let base: &Path = match &geometry {
+                        Sampled::Path(p) => p,
+                        Sampled::Area(a) => {
+                            copy_contours_into(a.contours(), stroke_scratch.spare, stroke_scratch.base);
+                            stroke_scratch.base
+                        }
+                        Sampled::Rect(rect, radii) => {
+                            let (tr, rev) = ext.map_or((false, false), |e| (e.rect_top_right, e.rect_reverse));
+                            sample_rect_path_into(*rect, *radii, world_scale, tr, rev, stroke_scratch.spare, stroke_scratch.base);
+                            stroke_scratch.base
+                        }
+                    };
+                    let mut trim = TrimScratch { lengths: stroke_scratch.lengths, ring: stroke_scratch.ring, spare: stroke_scratch.spare };
+                    trim_path_mode_into(base, ts, te, to, ft.simultaneous, &mut trim, stroke_scratch.trimmed);
+                    if !stroke_scratch.trimmed.subpaths.is_empty() {
+                        self.emit_fill(t, world, node_opacity, &Sampled::Path(stroke_scratch.trimmed), sink);
+                    }
+                }
+            } else {
+                self.emit_fill(t, world, node_opacity, &geometry, sink);
+            }
             if !self.stroke_first {
                 self.emit_stroke(t, world, node_opacity, &geometry, &mut stroke_scratch, sink);
             }
@@ -299,11 +385,13 @@ impl VectorShape {
                 scratch.base
             }
             Sampled::Rect(rect, radii) => {
-                rounded_rect_path_into(*rect, *radii, scratch.spare, scratch.base);
+                let (tr, rev) = self.ext.as_deref().map_or((false, false), |e| (e.rect_top_right, e.rect_reverse));
+                sample_rect_path_into(*rect, *radii, world.max_scale(), tr, rev, scratch.spare, scratch.base);
                 scratch.base
             }
         };
 
+        let ext = self.ext.as_deref();
         let path: &Path = if full {
             base_path
         } else {
@@ -312,16 +400,28 @@ impl VectorShape {
                 ring: scratch.ring,
                 spare: scratch.spare,
             };
-            trim_path_into(base_path, ts, te, to, &mut trim, scratch.trimmed);
+            let sim = ext.is_some_and(|e| e.stroke_trim_simultaneous);
+            trim_path_mode_into(base_path, ts, te, to, sim, &mut trim, scratch.trimmed);
             if scratch.trimmed.subpaths.is_empty() {
                 return;
             }
             scratch.trimmed
         };
         let scale = stroke.scale_width;
-        if stroke.is_styled() {
-            let style = stroke.resolved_style(t);
-            sink.stroke_path_styled(path, width, &style, color, scale, world, opacity);
+        let has_anim_dash = ext.is_some_and(|e| !e.dash_tracks.is_empty());
+        let grad = ext.and_then(|e| e.stroke_gradient.as_ref());
+        if grad.is_some() || has_anim_dash || stroke.is_styled() {
+            let mut style = stroke.resolved_style(t);
+            if let Some(e) = ext && !e.dash_tracks.is_empty() {
+                let dashes: Vec<f32> = e.dash_tracks.iter().map(|d| d.sample(t).max(0.0)).collect();
+                style = style.with_dash_array(dashes).with_dash_offset(stroke.dash_offset.sample(t));
+            }
+            if let Some(g) = grad {
+                let sampled_g = g.sample(t);
+                sink.stroke_path_gradient(path, width, &style, &sampled_g, scale, world, opacity);
+            } else {
+                sink.stroke_path_styled(path, width, &style, color, scale, world, opacity);
+            }
         } else {
             sink.stroke_path(path, width, stroke.cap, color, scale, world, opacity);
         }

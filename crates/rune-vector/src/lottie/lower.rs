@@ -1,5 +1,6 @@
 //! Lowering a bounded Bodymovin / Lottie JSON AST into a retained [`VectorScene`].
 
+mod effects;
 mod layers;
 pub(super) mod masks;
 
@@ -9,12 +10,13 @@ use std::sync::Arc;
 use rune_json::Value;
 
 use super::anim::{LowerCtx, TimeMap};
-use super::compose::parse_transform;
+use super::compose::{identity_lottie_transform, parse_lottie_transform};
 use super::dotlottie::{DotLottieLimits, LottieImageAsset, decode_data_uri_image, strip_utf8_bom};
 use super::limits::{LottieAnimation, LottieError, LottieLimits, LottieMarker};
 use super::parse::{JsonObj, field_array, field_bool, field_f32, field_f64, field_i64, field_str, obj_get, parse_bounded_json};
 use super::shapes::estimate_nodes_bytes;
-use crate::{Track, Transform2D, VectorScene};
+use crate::scene::ext::LottieTransform;
+use crate::{Track, VectorScene};
 
 const MAX_FRAME_RATE: f64 = 1_000.0;
 
@@ -204,6 +206,7 @@ fn parse_lottie_slice_inner(
             comp_dur,
             time,
             &precomps,
+            &image_assets,
             &mut precomp_stack,
             0,
             &mut ctx,
@@ -213,7 +216,7 @@ fn parse_lottie_slice_inner(
         }
     }
 
-    let warnings = ctx.into_warnings();
+    let (warnings, drawable_image_ids) = ctx.into_parts();
     let asset_bytes: usize = image_assets
         .iter()
         .map(|a| {
@@ -255,6 +258,7 @@ fn parse_lottie_slice_inner(
         markers,
         warnings,
         image_assets,
+        drawable_image_ids,
         estimated_bytes,
     })
 }
@@ -263,14 +267,14 @@ pub(super) fn find_group_transform(
     items: &[Value],
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
-) -> Result<(Track<Transform2D>, Track<f32>), LottieError> {
+) -> Result<(LottieTransform, Track<f32>), LottieError> {
     ctx.count_walk_steps(items.len())?;
     for iv in items {
         if let Some(obj) = iv.as_object()
             && field_str(obj, "ty") == Some("tr")
         {
-            return parse_transform(Some(iv), time, ctx);
+            return parse_lottie_transform(Some(iv), false, false, time, ctx);
         }
     }
-    Ok((Track::constant(Transform2D::IDENTITY), Track::constant(1.0)))
+    Ok((identity_lottie_transform(), Track::constant(1.0)))
 }

@@ -11,20 +11,28 @@ use crate::lottie::lower::masks::{
     transform_path_track,
 };
 use crate::morph::{MorphPath, transform_path};
+use std::sync::Arc;
+
+use crate::lottie::compose::{lottie_transform_to_track, needs_exact_lottie_xform};
+use crate::lottie::lower::masks::cap_times_preserving_span;
 use crate::lottie::parse::{JsonObj, field_str};
+use crate::scene::ext::{GroupExt, LottieTransform, TransformChain};
 use crate::scene::{VectorGroup, VectorNode};
 use crate::style::{VectorFill, VectorPaint};
 use crate::track::{Track, TrackEasing, TrackKey};
-use crate::transform::Transform2D;
+use crate::transform::{Affine2, Transform2D};
 use crate::VectorShape;
 
-use super::{AreaCache, GeomEntry, ShapeGeom, geom_cost};
+use super::modifiers::{ParsedStroke, TrimSpec, build_translate_rotate_track};
+use super::{AreaCache, GeomEntry, ShapeGeom, attach_paint_ext, geom_cost};
 
 const OPAQUE_EPS: f32 = 1.0 - 1e-4;
 
 fn fill_is_opaque(fill: &VectorFill) -> bool {
     let op_ok = if let Some(&o) = fill.opacity.as_constant() {
         o >= OPAQUE_EPS
+    } else if fill.opacity.is_eval() {
+        false
     } else {
         fill.opacity.iter_keys().all(|k| k.value >= OPAQUE_EPS)
     };
@@ -35,6 +43,8 @@ fn fill_is_opaque(fill: &VectorFill) -> bool {
         VectorPaint::Solid(t) => {
             if let Some(c) = t.as_constant() {
                 c.a >= OPAQUE_EPS
+            } else if t.is_eval() {
+                t.is_opaque_srgb(OPAQUE_EPS)
             } else {
                 t.iter_keys().all(|k| k.value.a >= OPAQUE_EPS)
             }
@@ -127,7 +137,9 @@ fn geom_is_static(geom: &ShapeGeom) -> bool {
         ShapeGeom::Path { track, .. } => track.is_constant(),
         ShapeGeom::StaticRect { .. } | ShapeGeom::StaticEllipse { .. } => true,
         ShapeGeom::Rect { .. } | ShapeGeom::Ellipse { .. } => false,
-        ShapeGeom::PolyStar { center, rotate, .. } => center.is_constant() && rotate.is_constant(),
+        ShapeGeom::PolyStar { center, rotate, anim, .. } => {
+            anim.is_none() && center.is_constant() && rotate.is_constant()
+        }
     }
 }
 
@@ -144,8 +156,8 @@ fn append_static_geom(geom: &ShapeGeom, rev: bool, out: &mut Path) {
         ShapeGeom::StaticRect { points, .. } => {
             if points.len() >= 3 {
                 let mut pts = points.clone();
-                if rev {
-                    pts.reverse();
+                if rev && pts.len() > 2 {
+                    pts[1..].reverse();
                 }
                 out.subpaths.push(rune_shape::Subpath { points: pts, closed: true });
             }
@@ -196,44 +208,38 @@ fn geom_to_path_track(
             append_static_geom(geom, rev, &mut p);
             Ok(Track::constant(p))
         }
-        ShapeGeom::PolyStar { path, center, rotate, .. } => {
-            let mut base = path.clone();
-            if rev {
-                reverse_path_winding(&mut base);
-            }
-            let xform = if center.is_constant() && rotate.is_constant() {
-                Track::constant(
-                    Transform2D::new()
-                        .translated(center.sample(0.0))
-                        .rotated(rotate.sample(0.0)),
-                )
-            } else {
-                let mut times: Vec<f32> = center
-                    .iter_keys()
-                    .map(|k| k.time)
-                    .chain(rotate.iter_keys().map(|k| k.time))
-                    .collect();
+        ShapeGeom::PolyStar { path, center, rotate, anim, .. } => {
+            let xform = build_translate_rotate_track(center, rotate);
+            let base_track = if let Some(spec) = anim {
+                let mut times = Vec::new();
+                spec.points.collect_key_times(&mut times);
+                spec.outer_radius.collect_key_times(&mut times);
+                spec.inner_radius.collect_key_times(&mut times);
+                spec.outer_round.collect_key_times(&mut times);
+                spec.inner_round.collect_key_times(&mut times);
+                if let Some(rc) = &spec.round_corners {
+                    rc.collect_key_times(&mut times);
+                }
                 if times.is_empty() {
                     times.push(0.0);
                 }
                 rune_core::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
                 times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
-                times.truncate(ctx.limits.max_keyframes);
-                let keys: Vec<TrackKey<Transform2D>> = times
+                cap_times_preserving_span(&mut times, ctx.limits.max_keyframes);
+                let keys: Vec<TrackKey<Path>> = times
                     .into_iter()
-                    .map(|t| {
-                        TrackKey::new(
-                            t,
-                            Transform2D::new()
-                                .translated(center.sample(t as f64))
-                                .rotated(rotate.sample(t as f64)),
-                        )
-                    })
+                    .map(|t| TrackKey::new(t, spec.sample_path(t as f64, ctx.flatten_scale)))
                     .collect();
                 Track::try_from_keys(keys)
-                    .unwrap_or_else(|| Track::constant(Transform2D::IDENTITY))
+                    .unwrap_or_else(|| Track::constant(spec.sample_path(0.0, ctx.flatten_scale)))
+            } else {
+                let mut base = path.clone();
+                if rev {
+                    reverse_path_winding(&mut base);
+                }
+                Track::constant(base)
             };
-            transform_path_track(&Track::constant(base), &xform, ctx)
+            transform_path_track(&base_track, &xform, ctx)
         }
     }
 }
@@ -243,6 +249,7 @@ pub(super) fn emit_compound_fill(
     geoms: &mut [(usize, ShapeGeom, bool, bool)],
     paint_idx: usize,
     round_radius: Option<&Track<f32>>,
+    trim: Option<&TrimSpec>,
     fill: VectorFill,
     out: &mut Vec<VectorNode>,
     ctx: &mut LowerCtx<'_>,
@@ -280,7 +287,9 @@ pub(super) fn emit_compound_fill(
         if extra > 0 {
             ctx.count_vertices(extra)?;
         }
-        out.push(VectorNode::Shape(VectorShape::area(area).fill(fill)));
+        let mut shape = VectorShape::area(area).fill(fill);
+        attach_paint_ext(&mut shape, trim, None);
+        out.push(VectorNode::Shape(shape));
         return Ok(());
     }
     let mut tracks = Vec::new();
@@ -290,9 +299,62 @@ pub(super) fn emit_compound_fill(
         }
     }
     if let Some(combined) = combine_path_tracks(tracks, ctx)? {
-        let shape = VectorShape::morph(MorphPath::from_track_paired(combined)).fill(fill);
+        let mut shape = VectorShape::morph(MorphPath::from_track_paired(combined)).fill(fill);
+        attach_paint_ext(&mut shape, trim, None);
         out.push(VectorNode::Shape(shape));
     }
+    Ok(())
+}
+
+/// Emits a single compound-stroked [`VectorShape`] combining all preceding geometries in forward
+/// order so `tm` with `m: 2` (Individually) trims them sequentially one after another.
+pub(super) fn emit_compound_stroke(
+    geoms: &mut [(usize, ShapeGeom, bool, bool)],
+    paint_idx: usize,
+    round_radius: Option<&Track<f32>>,
+    ps: ParsedStroke,
+    out: &mut Vec<VectorNode>,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<(), LottieError> {
+    let mut all_static = true;
+    for (g_idx, geom, emitted, _) in geoms.iter_mut() {
+        if *g_idx >= paint_idx {
+            continue;
+        }
+        ctx.count_shape()?;
+        if *emitted {
+            let (verts, keys) = geom_cost(geom);
+            if verts > 0 { ctx.count_vertices(verts)?; }
+            if keys > 0 { ctx.count_keyframes(keys)?; }
+        }
+        *emitted = true;
+        if !geom_is_static(geom) {
+            all_static = false;
+        }
+    }
+    let mut shape = if all_static {
+        let mut combined = Path::new();
+        for (g_idx, geom, _, rev) in geoms.iter() {
+            if *g_idx < paint_idx {
+                append_static_geom(geom, *rev, &mut combined);
+            }
+        }
+        VectorShape::path(combined)
+    } else {
+        let mut tracks = Vec::new();
+        for (g_idx, geom, _, rev) in geoms.iter() {
+            if *g_idx < paint_idx {
+                tracks.push(geom_to_path_track(geom, *rev, round_radius, ctx)?);
+            }
+        }
+        let Some(combined) = combine_path_tracks(tracks, ctx)? else {
+            return Ok(());
+        };
+        VectorShape::morph(MorphPath::from_track_paired(combined))
+    };
+    shape = shape.stroke(ps.stroke.clone());
+    attach_paint_ext(&mut shape, None, Some(&ps));
+    out.push(VectorNode::Shape(shape));
     Ok(())
 }
 
@@ -306,7 +368,18 @@ fn subdivide_rotating_xform(
     xform: &Track<Transform2D>,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Option<Track<Transform2D>>, LottieError> {
-    let keys: Vec<&TrackKey<Transform2D>> = xform.iter_keys().collect();
+    let owned_keys: Vec<TrackKey<Transform2D>>;
+    let keys: Vec<&TrackKey<Transform2D>> = if xform.is_eval() {
+        let mut times = Vec::new();
+        xform.collect_key_times(&mut times);
+        rune_core::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
+        times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+        cap_times_preserving_span(&mut times, ctx.limits.max_keyframes);
+        owned_keys = times.into_iter().map(|t| TrackKey::new(t, xform.sample(t as f64))).collect();
+        owned_keys.iter().collect()
+    } else {
+        xform.iter_keys().collect()
+    };
     if keys.len() < 2 {
         return Ok(None);
     }
@@ -333,7 +406,7 @@ fn subdivide_rotating_xform(
             1
         };
         let mut steps = rot_steps.max(skew_steps).clamp(1, MAX_XFORM_SUBDIVS);
-        if steps > 1 && !matches!(k0.easing, TrackEasing::Linear) {
+        if (steps > 1 && !matches!(k0.easing, TrackEasing::Linear)) || xform.is_eval() {
             steps = steps.max(16);
         }
         if steps > 1 {
@@ -463,17 +536,58 @@ pub(super) fn lift_group_geoms(
     Ok(())
 }
 
+/// Lifts geometries by a constant arbitrary [`Affine2`] (used when a nested group has a non-zero
+/// `skew_axis` that cannot be stored directly in `Transform2D`).
+pub(super) fn lift_group_geoms_affine(
+    sub_geoms: Vec<GeomEntry>,
+    parent_idx: usize,
+    m: Affine2,
+    out: &mut Vec<GeomEntry>,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<(), LottieError> {
+    if !m.is_finite() {
+        return Ok(());
+    }
+    for (_, geom, emitted, rev) in sub_geoms {
+        let before = ctx.vertices_seen;
+        let (base_verts, _) = geom_cost(&geom);
+        let track = geom_to_path_track(&geom, rev, None, ctx)?;
+        let transformed = if track.is_constant() {
+            Track::constant(transform_path(&track.sample(0.0), m))
+        } else {
+            let keys: Vec<TrackKey<Path>> = track
+                .iter_keys()
+                .map(|k| TrackKey::with_easing(k.time, transform_path(&k.value, m), k.easing))
+                .collect();
+            Track::try_from_keys(keys)
+                .unwrap_or_else(|| Track::constant(transform_path(&track.sample(0.0), m)))
+        };
+        let charged = base_verts.max(ctx.vertices_seen.saturating_sub(before));
+        out.push((parent_idx, ShapeGeom::Path { track: transformed, areas: AreaCache::default(), charged }, emitted, false));
+    }
+    Ok(())
+}
+
 /// Wraps non-empty lowered child nodes in a named [`VectorGroup`].
 pub(super) fn build_group_node(
     item: &JsonObj,
-    gx: Track<Transform2D>,
+    gx: LottieTransform,
     go: Track<f32>,
     sub_nodes: Vec<VectorNode>,
 ) -> Option<VectorNode> {
     if sub_nodes.is_empty() {
         return None;
     }
-    let mut g = VectorGroup::new().transform(gx).opacity(go);
+    let mut g = if needs_exact_lottie_xform(&gx) {
+        let mut g = VectorGroup::new().opacity(go);
+        g.ext = Some(Box::new(GroupExt {
+            xform: Some(TransformChain(vec![Arc::new(gx)])),
+            ..Default::default()
+        }));
+        g
+    } else {
+        VectorGroup::new().transform(lottie_transform_to_track(&gx)).opacity(go)
+    };
     if let Some(nm) = field_str(item, "nm") {
         g = g.name(nm);
     }

@@ -25,6 +25,77 @@ pub(crate) enum ExpandMode {
     Planar,
 }
 
+/// Expands a polyline stroke into positive-winding [`crate::FillRule::NonZero`] outline contours
+/// in the caller's coordinate space (including dashes, caps, and joins), without triangulating.
+pub(super) fn expand_stroke_contours_impl(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+) -> Vec<Vec<[f32; 2]>> {
+    if points.len() < 2 || !width.is_finite() || width <= 0.0 || width > MAX_STROKE_WIDTH {
+        return Vec::new();
+    }
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in points {
+        if !x.is_finite() || !y.is_finite() || x.abs() > MAX_STROKE_COORD || y.abs() > MAX_STROKE_COORD {
+            return Vec::new();
+        }
+        let (fx, fy) = (f64::from(x), f64::from(y));
+        min_x = min_x.min(fx);
+        max_x = max_x.max(fx);
+        min_y = min_y.min(fy);
+        max_y = max_y.max(fy);
+    }
+    let span = (max_x - min_x).max(max_y - min_y);
+    if !span.is_finite() || span > f64::from(MAX_STROKE_SPAN) {
+        return Vec::new();
+    }
+    let anchor = [min_x + (max_x - min_x) * 0.5, min_y + (max_y - min_y) * 0.5];
+    let hw = f64::from(width) * 0.5;
+    let miter_limit = f64::from(style.miter_limit.clamp(1.0, MAX_MITER_LIMIT));
+    with_stroke_scratch(|scratch| {
+        scratch.local.clear();
+        scratch.local.reserve(points.len());
+        for &[x, y] in points {
+            scratch.local.push([f64::from(x) - anchor[0], f64::from(y) - anchor[1]]);
+        }
+        let mut clipped_any = false;
+        let dashed = if style.dash_array.is_empty() {
+            DashOutcome::Solid
+        } else {
+            dash_polyline_into(
+                &scratch.local, closed, &style.dash_array, style.dash_offset, style.cap,
+                None, &mut clipped_any, &mut scratch.dash,
+            )
+        };
+        let raw = &mut scratch.ribbon.hybrid.raw;
+        raw.clear();
+        match dashed {
+            DashOutcome::Empty => return Vec::new(),
+            DashOutcome::Solid => {
+                expand_piece_contours(
+                    &scratch.local, closed, [1.0, 0.0], hw, style.cap, style.join, miter_limit, raw,
+                );
+            }
+            DashOutcome::Pieces => {
+                for p in &scratch.dash.pieces {
+                    let pts = &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize];
+                    expand_piece_contours(
+                        pts, p.closed, p.dot_dir, hw, style.cap, style.join, miter_limit, raw,
+                    );
+                }
+            }
+        }
+        raw.as_slice()
+            .iter()
+            .filter(|r| r.len() >= 3)
+            .map(|r| r.iter().map(|&[x, y]| [(x + anchor[0]) as f32, (y + anchor[1]) as f32]).collect())
+            .collect()
+    })
+}
+
 /// Core stroke expansion implementation. Returns `(mode, clip_culled)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn expand_stroke_into_impl(

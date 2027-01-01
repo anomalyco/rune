@@ -1,6 +1,8 @@
 //! Retained, renderer-agnostic animated vector scene graph ([`VectorScene`], [`VectorGroup`],
 //! [`VectorNode`], [`VectorFit`]).
 
+pub(crate) mod ext;
+mod geom;
 mod iter_traits;
 
 use std::sync::OnceLock;
@@ -124,6 +126,7 @@ pub struct VectorGroup {
     /// Optional track matte in local group coordinates.
     pub matte: Option<VectorMatte>,
     pub children: Vec<VectorNode>,
+    pub(crate) ext: Option<Box<ext::GroupExt>>,
 }
 
 impl Default for VectorGroup {
@@ -144,6 +147,7 @@ impl VectorGroup {
             clip: None,
             matte: None,
             children: Vec::new(),
+            ext: None,
         }
     }
 
@@ -279,10 +283,18 @@ impl VectorGroup {
             d = max_dur(d, matte.path.duration());
             constant = constant && matte.path.is_constant();
         }
-        for child in &self.children {
-            let (cd, cc) = child.summary(depth + 1, constant);
-            d = max_dur(d, cd);
-            constant = cc;
+        let has_remap = if let Some(ext) = &self.ext {
+            (d, constant) = ext.summary(depth, d, constant);
+            ext.time_remap.is_some()
+        } else {
+            false
+        };
+        if !has_remap {
+            for child in &self.children {
+                let (cd, cc) = child.summary(depth + 1, constant);
+                d = max_dur(d, cd);
+                constant = cc;
+            }
         }
         (d, constant)
     }
@@ -336,13 +348,21 @@ impl VectorGroup {
         if let Some(matte) = &self.matte {
             act = act.merge(matte.path.activity_at(t, forward), forward);
         }
+        let has_remap = if let Some(ext) = &self.ext {
+            act = ext.activity_at(t, forward, depth, act);
+            ext.time_remap.is_some()
+        } else {
+            false
+        };
         if act == TrackActivity::Changing {
             return act;
         }
-        for child in &self.children {
-            act = act.merge(child.activity_at(t, forward, depth + 1), forward);
-            if act == TrackActivity::Changing {
-                return act;
+        if !has_remap {
+            for child in &self.children {
+                act = act.merge(child.activity_at(t, forward, depth + 1), forward);
+                if act == TrackActivity::Changing {
+                    return act;
+                }
             }
         }
         if let Some(bound) = range_wake {
@@ -371,11 +391,20 @@ impl VectorGroup {
         if opacity <= ALPHA_EPS {
             return;
         }
-        let world = parent_xform.concat(self.transform.sample(t).to_affine());
+        let local_affine = match self.ext.as_deref().and_then(|e| e.xform.as_ref()) {
+            Some(chain) => chain.sample_affine(t),
+            None => self.transform.sample(t).to_affine(),
+        };
+        let world = parent_xform.concat(local_affine);
         if !world.is_finite() {
             return;
         }
         sink.begin_group(world, opacity);
+        if let Some(ext) = self.ext.as_deref() {
+            ext::evaluate_group_with_ext(self, ext, t, hold_end, parent_xform, world, opacity, depth, sink);
+            sink.end_group();
+            return;
+        }
         if let Some(clip) = &self.clip {
             let path = clip.path.sample(t);
             sink.push_clip(&path, clip.rule, world);
