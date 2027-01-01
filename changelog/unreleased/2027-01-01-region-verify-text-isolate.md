@@ -1,0 +1,1 @@
+- `rune-el` (`region` / `region_with` debug verification): `print_el` now unseals a local copy of memo-sealed bidi isolates before formatting and includes span and isolate details (counts only when redacted), so unchanged plain or rich text with `El::isolate` is no longer falsely reported as stale while real isolate, span, and literal-mark changes are still caught (#13886).

@@ -112,9 +112,37 @@ pub fn region_warnings() -> Vec<String> {
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub fn print_el(el: &El, parent: &str, out: &mut Vec<String>) {
     let path = [parent, "/", el.key.as_deref().unwrap_or("#")].concat();
-    let text = el.text.as_ref().map(|t| {
-        let content = if t.redacted { "[redacted]" } else { t.display_str(el.cold.get().and_then(|c| c.input.as_deref())) };
-        format!("{content:?} {:?} {}/{} {} spans", t.color, t.style.size, t.style.weight, t.spans.len())
+    let text = el.text.as_deref().map(|t| {
+        let input = el.cold.get().and_then(|c| c.input.as_deref());
+        // `Built::new` eagerly folds eligible pending isolates into `content` and remaps byte
+        // ranges; unseal a local copy so reused and freshly built trees compare in the same
+        // authored coordinates without equating `.isolate()` to literal bidi marks.
+        let unsealed = (!t.redacted && input.is_none() && t.flags.has_sealed_isolates()).then(|| {
+            let mut copy = t.clone();
+            copy.unseal_isolates();
+            copy
+        });
+        let t = unsealed.as_ref().unwrap_or(t);
+        let content = if t.redacted { "[redacted]" } else { t.display_str(input) };
+        let isolates = t.cold.get().map_or(&[][..], |c| c.isolates_slice());
+        let (color, size, weight, n_spans) = (t.color, t.style.size, t.style.weight, t.spans.len());
+        match (t.redacted, t.spans.is_empty(), isolates.is_empty()) {
+            (true, _, true) | (false, true, true) => {
+                format!("{content:?} {color:?} {size}/{weight} {n_spans} spans")
+            }
+            (true, _, false) => {
+                format!("{content:?} {color:?} {size}/{weight} {n_spans} spans {} isolates", isolates.len())
+            }
+            (false, false, true) => {
+                format!("{content:?} {color:?} {size}/{weight} {n_spans} spans {:?}", t.spans)
+            }
+            (false, true, false) => {
+                format!("{content:?} {color:?} {size}/{weight} {n_spans} spans isolates {isolates:?}")
+            }
+            (false, false, false) => {
+                format!("{content:?} {color:?} {size}/{weight} {n_spans} spans {:?} isolates {isolates:?}", t.spans)
+            }
+        }
     });
     out.push(format!("{path} {} {:?} {:?} {:?}", el.role_name(), el.style, el.vis, text));
     for child in el.all_children() {
