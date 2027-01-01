@@ -5988,6 +5988,27 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
     return el;
 }
 
+// `position:absolute` blockifies each positioned run span, so browsers insert a space between
+// adjacent positioned runs when computing a control's accessible name from contents. Detect
+// adjacent runs meeting with no separator or ASCII whitespace (mid-word, hyphen, or CJK wraps)
+// so `applyA11yItem` can set `aria-label` while keeping the positioned spans for find-in-page.
+function hasJoinedPositionedRuns(list) {
+    if (!Array.isArray(list) || list.length < 2) return false;
+    for (let i = 1; i < list.length; i++) {
+        const prev = list[i - 1];
+        const cur = list[i];
+        if (cur.sb) continue;
+        const prevPos = Array.isArray(prev.r) && prev.r.length === 4;
+        const curPos = Array.isArray(cur.r) && cur.r.length === 4;
+        if (!prevPos && !curPos) continue;
+        const pt = String(prev.t ?? '');
+        const ct = String(cur.t ?? '');
+        if (!pt || !ct) continue;
+        if (!/[ \t\r\n\f]$/.test(pt) && !/^[ \t\r\n\f]/.test(ct)) return true;
+    }
+    return false;
+}
+
 function applyA11yItem(h, el, item, tag, origin) {
     // Writing `cssText` invalidates the node's style and its layout: only do it when the
     // mirror's item actually moved or changed.
@@ -6142,18 +6163,23 @@ function applyA11yItem(h, el, item, tag, origin) {
     const combobox = item.k === 'button' && item.o === 'combobox';
     const textbox = item.k === 'textbox';
     const rangeControl = item.k === 'button' && (item.o === 'slider' || item.o === 'spinbutton' || item.o === 'scrollbar');
-    const labelOnly = !!item.lo && (item.k === 'button' || item.k === 'link');
-    if (item.k === 'group' || item.k === 'image' || item.k === 'progressbar' || combobox || textbox || rangeControl || (labelOnly && item.k === 'button')) {
-        if (item.t) {
-            if (semEl.getAttribute('aria-label') !== item.t) semEl.setAttribute('aria-label', item.t);
+    const isCtrlLink = item.k === 'button' || item.k === 'link';
+    const labelOnly = !!item.lo && isCtrlLink;
+    const joinedRunsLabel = !labelOnly && isCtrlLink && !combobox && !rangeControl && hasJoinedPositionedRuns(item.u);
+    const ariaLabel = item.t
+        ? (joinedRunsLabel ? item.t.replace(/[ \t\r\n\f]+/g, ' ').trim() : item.t)
+        : '';
+    if (item.k === 'group' || item.k === 'image' || item.k === 'progressbar' || combobox || textbox || rangeControl || ((labelOnly || joinedRunsLabel) && item.k === 'button')) {
+        if (ariaLabel) {
+            if (semEl.getAttribute('aria-label') !== ariaLabel) semEl.setAttribute('aria-label', ariaLabel);
         } else if (semEl.getAttribute('aria-label') !== null) {
             semEl.removeAttribute('aria-label');
         }
     } else if (item.k === 'button') {
         if (el.getAttribute('aria-label') !== null) el.removeAttribute('aria-label');
     } else if (item.k === 'link') {
-        if (labelOnly && item.t) {
-            if (el.getAttribute('aria-label') !== item.t) el.setAttribute('aria-label', item.t);
+        if ((labelOnly || joinedRunsLabel) && ariaLabel) {
+            if (el.getAttribute('aria-label') !== ariaLabel) el.setAttribute('aria-label', ariaLabel);
         } else if (el.getAttribute('aria-label') !== null) {
             el.removeAttribute('aria-label');
         }

@@ -371,7 +371,8 @@ const _: () = assert!(std::mem::size_of::<MirrorAria>() <= 216);
     /// Remaining width in zoomed CSS pixels to the wrap boundary after a soft-wrapped inline line.
     pub soft_wrap_slack: Option<f32>,
     /// Emit a literal space separator before this run (first run of a subsequent sibling leaf
-    /// inside a control, never between wrapped lines of the same text leaf).
+    /// or after an explicit line break / skipped blank line inside a control, never between
+    /// soft-wrapped lines of the same text leaf).
     pub sep_before: bool,
 }
 

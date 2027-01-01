@@ -1,0 +1,1 @@
+- Web accessibility: buttons and links whose visible label wraps inside a word (including hyphen and CJK breaks) now keep their exact accessible name via `aria-label` instead of gaining a stray space between absolutely positioned per-line runs, while explicit newlines inside a control label now emit a space separator between positioned runs (#14023).
