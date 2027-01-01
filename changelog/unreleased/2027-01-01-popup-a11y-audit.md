@@ -1,0 +1,1 @@
+- Add `PopupHost::popup_a11y_audit` and `PopupHost::popup_a11y_audit_with` (returning `Option<Vec<A11yIssue>>`, mirroring `Runtime::a11y_audit` and `Runtime::a11y_audit_with`) so headless tests can run the accessibility audit on open popups, including `open_shared` popups, and distinguish a clean popup from a closed or unrendered one (#14019).

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
+use crate::a11y::{A11yAuditOptions, A11yIssue};
 use crate::frame::capture::FramePixels;
 use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
 use crate::render::{Instance, SpatialNode};
@@ -518,6 +519,38 @@ impl PopupHost {
             .filter(|e| e.state.is_open())
             .and_then(|e| e.content.as_deref())
             .map(|c| c.core().accessibility_json())
+    }
+
+    /// Audits popup `id`'s current accessibility tree using the default WCAG 2.2 AA structural
+    /// rules (matching `Runtime::a11y_audit`), or returns `None` when `id` is not open or has no
+    /// retained content yet.
+    ///
+    /// Reads the popup's retained semantic tree directly without contacting any OS accessibility
+    /// service.
+    pub fn popup_a11y_audit(&self, id: PopupId) -> Option<Vec<A11yIssue>> {
+        self.entries
+            .get(&id)
+            .filter(|e| e.state.is_open())
+            .and_then(|e| e.content.as_deref())
+            .map(|c| c.core().a11y_audit())
+    }
+
+    /// Audits popup `id`'s current accessibility tree with explicit [`A11yAuditOptions`]
+    /// (matching `Runtime::a11y_audit_with`), or returns `None` when `id` is not open or has no
+    /// retained content yet.
+    ///
+    /// Reads the popup's retained semantic tree directly without contacting any OS accessibility
+    /// service.
+    pub fn popup_a11y_audit_with(
+        &self,
+        id: PopupId,
+        options: &A11yAuditOptions,
+    ) -> Option<Vec<A11yIssue>> {
+        self.entries
+            .get(&id)
+            .filter(|e| e.state.is_open())
+            .and_then(|e| e.content.as_deref())
+            .map(|c| c.core().a11y_audit_with(options))
     }
 
     /// Renders open popup `id`'s retained tree on the CPU into straight sRGB RGBA8

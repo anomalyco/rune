@@ -682,3 +682,155 @@ fn popup_host_inherits_and_syncs_trackpad_scroll_multiplier() {
         1.0
     );
 }
+
+#[test]
+fn simulated_popup_a11y_audit_matches_window_and_respects_options() {
+    use crate::{A11yAuditOptions, A11yAuditRule, col};
+
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+        popup: Option<super::super::PopupId>,
+        clean: Option<super::super::PopupId>,
+    }
+
+    fn audit_fixture(scope: &str) -> El {
+        col()
+            .child(
+                el().key(format!("{scope}-unnamed"))
+                    .role("button")
+                    .size(32.0, 32.0)
+                    .on_press(|_: &mut State, _: &mut Tx| {}),
+            )
+            .child(el().key(format!("{scope}-image")).role("image").size(32.0, 32.0))
+            .child(
+                el().key(format!("{scope}-mismatch"))
+                    .role("button")
+                    .label("Dismiss")
+                    .size(64.0, 32.0)
+                    .on_press(|_: &mut State, _: &mut Tx| {})
+                    .child(text("Apply")),
+            )
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        audit_fixture("window")
+    }
+
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        audit_fixture("popup")
+    }
+
+    fn clean_view(_: &State, _: &mut Cx<State>) -> El {
+        el().key("clean-ok")
+            .role("button")
+            .label("OK")
+            .size(64.0, 32.0)
+            .on_press(|_: &mut State, _: &mut Tx| {})
+            .child(text("OK"))
+    }
+
+    let app = App::new(AppSpec::new("popup-a11y-audit", (400.0, 300.0), State::default, view))
+        .popup_host(|s| &mut s.host);
+    let mut rt = app.headless_runtime((400.0, 300.0), Env::default());
+    rt.state
+        .host
+        .bind_simulated(PopupAnchorRect::new(0.0, 0.0, 400.0, 300.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    rt.update(|s, _| {
+        let spec = PopupSpec::new(PopupPlacement::at_point(120.0, 40.0, (200.0, 140.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec, popup_view) {
+            s.popup = Some(h.id());
+        }
+        let clean_spec = PopupSpec::new(PopupPlacement::at_point(120.0, 190.0, (120.0, 60.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&clean_spec, clean_view) {
+            s.clean = Some(h.id());
+        }
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let id = rt.state.popup.expect("shared popup opened");
+    let clean_id = rt.state.clean.expect("clean popup opened");
+
+    let window_issues = rt.a11y_audit();
+    let popup_issues = rt.state.host.popup_a11y_audit(id).expect("open popup audit");
+    assert_eq!(
+        popup_issues
+            .iter()
+            .map(|i| (i.key.as_deref(), i.rule))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some("popup-unnamed"), A11yAuditRule::UnnamedControl),
+            (Some("popup-image"), A11yAuditRule::UnnamedImage),
+            (Some("popup-mismatch"), A11yAuditRule::LabelInNameMismatch),
+        ],
+    );
+    assert_eq!(
+        popup_issues
+            .iter()
+            .map(|i| (i.rule, i.detail.as_str()))
+            .collect::<Vec<_>>(),
+        window_issues
+            .iter()
+            .map(|i| (i.rule, i.detail.as_str()))
+            .collect::<Vec<_>>(),
+    );
+
+    // Explicit options filter and disable rules on the popup's tree.
+    let opts = A11yAuditOptions::new()
+        .allow_key("popup-unnamed")
+        .disable(A11yAuditRule::UnnamedImage);
+    let filtered = rt
+        .state
+        .host
+        .popup_a11y_audit_with(id, &opts)
+        .expect("filtered popup audit");
+    assert_eq!(
+        filtered
+            .iter()
+            .map(|i| (i.key.as_deref(), i.rule))
+            .collect::<Vec<_>>(),
+        vec![(Some("popup-mismatch"), A11yAuditRule::LabelInNameMismatch)],
+    );
+
+    // Clean open popups report Some(empty), distinct from dismissed popups returning None.
+    assert!(
+        rt.state
+            .host
+            .popup_a11y_audit(clean_id)
+            .expect("clean popup audit")
+            .is_empty()
+    );
+    rt.state.host.dismiss(id, PopupDismissReason::Programmatic);
+    assert!(rt.state.host.popup_a11y_audit(id).is_none());
+    assert!(rt.state.host.popup_a11y_audit_with(id, &opts).is_none());
+
+    // Standalone simulated popups (open_with) are audited the same way.
+    let mut standalone = PopupHost::simulated((300.0, 200.0));
+    let standalone_id = standalone
+        .open_with(
+            &PopupSpec::new(PopupPlacement::at_point(10.0, 10.0, (120.0, 80.0))),
+            |_, _| el().key("solo-image").role("image").size(32.0, 32.0),
+        )
+        .into_handle()
+        .expect("standalone popup opened")
+        .id();
+    let _ = standalone.poll_events();
+    let solo_issues = standalone
+        .popup_a11y_audit(standalone_id)
+        .expect("standalone popup audit");
+    assert_eq!(
+        solo_issues
+            .iter()
+            .map(|i| (i.key.as_deref(), i.rule))
+            .collect::<Vec<_>>(),
+        vec![(Some("solo-image"), A11yAuditRule::UnnamedImage)],
+    );
+}
