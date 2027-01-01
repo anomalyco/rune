@@ -189,7 +189,7 @@ fn lower_shape_items_inner(
                 let rev = field_i64(item, "d").unwrap_or(1) == 3;
                 let before_verts = ctx.vertices_seen;
                 let mut corners = None;
-                let track = parse_path_track_rounded(obj_get(item, "ks"), rev, round_for(idx), has_miter_stroke.then_some(&mut corners), time, ctx)?;
+                let track = parse_path_track_rounded(obj_get(item, "ks"), rev, round_for(idx), (has_miter_stroke || export_geoms).then_some(&mut corners), time, ctx)?;
                 let charged = ctx.vertices_seen.saturating_sub(before_verts);
                 geoms.push((
                     idx,

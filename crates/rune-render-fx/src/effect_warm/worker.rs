@@ -5,7 +5,7 @@ pub(crate) use super::builders::{
     build_scroll_fade_blur_impl,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use super::builders::{build_isolation, build_plus_lighter, checked_build};
+use super::builders::{PREWARM_BLEND_MODES, build_blend_modes, build_isolation, build_plus_lighter, checked_build};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::layers::LayersFxSlotExt as _;
 
@@ -109,6 +109,7 @@ pub(crate) fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
     for effect in [
         PrewarmEffects::ISOLATION,
         PrewarmEffects::PLUS_LIGHTER,
+        PrewarmEffects::BLEND_MODES,
         PrewarmEffects::LAYER_BLUR,
         PrewarmEffects::BACKDROP_BLUR,
         PrewarmEffects::AFFINE,
@@ -142,6 +143,10 @@ pub(crate) fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
                 &device, &layout, &mut shader, uber_key, is_software_adapter, layer_format, vertex_entry,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
             ));
+        } else if effect == PrewarmEffects::BLEND_MODES {
+            part.blend_modes = build_blend_modes(
+                &device, &layout, &mut shader, uber_key, is_software_adapter, format, layer_format, &cancelled,
+            );
         } else if effect == PrewarmEffects::LAYER_BLUR {
             // Release cloned uber ShaderModule refcount before compiling standalone passes.
             shader = None;
@@ -305,6 +310,10 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
             if fx.affine.is_some() { built = built.with(PrewarmEffects::AFFINE); }
             if fx.mask.is_some() { built = built.with(PrewarmEffects::MASK); }
             if fx.scroll_fade_blur.pipelines.is_some() { built = built.with(PrewarmEffects::SCROLL_FADE_BLUR); }
+            let (f0, f1) = (self.format, self.layer_format());
+            if PREWARM_BLEND_MODES.iter().all(|&m| [f0, f1].iter().all(|&f| fx.blend_pipelines.iter().any(|&(pf, pm, _)| pf == f && pm == m))) {
+                built = built.with(PrewarmEffects::BLEND_MODES);
+            }
         }
         built
     }
@@ -492,6 +501,14 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn harvest_warmed_blend_modes_impl(&mut self) -> Option<WarmedBlendModes> {
+        let ew = self.effect_warm.state_mut()?;
+        let modes = ew.warmed_for(PrewarmEffects::BLEND_MODES)?.blend_modes.take();
+        ew.finish_if_empty();
+        modes
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn harvest_warmed_scroll_fade_blur_impl(
         &mut self,
     ) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
@@ -646,6 +663,8 @@ pub(crate) trait EffectWarmWorkerFxExt {
     fn harvest_warmed_affine_impl(&mut self) -> Option<layers::affine::AffinePipelines>;
     #[cfg(not(target_arch = "wasm32"))]
     fn harvest_warmed_mask_impl(&mut self) -> Option<layers::mask::MaskPipelines>;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn harvest_warmed_blend_modes_impl(&mut self) -> Option<WarmedBlendModes>;
     #[cfg(not(target_arch = "wasm32"))]
     fn harvest_warmed_scroll_fade_blur_impl(&mut self) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>;
     #[cfg(not(target_arch = "wasm32"))]

@@ -31,6 +31,7 @@ pub(crate) struct EffectWarmHooks {
         fn(&mut Renderer) -> Option<backdrop_blur::WarmedBackdropBlur>,
     pub(crate) harvest_warmed_affine: fn(&mut Renderer) -> Option<layers::affine::AffinePipelines>,
     pub(crate) harvest_warmed_mask: fn(&mut Renderer) -> Option<layers::mask::MaskPipelines>,
+    pub(crate) harvest_warmed_blend_modes: fn(&mut Renderer) -> Option<super::WarmedBlendModes>,
     pub(crate) harvest_warmed_scroll_fade_blur:
         fn(&mut Renderer) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>,
     pub(crate) drop_active: fn(&mut EffectWarm),
@@ -64,6 +65,7 @@ fn register_effect_warm_cold() {
         harvest_warmed_backdrop_blur: Renderer::harvest_warmed_backdrop_blur_impl,
         harvest_warmed_affine: Renderer::harvest_warmed_affine_impl,
         harvest_warmed_mask: Renderer::harvest_warmed_mask_impl,
+        harvest_warmed_blend_modes: Renderer::harvest_warmed_blend_modes_impl,
         harvest_warmed_scroll_fade_blur: Renderer::harvest_warmed_scroll_fade_blur_impl,
         drop_active: EffectWarm::drop_active_impl,
         #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
@@ -309,7 +311,8 @@ pub fn register_for_effects(effects: PrewarmEffects) {
     if !layer.is_empty() {
         let shader_layer = layer
             .without(PrewarmEffects::ISOLATION)
-            .without(PrewarmEffects::PLUS_LIGHTER);
+            .without(PrewarmEffects::PLUS_LIGHTER)
+            .without(PrewarmEffects::BLEND_MODES);
         if shader_layer.is_empty() {
             crate::layers::register_layer_isolation();
         } else {
@@ -433,6 +436,11 @@ impl EffectWarmHooks2FxExt for crate::Renderer {
     }
 
     #[inline]
+    fn harvest_warmed_blend_modes(&mut self) -> Option<super::WarmedBlendModes> {
+        get().and_then(|h| (h.harvest_warmed_blend_modes)(self))
+    }
+
+    #[inline]
     fn harvest_warmed_scroll_fade_blur(
         &mut self,
     ) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
@@ -469,6 +477,7 @@ pub(crate) trait EffectWarmHooks2FxExt {
     fn harvest_warmed_feature(&mut self, p0: &rune_gpu::Device, p1: breaker::Feature) -> Option<breaker::Verdict>;
     fn harvest_warmed_affine(&mut self) -> Option<layers::affine::AffinePipelines>;
     fn harvest_warmed_mask(&mut self) -> Option<layers::mask::MaskPipelines>;
+    fn harvest_warmed_blend_modes(&mut self) -> Option<super::WarmedBlendModes>;
     fn harvest_warmed_scroll_fade_blur(&mut self) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>;
     fn try_harvest_warmed_blur_atlas(&mut self, p0: &rune_gpu::Device) -> bool;
     fn harvest_warmed_backdrop_blur(&mut self) -> Option<backdrop_blur::WarmedBackdropBlur>;

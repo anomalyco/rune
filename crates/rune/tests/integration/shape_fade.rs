@@ -479,3 +479,74 @@ fn lottie_13897_turned_images_small_dot_mask_reuse_and_scissor_precomp() {
         assert_eq!(rgba(tag, buf, 30, 70)[3], 0, "{tag}: clipped below precomp");
     }
 }
+
+#[test]
+fn lottie_13901_stroke_mask_reuse_at_027px_large_mask_cache_and_12pt_dot() {
+    // 51 (cont.) + 56: A curved wavy stroke that uses the AAA mask must reuse the exact same
+    // atlas (page, uv) slot across arbitrary non-1/64-px steps (0.27 px/frame).
+    let wavy_at = |dx: f32| {
+        let pts: Vec<[f32; 2]> = (0..=256)
+            .map(|i| {
+                let t = i as f32;
+                [10.0 + dx + t * 0.5, 40.0 + (t * 0.12).sin() * 14.0]
+            })
+            .collect();
+        Shape::new().stroke(pts, 10.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.5 })
+    };
+    let mut rt = Runtime::new(
+        wavy_at(0.0),
+        |s: &Shape, _: &mut Cx<Shape>| el().size(200.0, 80.0).child(canvas(s.clone()).size(200.0, 80.0)),
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let first = *rt.instances.iter().find(|i| i.params[1] == rune::render::KIND_IMAGE).expect("wavy stroke uses AAA mask");
+    for step in 1..=10 {
+        rt.update(|s, _| *s = wavy_at(step as f32 * 0.27));
+        rt.frame(0.0);
+        let cur = *rt.instances.iter().find(|i| i.params[1] == rune::render::KIND_IMAGE).expect("shifted wavy stroke uses AAA mask");
+        assert_eq!(
+            (first.params[0], first.uv),
+            (cur.params[0], cur.uv),
+            "step {step} (+{:.2} px) must reuse cached stroke mask atlas slot",
+            step as f32 * 0.27
+        );
+    }
+
+    // 55: A still mask just over 8 MiB (1500x1500 = 2.25M px = 9 MiB RGBA, <= 16 MiB cap) stays
+    // cached across frames instead of allocating a new atlas slot on every frame.
+    let big_pts = [[750.0, 1500.01], [0.0, 1500.0], [0.0, 0.0], [1500.0, 0.0], [1500.0, 1500.0]];
+    let big = Shape::new().fill(big_pts, Color::WHITE);
+    let mut rt_big = Runtime::new(
+        (big, 0.0f32),
+        |s: &(Shape, f32), _: &mut Cx<(Shape, f32)>| {
+            el().size(1600.0, 1600.0)
+                .child(canvas(s.0.clone()).size(1600.0, 1600.0))
+                .child(el().absolute(s.1, 0.0).size(2.0, 2.0).fill(Color::WHITE))
+        },
+        (1600.0, 1600.0),
+        Env::new(true, 1.0),
+    );
+    rt_big.frame(0.0);
+    let b0 = *rt_big.instances.iter().find(|i| i.params[1] == rune::render::KIND_IMAGE).expect("9 MiB sliver fill uses AAA mask");
+    rt_big.update(|s, _| s.1 = 5.0);
+    rt_big.frame(0.0);
+    let b1 = *rt_big.instances.iter().find(|i| i.params[1] == rune::render::KIND_IMAGE).expect("9 MiB sliver fill uses AAA mask");
+    assert_eq!((b0.params[0], b0.uv), (b1.params[0], b1.uv), "still >8 MiB mask must stay cached across frames");
+
+    // 50: 12 pt dot at 2x (24 device px) routes through the AAA mask.
+    let dot12: Vec<[f32; 2]> = (0..24)
+        .map(|i| {
+            let a = std::f32::consts::TAU * (i as f32 / 24.0);
+            [20.0 + 6.0 * a.cos(), 20.0 + 6.0 * a.sin()]
+        })
+        .collect();
+    let mut rt_d12 = Runtime::new(
+        Shape::new().fill(dot12, Color::WHITE),
+        |s: &Shape, _: &mut Cx<Shape>| el().size(40.0, 40.0).child(canvas(s.clone()).size(40.0, 40.0)),
+        (40.0, 40.0),
+        Env::new(true, 2.0),
+    );
+    rt_d12.frame(0.0);
+    assert!(rt_d12.instances.iter().any(|i| i.params[1] == rune::render::KIND_IMAGE), "12 pt dot at 2x (24 px) must use AAA mask");
+}

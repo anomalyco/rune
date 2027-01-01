@@ -44,7 +44,7 @@ pub use stroke::{
 pub use stroke::{
     clear_stroke_scratch, expand_opaque_dashed_stroke_clipped_into,
     expand_opaque_dashed_stroke_into, expand_stroke, expand_stroke_clipped_into,
-    expand_stroke_contours, expand_stroke_contours_with_tangents, expand_stroke_into, trim_stroke_scratch,
+    expand_stroke_contours, expand_stroke_contours_with_tangents, expand_stroke_into, trim_stroke_scratch, try_expand_stroke_no_planar_into,
 };
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};

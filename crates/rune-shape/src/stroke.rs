@@ -19,7 +19,7 @@ use contours::expand_piece_contours;
 use dash::normalize_dash_array;
 #[cfg(test)]
 pub(crate) use expand::ExpandMode;
-use expand::{expand_opaque_dashed_stroke_into_impl, expand_stroke_contours_impl, expand_stroke_into_impl};
+use expand::{expand_opaque_dashed_stroke_into_impl, expand_stroke_contours_impl, expand_stroke_into_impl, try_expand_stroke_no_planar_into_impl};
 
 use rune_core::color::Color;
 
@@ -339,6 +339,20 @@ pub fn expand_stroke_contours_with_tangents(
     corner_tangents: &[([f32; 2], [f32; 2], [f32; 2])],
 ) -> Vec<Vec<[f32; 2]>> {
     expand_stroke_contours_impl(points, closed, width, style, corner_tangents)
+}
+
+/// Expands an undashed stroke via the fast direct/hybrid ribbon paths only, returning `false`
+/// instead of running full-polyline planar triangulation.
+#[doc(hidden)]
+pub fn try_expand_stroke_no_planar_into(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+) -> bool {
+    try_expand_stroke_no_planar_into_impl(points, closed, width, style, out_verts, out_tris)
 }
 
 /// Expands a polyline stroke directly into caller-owned vertex and triangle buffers, reusing

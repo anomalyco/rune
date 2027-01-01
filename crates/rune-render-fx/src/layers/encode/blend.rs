@@ -66,6 +66,29 @@ pub(super) fn ensure_blend_mode_pipelines(renderer: &mut crate::Renderer, device
     if mode_bits == 0 {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::effect_warm::hooks::EffectWarmHooks2FxExt as _;
+        let prewarm_mask = (1u32 << BlendMode::DstIn.as_u8())
+            | (1u32 << BlendMode::DstOut.as_u8())
+            | (1u32 << BlendMode::SrcIn.as_u8());
+        let (f0, f1) = (renderer.format, renderer.layer_format());
+        let need_harvest = (mode_bits & prewarm_mask) != 0
+            && renderer.layers.fx.layers_ref().is_none_or(|fx| {
+                [BlendMode::DstIn, BlendMode::DstOut, BlendMode::SrcIn].iter().any(|&m| {
+                    (mode_bits & (1u32 << m.as_u8())) != 0
+                        && [f0, f1].iter().any(|&f| !fx.blend_pipelines.iter().any(|&(pf, pm, _)| pf == f && pm == m))
+                })
+            });
+        if need_harvest && let Some(warmed) = renderer.harvest_warmed_blend_modes() {
+            let fx = renderer.layers.fx.layers_or_init();
+            for (fmt, mode, pipe) in warmed {
+                if !fx.blend_pipelines.iter().any(|&(f, m, _)| f == fmt && m == mode) {
+                    fx.blend_pipelines.push((fmt, mode, pipe));
+                }
+            }
+        }
+    }
     let mut formats: Vec<rune_gpu::TextureFormat> =
         Vec::with_capacity(2 + renderer.layers.explicit_formats.len() + renderer.extra.len());
     for fmt in [renderer.format, renderer.layer_format()]
