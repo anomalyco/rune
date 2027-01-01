@@ -11,6 +11,7 @@
 
 #![allow(unsafe_code)]
 
+mod adopt;
 pub mod command;
 mod pipeline_direct;
 pub mod resources;
@@ -713,6 +714,8 @@ impl Device {
     pub unsafe fn stop_graphics_debugger_capture(&self) {}
 }
 
+#[cfg(test)]
+mod adopt_tests;
 #[cfg(test)]
 mod bind_group_tests;
 #[cfg(test)]

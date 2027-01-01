@@ -329,6 +329,7 @@ impl WebGpuAdapter {
                 granted_features,
                 granted_limits,
                 adapter_info,
+                true,
             );
             Ok((device, queue))
         }
@@ -344,6 +345,7 @@ pub(crate) struct DeviceInner {
     pub(crate) features: Features,
     pub(crate) limits: Limits,
     pub(crate) info: AdapterInfo,
+    owns_raw: bool,
     pub(crate) lost: Cell<bool>,
     pub(crate) error_gen: Cell<u64>,
     pub(crate) error_hub: Arc<ErrorHub>,
@@ -400,6 +402,7 @@ impl WebGpuDevice {
         features: Features,
         limits: Limits,
         info: AdapterInfo,
+        owns_raw: bool,
     ) -> Self {
         let inner = Rc::new(DeviceInner {
             identity: next_device_identity(),
@@ -408,6 +411,7 @@ impl WebGpuDevice {
             features,
             limits,
             info,
+            owns_raw,
             lost: Cell::new(false),
             error_gen: Cell::new(0),
             error_hub: ErrorHub::new(),
@@ -530,8 +534,44 @@ impl WebGpuDevice {
             granted_features,
             granted_limits,
             adapter_info,
+            true,
         );
         Some((device, queue))
+    }
+
+    /// Adopts an externally owned browser `GPUDevice` and verifies that `queue` is that device's
+    /// `GPUQueue` (`device.queue === queue`).
+    ///
+    /// Unlike [`Self::from_js_value`], calling [`Self::destroy`] on the returned handle releases
+    /// Rune's caches without calling `GPUDevice.destroy()`, leaving device teardown with the
+    /// external owner. Returns `None` if either value is not a JS object or `queue` does not
+    /// belong to `device`.
+    #[must_use]
+    pub fn from_js_value_with_queue(
+        device: JsValue,
+        queue: &JsValue,
+        adapter_info: AdapterInfo,
+    ) -> Option<(Self, WebGpuQueue)> {
+        if !device.is_object() || !queue.is_object() {
+            return None;
+        }
+        let raw_device: GpuDevice = device.unchecked_into();
+        let dev_queue = raw_device.queue();
+        if AsRef::<JsValue>::as_ref(&dev_queue) != queue {
+            return None;
+        }
+        let granted_features = read_feature_set(&raw_device.features());
+        let granted_limits = read_supported_limits(&raw_device.limits());
+        let wrapped_queue = make_queue(&raw_device, granted_limits.max_buffer_size);
+        let wrapped_device = Self::new(
+            raw_device,
+            wrapped_queue.clone(),
+            granted_features,
+            granted_limits,
+            adapter_info,
+            false,
+        );
+        Some((wrapped_device, wrapped_queue))
     }
 
     /// Releases this handle's retained scratch pools and mipmap cache without destroying the
@@ -544,7 +584,9 @@ impl WebGpuDevice {
     pub fn destroy(&self) {
         self.inner.lost.set(true);
         self.release_caches();
-        self.inner.raw.destroy();
+        if self.inner.owns_raw {
+            self.inner.raw.destroy();
+        }
     }
 
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { InternalCounters::default() }

@@ -169,6 +169,17 @@ impl ID3D12CommandQueue {
         unsafe { (self.vtbl().GetTimestampFrequency)(self.as_raw(), &mut freq) }.ok()?;
         Ok(freq)
     }
+    pub unsafe fn GetDevice<T: DxWrapper>(&self, out: &mut Option<T>) -> ComResult<()> {
+        let mut raw = ptr::null_mut();
+        unsafe { (self.vtbl().base.base.GetDevice)(self.as_raw(), &T::IID, &mut raw) }.ok()?;
+        *out = unsafe { T::from_raw_opt(raw) };
+        Ok(())
+    }
+    pub unsafe fn GetDesc(&self) -> D3D12_COMMAND_QUEUE_DESC {
+        let mut out = D3D12_COMMAND_QUEUE_DESC::default();
+        let _ = unsafe { (self.vtbl().GetDesc)(self.as_raw(), &mut out) };
+        out
+    }
 }
 
 impl ID3D12Device {

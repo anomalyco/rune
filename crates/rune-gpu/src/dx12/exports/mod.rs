@@ -1,6 +1,7 @@
 //! Zero-vtable concrete `exports` facade for Rune's direct DX12 backend, matching `webgpu::exports`,
 //! `vulkan::exports`, and `noop::exports` 1:1.
 
+mod adopt;
 pub mod command;
 pub mod descriptors;
 pub mod resources;
@@ -771,6 +772,8 @@ impl Device {
 }
 
 
+#[cfg(test)]
+mod adopt_tests;
 #[cfg(test)]
 mod resources_tests;
 #[cfg(test)]

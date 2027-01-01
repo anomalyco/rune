@@ -28,7 +28,7 @@ mod vulkan_stubs {
         DeviceDescriptor, InstanceDescriptor, Label, RequestDeviceError, SubmissionIndex,
     };
     use crate::vulkan::exports::{
-        ExternalBarrierOp, VkCreateInstanceError, VkExternalSignal, VkExternalWait,
+        ExternalBarrierOp, VkAdoptDeviceDesc, VkAdoptInstanceDesc, VkCreateInstanceError, VkExternalSignal, VkExternalWait,
         VkFragmentDensityMap, VkFragmentDensityMapDesc, VkSubmitError, VkYcbcrConversionDesc,
         VkYcbcrSampler,
     };
@@ -74,6 +74,32 @@ mod vulkan_stubs {
         ) -> Option<NoopAdapter> {
             None
         }
+
+        /// # Safety
+        /// No-op stub; always returns `Err`.
+        pub unsafe fn from_raw_vk_instance(
+            _desc: &VkAdoptInstanceDesc<'_>,
+            _keep_alive: Option<Box<dyn Any + Send + Sync>>,
+        ) -> Result<Self, VkCreateInstanceError> {
+            Err(VkCreateInstanceError::Unavailable(
+                "external Vulkan instance adoption is unavailable on the noop backend".to_owned(),
+            ))
+        }
+
+        #[must_use]
+        pub const fn try_raw_vk_instance_handle(&self) -> Option<u64> {
+            None
+        }
+
+        /// # Safety
+        /// No-op stub; always returns `None`.
+        #[must_use]
+        pub unsafe fn adapter_from_raw_vk_physical_device(
+            &self,
+            _raw_physical_device: u64,
+        ) -> Option<NoopAdapter> {
+            None
+        }
     }
 
     impl NoopAdapter {
@@ -100,6 +126,24 @@ mod vulkan_stubs {
         ) -> Result<(NoopDevice, NoopQueue), RequestDeviceError> {
             Err(RequestDeviceError::from_message(
                 "external Vulkan device creation is unavailable on the noop backend",
+            ))
+        }
+
+        #[must_use]
+        pub const fn try_raw_vk_physical_device_handle(&self) -> Option<u64> {
+            None
+        }
+
+        /// # Safety
+        /// No-op stub; always returns `Err`.
+        pub unsafe fn adopt_raw_vk_device(
+            &self,
+            _adopt: &VkAdoptDeviceDesc<'_>,
+            _desc: &DeviceDescriptor<Label<'_>>,
+            _keep_alive: Option<Box<dyn Any + Send + Sync>>,
+        ) -> Result<(NoopDevice, NoopQueue), RequestDeviceError> {
+            Err(RequestDeviceError::from_message(
+                "external Vulkan device adoption is unavailable on the noop backend",
             ))
         }
     }
@@ -221,6 +265,30 @@ mod vulkan_stubs {
         pub fn try_create_shader_spv(&self, _spirv: &[u32]) -> Result<ShaderModule, String> {
             Err("raw SPIR-V shaders are unavailable on the noop backend".to_owned())
         }
+
+        #[must_use]
+        pub const fn try_raw_vk_device_handle(&self) -> Option<u64> {
+            None
+        }
+
+        /// # Safety
+        /// No-op stub; always returns `Err` without invoking `_drop_callback`.
+        pub unsafe fn texture_from_raw_vk_image(
+            &self,
+            _raw_image: u64,
+            _desc: &TextureDescriptor<'_>,
+            _initial_layout: u32,
+            _drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+        ) -> Result<Texture, String> {
+            Err("raw Vulkan image import is unavailable on the noop backend".to_owned())
+        }
+    }
+
+    impl Texture {
+        #[must_use]
+        pub const fn try_raw_vk_image_handle(&self) -> Option<u64> {
+            None
+        }
     }
 
     impl NoopQueue {
@@ -256,6 +324,12 @@ mod vulkan_stubs {
         /// # Safety
         /// No-op stub; never invokes `_f` because no Vulkan queue exists.
         pub unsafe fn with_vk_queue_locked<R>(&self, _f: impl FnOnce(vk::Queue) -> R) -> Option<R> {
+            None
+        }
+
+        /// # Safety
+        /// No-op stub; never invokes `_f` because no Vulkan queue exists.
+        pub unsafe fn with_raw_vk_queue_locked<R>(&self, _f: impl FnOnce(u64) -> R) -> Option<R> {
             None
         }
 
@@ -328,13 +402,36 @@ mod dx12_stubs {
 
     use crate::noop::resources::{NoopShaderModule, NoopTexture};
     use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue, NoopSurface};
+    use core::ffi::c_void;
     use crate::noop::exports::{Texture, TextureDescriptor};
-    use crate::types::Label;
+    use crate::types::{DeviceDescriptor, InstanceDescriptor, Label, RequestDeviceError};
 
     impl NoopInstance {
         #[must_use] pub const fn is_current(&self) -> bool { true }
         #[must_use] pub const fn raw_factory(&self) -> Option<&IDXGIFactory4> { None }
         #[must_use] pub fn expose_dxgi_adapter(&self, _raw: IDXGIAdapter1) -> Option<NoopAdapter> { None }
+
+        /// # Safety
+        /// No-op stub; always returns `Err`.
+        pub unsafe fn from_raw_dxgi_factory(
+            _raw_factory: *mut c_void,
+            _desc: InstanceDescriptor,
+        ) -> Result<Self, String> {
+            Err("external DXGI factory adoption is unavailable on the noop backend".to_owned())
+        }
+
+        /// # Safety
+        /// No-op stub; always returns `Err`.
+        pub unsafe fn adopt_raw_d3d12_device(
+            &self,
+            _raw_device: *mut c_void,
+            _raw_queue: *mut c_void,
+            _desc: &DeviceDescriptor<Label<'_>>,
+        ) -> Result<(NoopAdapter, NoopDevice, NoopQueue), RequestDeviceError> {
+            Err(RequestDeviceError::from_message(
+                "external D3D12 device adoption is unavailable on the noop backend",
+            ))
+        }
         #[cfg(feature = "dx12-backend")]
         #[allow(dead_code)]
         pub(crate) fn try_expose_dxgi_adapter(&self, _raw: IDXGIAdapter1) -> Result<NoopAdapter, crate::dx12::Dx12Error> {
@@ -353,7 +450,19 @@ mod dx12_stubs {
 
     impl NoopDevice {
         #[must_use] pub const fn try_raw_d3d12_device(&self) -> Option<&ID3D12Device> { None }
+        #[must_use] pub const fn try_raw_d3d12_device_ptr(&self) -> Option<*mut c_void> { None }
         #[must_use] pub const fn try_adapter_luid(&self) -> Option<LUID> { None }
+
+        /// # Safety
+        /// No-op stub; always returns `Err`.
+        pub unsafe fn texture_from_raw_d3d12(
+            &self,
+            _raw_resource: *mut c_void,
+            _desc: &TextureDescriptor<'_>,
+            _initial_state: i32,
+        ) -> Result<Texture, String> {
+            Err("raw D3D12 texture import is unavailable on the noop backend".to_owned())
+        }
 
         #[must_use]
         pub fn texture_from_d3d12(
@@ -404,6 +513,11 @@ mod dx12_stubs {
         pub const fn try_raw_d3d12_queue(&self) -> Option<&ID3D12CommandQueue> {
             None
         }
+
+        #[must_use]
+        pub const fn try_raw_d3d12_queue_ptr(&self) -> Option<*mut c_void> {
+            None
+        }
     }
 
     impl NoopSurface<'_> {
@@ -424,19 +538,56 @@ mod dx12_stubs {
         pub const fn raw_dx12(&self) -> Option<&crate::dx12::upload::Dx12Texture> {
             None
         }
+        #[must_use] pub const fn try_raw_d3d12_resource_ptr(&self) -> Option<*mut c_void> { None }
         #[must_use] pub const fn set_next_copy_subrects(&self, _rects: &[[u32; 4]]) -> bool { false }
     }
 }
 
 #[cfg(target_vendor = "apple")]
 mod metal_stubs {
+    use core::any::Any;
+    use core::ffi::c_void;
+    use std::sync::Arc;
     use crate::noop::command::NoopCommandEncoder;
     use crate::noop::resources::{NoopShaderModule, NoopTexture};
-    use crate::noop::{NoopDevice, NoopSurface};
-    use crate::types::Label;
+    use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue, NoopSurface};
+    use crate::types::{DeviceDescriptor, Label, RequestDeviceError};
+
+    impl NoopInstance {
+        /// # Safety
+        /// No-op stub; always returns `Err`.
+        pub unsafe fn adopt_raw_metal_queue(
+            &self,
+            _raw_queue: *mut c_void,
+            _desc: &DeviceDescriptor<Label<'_>>,
+        ) -> Result<(NoopAdapter, NoopDevice, NoopQueue), RequestDeviceError> {
+            Err(RequestDeviceError::from_message(
+                "external Metal queue adoption is unavailable on the noop backend",
+            ))
+        }
+    }
+
+    impl NoopQueue {
+        #[must_use]
+        pub const fn try_raw_metal_queue_ptr(&self) -> Option<*mut c_void> {
+            None
+        }
+    }
 
     impl NoopDevice {
         #[must_use] pub const fn current_allocated_size(&self) -> Option<u64> { None }
+        #[must_use] pub const fn try_raw_metal_device_ptr(&self) -> Option<*mut c_void> { None }
+
+        /// # Safety
+        /// No-op stub; always returns `Err`.
+        pub unsafe fn texture_from_raw_metal(
+            &self,
+            _raw_texture: *mut c_void,
+            _desc: &crate::noop::exports::TextureDescriptor<'_>,
+            _keep_alive: Option<Arc<dyn Any + Send + Sync>>,
+        ) -> Result<NoopTexture, String> {
+            Err("raw Metal texture import is unavailable on the noop backend".to_owned())
+        }
 
         #[cfg(feature = "metal-backend")]
         #[must_use]
@@ -472,6 +623,7 @@ mod metal_stubs {
     }
 
     impl NoopTexture {
+        #[must_use] pub const fn try_raw_metal_texture_ptr(&self) -> Option<*mut c_void> { None }
         #[must_use] pub const fn set_purgeable(&self, _state: crate::PurgeableState) -> bool { false }
     }
 
