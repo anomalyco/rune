@@ -635,8 +635,7 @@ impl WindowedTable {
                     &self.geom,
                     true,
                     outline_clipped,
-                )
-                .row_index(i + 2);
+                );
             if self.card {
                 row
             } else {
