@@ -820,3 +820,134 @@ fn closed_span_cache_collapses_headings_and_preserves_0ulp_parity_across_fonts()
     assert_eq!(de.warm.shaper.retained_bytes(), 0);
     assert_eq!(de.warm.shaper.last_reported_bytes, 0);
 }
+
+#[test]
+fn emoji_and_non_ascii_outer_context_reuses_ascii_run_with_0ulp_parity() {
+    let mut de = DualEngine::new();
+    de.warm_inter();
+
+    // Streaming append after a leading emoji: ~1,000 B of ASCII containing edge-unsafe punctuation
+    // (`-`, `:`) and an interior contextual trigger (`1:30`). Only the leading edge and `1:30` are
+    // shaped on the first frame; subsequent clean appends reuse both spans without reshaping the
+    // ASCII run.
+    let mut para = String::from("Done \u{2705} ");
+    for i in 0..7 {
+        para.push_str(CLEAN_GAP);
+        if i == 2 {
+            para.push_str("status: ok - checked at 1:30 ");
+        }
+    }
+    assert!(para.len() > 1_000);
+    let (hits0, calls0, _, bytes0) = de.check_inter(&para, "emoji stream initial");
+    assert!(hits0 >= 1, "expected ASCII/segmented hit on long run after emoji");
+    assert!(calls0 >= 1, "expected segmented edge shaping on first frame");
+    assert!(bytes0 < 200, "expected only emoji + tiny dirty spans shaped, got {bytes0} of {}", para.len());
+
+    let emoji_bytes = "\u{2705}".len();
+    for step in 0..8 {
+        write!(&mut para, "token{step} ").expect("write");
+        let (hits, calls, reused, bytes) = de.check_inter(&para, &format!("emoji stream append {step}"));
+        assert!(hits >= 1);
+        assert_eq!(calls, 0, "append {step} should reuse retained edge + interior dirty spans");
+        assert!(reused >= 2, "append {step} should reuse both retained spans, got {reused}");
+        assert_eq!(bytes, emoji_bytes, "append {step} should only shape the emoji run, got {bytes}");
+    }
+
+    // Replacing the leading emoji changes the 5-codepoint pre-context and must reshape the edge.
+    let swapped = para.replacen('\u{2705}', "\u{274C}", 1);
+    let (_, calls_swap, reused_swap, bytes_swap) = de.check_inter(&swapped, "emoji swapped");
+    assert_eq!(calls_swap, 1, "changing pre-context emoji must reshape only the left edge span");
+    assert!(reused_swap >= 1, "interior dirty span stays reused after emoji swap");
+    assert!(bytes_swap < 120, "expected only swapped emoji + left edge shaped, got {bytes_swap}");
+
+    // 0-ULP parity for ZWJ sequences, skin-tone modifiers, VS15/VS16, keycaps, regional-indicator
+    // flags, CJK, and RTL/bidi text flanking ASCII runs on the left, right, and both sides.
+    let markers = [
+        "\u{2705}",
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
+        "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",
+        "\u{1F44D}\u{1F3FF}",
+        "\u{263A}\u{FE0E}",
+        "\u{2764}\u{FE0F}",
+        "#\u{FE0F}\u{20E3}",
+        "\u{1F1FA}\u{1F1F8}",
+        "\u{1F1EF}\u{1F1F5}",
+        "\u{65E5}\u{672C}\u{8A9E}",
+        "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}",
+        "\u{05E9}\u{05DC}\u{05D5}\u{05DD}",
+    ];
+    let body = format!(": - 1:30 {CLEAN_GAP}A: B -> 2x3 (ok) {CLEAN_GAP}9:45 - :");
+    let reg = SpanInput::plain(FamilyStack::from_slice(&[de.inter]), 14.0);
+    let mono = SpanInput::plain(FamilyStack::from_slice(&[de.mono]), 14.0);
+    for _ in 0..4 {
+        let _ = de.warm.shape_paragraph(
+            "warmup plain ascii run", &mono, &[], &[], &[],
+            BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), true, &de.col,
+        );
+    }
+    for (mi, m) in markers.iter().enumerate() {
+        for (kind, sample) in [
+            ("left", format!("Done {m}{body}")),
+            ("right", format!("{body}{m} end")),
+            ("both", format!("{m} {body} {m}")),
+        ] {
+            let _ = de.check_span(&sample, &reg, &[], &format!("inter-{mi}-{kind}"));
+            let _ = de.check_span(&sample, &mono, &[], &format!("mono-{mi}-{kind}"));
+            if mi >= 10 {
+                let exp = de.reference.shape_paragraph(
+                    &sample, &reg, &[], &[], &[], BaseDirection::Rtl,
+                    AnalysisMode::default(), LineBreakConfig::default(), true, &de.col,
+                );
+                let got = de.warm.shape_paragraph(
+                    &sample, &reg, &[], &[], &[], BaseDirection::Rtl,
+                    AnalysisMode::default(), LineBreakConfig::default(), true, &de.col,
+                );
+                assert_shaped_0ulp(&exp, &got, &format!("rtl-{mi}-{kind}"));
+            }
+        }
+    }
+
+    // Deterministic pseudo-random ASCII flanked by non-ASCII across InterVariable.
+    let mut vcol = FontCollection::new();
+    vcol.register_fonts(FontBlob::from_static(INTER_VAR), None);
+    let vinter = vcol.family_id("Inter").expect("InterVariable");
+    vcol.set_generic_families(GenericFamily::SansSerif, [vinter]);
+    let mut vref = EngineScratch::new();
+    vref.shaper.ascii_fast_path = false;
+    let mut vfast = EngineScratch::new();
+    let vspan = SpanInput::plain(FamilyStack::from_slice(&[vinter]), 14.0);
+    for _ in 0..4 {
+        let _ = vfast.shape_paragraph(
+            "warmup plain ascii run", &vspan, &[], &[], &[],
+            BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), true, &vcol,
+        );
+    }
+    let mut state = 0xD1B5_4A32_D192_ED03_u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let alphabet = b"abcdexABCDEX01239 :()-[]*+<>=";
+    for case in 0..100 {
+        let len = 48 + (next_u64() as usize % 96);
+        let mut s = String::with_capacity(len + 32);
+        let left_m = markers[next_u64() as usize % markers.len()];
+        let right_m = markers[next_u64() as usize % markers.len()];
+        if case % 3 != 1 { s.push_str(left_m); }
+        for _ in 0..len {
+            s.push(char::from(alphabet[next_u64() as usize % alphabet.len()]));
+        }
+        if case % 3 != 0 { s.push_str(right_m); }
+        let exp = vref.shape_paragraph(
+            &s, &vspan, &[], &[], &[], BaseDirection::Ltr,
+            AnalysisMode::default(), LineBreakConfig::default(), true, &vcol,
+        );
+        let got = vfast.shape_paragraph(
+            &s, &vspan, &[], &[], &[], BaseDirection::Ltr,
+            AnalysisMode::default(), LineBreakConfig::default(), true, &vcol,
+        );
+        assert_shaped_0ulp(&exp, &got, &format!("ivar-emoji-rand-{case}"));
+    }
+}

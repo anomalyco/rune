@@ -18,7 +18,7 @@ use super::context::{
 use super::index::{ClassMasks, GlyphIndex, SlotReach};
 use super::{
     ALL_AUDITED_MASK, ASCII_END, ASCII_START, AsciiShapeTable, PRINTABLE_MASK, has_byte,
-    slot_to_byte,
+    scan_plain_ascii, slot_to_byte,
 };
 
 pub(crate) const INLINE_DIRTY_SPANS: usize = 8;
@@ -96,12 +96,14 @@ impl AsciiShapeTable {
         if !text_is_plain_ascii { allowed &= !self.non_ascii_context_unsafe_mask; }
         if !whole_text { allowed &= !self.edge_context_unsafe_mask; }
         if (used_mask & !allowed) != 0 { return None; }
-        self.plan_segments_inner(bytes, 0..n, used_mask, whole_text, whole_text, allow_closed)
+        self.plan_segments_inner(bytes, 0..n, used_mask, whole_text, whole_text, (false, false), allow_closed)
     }
 
     /// Like [`Self::plan_segments`], inspecting up to [`rune_font::MAX_CONTEXT_CODEPOINTS`] bytes
     /// of surrounding `full_bytes` context on each side of `run_range` so sub-runs touching
-    /// `edge_context_unsafe_mask` can still isolate sparse dirty triggers with clean slices.
+    /// `edge_context_unsafe_mask` or `non_ascii_context_unsafe_mask` can still isolate sparse
+    /// dirty triggers—and any end adjacent to unverified (e.g. emoji or non-ASCII) outer context—
+    /// while shaping the interior through the ASCII table.
     pub fn plan_segments_in_context(
         &self,
         full_bytes: &[u8],
@@ -120,19 +122,29 @@ impl AsciiShapeTable {
         if self.segment_pad == 0
             || n < MIN_SINGLE_SEGMENT_CLEAN_BYTES + 2
             || u32::try_from(n).is_err()
+            || (used_mask & !self.eligible_mask) != 0
         {
             return None;
         }
-        if (used_mask & !self.eligible_mask) != 0 {
-            return None;
-        }
         let (at_start, at_end) = (run_range.start == 0, run_range.end == full_bytes.len());
-        let win = self.outer_context_window(full_bytes, run_range, used_mask)?;
+        let ctx_pad = rune_font::MAX_CONTEXT_CODEPOINTS;
+        let raw_start = run_range.start.saturating_sub(ctx_pad);
+        let raw_end = run_range.end.saturating_add(ctx_pad).min(full_bytes.len());
+        let pre_mask = scan_plain_ascii(&full_bytes[raw_start..run_range.start])
+            .filter(|&m| (m & !self.outer_ctx_eligible_mask) == 0);
+        let post_mask = scan_plain_ascii(&full_bytes[run_range.end..raw_end])
+            .filter(|&m| (m & !self.outer_ctx_eligible_mask) == 0);
+        let (ctx_start, dirty_left) = if pre_mask.is_some() { (raw_start, false) } else { (run_range.start, true) };
+        let (ctx_end, dirty_right) = if post_mask.is_some() { (raw_end, false) } else { (run_range.end, true) };
+        let ctx_mask = used_mask | pre_mask.unwrap_or(0) | post_mask.unwrap_or(0);
         self.plan_segments_inner(
-            win.bytes, win.local_start..win.local_end, win.ctx_mask, at_start, at_end, true,
+            &full_bytes[ctx_start..ctx_end],
+            (run_range.start - ctx_start)..(run_range.end - ctx_start),
+            ctx_mask, at_start, at_end, (dirty_left, dirty_right), true,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_segments_inner(
         &self,
         ctx_bytes: &[u8],
@@ -140,26 +152,38 @@ impl AsciiShapeTable {
         ctx_mask: u128,
         at_text_start: bool,
         at_text_end: bool,
+        (dirty_left, dirty_right): (bool, bool),
         allow_closed: bool,
     ) -> Option<SegmentPlan> {
         let (local_start, local_end) = (local.start, local.end);
         let n = local_end - local_start;
-        if (ctx_mask & self.fallback_first_mask) == 0 || (ctx_mask & self.fallback_second_mask) == 0 {
-            return None;
+        let pad = usize::from(self.segment_pad);
+        // Rules seeing unverified outer context reach at most `pad` bytes in (`pad >= max_back +
+        // max_look + max_input_tail`); a second `pad` leaves an untouched `segment_guard` cushion.
+        let edge_len = pad.saturating_mul(2);
+        if dirty_left || dirty_right {
+            let min_edge = (usize::from(dirty_left) + usize::from(dirty_right)) * edge_len;
+            let min_clean = if dirty_left && dirty_right { MIN_SEGMENT_CLEAN_BYTES } else { MIN_SINGLE_SEGMENT_CLEAN_BYTES };
+            if n < min_edge.saturating_add(min_clean) { return None; }
         }
-        let check_pairs = (ctx_mask & self.pair_first_mask) != 0
-            && (ctx_mask & self.pair_second_mask) != 0;
+        let has_fb = (ctx_mask & self.fallback_first_mask) != 0 && (ctx_mask & self.fallback_second_mask) != 0;
+        let check_pairs = has_fb && (ctx_mask & self.pair_first_mask) != 0 && (ctx_mask & self.pair_second_mask) != 0;
         let ctx_rules = self.context_rules.as_deref();
-        let (active_ctx, active_in0) = ctx_rules.map_or((0, 0), |ctx| ctx.active_for(ctx_mask));
-        if !check_pairs && active_ctx == 0 {
-            return None;
-        }
+        let (active_ctx, active_in0) = if has_fb { ctx_rules.map_or((0, 0), |ctx| ctx.active_for(ctx_mask)) } else { (0, 0) };
+        let scan_interior = check_pairs || active_ctx != 0;
+        if !scan_interior && !dirty_left && !dirty_right { return None; }
 
         let raw_max_spans = (n / BYTES_PER_DIRTY_SPAN_BUDGET).clamp(INLINE_DIRTY_SPANS, MAX_RAW_DIRTY_SPANS);
-        let pad = usize::from(self.segment_pad);
         let mut inline = [(0_u32, 0_u32); INLINE_DIRTY_SPANS];
         let mut overflow: Vec<(u32, u32)> = Vec::new();
-        let (mut len, mut dirty_bytes, mut i, mut closed_mask) = (0_usize, 0_usize, 0_usize, 0_u64);
+        let (mut len, mut dirty_bytes, mut closed_mask) = (0_usize, 0_usize, 0_u64);
+        if dirty_left {
+            inline[0] = (0, edge_len as u32);
+            len = 1;
+            dirty_bytes = edge_len;
+        }
+        let right_start = if dirty_right { n - edge_len } else { n };
+        let mut i = if scan_interior { 0_usize } else { n };
         let can_close = allow_closed
             && raw_max_spans <= MAX_DIRTY_SPANS
             && self.closed_anchor_unsafe_mask != u128::MAX;
@@ -200,6 +224,7 @@ impl AsciiShapeTable {
                 let closed = if pair_len == 0
                     && can_close
                     && len < 64
+                    && (!dirty_right || i + 1 + pad < right_start)
                     && let Some(ctx) = ctx_rules
                 {
                     self.try_closed_span(
@@ -249,6 +274,31 @@ impl AsciiShapeTable {
                 dirty_bytes = next_dirty_bytes;
             }
             i += 1;
+        }
+        if dirty_right {
+            let mut merged_start = right_start;
+            while len > 0 {
+                let last = if overflow.is_empty() { inline[len - 1] } else { overflow[len - 1] };
+                if (last.1 as usize) < merged_start { break; }
+                merged_start = merged_start.min(last.0 as usize);
+                dirty_bytes -= (last.1 - last.0) as usize;
+                len -= 1;
+                if len < 64 { closed_mask &= !(1_u64 << len); }
+                if !overflow.is_empty() { overflow.pop(); }
+            }
+            if len == raw_max_spans { return None; }
+            let span = (merged_start as u32, n as u32);
+            if overflow.is_empty() && len < INLINE_DIRTY_SPANS {
+                inline[len] = span;
+            } else {
+                if overflow.is_empty() {
+                    overflow.reserve(INLINE_DIRTY_SPANS * 2);
+                    overflow.extend_from_slice(&inline);
+                }
+                overflow.push(span);
+            }
+            len += 1;
+            dirty_bytes += n - merged_start;
         }
         if len == 0 { return None; }
         if len > MAX_DIRTY_SPANS {
