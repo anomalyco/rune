@@ -13,7 +13,7 @@ use super::with_taken_content;
 /// untouched. Returns `(unmatched, mutated)`.
 pub(super) fn route_scrolls_to_popups<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     reqs: Vec<UnresolvedScroll>,
     exclude: Option<PopupId>,
     now: Instant,

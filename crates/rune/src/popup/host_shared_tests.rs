@@ -890,3 +890,7 @@ mod focus_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "host_shared_modal_tests.rs"]
 mod modal_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "host_shared_window_tests.rs"]
+mod shared_window_tests;

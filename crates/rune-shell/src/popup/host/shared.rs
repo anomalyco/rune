@@ -88,7 +88,7 @@ fn shared_event_target(ev: &BackendEvent) -> Option<PopupId> {
 /// content even on unwind unless the handler dismissed `id` or replaced its content.
 pub(super) fn with_taken_content<S: 'static, R>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     id: PopupId,
     f: impl FnOnce(&mut S, &mut PopupContent) -> R,
 ) -> Option<R> {
@@ -203,14 +203,14 @@ impl PopupHost {
         if host(state).shared.as_deref().is_some_and(|s| s.syncing) {
             return (Vec::new(), false);
         }
-        let mutated = Self::sync_shared_inner(state, host, None);
+        let mutated = Self::sync_shared_inner(state, &host, None);
         let notes = host(state).notifications.drain(..).collect();
         (notes, mutated)
     }
 
     fn sync_shared_inner<S: 'static>(
         state: &mut S,
-        get_host: fn(&mut S) -> &mut PopupHost,
+        get_host: &dyn Fn(&mut S) -> &mut PopupHost,
         parent_commit_gen: Option<u64>,
     ) -> bool {
         {
@@ -421,7 +421,7 @@ impl rune_host::app::SharedPopupHost for PopupHost {
         parent_commit_gen: u64,
         tx: &mut Tx,
     ) -> bool {
-        let mutated = Self::sync_shared_inner(state, host, Some(parent_commit_gen));
+        let mutated = Self::sync_shared_inner(state, &host, Some(parent_commit_gen));
         let _ = host(state).schedule_retry_wake(tx);
         mutated
     }
@@ -430,6 +430,16 @@ impl rune_host::app::SharedPopupHost for PopupHost {
     fn shared_popup_op_for<S: 'static>(
         state: &mut S,
         host: fn(&mut S) -> &mut Self,
+        op: crate::runtime::api::shared_popup::SharedPopupOp,
+        tx: &mut Tx,
+    ) -> crate::runtime::api::shared_popup::SharedPopupOutcome {
+        focus::run_shared_popup_op(state, &host, op, tx)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shared_popup_op_with<S: 'static>(
+        state: &mut S,
+        host: &dyn Fn(&mut S) -> &mut Self,
         op: crate::runtime::api::shared_popup::SharedPopupOp,
         tx: &mut Tx,
     ) -> crate::runtime::api::shared_popup::SharedPopupOutcome {

@@ -257,6 +257,12 @@ impl<S: 'static> SecondaryHostOps for Runtime<S> {
     }
 
     fn call_secondary_on_close(&mut self, idx: usize) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.headless_host().is_some_and(|h| h.windows[idx].core.has_shared_popup_focus()) {
+            self.with_secondary_index(idx, true, |w| {
+                w.with_scoped_driver(|core, app| core.close_shared_popups(app));
+            });
+        }
         if let Some(f) = self.headless_host().and_then(|h| h.windows[idx].on_close) {
             self.with_secondary_index(idx, true, |w| {
                 w.update(f);

@@ -585,7 +585,20 @@ pub trait SharedPopupHost: 'static {
                 mutated: Self::sync_shared_for(state, host, req.parent_commit_gen, tx),
                 ..Default::default()
             },
-            SharedPopupOp::ForwardInput(_) | SharedPopupOp::BlurAll => SharedPopupOutcome::default(),
+            SharedPopupOp::ForwardInput(_)
+            | SharedPopupOp::BlurAll
+            | SharedPopupOp::ParentClosed => SharedPopupOutcome::default(),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    fn shared_popup_op_with<S: 'static>(
+        _state: &mut S,
+        _host: &dyn Fn(&mut S) -> &mut Self,
+        _op: crate::runtime::api::shared_popup::SharedPopupOp,
+        _tx: &mut Tx,
+    ) -> crate::runtime::api::shared_popup::SharedPopupOutcome {
+        Default::default()
     }
 }

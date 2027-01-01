@@ -41,7 +41,7 @@ fn dismiss_outside_click_descendants(host: &mut PopupHost, ancestor: PopupId) {
 
 pub(super) fn finish_shared_input<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     id: PopupId,
     rect: PopupAnchorRect,
     scale: f32,
@@ -95,7 +95,7 @@ pub(super) fn finish_shared_input<S: 'static>(
 
 fn apply_shared_pointer_effects<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     effects: crate::machine::Effects<HostPointerEffect>,
     now: Instant,
 ) -> bool {
@@ -170,7 +170,7 @@ fn apply_shared_pointer_effects<S: 'static>(
 
 pub(super) fn prepare_and_present_shared<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     id: PopupId,
     serial: Option<u32>,
     rect: PopupAnchorRect,
@@ -231,7 +231,7 @@ pub(super) fn prepare_and_present_shared<S: 'static>(
 
 pub(super) fn dispatch_shared_event<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     ev: BackendEvent,
     deferred: &mut Vec<PopupId>,
     now: Instant,

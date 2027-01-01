@@ -52,7 +52,7 @@ pub(in super::super) fn redirect_popup_key_target(host: &PopupHost, source_id: P
 
 pub(super) fn handle_forward_input<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     input: SharedPopupInput,
     tx: &mut Tx,
 ) -> SharedPopupOutcome {
