@@ -14,6 +14,7 @@
 #![allow(unsafe_code)]
 
 mod endpoint;
+mod fade;
 mod stream;
 
 use self::endpoint::{
@@ -336,6 +337,8 @@ struct WorkerState<'a> {
     since: Option<Instant>,
     drift: Drift,
     playout: Playout,
+    last_cursor: Option<f64>,
+    last_speed: f64,
     scratch: Vec<f32>,
     recovery: EndpointRecovery,
     epoch: StreamEpoch,
@@ -366,6 +369,8 @@ impl WorkerState<'_> {
             self.drift.reset();
         }
         self.playout.reset_for_start();
+        self.last_cursor = None;
+        self.last_speed = 1.0;
         self.clear_feed_cursor();
     }
 
@@ -412,19 +417,6 @@ impl WorkerState<'_> {
         }
     }
 
-    fn shutdown(&mut self) {
-        if let Some(mut s) = self.device.take()
-            && self.started
-        {
-            let ramp = should_fade_out_on_stop(
-                s.broken,
-                self.monitor.default_changed(),
-                self.recovery.is_degraded(),
-            );
-            let cancel = self.monitor.default_changed_flag();
-            let _interrupted = s.fade_out_and_stop(ramp, false, self.wake, cancel);
-        }
-    }
 }
 
 fn run_worker(
@@ -467,6 +459,8 @@ fn run_worker(
         since: None,
         drift: Drift::default(),
         playout: Playout::new(channels, rate),
+        last_cursor: None,
+        last_speed: 1.0,
         scratch: Vec::new(),
         recovery,
         epoch: StreamEpoch::new(has_stream),
@@ -522,19 +516,7 @@ fn run_worker(
 
         let anchor = state.clock.get().filter(|a| is_audible_rate(a.rate));
         let Some(anchor) = anchor else {
-            let mut interrupted = false;
-            let mut went_broken = false;
-            if let Some(s) = state.device.as_mut()
-                && state.started
-            {
-                let cancel = state.monitor.default_changed_flag();
-                interrupted = s.fade_out_and_stop(!s.broken, true, state.wake, cancel);
-                went_broken = s.broken;
-                state.reset_render_state(false);
-            } else {
-                state.drift.reset();
-                state.playout.reset_for_start();
-            }
+            let (interrupted, went_broken) = state.pause_stream(seen_flush);
             if went_broken {
                 state.handle_fault(StreamFault::Hresult(AUDCLNT_E_DEVICE_INVALIDATED), now, None);
             }
@@ -693,6 +675,8 @@ fn run_worker(
                                     state.rate,
                                     want, heard_pos, anchor.rate,
                                 );
+                                state.last_cursor = guard.cursor;
+                                state.last_speed = anchor.rate;
                                 FillOutcome::Filled(off)
                             }
                         };
@@ -788,7 +772,7 @@ fn run_worker(
         }
     }
 
-    state.shutdown();
+    state.shutdown(seen_flush);
 }
 
 #[cfg(test)]

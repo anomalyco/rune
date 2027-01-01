@@ -4,6 +4,7 @@
 //! Kept platform-independent so pause/resume continuity, de-click smoothing, seek/flush eviction,
 //! device-reopen recovery, and drift estimation compile and test on every target.
 
+pub(super) mod fade;
 mod stretch;
 
 use self::stretch::{StretchStep, TimeStretch};
@@ -602,9 +603,9 @@ impl Feed {
             playout.arm_discontinuity();
         }
         let cursor = if unity {
-            self.fill_unity(playout, out, channels, rate, cursor, frames)
+            self.fill_unity(playout, out, channels, rate, cursor, frames, self.gain)
         } else {
-            self.fill_stretched(playout, out, channels, rate, cursor, frames, speed)
+            self.fill_stretched(playout, out, channels, rate, cursor, frames, speed, self.gain)
         };
         if cursor.is_finite() {
             self.cursor = Some(cursor);
@@ -627,6 +628,7 @@ impl Feed {
         rate: f64,
         mut cursor: f64,
         frames: usize,
+        target_gain: f32,
     ) -> f64 {
         let mut idx = 0usize;
         let mut written = 0usize;
@@ -664,7 +666,7 @@ impl Feed {
                 let n = (chunk_frames - start).min(frames - written);
                 let src = &chunk.samples[start * channels..(start + n) * channels];
                 let dst = &mut out[written * channels..(written + n) * channels];
-                playout.write_audio(dst, src, self.gain);
+                playout.write_audio(dst, src, target_gain);
                 n
             };
             written += n;
@@ -682,6 +684,7 @@ impl Feed {
         mut cursor: f64,
         frames: usize,
         speed: f64,
+        target_gain: f32,
     ) -> f64 {
         let mut stretch = match playout.stretch.take() {
             Some(s) if s.matches(channels, rate) => s,
@@ -694,7 +697,7 @@ impl Feed {
                 StretchStep::Audio(src) => {
                     let n = src.len() / channels;
                     let dst = &mut out[written * channels..(written + n) * channels];
-                    playout.write_audio(dst, src, self.gain);
+                    playout.write_audio(dst, src, target_gain);
                     n
                 }
                 StretchStep::Silence(n) => {

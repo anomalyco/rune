@@ -208,3 +208,54 @@ fn fill_writes_through_wasapi_helper_into_unaligned_uninit_buffer() {
         assert!((decoded[f * 2 + 1] - (-expected)).abs() < 1e-5);
     }
 }
+
+#[test]
+fn step_drain_writes_tail_in_available_chunks_then_waits_for_zero_padding() {
+    use super::fade::{DrainStep, step_drain};
+
+    // Full 100 ms buffer (4800 frames): wait until a period drains.
+    assert_eq!(step_drain(0, 864, 4_800, 4_800), DrainStep::Wait);
+    // 480 frames free: write the first 480 of 864 tail frames.
+    assert_eq!(step_drain(0, 864, 4_800, 4_320), DrainStep::Write(480));
+    // Next period frees 480 frames: write only the remaining 384 tail frames.
+    assert_eq!(step_drain(480, 864, 4_800, 4_320), DrainStep::Write(384));
+    // All tail frames written: keep waiting while padding remains, finish at 0.
+    assert_eq!(step_drain(864, 864, 4_800, 1), DrainStep::Wait);
+    assert_eq!(step_drain(864, 864, 4_800, 0), DrainStep::Done);
+    // Already-silent stream with empty tail drains remaining padding immediately.
+    assert_eq!(step_drain(0, 0, 4_800, 240), DrainStep::Wait);
+    assert_eq!(step_drain(0, 0, 4_800, 0), DrainStep::Done);
+    // Defensive: padding exceeding reported buffer capacity never underflows.
+    assert_eq!(step_drain(0, 100, 4_800, 5_000), DrainStep::Wait);
+}
+
+#[test]
+fn drain_timeout_scales_with_buffer_and_caps_invalid_or_huge_values() {
+    use super::fade::{MAX_DRAIN_TIMEOUT, drain_timeout};
+
+    // 4800 (100 ms) + 864 (18 ms) + 60 ms slack = 178 ms.
+    let dt = drain_timeout(4_800, 864, 48_000.0);
+    assert!(dt >= Duration::from_millis(177) && dt <= Duration::from_millis(179), "{dt:?}");
+    // Huge buffer is capped at MAX_DRAIN_TIMEOUT.
+    assert_eq!(drain_timeout(u32::MAX, 864, 48_000.0), MAX_DRAIN_TIMEOUT);
+    // Invalid sample rates fall back to a bounded slack instead of panicking.
+    assert!(drain_timeout(4_800, 864, 0.0) <= MAX_DRAIN_TIMEOUT);
+    assert!(drain_timeout(4_800, 864, -48_000.0) <= MAX_DRAIN_TIMEOUT);
+    assert!(drain_timeout(4_800, 864, f64::NAN) <= MAX_DRAIN_TIMEOUT);
+}
+
+#[test]
+fn pause_should_abort_keeps_fading_on_stale_wake_and_mute_drop() {
+    use super::fade::pause_should_abort;
+
+    // Clean pause (including stale/duplicate wake) finishes the PCM fade-out.
+    assert!(!pause_should_abort(false, true, false, false));
+    // `set_muted(true)` / `Output::drop` right before or after `pause()` finishes fading.
+    assert!(!pause_should_abort(false, false, false, false));
+    assert!(!pause_should_abort(false, false, true, true));
+    // Rapid `pause() -> play()`, `seek()` flush, or default-device switch aborts immediately.
+    assert!(pause_should_abort(false, true, false, true));
+    assert!(pause_should_abort(false, true, true, false));
+    assert!(pause_should_abort(true, true, false, false));
+    assert!(pause_should_abort(true, false, false, false));
+}
