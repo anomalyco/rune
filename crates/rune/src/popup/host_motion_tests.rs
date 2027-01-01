@@ -539,3 +539,137 @@ fn popup_trackpad_fling_coasts_after_finger_lift() {
     assert_eq!(host.content_motion_state(id), Some(PopupMotionState::Idle));
     assert_eq!(host.next_motion_delay(), None);
 }
+
+fn push_primary_click(shared: &Rc<RefCell<MockShared>>, id: PopupId, serial: u32, x: f32, y: f32) {
+    let mut s = shared.borrow_mut();
+    for (offset, pressed) in [(0, true), (1, false)] {
+        s.pending_events.push_back(BackendEvent::PointerButton {
+            id,
+            seat: 1,
+            serial: serial + offset,
+            button: crate::PointerButton::Primary,
+            pressed,
+            x,
+            y,
+        });
+    }
+}
+
+#[test]
+fn popup_slow_clicks_reset_click_count_for_stateful_popup() {
+    struct ClickState {
+        clicks: Rc<RefCell<Vec<u32>>>,
+    }
+    fn view(_: &ClickState, _: &mut Cx<ClickState>) -> El {
+        el().key("btn")
+            .role("button")
+            .size(120.0, 60.0)
+            .on_press(|s: &mut ClickState, tx: &mut crate::Tx| {
+                s.clicks.borrow_mut().push(tx.press_clicks());
+            })
+    }
+
+    let (mut host, shared, clock) = host_with_mock_and_clock();
+    let clicks: Rc<RefCell<Vec<u32>>> = Rc::default();
+    let recorded = Rc::clone(&clicks);
+    let popup = host
+        .open_stateful(
+            &PopupSpec::new(sample_placement()),
+            move |_| ClickState { clicks: recorded },
+            view,
+        )
+        .into_handle()
+        .expect("open_stateful");
+    let id = popup.id();
+    map_popup(&mut host, &shared, id, PopupAnchorRect::new(0.0, 0.0, 120.0, 60.0), 1);
+
+    // First click, then a second click 2 s later while idle.
+    push_primary_click(&shared, id, 10, 40.0, 20.0);
+    let _ = host.poll_events();
+    advance(&clock, Duration::from_secs(2));
+    push_primary_click(&shared, id, 12, 40.0, 20.0);
+    let _ = host.poll_events();
+
+    // Another 2 s pause with a 1 px pointer move before the press (must not swallow idle time).
+    advance(&clock, Duration::from_secs(2));
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PointerMotion { id, x: 41.0, y: 20.0 });
+    let _ = host.poll_events();
+    push_primary_click(&shared, id, 14, 41.0, 20.0);
+    let _ = host.poll_events();
+
+    // Another 2 s pause with an intervening redraw before the press.
+    advance(&clock, Duration::from_secs(2));
+    assert!(host.request_redraw(id));
+    let _ = host.poll_events();
+    push_primary_click(&shared, id, 16, 41.0, 20.0);
+    let _ = host.poll_events();
+
+    // Fast follow-up click (100 ms) still counts as a double click.
+    advance(&clock, Duration::from_millis(100));
+    push_primary_click(&shared, id, 18, 41.0, 20.0);
+    let _ = host.poll_events();
+
+    assert_eq!(*clicks.borrow(), vec![1, 1, 1, 1, 2]);
+}
+
+#[test]
+fn popup_slow_clicks_reset_click_count_for_shared_popup() {
+    struct State {
+        host: PopupHost,
+        clicks: Vec<u32>,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().key("btn")
+            .role("button")
+            .size(120.0, 60.0)
+            .on_press(|s: &mut State, tx: &mut crate::Tx| {
+                s.clicks.push(tx.press_clicks());
+            })
+    }
+
+    let (host, shared, clock) = host_with_mock_and_clock();
+    let mut state = State { host, clicks: Vec::new() };
+    let popup = state
+        .host
+        .open_shared(&PopupSpec::new(sample_placement()), view)
+        .into_handle()
+        .expect("open_shared");
+    let id = popup.id();
+    shared.borrow_mut().pending_events.push_back(BackendEvent::Configured {
+        id,
+        serial: 1,
+        rect: PopupAnchorRect::new(0.0, 0.0, 120.0, 60.0),
+    });
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    push_primary_click(&shared, id, 10, 40.0, 20.0);
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    advance(&clock, Duration::from_secs(2));
+    push_primary_click(&shared, id, 12, 40.0, 20.0);
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    advance(&clock, Duration::from_secs(2));
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PointerMotion { id, x: 41.0, y: 20.0 });
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+    push_primary_click(&shared, id, 14, 41.0, 20.0);
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    advance(&clock, Duration::from_secs(2));
+    assert!(state.host.request_redraw(id));
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+    push_primary_click(&shared, id, 16, 41.0, 20.0);
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    advance(&clock, Duration::from_millis(100));
+    push_primary_click(&shared, id, 18, 41.0, 20.0);
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    assert_eq!(state.clicks, vec![1, 1, 1, 1, 2]);
+}

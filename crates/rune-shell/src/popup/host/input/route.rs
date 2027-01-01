@@ -234,7 +234,6 @@ impl PopupHost {
             .and_then(|e| e.content.as_deref_mut())
             .is_some_and(|content| {
                 content.ensure_laid_out(rect, scale, dark, srgb, now);
-                content.sync_idle_clock(now);
                 content.pointer_wheel(x, y, wheel)
             });
         if delivered {
@@ -276,7 +275,6 @@ impl PopupHost {
             .and_then(|e| e.content.as_deref_mut())
             .is_some_and(|content| {
                 content.ensure_laid_out(rect, scale, dark, srgb, now);
-                content.sync_idle_clock(now);
                 content.touch(touch_id, phase, x, y)
             });
         if delivered {
@@ -295,6 +293,7 @@ impl PopupHost {
             .get_mut(&id)
             .and_then(|e| e.content.as_deref_mut())
         {
+            content.sync_idle_clock(now);
             content.window_focus(focused);
         }
         if let Some((rect, scale)) = self.mapped_geometry(id) {

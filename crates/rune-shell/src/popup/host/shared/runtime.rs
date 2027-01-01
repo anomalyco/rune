@@ -284,6 +284,7 @@ impl PopupContent {
         srgb_blend: bool,
         now: Instant,
     ) -> bool {
+        self.sync_idle_clock(now);
         let scale = sanitize_scale_factor(scale_factor);
         let env_changed = self.last_rect != Some(rect)
             || (self.last_scale - scale).abs() > f32::EPSILON
@@ -338,6 +339,9 @@ impl PopupContent {
         let env_changed = rect_changed || scale_changed || dark_changed || srgb_changed;
         let was_rebuild = self.dirty == ContentDirty::NeedsRebuild;
         let before = self.inner.paint_count();
+        if matches!(self.motion, PopupMotionState::Idle) {
+            self.sync_idle_clock(now);
+        }
         let gap = self.motion.gap_for_frame(now);
         let mut mutated = self.with_driver(state, &mut |core, app| {
             let _ = core.frame_after_gap(app, gap);
@@ -390,6 +394,9 @@ impl PopupContent {
         let mut stepped = false;
         let mut mutated = false;
         if needs_frame {
+            if matches!(self.motion, PopupMotionState::Idle) {
+                self.sync_idle_clock(now);
+            }
             let gap = self.motion.gap_for_frame(now);
             mutated |= self.with_driver(state, &mut |core, app| {
                 let _ = core.frame_after_gap(app, gap);
