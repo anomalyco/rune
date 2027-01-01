@@ -141,17 +141,15 @@ fn adopt_raw_vk_device_preserves_owner_and_drop_order() {
     let cb_called_on_err = Arc::new(AtomicBool::new(false));
     let cb_flag = Arc::clone(&cb_called_on_err);
     // SAFETY: zero image handle is rejected without invoking `drop_callback`.
-    assert!(
-        unsafe {
-            adopted_dev.texture_from_raw_vk_image(
-                0,
-                &desc,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw() as u32,
-                Some(Box::new(move || cb_flag.store(true, Ordering::SeqCst))),
-            )
-        }
-        .is_err()
-    );
+    let res = unsafe {
+        adopted_dev.texture_from_raw_vk_image(
+            0,
+            &desc,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw() as u32,
+            Some(Box::new(move || cb_flag.store(true, Ordering::SeqCst))),
+        )
+    };
+    assert!(res.is_err());
     assert!(!cb_called_on_err.load(Ordering::SeqCst));
 
     let owner_tex = owner_dev.create_texture(&desc);

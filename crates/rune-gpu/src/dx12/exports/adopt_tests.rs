@@ -42,41 +42,35 @@ fn adopt_raw_d3d12_rejects_null_and_disabled_backend() {
     let mut disabled = InstanceDescriptor::new_without_display_handle();
     disabled.backends = Backends::empty();
     // SAFETY: null pointer is explicitly rejected without dereferencing.
-    assert!(
-        unsafe {
-            Instance::from_raw_dxgi_factory(
-                ptr::null_mut(),
-                InstanceDescriptor::new_without_display_handle(),
-            )
-        }
-        .is_err()
-    );
+    let res = unsafe {
+        Instance::from_raw_dxgi_factory(
+            ptr::null_mut(),
+            InstanceDescriptor::new_without_display_handle(),
+        )
+    };
+    assert!(res.is_err());
 
     let inst_disabled = Instance::new(disabled);
     // SAFETY: null pointers are explicitly rejected without dereferencing.
-    assert!(
-        unsafe {
-            inst_disabled.adopt_raw_d3d12_device(
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &DeviceDescriptor::default(),
-            )
-        }
-        .is_err()
-    );
+    let res = unsafe {
+        inst_disabled.adopt_raw_d3d12_device(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &DeviceDescriptor::default(),
+        )
+    };
+    assert!(res.is_err());
 
     let inst = Instance::default();
     // SAFETY: null pointers are explicitly rejected without dereferencing.
-    assert!(
-        unsafe {
-            inst.adopt_raw_d3d12_device(
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &DeviceDescriptor::default(),
-            )
-        }
-        .is_err()
-    );
+    let res = unsafe {
+        inst.adopt_raw_d3d12_device(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &DeviceDescriptor::default(),
+        )
+    };
+    assert!(res.is_err());
 }
 
 #[test]
