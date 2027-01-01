@@ -1,0 +1,1 @@
+- Popups: native `PopupHost` popups (including `PopupHost::open_shared`) now accept external file and text drags on Windows via OLE `IDropTarget` instead of letting drops fall through to the window beneath them, registering only while mapped, non-passive, and mounting a drop target and revoking cleanly before window destruction (#13890).

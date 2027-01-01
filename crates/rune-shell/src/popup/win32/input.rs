@@ -112,6 +112,7 @@ const MAX_WIN32_EVENTS: usize = 512;
         pressed: bool,
         repeat: bool,
     },
+    FileDrop { id: PopupId, step: Box<crate::window::FileStep> },
     OutsidePointerPress,
     ParentMoved,
     ParentMinimized,
@@ -214,6 +215,20 @@ impl Win32EventInbox {
         }
     }
 
+    pub(super) fn push_file_drop(&self, id: PopupId, step: crate::window::FileStep) -> bool {
+        use crate::window::FileStep;
+        let Ok(mut q) = self.events.try_borrow_mut() else { return false; };
+        if matches!(step, FileStep::Move(_) | FileStep::MoveWith { .. })
+            && matches!(q.back(), Some(Win32Event::FileDrop { id: prev_id, step: prev })
+                if *prev_id == id && matches!(**prev, FileStep::Move(_) | FileStep::MoveWith { .. }))
+        {
+            q.pop_back();
+        }
+        if q.len() >= MAX_WIN32_EVENTS { q.pop_front(); }
+        q.push_back(Win32Event::FileDrop { id, step: Box::new(step) });
+        true
+    }
+
     #[doc(hidden)] pub fn push_and_wake(&self, event: Win32Event) {
         self.push(event);
         self.wake();
@@ -291,6 +306,7 @@ impl Win32PopupParentHook for ParentHook {
     closing: Cell<bool>,
     destroyed: Cell<bool>,
     a11y_hook: RefCell<Option<Rc<dyn Win32A11yHook>>>,
+    pub(super) drop_target: super::drop_target::PopupDropSlot,
     inbox: Rc<Win32EventInbox>,
 }
 
@@ -309,17 +325,17 @@ impl PopupWindowData {
             closing: Cell::new(false),
             destroyed: Cell::new(false),
             a11y_hook: RefCell::new(None),
+            drop_target: super::drop_target::PopupDropSlot::default(),
             inbox,
         })
     }
 
-    #[doc(hidden)] pub fn mark_closing(&self) {
-        self.closing.set(true);
-    }
-
-    #[doc(hidden)] pub fn is_destroyed(&self) -> bool {
-        self.destroyed.get()
-    }
+    #[doc(hidden)] pub fn mark_closing(&self) { self.closing.set(true); }
+    pub(super) fn is_closing(&self) -> bool { self.closing.get() }
+    #[doc(hidden)] pub fn is_destroyed(&self) -> bool { self.destroyed.get() }
+    pub(super) fn inbox(&self) -> &Win32EventInbox { &self.inbox }
+    #[doc(hidden)] pub fn drop_target_key(&self) -> Option<(isize, u64)> { self.drop_target.key() }
+    #[doc(hidden)] pub fn clear_drop_target(&self) { self.drop_target.clear(); }
 
     #[doc(hidden)] pub fn set_scale(&self, scale: f32) {
         self.scale.set(sanitize_scale_factor(scale));
@@ -607,8 +623,14 @@ fn handle_popup_message(
             Some(0)
         }
 
+        super::drop_target::WM_POPUP_DROP_WAKE => {
+            data.drop_target.on_wake(&data.inbox);
+            Some(0)
+        }
+
         WM_DESTROY => {
             data.destroyed.set(true);
+            data.clear_drop_target();
             if !data.closing.get() {
                 data.inbox
                     .push_and_wake(Win32Event::ExternalHwndDestroyed { id: data.id });
@@ -659,6 +681,7 @@ pub(super) fn create_popup_a11y_adapter(
                 let data = Rc::from_raw(ptr);
                 data.destroyed.set(true);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                data.clear_drop_target();
                 let hook = data.a11y_hook.borrow_mut().take();
                 if let Some(hook) = hook {
                     hook.on_ncdestroy(hwnd as isize);

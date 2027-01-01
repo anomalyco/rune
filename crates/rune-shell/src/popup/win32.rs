@@ -12,12 +12,12 @@
 //! - Full interactive pointer hover/move/click/wheel, grabbed keyboard navigation, Escape, outside
 //!   click, and parent move/minimize/deactivate/close teardown parity with Wayland.
 
+#[doc(hidden)] pub mod drop_target;
 #[doc(hidden)] pub mod geometry;
 #[doc(hidden)] pub mod input;
 #[doc(hidden)] pub mod machine;
 #[doc(hidden)] pub mod surface;
 #[doc(hidden)] pub mod window;
-
 
 use std::rc::Rc;
 
@@ -313,6 +313,7 @@ impl Win32PopupBackend {
         let Some(mut entry) = self.popups.remove(&id) else {
             return;
         };
+        entry.window_data.clear_drop_target();
 
         let already_destroyed = external_destroy || entry.window_data.is_destroyed();
         let begin = if already_destroyed {
@@ -675,6 +676,19 @@ impl PopupBackend for Win32PopupBackend {
         input::create_popup_a11y_adapter(entry.hwnd, &entry.window_data, wake)
     }
 
+    fn set_drop_interest(
+        &mut self,
+        id: PopupId,
+        interest: crate::popup::host::backend::PopupDropInterest,
+        _wake: Option<crate::Waker>,
+    ) {
+        self.apply_drop_interest(id, interest);
+    }
+
+    fn set_drop_feedback(&mut self, id: PopupId, feedback: Option<&crate::el::DropFeedback>) {
+        self.apply_drop_feedback(id, feedback);
+    }
+
     fn destroy(&mut self, id: PopupId) {
         self.teardown_popup(id, false);
     }
@@ -694,23 +708,9 @@ impl PopupBackend for Win32PopupBackend {
                 Win32Event::PointerEnter { id, x, y } => BackendEvent::PointerEnter { id, x, y },
                 Win32Event::PointerMotion { id, x, y } => BackendEvent::PointerMotion { id, x, y },
                 Win32Event::PointerLeave { id } => BackendEvent::PointerLeave { id },
-                Win32Event::PointerButton {
-                    id,
-                    seat,
-                    serial,
-                    button,
-                    pressed,
-                    x,
-                    y,
-                } => BackendEvent::PointerButton {
-                    id,
-                    seat,
-                    serial,
-                    button,
-                    pressed,
-                    x,
-                    y,
-                },
+                Win32Event::PointerButton { id, seat, serial, button, pressed, x, y } => {
+                    BackendEvent::PointerButton { id, seat, serial, button, pressed, x, y }
+                }
                 Win32Event::PointerWheel { id, x, y, wheel } => {
                     BackendEvent::PointerWheel { id, x, y, wheel }
                 }
@@ -742,6 +742,7 @@ impl PopupBackend for Win32PopupBackend {
                     pressed,
                     repeat,
                 })),
+                Win32Event::FileDrop { id, step } => BackendEvent::FileDrop { id, step },
                 Win32Event::OutsidePointerPress => BackendEvent::OutsidePointerPress,
                 Win32Event::ParentMoved => BackendEvent::ParentMoved,
                 Win32Event::ParentMinimized => {
