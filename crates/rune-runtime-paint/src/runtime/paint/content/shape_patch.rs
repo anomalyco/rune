@@ -42,6 +42,7 @@ use super::*;
     #[doc(hidden)] pub gliding: bool,
     #[doc(hidden)] pub pos_gliding: bool,
     #[doc(hidden)] pub trim: Option<rune_motion::Vec2>,
+    #[doc(hidden)] pub node_id: u64,
 }
 
 /// Post-processing applied by `finish_node_paint` to a shape node's emitted instances.
@@ -407,13 +408,23 @@ fn slice_overlaps_clips<T>(slice: &[Instance], items: &[T], clip_of: impl Fn(&T)
         };
         paint::shape::RectSnap::Exact { origin: exact_origin }
     };
-    if let Some(t) = a.trim {
-        let end = t.x + (t.y - t.x) * a.draw;
-        paint::shape::push_shape_culled_with_images(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines, images)
-    } else if a.draw < 1.0 {
-        paint::shape::push_shape_culled_with_images(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines, images)
+    let has_images = images.is_some();
+    let emit = || {
+        if let Some(t) = a.trim {
+            let end = t.x + (t.y - t.x) * a.draw;
+            paint::shape::push_shape_culled_with_images(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines, images)
+        } else if a.draw < 1.0 {
+            paint::shape::push_shape_culled_with_images(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines, images)
+        } else {
+            paint::shape::push_shape_culled_with_images(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines, images)
+        }
+    };
+    if has_images {
+        let (mut flags, deferred) = paint::shape::mask::with_sliver_scope(a.node_id, a.scale_motion != ScaleMotion::Still, emit);
+        flags.deferred_mask = deferred;
+        flags
     } else {
-        paint::shape::push_shape_culled_with_images(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines, images)
+        emit()
     }
 }
 
@@ -431,7 +442,7 @@ impl Default for ShapeEmitArgs {
             direct_turn: None, rigid: [0.0; 2], rigid_shift: [0.0; 2], snaps: false,
             sc: 1.0, stroke_sc: 1.0, o: 1.0, draw: 1.0, clip: [0.0; 4], cull_clip: crate::render::NO_CLIP, fade: [0.0; 4],
             cover_is_none: true, scale_motion: ScaleMotion::Still, still_exact: None,
-            moving_to_one: false, gliding: false, pos_gliding: false, trim: None,
+            moving_to_one: false, gliding: false, pos_gliding: false, trim: None, node_id: 0,
         }
     }
 }

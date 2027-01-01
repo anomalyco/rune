@@ -550,3 +550,91 @@ fn lottie_13901_stroke_mask_reuse_at_027px_large_mask_cache_and_12pt_dot() {
     rt_d12.frame(0.0);
     assert!(rt_d12.instances.iter().any(|i| i.params[1] == rune::render::KIND_IMAGE), "12 pt dot at 2x (24 px) must use AAA mask");
 }
+
+#[test]
+fn changing_sliver_fill_skips_mask_until_outline_settles() {
+    // A fill with a sub-pixel boundary sliver whose outline shifts every frame must not
+    // re-rasterize and re-upload a CPU AAA mask on every frame, while still shapes (first paint,
+    // independent siblings, separate runtimes, and settled outlines) keep the cached AAA mask.
+    fn wave(phase: f32) -> Shape {
+        let y = 33.01 + phase;
+        let pts = [[30.0, y], [4.0, 30.0 + phase], [4.0, 8.0], [56.0, 8.0], [56.0, 36.0 + phase]];
+        Shape::new().fill(pts, Color::WHITE)
+    }
+    let still_badge = {
+        let pts = [[30.0, 25.01], [4.0, 22.0], [4.0, 4.0], [56.0, 4.0], [56.0, 28.0]];
+        Shape::new().fill(pts, Color::WHITE)
+    };
+    let (w, h) = (80u32, 80u32);
+    let mut rt = Runtime::new(
+        (0.0f32, 0.0f32, still_badge),
+        |s: &(f32, f32, Shape), _: &mut Cx<(f32, f32, Shape)>| {
+            el().size(80.0, 80.0)
+                .child(canvas(wave(s.0)).size(80.0, 80.0))
+                .child(canvas(s.2.clone()).size(80.0, 80.0).absolute(0.0, 45.0))
+                .child(el().absolute(s.1, 0.0).size(2.0, 2.0).fill(Color::WHITE))
+        },
+        (80.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    let imgs = |rt: &Runtime<(f32, f32, Shape)>| -> Vec<rune::render::Instance> {
+        rt.instances.iter().copied().filter(|i| i.params[1] == rune::render::KIND_IMAGE).collect()
+    };
+
+    // Frame 1: both the initial fill and the static sibling badge use AAA masks.
+    rt.frame(0.0);
+    let f1 = imgs(&rt);
+    assert_eq!(f1.len(), 2, "first paint should mask both sliver fills");
+    let badge_slot = (f1[1].params[0], f1[1].uv);
+
+    // Frames 2..=6: outline changes every frame -> waving fill draws as triangles (no new mask),
+    // while the static sibling keeps reusing its exact cached atlas slot.
+    let gpu = Gpu::test_headless();
+    for step in 1..=5 {
+        rt.update(|s, _| s.0 = step as f32 * 0.7);
+        rt.frame(1.0 / 60.0);
+        let cur = imgs(&rt);
+        assert_eq!(cur.len(), 1, "step {step}: changing sliver fill must stay on triangles");
+        assert_eq!((cur[0].params[0], cur[0].uv), badge_slot, "step {step}: static sibling reuses mask");
+        assert!(
+            rt.instances.iter().any(|i| i.params[1] == rune::render::KIND_TRIANGLE),
+            "step {step}: changing sliver fill must emit triangles"
+        );
+        if step == 3 {
+            let cpu = render_cpu_buf(&rt, w, h);
+            assert_eq!(cpu[((20 * w + 30) * 4 + 3) as usize], 255, "cpu: waving fill interior rendered");
+            if let Some(ref g) = gpu {
+                let gbuf = render_gpu_buf(g, &mut rt, w, h);
+                assert_eq!(gbuf[((20 * w + 30) * 4 + 3) as usize], 255, "gpu: waving fill interior rendered");
+            }
+        }
+    }
+
+    // Frame 7: outline stops changing (only unrelated sibling moves) -> promotes back to AAA mask
+    // without tripping PaintKeep's debug consistency check.
+    rt.update(|s, _| s.1 = 4.0);
+    rt.frame(1.0 / 60.0);
+    let f7 = imgs(&rt);
+    assert_eq!(f7.len(), 2, "settled sliver fill must promote back to AAA mask");
+    let settled_slot = (f7[0].params[0], f7[0].uv);
+
+    // Frame 8: stays still -> reuses the same cached atlas slot.
+    rt.update(|s, _| s.1 = 8.0);
+    rt.frame(1.0 / 60.0);
+    let f8 = imgs(&rt);
+    assert_eq!(f8.len(), 2);
+    assert_eq!((f8[0].params[0], f8[0].uv), settled_slot, "settled sliver fill must reuse cached mask");
+
+    // A separate Runtime on the same thread is isolated and still masks on its first frame.
+    let mut rt_other = Runtime::new(
+        wave(9.3),
+        |s: &Shape, _: &mut Cx<Shape>| el().size(80.0, 80.0).child(canvas(s.clone()).size(80.0, 80.0)),
+        (80.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt_other.frame(0.0);
+    assert!(
+        rt_other.instances.iter().any(|i| i.params[1] == rune::render::KIND_IMAGE),
+        "independent Runtime must still mask a sliver fill on its first frame"
+    );
+}
