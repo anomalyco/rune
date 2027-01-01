@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune::render::unpack_fade;
 use rune::runtime::ElementInfo;
-use rune::{Color, Cx, Drag, El, Env, Key, KeyEvent, Mods, Phase, Runtime, Tx, col, el};
+use rune::{Color, Cx, Drag, El, Env, Key, KeyEvent, Mods, Phase, Runtime, ScrollBars, Tx, col, el};
 
 use super::super::{PaneState, Reorder, SidebarToggle, SplitView};
 use super::{INSET, ROW_HEIGHT, RowStatus, Sidebar, SidebarRow, SidebarSection};
-use crate::{FileNode, FileTree, Kit, Tree, TreeItem, TreeModel};
+use crate::{FileNode, FileTree, Kit, ScrollBarStyle, Tree, TreeItem, TreeModel};
 
 fn sample_files(count: usize) -> TreeModel<FileNode<()>> {
     let entries = (0..count).map(|i| (format!("file_{i:02}.rs"), ()));
@@ -810,4 +810,143 @@ fn collapsible_sidebar_section_header_centers_title_vertically() {
         header.rect,
         title.rect,
     );
+}
+
+#[derive(Clone, Copy)]
+enum SidebarBarMode {
+    Default,
+    Kit,
+    DisabledAfterStyled,
+    CustomWidth(f32),
+}
+
+#[derive(Clone, Copy)]
+enum SidebarBarBody {
+    Items,
+    Virtual,
+    Custom,
+}
+
+struct SidebarBarApp {
+    mode: SidebarBarMode,
+    body: SidebarBarBody,
+    count: usize,
+}
+
+fn sidebar_bar_view(s: &SidebarBarApp, _: &mut Cx<SidebarBarApp>) -> El {
+    let k = Kit::neutral(true);
+    let mut sb = Sidebar::new()
+        .label("Sessions")
+        .header(el().key("hdr").w_full().h(24.0))
+        .footer(el().key("ftr").w_full().h(20.0));
+    sb = match s.mode {
+        SidebarBarMode::Default => sb,
+        SidebarBarMode::Kit => sb.scroll_bar(true),
+        SidebarBarMode::DisabledAfterStyled => {
+            sb.scroll_bar_styled(ScrollBarStyle::from_kit(&k).width(8.0)).scroll_bar(false)
+        }
+        SidebarBarMode::CustomWidth(w) => sb.scroll_bar_styled(ScrollBarStyle::from_kit(&k).width(w)),
+    };
+    sb = match s.body {
+        SidebarBarBody::Items => {
+            let rows = (0..s.count).map(|i| SidebarRow::new(format!("Row {i}")).build(&k).key(format!("r-{i}")));
+            sb.section(SidebarSection::new("All").key("sec-all").rows(rows))
+        }
+        SidebarBarBody::Virtual => {
+            let k_row = k.clone();
+            sb.virtual_rows::<SidebarBarApp>(
+                s.count,
+                |_, i| Cow::Owned(format!("vr-{i}")),
+                move |_, i| SidebarRow::new(format!("Row {i}")).build(&k_row),
+            )
+        }
+        SidebarBarBody::Custom => sb.body(el().key("custom-body")),
+    };
+    col().size(240.0, 200.0).child(sb.build(&k))
+}
+
+#[test]
+fn sidebar_scroll_bar_off_by_default_disabled_and_omitted_for_custom_body() {
+    for mode in [SidebarBarMode::Default, SidebarBarMode::DisabledAfterStyled] {
+        let mut rt = Runtime::new(
+            SidebarBarApp { mode, body: SidebarBarBody::Items, count: 40 },
+            sidebar_bar_view,
+            (240.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_scroll_bars(ScrollBars::Always);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        assert!(find_el(&els, "sidebar-scroll").is_some());
+        assert!(find_el(&els, "sidebar-scroll-scroll-area").is_none());
+        assert!(find_el(&els, "scroll-bar").is_none());
+        assert!(find_el(&els, "thumb").is_none());
+    }
+
+    let mut rt = Runtime::new(
+        SidebarBarApp { mode: SidebarBarMode::Kit, body: SidebarBarBody::Custom, count: 0 },
+        sidebar_bar_view,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_scroll_bars(ScrollBars::Always);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let els = rt.elements();
+    assert!(find_el(&els, "sidebar-body").is_some());
+    assert!(find_el(&els, "sidebar-scroll").is_none());
+    assert!(find_el(&els, "scroll-bar").is_none());
+    assert!(find_el(&els, "thumb").is_none());
+}
+
+#[test]
+fn sidebar_scroll_bar_mounts_styles_and_drags_for_items_and_virtual_rows() {
+    for body in [SidebarBarBody::Items, SidebarBarBody::Virtual] {
+        let mut rt = Runtime::new(
+            SidebarBarApp { mode: SidebarBarMode::Kit, body, count: 40 },
+            sidebar_bar_view,
+            (240.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_scroll_bars(ScrollBars::Always);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        let header = expect_el(&els, "sidebar-header").rect;
+        let footer = expect_el(&els, "sidebar-footer").rect;
+        let scroll = expect_el(&els, "sidebar-scroll").rect;
+        let bar = expect_el(&els, "scroll-bar");
+        let thumb = expect_el(&els, "thumb").rect;
+        assert!(find_el(&els, "sidebar-list").is_some());
+        let expected_h = footer[1] - (header[1] + header[3]);
+        assert!((scroll[1] - (header[1] + header[3])).abs() < 0.5, "scroll={scroll:?} header={header:?}");
+        assert!((scroll[3] - expected_h).abs() < 0.5, "scroll={scroll:?} expected_h={expected_h}");
+        assert!(bar.rect[0] > 200.0 && bar.opacity > 0.5, "bar={:?} opacity={}", bar.rect, bar.opacity);
+        assert!(thumb[3] >= 20.0 && thumb[3] < scroll[3], "thumb={thumb:?} scroll={scroll:?}");
+
+        let x = thumb[0] + thumb[2] * 0.5;
+        let y0 = thumb[1] + thumb[3] * 0.5;
+        rt.pointer_move(x, y0);
+        rt.pointer_down(x, y0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(x, y0 + 40.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x, y0 + 40.0);
+        rt.frame(1.0 / 60.0);
+        let moved = expect_el(&rt.elements(), "thumb").rect;
+        assert!(moved[1] > thumb[1] + 20.0, "thumb did not move down: {thumb:?} -> {moved:?}");
+    }
+
+    let mut rt = Runtime::new(
+        SidebarBarApp { mode: SidebarBarMode::CustomWidth(9.0), body: SidebarBarBody::Items, count: 40 },
+        sidebar_bar_view,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_scroll_bars(ScrollBars::Always);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let thumb = expect_el(&rt.elements(), "thumb").rect;
+    assert!((thumb[2] - 9.0).abs() < 0.5, "custom thumb width 9pt: {thumb:?}");
 }
