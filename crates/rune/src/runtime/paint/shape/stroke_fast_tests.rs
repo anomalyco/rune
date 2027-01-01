@@ -123,7 +123,8 @@ fn translucent_1024_segment_polyline_matches_direct_expand_and_does_not_double_b
     );
     rt.frame(0.0);
     assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count(), 0);
-    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Triangle)));
+    // Expanded strokes with sub-pixel boundary slivers route through the cached AAA mask (Image).
+    assert!(rt.instances.iter().any(|i| matches!(i.kind(), Some(crate::render::Kind::Triangle | crate::render::Kind::Image))));
 
     let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (280, 48), rt.clear_color());
     let mut buf = vec![0u8; 280 * 48 * 4];

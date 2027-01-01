@@ -8,7 +8,7 @@ use std::cell::{RefCell, RefMut};
 use super::*;
 use crate::shape::{Gradient, GradientKind};
 
-use mesh::{emit_solid_mesh, push_linear, push_radial};
+use mesh::{emit_solid_mesh, push_linear, push_radial_focal};
 
 #[doc(hidden)] pub const MAX_LINEAR_CUTS: usize = 256;
 #[doc(hidden)] pub const MAX_RADIAL_RINGS: usize = 40;
@@ -283,7 +283,7 @@ impl PremulStops {
             let span = (dx.abs() * bw + dy.abs() * bh).max(1e-3);
             [dx / span, dy / span, 0.0, 0.0]
         }
-        GradientKind::Radial { center, radius, rotation } if rotation.abs() <= 1e-6 => {
+        GradientKind::Radial { center, radius, rotation } if rotation.abs() <= 1e-6 && gradient.focal().is_none() => {
             let cx = (origin[0] - x0) + center[0] * k[0];
             let cy = (origin[1] - y0) + center[1] * k[1];
             let rx = (radius[0] * k[0]).max(1e-3);
@@ -393,7 +393,8 @@ impl PremulStops {
                 let v_end = at([center[0] - radius[1] * rs, center[1] + radius[1] * rc]);
                 let u_px = [u_end[0] - center_px[0], u_end[1] - center_px[1]];
                 let v_px = [v_end[0] - center_px[0], v_end[1] - center_px[1]];
-                push_radial(out, scratch, tris, center_px, u_px, v_px, stops, clip, packed_fade);
+                let focal_px = gradient.focal().map(at);
+                push_radial_focal(out, scratch, tris, center_px, focal_px, u_px, v_px, stops, clip, packed_fade);
             }
         }
     });

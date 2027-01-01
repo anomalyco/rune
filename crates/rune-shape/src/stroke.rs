@@ -19,7 +19,7 @@ use contours::expand_piece_contours;
 use dash::normalize_dash_array;
 #[cfg(test)]
 pub(crate) use expand::ExpandMode;
-use expand::{expand_opaque_dashed_stroke_into_impl, expand_stroke_into_impl};
+use expand::{expand_opaque_dashed_stroke_into_impl, expand_stroke_contours_impl, expand_stroke_into_impl};
 
 use rune_core::color::Color;
 
@@ -301,6 +301,18 @@ pub fn expand_stroke(points: &[[f32; 2]], closed: bool, width: f32, style: &Stro
     let mut tris = Vec::new();
     expand_stroke_into(points, closed, width, style, &mut verts, &mut tris);
     (verts, tris)
+}
+
+/// Expands a polyline stroke into positive-winding `NonZero` outline contours without
+/// triangulating, in the caller's coordinate space.
+#[doc(hidden)]
+pub fn expand_stroke_contours(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+) -> Vec<Vec<[f32; 2]>> {
+    expand_stroke_contours_impl(points, closed, width, style)
 }
 
 /// Expands a polyline stroke directly into caller-owned vertex and triangle buffers, reusing

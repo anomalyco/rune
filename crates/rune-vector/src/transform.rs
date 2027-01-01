@@ -160,6 +160,33 @@ impl Affine2 {
         if det.is_finite() { det.abs().sqrt() } else { 0.0 }
     }
 
+    /// True when the linear part preserves angles and scales all directions equally (within 0.1%).
+    #[inline]
+    pub(crate) fn is_isotropic(self) -> bool {
+        let [a, b, c, d, _, _] = self.0;
+        let l0 = a * a + b * b;
+        let l1 = c * c + d * d;
+        let dot = a * c + b * d;
+        let trace = l0 + l1;
+        if !trace.is_finite() || trace <= DET_EPS {
+            return true;
+        }
+        (l0 - l1).abs() <= 2e-3 * trace && dot.abs() <= 1e-3 * trace
+    }
+
+    /// Largest singular value of the 2×2 linear part (for scale-aware curve flattening).
+    #[inline]
+    pub(crate) fn max_scale(self) -> f32 {
+        let [a, b, c, d, _, _] = self.0;
+        let l0 = a * a + b * b;
+        let l1 = c * c + d * d;
+        let dot = a * c + b * d;
+        let trace = l0 + l1;
+        let disc = (l0 - l1).hypot(2.0 * dot);
+        let s2 = 0.5 * (trace + disc);
+        if s2.is_finite() && s2 > 0.0 { s2.sqrt() } else { 0.0 }
+    }
+
     /// Returns the raw column-major `[a, b, c, d, tx, ty]` array.
     #[inline]
     pub const fn as_array(self) -> [f32; 6] {

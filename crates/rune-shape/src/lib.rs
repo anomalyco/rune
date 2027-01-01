@@ -44,13 +44,16 @@ pub use stroke::{
 pub use stroke::{
     clear_stroke_scratch, expand_opaque_dashed_stroke_clipped_into,
     expand_opaque_dashed_stroke_into, expand_stroke, expand_stroke_clipped_into,
-    expand_stroke_into, trim_stroke_scratch,
+    expand_stroke_contours, expand_stroke_into, trim_stroke_scratch,
 };
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
 pub use triangulate::{triangulate, triangulate_compound, triangulate_compound_in_bounds};
 
+use std::sync::Arc;
+
+use rune_core::BlendMode;
 use rune_core::color::Color;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -93,6 +96,15 @@ pub struct TrisOp {
 
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
+pub struct ImageOp {
+    pub bytes: Arc<[u8]>,
+    pub size: [f32; 2],
+    pub transform: [f32; 6],
+    pub opacity: f32,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Stroke { points: Vec<[f32; 2]>, closed: bool, width: f32, cap: LineCap, color: Color },
     Segment { a: [f32; 2], b: [f32; 2], width: f32, cap: LineCap, color: Color },
@@ -111,8 +123,14 @@ pub enum Op {
     RectGradient { rect: [f32; 4], radii: [f32; 4], gradient: u32 },
     /// Opens an isolated opacity group so overlapping child ops blend once at `opacity`.
     BeginGroup { opacity: f32 },
-    /// Closes the innermost [`Self::BeginGroup`] scope.
+    /// Opens an isolated layer with explicit blend mode and Gaussian blur sigma (shape units).
+    BeginLayer { opacity: f32, blend: BlendMode, blur: f32, isolated: bool },
+    /// Fills the innermost open layer's destination/scope bounds with `color` under `blend`.
+    FillLayer { color: Color, blend: BlendMode },
+    /// Closes the innermost [`Self::BeginGroup`] or [`Self::BeginLayer`] scope.
     EndGroup,
+    /// Draws an embedded encoded raster image transformed by a column-major 2×3 affine.
+    Image(Box<ImageOp>),
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -533,7 +551,8 @@ impl Shape {
                 Op::Tris(tris) => std::mem::size_of::<TrisOp>()
                     .saturating_add(vec_bytes(tris.points.capacity(), std::mem::size_of::<[f32; 2]>()))
                     .saturating_add(vec_bytes(tris.colors.capacity(), std::mem::size_of::<Color>())),
-                Op::Segment { .. } | Op::Hidden | Op::Rect { .. } | Op::RectGradient { .. } | Op::BeginGroup { .. } | Op::EndGroup => 0,
+                Op::Image(_) => std::mem::size_of::<ImageOp>(),
+                Op::Segment { .. } | Op::Hidden | Op::Rect { .. } | Op::RectGradient { .. } | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup => 0,
             };
             bytes = bytes.saturating_add(op_bytes);
         }
@@ -546,7 +565,7 @@ impl Shape {
     #[doc(hidden)]
     pub fn overlaps(&self) -> bool {
         let pieces = |op: &Op| match op {
-            Op::Hidden | Op::BeginGroup { .. } | Op::EndGroup => 0,
+            Op::Hidden | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup => 0,
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
             Op::Segment { .. }
             | Op::StrokeStyled(..)
@@ -560,7 +579,8 @@ impl Shape {
             | Op::FillGradient { .. }
             | Op::FillCompoundGradient { .. }
             | Op::FillAreaGradient { .. }
-            | Op::RectGradient { .. } => 1,
+            | Op::RectGradient { .. }
+            | Op::Image(..) => 1,
         };
         self.ops.iter().map(pieces).sum::<usize>() > 1
     }
@@ -663,6 +683,8 @@ impl Shape {
                 }
                 Op::Hidden => ops.push(Op::Hidden),
                 Op::BeginGroup { opacity } => ops.push(Op::BeginGroup { opacity: *opacity }),
+                Op::BeginLayer { opacity, blend, blur, isolated } => ops.push(Op::BeginLayer { opacity: *opacity, blend: *blend, blur: *blur, isolated: *isolated }),
+                Op::FillLayer { color, blend } => ops.push(Op::FillLayer { color: *color, blend: *blend }),
                 Op::EndGroup => ops.push(Op::EndGroup),
                 _ => {
                     let a = fill_fade(total, done, at, t);
@@ -684,7 +706,8 @@ impl Shape {
                         | Op::RectGradient { gradient, .. } => {
                             *gradient = push_gradient_into(&mut gradients, self.gradient(*gradient).with_alpha(a));
                         }
-                        Op::Stroke { .. } | Op::StrokeStyled(..) | Op::Segment { .. } | Op::Hidden | Op::BeginGroup { .. } | Op::EndGroup => unreachable!(),
+                        Op::Image(img) => img.opacity *= a,
+                        Op::Stroke { .. } | Op::StrokeStyled(..) | Op::Segment { .. } | Op::Hidden | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup => unreachable!(),
                     }
                     ops.push(next);
                 }

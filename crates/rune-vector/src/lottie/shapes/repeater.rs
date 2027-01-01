@@ -6,7 +6,7 @@ use super::super::anim::{
 };
 use super::super::compose::parse_transform;
 use super::super::limits::LottieError;
-use super::super::parse::{JsonObj, field_obj, obj_get};
+use super::super::parse::{JsonObj, field_i64, field_obj, obj_get};
 use super::compound::lift_group_geoms;
 use super::{GeomEntry, fill_copy_cost, geom_cost, stroke_copy_cost};
 use crate::item::VectorGeometry;
@@ -164,6 +164,11 @@ pub(super) fn apply_repeater(
             g.push(n.clone());
         }
         out.push(VectorNode::Group(g));
+    }
+    // Bodymovin `m: 1` ("Above", default) draws each subsequent copy underneath the one before;
+    // `m: 2` ("Below") draws each subsequent copy on top.
+    if field_i64(rp, "m").unwrap_or(1) == 1 {
+        out.reverse();
     }
     Ok(out)
 }

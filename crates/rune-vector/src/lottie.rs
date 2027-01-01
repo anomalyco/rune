@@ -4,6 +4,11 @@
 //! Lowering Lottie compositions directly into retained [`VectorScene`] graphs preserves
 //! resolution-independent GPU rendering on native and `wasm32`, flat-hold idle sleep,
 //! deterministic headless stepping, and strict bounded parse limits against hostile JSON.
+//!
+//! Supported layer effects (`ef`): Fill (`21`), Drop Shadow (`25`), Set Matte (`28`), Gaussian
+//! Blur (`29`), and Transform (`35`). Pixel-shader-only effects (Tint `20`, Stroke `22`, Tritone
+//! `23`, Levels `24`), luma track mattes (`tt: 3`/`4`), text layers (`ty: 5`), and JavaScript
+//! expressions (`x`) are unsupported and record a deduplicated [`LottieWarning`].
 
 #[cfg(feature = "json")]
 mod anim;
@@ -84,3 +89,7 @@ mod budget_tests;
 #[cfg(all(test, feature = "json"))]
 #[path = "lottie/parity_tests.rs"]
 mod parity_tests;
+
+#[cfg(all(test, feature = "json"))]
+#[path = "lottie/parity2_tests.rs"]
+mod parity2_tests;

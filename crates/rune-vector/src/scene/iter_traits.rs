@@ -16,6 +16,7 @@ fn clone_group_shell(g: &VectorGroup) -> VectorGroup {
         clip: g.clip.clone(),
         matte: g.matte.clone(),
         children: Vec::with_capacity(g.children.len()),
+        ext: g.ext.clone(),
     }
 }
 
@@ -93,6 +94,7 @@ impl PartialEq for VectorGroup {
                 || a.time_range != b.time_range
                 || a.clip != b.clip
                 || a.matte != b.matte
+                || a.ext != b.ext
                 || a.children.len() != b.children.len()
             {
                 return false;
