@@ -26,6 +26,7 @@ pub(crate) struct OwnedDoc {
     pub(crate) doc: XmlDoc,
     pub(crate) sheet: Stylesheet,
     pub(crate) defs: DefsTable,
+    pub(crate) root_vp: [f32; 2],
 }
 
 impl OwnedDoc {
@@ -33,6 +34,7 @@ impl OwnedDoc {
         self.doc.clear();
         self.sheet = Stylesheet::default();
         self.defs.clear(spare_id_keys, max_spare_keys);
+        self.root_vp = [0.0, 0.0];
     }
 
     pub(crate) fn clear_and_cap(
@@ -44,6 +46,7 @@ impl OwnedDoc {
         max_map_entries: usize,
     ) -> bool {
         self.sheet = Stylesheet::default();
+        self.root_vp = [0.0, 0.0];
         let kept_doc = self.doc.clear_and_cap(max_bytes, max_entries);
         let kept_defs = self
             .defs
@@ -130,7 +133,6 @@ pub(crate) struct PendingPattern {
     pub(crate) content_node: NodeId,
     pub(crate) content_tf: Transform,
     pub(crate) tile_vp: [f32; 2],
-    pub(crate) current_color: [u8; 4],
 }
 
 /// Prepared `<mask>` level metadata scheduled on `CompileEngine`'s explicit worklist.
@@ -185,6 +187,7 @@ pub(crate) fn parse_sub_svg_doc(
         dst.defs
             .populate_from(&dst.doc, spare_id_keys, MAX_SPARE_ID_KEYS);
         let vp = vb.map_or(intrinsic, |v| [v.w, v.h]);
+        dst.root_vp = vp;
         Ok((intrinsic, root_vb_tf, vp))
     })();
 
@@ -293,7 +296,6 @@ pub(crate) fn resolve_paint_nonrecursive(
                         content_node: meta.content_node,
                         content_tf,
                         tile_vp: [rw, rh],
-                        current_color,
                     };
                     Ok((Some(Paint::Pattern(Box::new(plan))), Some(pending)))
                 }

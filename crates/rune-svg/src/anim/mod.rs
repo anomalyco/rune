@@ -606,6 +606,7 @@ impl CompiledSvg {
             doc: (*anim.doc).clone(),
             sheet: (*anim.sheet).clone(),
             defs: (*anim.defs).clone(),
+            root_vp: self.viewport_size,
         };
         let mut budget = anim.base_budget.clone();
         let mut guard = SvgCompileScratchGuard::checkout();

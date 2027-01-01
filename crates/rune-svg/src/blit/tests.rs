@@ -758,7 +758,7 @@ fn mask_bounds_pattern_bbox_and_decoded_image_budget_guards() {
     let doc = XmlDoc::parse(xml, &mut budget).unwrap();
     let sheet = Stylesheet::from_doc(&doc, &mut budget).unwrap();
     let defs = DefsTable::build(&doc);
-    let owned = OwnedDoc { doc, sheet, defs };
+    let owned = OwnedDoc { doc, sheet, defs, root_vp: [8.0, 8.0] };
     let mut guard = ResourceGuard::new();
     let bbox = Some([0.0, 0.0, 8.0, 8.0]);
     for (id, ob, fs) in [("obb", None, 12.0), ("bad", None, 1e30), ("ow", bbox, 12.0), ("oh", bbox, 12.0), ("ox", bbox, 12.0)] {

@@ -273,6 +273,7 @@ pub(super) fn compile_doc(
     };
     let root_vb_tf = vb.map_or(Transform::IDENTITY, |v| view_box_transform(v, 0.0, 0.0, intrinsic[0], intrinsic[1], par));
     let viewport_size = vb.map_or(intrinsic, |v| [v.w, v.h]);
+    owned.root_vp = viewport_size;
     #[cfg(feature = "animated")]
     let anim = match crate::anim::maybe_build_animated_doc(&owned, viewport_size, options, budget) {
         Ok(a) => a,

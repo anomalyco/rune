@@ -607,7 +607,6 @@ impl CompileEngine {
                     ctm: full_tf,
                     clip,
                     vp: marker_vp,
-                    color: style.color,
                     sub_depth,
                 });
             }
@@ -663,42 +662,27 @@ impl CompileEngine {
         doc_idx: usize,
         pat: PendingPattern,
         sub_depth: usize,
+        options: &SvgOptions,
         budget: &mut CompileBudget,
     ) -> Result<(), SvgError> {
         if !self.guard.enter(doc_idx, pat.pattern_node, budget)? {
             return Ok(());
         }
         self.push_sink();
-        let saved_anc = std::mem::replace(
-            &mut self.ancestors,
-            ancestor_chain(&self.docs[doc_idx].doc, pat.content_node),
-        );
-        let saved_use = std::mem::take(&mut self.use_cycle);
-        self.tasks.push(WalkTask::RestoreContext {
-            ancestors: saved_anc,
-            use_cycle: saved_use,
-        });
+        self.switch_context(doc_idx, pat.content_node);
         self.tasks.push(WalkTask::FinishPattern {
             target_sink_idx,
             cmd_idx,
             is_stroke,
         });
-        if let Some(last_child) = self.docs[doc_idx].doc.node(pat.content_node).last_child {
-            let ctx = ChildCtx {
-                doc_idx,
-                ctm: pat.content_tf,
-                vp: pat.tile_vp,
-                xml_depth: 1,
-                sub_depth,
-            };
-            self.push_children(
-                last_child,
-                ctx,
-                Rc::new(InheritedStyle::root(pat.current_color)),
-                None,
-            );
-        }
-        Ok(())
+        let ctx = ChildCtx {
+            doc_idx,
+            ctm: pat.content_tf,
+            vp: pat.tile_vp,
+            xml_depth: 1,
+            sub_depth,
+        };
+        self.push_isolated_children(pat.content_node, ctx, options, budget)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -708,7 +692,6 @@ impl CompileEngine {
         push_cmd_idx: usize,
         doc_idx: usize,
         vp: [f32; 2],
-        current_color: [u8; 4],
         sub_depth: usize,
         pending: PendingFeImage,
         options: &SvgOptions,
@@ -736,13 +719,15 @@ impl CompileEngine {
                     prim_idx,
                     pop_guard: true,
                 });
+                let (style, parent_local) =
+                    self.resolve_ancestor_style(doc_idx, vp, options, budget)?;
                 self.tasks.push(WalkTask::Enter {
                     doc_idx,
                     node: target,
                     ctm: Transform::IDENTITY,
                     vp,
-                    style: Rc::new(InheritedStyle::root(current_color)),
-                    parent_local: None,
+                    style: Rc::new(style),
+                    parent_local,
                     xml_depth: 1,
                     sub_depth,
                     use_target: None,

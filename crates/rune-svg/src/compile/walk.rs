@@ -84,7 +84,6 @@ pub(super) struct MaskTarget {
     pub(super) owner_bbox: Option<[f32; 4]>,
     pub(super) vp: [f32; 2],
     pub(super) font_size: f32,
-    pub(super) current_color: [u8; 4],
     pub(super) sub_depth: usize,
 }
 
@@ -119,7 +118,6 @@ pub(super) enum WalkTask {
         ctm: Transform,
         clip: Option<([f32; 4], Transform)>,
         vp: [f32; 2],
-        color: [u8; 4],
         sub_depth: usize,
     },
     StartPattern {
@@ -145,7 +143,6 @@ pub(super) enum WalkTask {
         doc_idx: usize,
         filter_node: Option<NodeId>,
         vp: [f32; 2],
-        current_color: [u8; 4],
         sub_depth: usize,
         pending_images: Vec<PendingFeImage>,
     },
@@ -154,7 +151,6 @@ pub(super) enum WalkTask {
         push_cmd_idx: usize,
         doc_idx: usize,
         vp: [f32; 2],
-        current_color: [u8; 4],
         sub_depth: usize,
         pending: PendingFeImage,
     },
@@ -207,7 +203,7 @@ pub(crate) fn compile_tree_with_anim(
 }
 
 fn compile_tree_inner(
-    root_doc: OwnedDoc,
+    mut root_doc: OwnedDoc,
     scratch: &mut SvgCompileScratch,
     initial_ctm: Transform,
     initial_vp: [f32; 2],
@@ -216,6 +212,7 @@ fn compile_tree_inner(
     #[cfg(feature = "animated")] anim_snap: Option<crate::anim::AnimSnapshot>,
 ) -> Result<(Vec<DrawCmd>, bool), SvgError> {
     let root_node = root_doc.doc.root;
+    root_doc.root_vp = initial_vp;
     let mut docs = std::mem::take(&mut scratch.docs);
     docs.clear();
     docs.push(root_doc);
@@ -606,7 +603,6 @@ impl CompileEngine {
                 doc_idx: layer.doc_idx,
                 filter_node: guarded_filter,
                 vp: layer.vp,
-                current_color: layer.current_color,
                 sub_depth: layer.sub_depth,
                 pending_images: pending_fe_imgs,
             });
@@ -621,7 +617,6 @@ impl CompileEngine {
                     owner_bbox: layer.bbox_local,
                     vp: layer.vp,
                     font_size: layer.font_size,
-                    current_color: layer.current_color,
                     sub_depth: layer.sub_depth,
                 },
                 mask_id,

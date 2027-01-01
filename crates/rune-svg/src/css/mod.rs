@@ -276,7 +276,7 @@ impl<'a> ResolvedProps<'a> {
     }
 
     #[inline]
-    fn with_scratch(scratch: CssScratch) -> Self {
+    pub(crate) fn with_scratch(scratch: CssScratch) -> Self {
         Self {
             mask: 0,
             vals: [PropVal::Borrowed(""); PropId::COUNT],
