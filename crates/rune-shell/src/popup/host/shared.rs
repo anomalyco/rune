@@ -172,7 +172,7 @@ impl PopupHost {
                 }
                 shared.revision
             };
-            let (dark, srgb, mult) = (self.system_dark, self.srgb_blend, self.trackpad_scroll_multiplier);
+            let (dark, srgb, env) = (self.system_dark, self.srgb_blend, self.child_core_env());
             let default_scale = self.scale_factor;
             let bleed = self.effective_shadow_insets(id);
             let clipboard = &self.clipboard;
@@ -180,7 +180,7 @@ impl PopupHost {
                 let scale = entry.effective_scale(default_scale);
                 let size = entry.surface_size(bleed);
                 let mut content = PopupContent::new_shared(view, size, scale, dark, srgb, rev);
-                content.core_mut().set_trackpad_scroll_multiplier(mult);
+                env.apply(content.core_mut());
                 clipboard.configure(&mut content);
                 entry.content = Some(Box::new(content));
                 entry.frame_wait.on_new_work();
@@ -388,18 +388,45 @@ impl PopupHost {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sync_parent_system_settings(
+        &mut self,
+        settings: crate::runtime::api::shared_popup::SharedPopupSystemSettings,
+    ) -> bool {
+        if self.system_settings == Some(settings) {
+            return false;
+        }
+        self.system_settings = Some(settings);
+        let mut any_dirtied = false;
+        for entry in self.entries.values_mut() {
+            if let Some(content) = entry.content.as_deref_mut()
+                && settings.apply(content.core_mut())
+            {
+                content.mark_dirty();
+                entry.frame_wait.on_new_work();
+                any_dirtied = true;
+            }
+        }
+        if any_dirtied {
+            self.reset_frame_retry();
+        }
+        any_dirtied
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn sync_parent_headless_env(
         &mut self,
         parent_clock: f64,
         parent_clipboard: Option<&crate::clipboard::MemoryClipboard>,
         parent_trackpad_scroll_multiplier: f32,
-    ) {
+        parent_system_settings: crate::runtime::api::shared_popup::SharedPopupSystemSettings,
+    ) -> bool {
         self.adopt_headless_viewport_if_unbound();
         if self.is_simulated() {
             self.clock.sync_parent_clock(parent_clock);
         }
         self.sync_parent_memory_clipboard(parent_clipboard);
         self.set_trackpad_scroll_multiplier(parent_trackpad_scroll_multiplier);
+        self.sync_parent_system_settings(parent_system_settings)
     }
 
     pub(super) fn shared_popup_a11y_focused(&self, id: PopupId, os_focused: bool) -> bool {
