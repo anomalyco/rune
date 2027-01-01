@@ -204,6 +204,7 @@ impl OverlayCore {
                 let was_focused = app.rt().window_has_focus();
                 app.driver(|rt, app| rt.window_focus_keep_hover(app, focused));
                 if !focused {
+                    self.clear_a11y_focus();
                     self.finish_blur(app, was_focused, true);
                     if self.options.keys.takes_keys() {
                         self.ime.clear();

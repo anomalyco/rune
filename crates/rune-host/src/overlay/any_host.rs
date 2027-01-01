@@ -4,45 +4,14 @@
 use super::*;
 use crate::window::DriverBridge;
 
+#[path = "any_host/a11y.rs"]
+pub(super) mod a11y;
 #[path = "pacing.rs"]
 mod pacing;
 #[path = "any_host/window_event.rs"]
 mod window_event;
 
 impl OverlayCore {
-    /// Answers what assistive clients asked of the overlay and sends its tree's changes. An
-    /// action draws the frame that runs it.
-    fn a11y_turn(&mut self, rt: &mut RuntimeCore) -> bool {
-        if crate::a11y::env_a11y_disabled() {
-            return false;
-        }
-        #[cfg(target_os = "windows")]
-        let adapter = self.surface.live_mut().and_then(|l| l.a11y.as_mut()).or_else(|| self.cpu.as_mut().and_then(|c| c.a11y.as_mut()));
-        #[cfg(not(target_os = "windows"))]
-        let adapter = self.surface.live_mut().and_then(|l| l.a11y.as_mut());
-        let Some(adapter) = adapter else { return false };
-        let sr_queued = Self::refresh_screen_reader_if_woken(
-            self.presence.shown(),
-            self.a11y_woken.as_deref(),
-            rt,
-            crate::a11y_host::system_screen_reader_active,
-        );
-        let queued = adapter.service_paced_core(rt, self.name) || sr_queued;
-        if queued {
-            self.dirty = true;
-            self.idle = false;
-            self.release_frame_hold();
-        }
-        queued
-    }
-
-    fn a11y_deadline(&self) -> Option<Instant> {
-        let a = self.surface.live().and_then(|l| l.a11y.as_ref());
-        #[cfg(target_os = "windows")]
-        let a = a.or_else(|| self.cpu.as_ref().and_then(|c| c.a11y.as_ref()));
-        a.and_then(crate::a11y_host::Adapter::sync_deadline)
-    }
-
     /// Releases host-side pointer and drag-position ownership on blur. When already unfocused,
     /// cancels any stale pointer interaction or held button and calls `keys_lost` before flushing
     /// deferred input and cursor state.
@@ -67,6 +36,7 @@ impl OverlayCore {
         let was_focused = app.rt().window_has_focus();
         app.window_focus(focused);
         if !focused {
+            self.clear_a11y_focus();
             self.finish_blur(app, was_focused, false);
             self.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
                 | winit::keyboard::ModifiersState::NUM_LOCK
@@ -236,6 +206,7 @@ impl AnyHost for OverlayHost {
             self.core.clear_raw_handles();
             let _ = self.core.surface.take_live();
             let _ = self.core.surface.take_parked();
+            self.core.reset_a11y_focus();
             crate::overlay::surface::clear_detached_render_tier(self.app.rt_mut());
             self.core.wayland_globals = None;
             self.core.owned_display = None;

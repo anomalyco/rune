@@ -72,6 +72,8 @@ use crate::{KeyPolicy, OverlayOptions};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/any_host.rs"]
 mod any_host;
+#[cfg(all(any(test, feature = "test-hooks"), not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
+#[doc(hidden)] pub use any_host::a11y::OverlayA11yEvent;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/app.rs"]
 #[doc(hidden)] pub mod app;
@@ -531,6 +533,14 @@ impl Backing {
     /// Set when the live accessibility adapter's waker fires so `a11y_turn` probes
     /// `system_screen_reader_active()` only after an actual accessibility wake or attach.
     #[doc(hidden)] pub a11y_woken: Option<Arc<AtomicBool>>,
+    /// Last host keyboard-focus state forwarded to the live accessibility adapter (`None` until
+    /// the current adapter has been notified, so a newly attached surface is seeded from
+    /// `presence.shown() && rt.window_has_focus()`).
+    #[doc(hidden)] pub a11y_focused: Option<bool>,
+    /// Test-only recorder standing in for a live surface's accessibility adapter when no native
+    /// window or GPU surface is attached.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub a11y_test_log: Option<Rc<RefCell<Vec<OverlayA11yEvent>>>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[doc(hidden)] pub frame_wake: Option<Waker>,
     /// Windows: asks the loop for the frame whose swap chain has room (`WakeEvent::FrameSlot`).

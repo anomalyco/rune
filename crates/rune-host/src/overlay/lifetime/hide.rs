@@ -181,6 +181,7 @@ impl OverlayCore {
     /// surface was destroyed as part of the hide.
     fn hide_window(&mut self, app: &mut dyn OverlayApp, fade: Duration) -> bool {
         self.key_hold.step(keys::KeyHoldEvent::Release);
+        self.clear_a11y_focus();
         // A hide need not report a blur (a Wayland surface goes without `wl_keyboard.leave`),
         // and a hidden overlay hears none. A focused one blurs here, so `on_focus(false)` runs
         // and the next show's focus is a change; what it held is released.

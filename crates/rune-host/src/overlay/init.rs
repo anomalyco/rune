@@ -135,6 +135,9 @@ impl OverlayCore {
             hidden_pace: Default::default(),
             app_woken: None,
             a11y_woken: None,
+            a11y_focused: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            a11y_test_log: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_wake: None,
             #[cfg(target_os = "windows")]
