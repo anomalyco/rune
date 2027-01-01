@@ -36,6 +36,7 @@ use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::AtomicU32;
 
 use rune_core::com::ole::IDataObject;
@@ -71,6 +72,36 @@ use super::session::{DescriptionPost, EndedSession, EnterInput, HelperEnterPost,
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use super::session::SessionState;
 
+/// Payload classes accepted by a registered OLE drop target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct DropInterest {
+    pub files: bool,
+    pub text: bool,
+}
+
+impl DropInterest {
+    #[doc(hidden)] pub const ALL: Self = Self { files: true, text: true };
+}
+
+impl Default for DropInterest {
+    fn default() -> Self { Self::ALL }
+}
+
+/// Optional per-`HWND` hooks for standalone OLE drop targets (such as native popups) that have no
+/// `winit::window::Window` and route steps into their own mailbox.
+#[derive(Default)]
+#[doc(hidden)] pub struct HwndDropOptions {
+    /// Payload classes to inspect and accept on `DragEnter` and `Drop`.
+    pub interest: DropInterest,
+    /// Optional scale-factor provider used instead of `GetDpiForWindow` when converting client
+    /// pixels to logical points. Invoked while `DESTS` is not borrowed.
+    pub scale: Option<Rc<dyn Fn() -> f32>>,
+    /// Optional step sink invoked (while `DESTS` is not borrowed) instead of buffering in
+    /// `Dest::steps` and posting `WM_NULL`. Returning `false` rejects a `Drop` so staged promised
+    /// files are cleaned up and `DROPEFFECT_NONE` is returned to the source.
+    pub on_step: Option<Rc<dyn Fn(FileStep) -> bool>>,
+}
+
 /// What a registered window's target has seen since its host last looked.
 #[doc(hidden)] pub struct Dest {
     /// Identifies one registration so an older guard or COM object cannot touch a later window
@@ -82,11 +113,17 @@ use super::session::{DescriptionPost, EndedSession, EnterInput, HelperEnterPost,
     /// Explicit per-drag session state fenced by a monotonic `Attempt` against STA COM re-entrancy.
     #[doc(hidden)] pub session: SessionMachine<ComPtr<IDataObject>>,
     #[doc(hidden)] pub ole: OleApartment,
+    interest: DropInterest,
+    scale: Option<Rc<dyn Fn() -> f32>>,
+    on_step: Option<Rc<dyn Fn(FileStep) -> bool>>,
 }
 
 impl Dest {
     #[doc(hidden)] pub fn new(token: u64) -> Self {
-        Self { token, steps: Vec::new(), helper: None, session: SessionMachine::default(), ole: OleApartment::default() }
+        Self {
+            token, steps: Vec::new(), helper: None, session: SessionMachine::default(),
+            ole: OleApartment::default(), interest: DropInterest::ALL, scale: None, on_step: None,
+        }
     }
 }
 
@@ -191,8 +228,20 @@ fn cleanup_ended_session(
 }
 
 #[doc(hidden)] pub fn install_hwnd(hwnd: HWND) -> Option<DropTarget> {
+    install_hwnd_with(hwnd, HwndDropOptions::default())
+}
+
+/// Registers a standalone `HWND`'s OLE drop target with custom payload interest, scale lookup,
+/// and step sink. Options are stored before `RegisterDragDrop` so callbacks never observe defaults.
+#[doc(hidden)] pub fn install_hwnd_with(hwnd: HWND, options: HwndDropOptions) -> Option<DropTarget> {
+    if hwnd.is_null() { return None; }
     let key = hwnd as isize;
     let token = claim(key)?;
+    with_dest_mut(key, token, |dest| {
+        dest.interest = options.interest;
+        dest.scale = options.scale;
+        dest.on_step = options.on_step;
+    });
     // SAFETY: the UI thread enters OLE's STA; `OleUninitialize` balances every successful `OleInitialize`.
     unsafe {
         if HResult(OleInitialize(ptr::null())).is_err() { forget(key, token); return None; }
@@ -245,10 +294,15 @@ fn sync_description_and_helper_over(
     }
 }
 
-#[doc(hidden)] pub fn set_feedback_hwnd(hwnd: isize, feedback: Option<&DropFeedback>) {
+/// Updates the accepted payload classes for the registration identified by `(hwnd, token)`.
+#[doc(hidden)] pub fn set_interest_for(hwnd: isize, token: u64, interest: DropInterest) {
+    with_dest_mut(hwnd, token, |dest| dest.interest = interest);
+}
+
+fn set_feedback_inner(hwnd: isize, token: Option<u64>, feedback: Option<&DropFeedback>) {
     let update = DESTS.with(|d| {
         let mut d = d.borrow_mut();
-        let dest = d.get_mut(&hwnd)?;
+        let dest = d.get_mut(&hwnd).filter(|dest| token.is_none_or(|t| dest.token == t))?;
         Some((dest.token, dest.helper.clone(), dest.session.set_feedback(feedback.cloned())?))
     });
     let Some((token, helper, plan)) = update else { return };
@@ -258,27 +312,52 @@ fn sync_description_and_helper_over(
     );
 }
 
+#[doc(hidden)] pub fn set_feedback_hwnd(hwnd: isize, feedback: Option<&DropFeedback>) {
+    set_feedback_inner(hwnd, None, feedback);
+}
+
+/// Token-fenced [`set_feedback_hwnd`] so a stale caller cannot touch a recycled `HWND`.
+#[doc(hidden)] pub fn set_feedback_for(hwnd: isize, token: u64, feedback: Option<&DropFeedback>) {
+    set_feedback_inner(hwnd, Some(token), feedback);
+}
+
+fn push_into_steps(steps: &mut Vec<FileStep>, step: FileStep) {
+    if matches!(step, FileStep::Move(_) | FileStep::MoveWith { .. })
+        && matches!(steps.last(), Some(FileStep::Move(_) | FileStep::MoveWith { .. }))
+    {
+        steps.pop();
+    }
+    steps.push(step);
+}
+
 #[doc(hidden)] pub fn push_step(hwnd: isize, token: u64, step: FileStep) -> bool {
-    with_dest_mut(hwnd, token, |dest| {
-        if matches!(step, FileStep::Move(_) | FileStep::MoveWith { .. })
-            && matches!(dest.steps.last(), Some(FileStep::Move(_) | FileStep::MoveWith { .. }))
-        {
-            dest.steps.pop();
-        }
-        dest.steps.push(step);
-    }).is_some()
+    with_dest_mut(hwnd, token, |dest| push_into_steps(&mut dest.steps, step)).is_some()
 }
 
 #[doc(hidden)] pub fn push(hwnd: isize, token: u64, step: FileStep) -> bool {
-    if !push_step(hwnd, token, step) { return false; }
-    // Turns the loop, whose `about_to_wait` drains the step (`Host::flush_files`).
-    // SAFETY: a message with no meaning to a window we own.
-    unsafe {
-        rune_win32::Win32::UI::WindowsAndMessaging::PostMessageW(
-            hwnd as _, rune_win32::Win32::UI::WindowsAndMessaging::WM_NULL, 0, 0,
-        );
+    let mut pending = Some(step);
+    let outcome = with_dest_mut(hwnd, token, |dest| {
+        if let Some(sink) = dest.on_step.clone() {
+            Some(sink)
+        } else {
+            if let Some(step) = pending.take() { push_into_steps(&mut dest.steps, step); }
+            None
+        }
+    });
+    match outcome {
+        None => false,
+        Some(Some(sink)) => pending.is_some_and(|step| sink(step)),
+        Some(None) => {
+            // Turns the loop, whose `about_to_wait` drains the step (`Host::flush_files`).
+            // SAFETY: a message with no meaning to a window we own.
+            unsafe {
+                rune_win32::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd as _, rune_win32::Win32::UI::WindowsAndMessaging::WM_NULL, 0, 0,
+                );
+            }
+            true
+        }
     }
-    true
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -343,11 +422,18 @@ impl Target {
         let hwnd = self.hwnd as HWND;
         let mut p = POINT { x: pt.x, y: pt.y };
         // SAFETY: our own window, on its thread.
-        let scale = unsafe {
-            rune_win32::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
-            rune_win32::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32 / 96.0
-        };
-        let scale = if scale > 0.0 { scale } else { 1.0 };
+        unsafe { rune_win32::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p); }
+        let scale_fn = DESTS.with(|d| {
+            d.borrow().get(&self.hwnd).filter(|dest| dest.token == self.token)?.scale.clone()
+        });
+        let scale = scale_fn
+            .map(|f| f())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or_else(|| {
+                // SAFETY: our own window, on its thread.
+                unsafe { rune_win32::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32 / 96.0 }
+            });
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         (p.x as f32 / scale, p.y as f32 / scale)
     }
 }
@@ -392,9 +478,9 @@ impl TargetCom {
             let started = with_dest_mut(target.hwnd, target.token, |dest| {
                 let (attempt, prior) = dest.session.begin_enter();
                 let prior_helper = prior.as_ref().filter(|p| p.helper_active).and_then(|_| dest.helper.clone());
-                (attempt, prior, prior_helper)
+                (attempt, prior, prior_helper, dest.interest)
             });
-            let Some((attempt, prior, prior_helper)) = started else {
+            let Some((attempt, prior, prior_helper, interest)) = started else {
                 write_effect(out, DROPEFFECT_NONE);
                 return Ok(());
             };
@@ -403,11 +489,12 @@ impl TargetCom {
             }
 
             let unmuted = unmuted_data(data);
-            let mut files = paths(unmuted);
-            if let Some(d) = unmuted && (files.is_empty() || super::promise::is_rune_promise_object(d)) {
+            let mut files = if interest.files { paths(unmuted) } else { Vec::new() };
+            if interest.files && let Some(d) = unmuted && (files.is_empty() || super::promise::is_rune_promise_object(d)) {
                 files.extend(super::promise::read_descriptors(d).hover_paths());
             }
-            let (has_files, text_offered) = (!files.is_empty(), unmuted.is_some_and(super::text::has_text));
+            let has_files = !files.is_empty();
+            let text_offered = interest.text && unmuted.is_some_and(super::text::has_text);
             let has_payload = has_files || text_offered;
             let chosen = resolve_effect(has_payload, allowed, None);
             let point = POINT { x: pt.x, y: pt.y };
@@ -436,7 +523,10 @@ impl TargetCom {
                 push(target.hwnd, target.token, step);
             }
 
-            if let (Some(helper), Some(data)) = (helper, data) {
+            let still_live = DESTS.with(|d| {
+                d.borrow().get(&target.hwnd).is_some_and(|dest| dest.token == target.token)
+            });
+            if still_live && let (Some(helper), Some(data)) = (helper, data) {
                 // SAFETY: STA COM call on the UI thread with live HWND and IDataObject; `DESTS` is not borrowed.
                 let ok = unsafe {
                     (helper.vtbl().DragEnter)(helper.as_raw(), target.hwnd as HWND, data.as_raw(), &point, chosen)
@@ -523,9 +613,9 @@ impl TargetCom {
             let state = with_dest_mut(target.hwnd, target.token, |dest| {
                 let ended = dest.session.end_session();
                 let helper = ended.as_ref().filter(|e| e.helper_active).and_then(|_| dest.helper.clone());
-                (ended, helper)
+                (ended, helper, dest.interest)
             });
-            let Some((ended, helper)) = state else {
+            let Some((ended, helper, interest)) = state else {
                 write_effect(out, DROPEFFECT_NONE);
                 return Ok(());
             };
@@ -535,12 +625,16 @@ impl TargetCom {
             };
 
             let unmuted = unmuted_data(data);
-            let mut files = paths(unmuted);
-            let promised = unmuted
-                .filter(|&d| files.is_empty() || super::promise::is_rune_promise_object(d))
-                .map(super::promise::read_descriptors)
-                .unwrap_or_default();
-            let text = unmuted.and_then(super::text::read_text);
+            let mut files = if interest.files { paths(unmuted) } else { Vec::new() };
+            let promised = if interest.files {
+                unmuted
+                    .filter(|&d| files.is_empty() || super::promise::is_rune_promise_object(d))
+                    .map(super::promise::read_descriptors)
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            let text = if interest.text { unmuted.and_then(super::text::read_text) } else { None };
             let has_offer = !files.is_empty() || !promised.is_empty() || text.is_some();
             let would_choose = resolve_effect(has_offer, allowed, feedback.as_ref());
             let mut staged = match unmuted {
@@ -583,4 +677,7 @@ impl TargetCom {
 }
 
 #[cfg(target_os = "windows")]
-#[doc(hidden)] pub use imp::{DropTarget, install, mute, set_feedback, take};
+#[doc(hidden)] pub use imp::{
+    DropInterest, DropTarget, HwndDropOptions, install, install_hwnd_with, mute, set_feedback,
+    set_feedback_for, set_interest_for, take,
+};

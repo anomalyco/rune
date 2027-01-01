@@ -672,43 +672,43 @@ fn drop_target_com_methods_contain_panics_and_write_dropeffect_none() {
     assert!(DESTS.with(|d| !d.borrow().contains_key(&key)));
 }
 
-#[test]
-fn unicode_text_and_dual_file_text_ole_drags_enqueue_expected_steps() {
+fn attach_text(data: &ComPtr<IDataObject>, text: &str) {
     use rune_win32::Win32::System::Ole::CF_UNICODETEXT;
-
-    fn attach_text(data: &ComPtr<IDataObject>, text: &str) {
-        let mut bytes = Vec::with_capacity((text.len() + 1) * 2);
-        for u in text.encode_utf16() {
-            bytes.extend_from_slice(&u.to_le_bytes());
-        }
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        // SAFETY: allocates a movable HGLOBAL holding NUL-terminated UTF-16LE bytes and transfers
-        // ownership to `data.SetData` with `fRelease = true`.
-        unsafe {
-            let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len());
-            assert!(!h.is_null());
-            let ptr = GlobalLock(h);
-            assert!(!ptr.is_null());
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len());
-            GlobalUnlock(h);
-            let format = FORMATETC {
-                cfFormat: CF_UNICODETEXT,
-                ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT,
-                lindex: -1,
-                tymed: TYMED_HGLOBAL as u32,
-            };
-            let stg = STGMEDIUM {
-                tymed: TYMED_HGLOBAL as u32,
-                u: STGMEDIUM_0 { hGlobal: h },
-                pUnkForRelease: ptr::null_mut(),
-            };
-            if data_set_data(data, &format, &stg, true).is_err() {
-                GlobalFree(h);
-                panic!("SetData(CF_UNICODETEXT) failed");
-            }
+    let mut bytes = Vec::with_capacity((text.len() + 1) * 2);
+    for u in text.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    // SAFETY: allocates a movable HGLOBAL holding NUL-terminated UTF-16LE bytes and transfers
+    // ownership to `data.SetData` with `fRelease = true`.
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len());
+        assert!(!h.is_null());
+        let ptr = GlobalLock(h);
+        assert!(!ptr.is_null());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len());
+        GlobalUnlock(h);
+        let format = FORMATETC {
+            cfFormat: CF_UNICODETEXT,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL as u32,
+        };
+        let stg = STGMEDIUM {
+            tymed: TYMED_HGLOBAL as u32,
+            u: STGMEDIUM_0 { hGlobal: h },
+            pUnkForRelease: ptr::null_mut(),
+        };
+        if data_set_data(data, &format, &stg, true).is_err() {
+            GlobalFree(h);
+            panic!("SetData(CF_UNICODETEXT) failed");
         }
     }
+}
+
+#[test]
+fn unicode_text_and_dual_file_text_ole_drags_enqueue_expected_steps() {
 
     let win = MessageWindow::new();
     let key = win.key();
@@ -761,4 +761,154 @@ fn unicode_text_and_dual_file_text_ole_drags_enqueue_expected_steps() {
     ));
 
     drop(guard);
+}
+
+#[test]
+fn install_hwnd_with_filters_interest_overrides_scale_and_routes_to_sink() {
+    use std::cell::Cell;
+
+    let win = MessageWindow::new();
+    let key = win.key();
+    let seen = Rc::new(RefCell::new(Vec::<FileStep>::new()));
+    let accept = Rc::new(Cell::new(true));
+    let scale_val = Rc::new(Cell::new(2.0_f32));
+
+    let seen_cb = Rc::clone(&seen);
+    let accept_cb = Rc::clone(&accept);
+    let scale_cb = Rc::clone(&scale_val);
+    let guard = install_hwnd_with(
+        win.hwnd(),
+        HwndDropOptions {
+            interest: DropInterest { files: true, text: false },
+            scale: Some(Rc::new(move || scale_cb.get())),
+            on_step: Some(Rc::new(move |step| {
+                if !accept_cb.get() {
+                    return false;
+                }
+                seen_cb.borrow_mut().push(step);
+                true
+            })),
+        },
+    )
+    .expect("install_hwnd_with");
+    let target: ComPtr<IDropTarget> = Target { hwnd: key, token: guard.token }.into_com();
+
+    // Text-only drag is refused when interest is files-only.
+    let text_only = make_data_object(&[]);
+    attach_text(&text_only, "only text");
+    let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM calls on our live `IDropTarget` implementation.
+    unsafe {
+        target.DragEnter(&text_only, 0, POINTL { x: 40, y: 60 }, &mut eff).unwrap();
+        assert_eq!(eff, DROPEFFECT_NONE);
+        eff = DROPEFFECT_COPY;
+        target.Drop(&text_only, 0, POINTL { x: 40, y: 60 }, &mut eff).unwrap();
+        assert_eq!(eff, DROPEFFECT_NONE);
+    }
+    assert!(seen.borrow().is_empty());
+
+    // Dual drag strips text when interest is files-only, uses scale override, and bypasses `steps`.
+    let dual = make_data_object(&["report.txt"]);
+    attach_text(&dual, "report.txt");
+    let mut client = POINT { x: 40, y: 60 };
+    // SAFETY: `win` is our own live window on this thread.
+    unsafe { rune_win32::Win32::Graphics::Gdi::ScreenToClient(win.hwnd(), &mut client); }
+    let expected_at = (client.x as f32 / 2.0, client.y as f32 / 2.0);
+    // SAFETY: in-process COM calls on our live `IDropTarget` implementation.
+    unsafe {
+        eff = DROPEFFECT_COPY;
+        target.DragEnter(&dual, 0, POINTL { x: 40, y: 60 }, &mut eff).unwrap();
+        assert_eq!(eff, DROPEFFECT_COPY);
+        eff = DROPEFFECT_COPY;
+        target.Drop(&dual, 0, POINTL { x: 40, y: 60 }, &mut eff).unwrap();
+        assert_eq!(eff, DROPEFFECT_COPY);
+    }
+    assert!(take_hwnd(key).is_empty(), "sink-backed target must not buffer into Dest::steps");
+    {
+        let steps = seen.borrow();
+        assert!(matches!(
+            steps.as_slice(),
+            [FileStep::EnterWith { at: a1, .. }, FileStep::DropWith { at: a2, .. }]
+                if *a1 == expected_at && *a2 == expected_at
+        ));
+    }
+    seen.borrow_mut().clear();
+
+    // Rejecting inside `on_step` forces `Drop` to return `DROPEFFECT_NONE`.
+    accept.set(false);
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
+    unsafe {
+        eff = DROPEFFECT_COPY;
+        target.Drop(&dual, 0, POINTL { x: 40, y: 60 }, &mut eff).unwrap();
+    }
+    assert_eq!(eff, DROPEFFECT_NONE);
+    accept.set(true);
+
+    // Stale token cannot mutate interest; live token switches to text-only.
+    let stale_token = guard.token.wrapping_add(99);
+    set_interest_for(key, stale_token, DropInterest { files: false, text: true });
+    let files_only = make_data_object(&["a.txt"]);
+    // SAFETY: in-process COM calls on our live `IDropTarget` implementation.
+    unsafe {
+        eff = DROPEFFECT_COPY;
+        target.DragEnter(&files_only, 0, POINTL { x: 10, y: 10 }, &mut eff).unwrap();
+        assert_eq!(eff, DROPEFFECT_COPY, "stale token must not alter interest");
+        target.DragLeave().unwrap();
+    }
+    seen.borrow_mut().clear();
+
+    set_interest_for(key, guard.token, DropInterest { files: false, text: true });
+    // SAFETY: in-process COM calls on our live `IDropTarget` implementation.
+    unsafe {
+        eff = DROPEFFECT_COPY;
+        target.DragEnter(&files_only, 0, POINTL { x: 10, y: 10 }, &mut eff).unwrap();
+        assert_eq!(eff, DROPEFFECT_NONE, "text-only target must refuse file-only drag");
+        target.DragLeave().unwrap();
+        eff = DROPEFFECT_COPY;
+        target.DragEnter(&text_only, 0, POINTL { x: 10, y: 10 }, &mut eff).unwrap();
+        assert_eq!(eff, DROPEFFECT_COPY);
+        target.DragLeave().unwrap();
+    }
+    assert!(matches!(
+        seen.borrow().as_slice(),
+        [FileStep::EnterTextWith { .. }, FileStep::Leave]
+    ));
+
+    // Stale token cannot mutate feedback.
+    set_feedback_for(key, stale_token, Some(&DropFeedback::none()));
+    drop(guard);
+    assert!(DESTS.with(|d| !d.borrow().contains_key(&key)));
+}
+
+#[test]
+fn sink_uninstalling_during_drag_enter_does_not_reenter_dests() {
+    let win = MessageWindow::new();
+    let key = win.key();
+    let slot: Rc<RefCell<Option<DropTarget>>> = Rc::new(RefCell::new(None));
+    let slot_cb = Rc::clone(&slot);
+    let guard = install_hwnd_with(
+        win.hwnd(),
+        HwndDropOptions {
+            interest: DropInterest::ALL,
+            scale: None,
+            on_step: Some(Rc::new(move |_| {
+                let prev = slot_cb.borrow_mut().take();
+                drop(prev);
+                true
+            })),
+        },
+    )
+    .expect("install_hwnd_with");
+    let token = guard.token;
+    *slot.borrow_mut() = Some(guard);
+
+    let target: ComPtr<IDropTarget> = Target { hwnd: key, token }.into_com();
+    let data = make_data_object(&["close.txt"]);
+    let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM call; `target` holds its own strong ref across `uninstall_hwnd`.
+    unsafe {
+        target.DragEnter(&data, 0, POINTL { x: 5, y: 5 }, &mut eff).unwrap();
+    }
+    assert!(slot.borrow().is_none());
+    assert!(DESTS.with(|d| !d.borrow().contains_key(&key)));
 }
