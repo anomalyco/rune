@@ -149,6 +149,7 @@ impl OverlayCore {
         }
         // A new surface must build its first view without the previous adapter's tree.
         app.rt_mut().a11y_deactivate();
+        self.reset_a11y_focus();
         let a11y = if crate::a11y::env_a11y_disabled() {
             None
         } else {

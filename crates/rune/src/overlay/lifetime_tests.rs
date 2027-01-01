@@ -551,3 +551,108 @@ fn overlay_a11y_screen_reader_probes_only_when_shown_and_woken() {
     assert!(plain.rt.system_screen_reader());
     assert!(!plain.rt.core().stale());
 }
+
+#[test]
+fn overlay_a11y_focus_tracks_window_focus_reattach_and_hide() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use crate::overlay::OverlayA11yEvent;
+    use crate::{KeyPolicy, OverlayOptions};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { el().size(120.0, 40.0) }
+
+    let app = AppSpec::new("a11y-focus-ov", (120.0, 40.0), || (), view);
+    let spec = OverlaySpec::new("a11y-focus-ov", app.size, view)
+        .options(OverlayOptions { keys: KeyPolicy::Exclusive, ..Default::default() });
+    let (mut overlay, _) = Overlay::new(spec, (), &app);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    overlay.core.a11y_test_log = Some(Rc::clone(&log));
+    overlay.core.presence = Presence::Shown { occluded: false };
+    overlay.rt.frame(0.0);
+
+    let take = || std::mem::take(&mut *log.borrow_mut());
+
+    // Initial unfocused turn seeds `Focus(false)` before syncing the tree.
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Focus(false), OverlayA11yEvent::Sync]);
+
+    // Steady turn does not repeat focus notifications.
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Sync]);
+
+    // Focus gain is forwarded strictly after syncing the tree.
+    overlay.apply_window_focus(true);
+    assert!(take().is_empty());
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Sync, OverlayA11yEvent::Focus(true)]);
+
+    // Recreating the surface while holding keyboard focus re-seeds the new adapter.
+    overlay.core.reset_a11y_focus();
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Sync, OverlayA11yEvent::Focus(true)]);
+
+    // Blur notifies the adapter immediately, before the next tree sync, with no duplicate.
+    overlay.apply_window_focus(false);
+    assert_eq!(take(), [OverlayA11yEvent::Focus(false)]);
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Sync]);
+
+    // A focus loss discovered directly in `a11y_turn` is still sent before syncing.
+    overlay.apply_window_focus(true);
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Sync, OverlayA11yEvent::Focus(true)]);
+    overlay.rt.window_focus(false);
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Focus(false), OverlayA11yEvent::Sync]);
+
+    // Hiding a focused overlay clears adapter focus immediately, and stays unfocused while hidden.
+    overlay.apply_window_focus(true);
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Sync, OverlayA11yEvent::Focus(true)]);
+    overlay.hide();
+    assert_eq!(take(), [OverlayA11yEvent::Focus(false)]);
+    overlay.apply_window_focus(true);
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Sync]);
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[test]
+fn overlay_a11y_focus_tracks_layer_surface_input_and_hide() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use crate::overlay::OverlayA11yEvent;
+    use crate::platform::layer_shell::Input;
+    use crate::{KeyPolicy, OverlayOptions};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { el().size(120.0, 40.0) }
+
+    let app = AppSpec::new("a11y-layer-ov", (120.0, 40.0), || (), view);
+    let spec = OverlaySpec::new("a11y-layer-ov", app.size, view)
+        .options(OverlayOptions { keys: KeyPolicy::Exclusive, ..Default::default() });
+    let (mut overlay, _) = Overlay::new(spec, (), &app);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    overlay.core.a11y_test_log = Some(Rc::clone(&log));
+    overlay.core.presence = Presence::Shown { occluded: false };
+    overlay.rt.frame(0.0);
+
+    let take = || std::mem::take(&mut *log.borrow_mut());
+
+    // Layer-shell / session-lock keyboard enter forwards focus gain after syncing.
+    overlay.surface_input(Input::Focus(true));
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Sync, OverlayA11yEvent::Focus(true)]);
+
+    // Keyboard leave clears adapter focus immediately before the next sync.
+    overlay.surface_input(Input::Focus(false));
+    assert_eq!(take(), [OverlayA11yEvent::Focus(false)]);
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Sync]);
+
+    // Hiding while focused clears adapter focus before the Wayland surface is dropped.
+    overlay.surface_input(Input::Focus(true));
+    overlay.core.a11y_turn(overlay.rt.core_mut());
+    assert_eq!(take(), [OverlayA11yEvent::Sync, OverlayA11yEvent::Focus(true)]);
+    overlay.hide();
+    assert_eq!(take(), [OverlayA11yEvent::Focus(false)]);
+}

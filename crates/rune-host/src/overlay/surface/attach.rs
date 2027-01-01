@@ -28,6 +28,7 @@ impl OverlayCore {
             return None;
         }
         app.rt_mut().a11y_deactivate();
+        self.reset_a11y_focus();
         // First, before the surface binds the view (macOS may observe it).
         let a11y = if crate::a11y::env_a11y_disabled() {
             None

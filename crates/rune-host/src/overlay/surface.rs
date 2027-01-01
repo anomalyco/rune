@@ -505,6 +505,7 @@ impl OverlayCore {
     /// Drops the surface and every native owner of its window; the next show makes new ones.
     #[doc(hidden)] pub fn release(&mut self) {
         self.assert_no_live_frame_texture();
+        self.clear_a11y_focus();
         self.clear_raw_handles();
         self.cancel_pending_layer();
         // The surface must disappear before returning the adopted view or removing subclasses.
