@@ -495,3 +495,105 @@ fn cases_31_32_34_35_36_37_38_39_40_41_42_43_strokes_and_modifiers() {
         assert!((fx - want_first_x).abs() < 1e-3, "m={m}: got first x={fx}, want {want_first_x}");
     }
 }
+
+#[test]
+fn cases_47_48_49_51_52_followup_parity_and_perf() {
+    // 47: 5.5-point star floors to 5 points, and roundness uses 2*pi/(4*pts) instead of 0.47829.
+    let make_star = |pt: f32, os: f32| {
+        let json = format!(
+            r##"{{"w":100,"h":100,"fr":30,"ip":0,"op":30,"layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+              {{"ty":"sr","sy":1,"pt":{{"a":0,"k":{pt}}},"p":{{"a":0,"k":[50,50]}},"r":{{"a":0,"k":0}},
+                "or":{{"a":0,"k":40}},"ir":{{"a":0,"k":20}},"os":{{"a":0,"k":{os}}},"is":{{"a":0,"k":0}}}},
+              {{"ty":"fl","c":{{"a":0,"k":[1,0,0,1]}},"o":{{"a":0,"k":100}}}}
+            ]}}]}}"##
+        );
+        LottieAnimation::from_json_str(&json).unwrap().sample_shape(0.0)
+    };
+    assert_eq!(make_star(5.0, 0.0), make_star(5.5, 0.0), "5.5-point star must floor to 5 points");
+    let rs = make_star(5.0, 100.0);
+    assert!(shape_contains(&rs, [55.0, 13.7]), "inside 2pi/(4*5) rounded star tip");
+    assert!(!shape_contains(&rs, [58.8, 13.7]), "must not bulge to old 0.47829 handle length");
+
+    // 48: Exact analytical handle-tangent miter limit for static (4.05 bevel vs 3.90 miter) and animated.
+    let make_miter = |ratio: f64| {
+        let half = (1.0 / ratio).asin();
+        let (hx, hy) = (half.sin() * 30.0, half.cos() * 30.0);
+        let json = format!(
+            r##"{{"w":100,"h":100,"fr":30,"ip":0,"op":30,"layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+              {{"ty":"sh","ks":{{"a":0,"k":{{"c":false,"v":[[10,80],[50,20],[90,80]],"i":[[0,0],[{:.6},{:.6}],[0,0]],"o":[[0,0],[{:.6},{:.6}],[0,0]]}}}}}},
+              {{"ty":"st","lc":1,"lj":1,"ml":4,"c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}},"w":{{"a":0,"k":10}}}}
+            ]}}]}}"##,
+            -hx, hy, hx, hy
+        );
+        LottieAnimation::from_json_str(&json).unwrap().sample_shape(0.0)
+    };
+    let over = make_miter(4.05);
+    assert!(!shape_contains(&over, [50.0, 8.0]), "ratio 4.05 > ml 4.0 must bevel");
+    let under = make_miter(3.90);
+    assert!(shape_contains(&under, [50.0, 8.0]), "ratio 3.90 <= ml 4.0 must miter");
+
+    let (h0, h1) = ((1.0f64 / 4.05).asin(), (1.0f64 / 4.5).asin());
+    let anim_miter = format!(
+        r##"{{"w":100,"h":100,"fr":30,"ip":0,"op":30,"layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+          {{"ty":"sh","ks":{{"a":1,"k":[
+            {{"t":0,"s":[{{"c":false,"v":[[10,80],[50,20],[90,80]],"i":[[0,0],[{:.6},{:.6}],[0,0]],"o":[[0,0],[{:.6},{:.6}],[0,0]]}}]}},
+            {{"t":30,"s":[{{"c":false,"v":[[10,80],[50,20],[90,80]],"i":[[0,0],[{:.6},{:.6}],[0,0]],"o":[[0,0],[{:.6},{:.6}],[0,0]]}}]}}
+          ]}}}},
+          {{"ty":"st","lc":1,"lj":1,"ml":4,"c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}},"w":{{"a":0,"k":10}}}}
+        ]}}]}}"##,
+        -h0.sin() * 30.0, h0.cos() * 30.0, h0.sin() * 30.0, h0.cos() * 30.0,
+        -h1.sin() * 30.0, h1.cos() * 30.0, h1.sin() * 30.0, h1.cos() * 30.0,
+    );
+    let am = LottieAnimation::from_json_str(&anim_miter).unwrap();
+    assert!(!shape_contains(&am.sample_shape(0.5), [50.0, 8.0]), "animated curved corner > ml must bevel");
+
+    // 49: Squashed rounded rectangle has elliptical corners (not circular min-scale Op::Rect).
+    let sq = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"ks":{"s":{"a":0,"k":[100,50]}},"shapes":[
+        {"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":40}},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let sqs = LottieAnimation::from_json_str(sq).unwrap().sample_shape(0.0);
+    assert!(!sqs.ops.iter().any(|op| matches!(op, Op::Rect { .. } | Op::RectCorners(..))), "must not use circular-corner Op::Rect");
+    assert!(!shape_contains(&sqs, [10.0, 5.0]), "outside squashed elliptical corner (rx=40, ry=20)");
+    assert!(shape_contains(&sqs, [20.0, 10.0]), "inside squashed elliptical corner");
+
+    // 51: Curved fill with sharp corners emits NO 0.005/0.995 near-corner sliver vertices.
+    let cf = r##"{
+      "w":200,"h":200,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"sh","ks":{"a":0,"k":{"c":true,"v":[[20,160],[100,20],[180,160]],"i":[[30,20],[-30,30],[0,-40]],"o":[[0,-40],[30,30],[-30,20]]}}},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let cfs = LottieAnimation::from_json_str(cf).unwrap().sample_shape(0.0);
+    let Op::FillArea { area, .. } = &cfs.ops[0] else { panic!("expected FillArea") };
+    let ring = &area.contours()[0];
+    let min_edge = (0..ring.len())
+        .map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        })
+        .filter(|&d| d > 0.0)
+        .fold(f32::INFINITY, f32::min);
+    assert!(min_edge > 2.0, "expected no tiny 0.005 near-corner sliver edge, got min_edge={min_edge}");
+
+    // 52: 5-level nested axis-aligned precomps use Op::PushClipRect with ZERO Op::BeginLayer.
+    let nested = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "assets":[
+        {"id":"p4","layers":[{"ind":1,"ty":1,"sw":100,"sh":100,"sc":"#f00","ip":0,"op":30}]},
+        {"id":"p3","layers":[{"ind":1,"ty":0,"refId":"p4","w":90,"h":90,"ip":0,"op":30}]},
+        {"id":"p2","layers":[{"ind":1,"ty":0,"refId":"p3","w":80,"h":80,"ip":0,"op":30}]},
+        {"id":"p1","layers":[{"ind":1,"ty":0,"refId":"p2","w":70,"h":70,"ip":0,"op":30}]},
+        {"id":"p0","layers":[{"ind":1,"ty":0,"refId":"p1","w":60,"h":60,"ip":0,"op":30}]}
+      ],
+      "layers":[{"ind":1,"ty":0,"refId":"p0","w":50,"h":50,"ip":0,"op":30}]
+    }"##;
+    let ns = LottieAnimation::from_json_str(nested).unwrap().sample_shape(0.0);
+    assert!(!ns.ops.iter().any(|op| matches!(op, Op::BeginLayer { .. } | Op::BeginGroup { .. })), "axis-aligned precomps must not open offscreen layers");
+    assert_eq!(ns.ops.iter().filter(|op| matches!(op, Op::PushClipRect(_))).count(), 5);
+    assert!(shape_contains(&ns, [25.0, 25.0]) && !shape_contains(&ns, [55.0, 55.0]));
+}

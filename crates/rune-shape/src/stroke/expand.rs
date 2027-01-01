@@ -32,6 +32,7 @@ pub(super) fn expand_stroke_contours_impl(
     closed: bool,
     width: f32,
     style: &StrokeStyle,
+    corner_tangents: &[([f32; 2], [f32; 2], [f32; 2])],
 ) -> Vec<Vec<[f32; 2]>> {
     if points.len() < 2 || !width.is_finite() || width <= 0.0 || width > MAX_STROKE_WIDTH {
         return Vec::new();
@@ -55,7 +56,7 @@ pub(super) fn expand_stroke_contours_impl(
     let anchor = [min_x + (max_x - min_x) * 0.5, min_y + (max_y - min_y) * 0.5];
     let hw = f64::from(width) * 0.5;
     let miter_limit = f64::from(style.miter_limit.clamp(1.0, MAX_MITER_LIMIT));
-    with_stroke_scratch(|scratch| {
+    super::joins::with_corner_tangents(corner_tangents, anchor, || with_stroke_scratch(|scratch| {
         scratch.local.clear();
         scratch.local.reserve(points.len());
         for &[x, y] in points {
@@ -93,7 +94,7 @@ pub(super) fn expand_stroke_contours_impl(
             .filter(|r| r.len() >= 3)
             .map(|r| r.iter().map(|&[x, y]| [(x + anchor[0]) as f32, (y + anchor[1]) as f32]).collect())
             .collect()
-    })
+    }))
 }
 
 /// Core stroke expansion implementation. Returns `(mode, clip_culled)`.

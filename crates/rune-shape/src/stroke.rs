@@ -325,7 +325,20 @@ pub fn expand_stroke_contours(
     width: f32,
     style: &StrokeStyle,
 ) -> Vec<Vec<[f32; 2]>> {
-    expand_stroke_contours_impl(points, closed, width, style)
+    expand_stroke_contours_impl(points, closed, width, style, &[])
+}
+
+/// Like [`expand_stroke_contours`], using exact analytical `(anchor, in_dir, out_dir)` tangents
+/// for miter-limit checks and miter apex placement at sharp curved corners.
+#[doc(hidden)]
+pub fn expand_stroke_contours_with_tangents(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    corner_tangents: &[([f32; 2], [f32; 2], [f32; 2])],
+) -> Vec<Vec<[f32; 2]>> {
+    expand_stroke_contours_impl(points, closed, width, style, corner_tangents)
 }
 
 /// Expands a polyline stroke directly into caller-owned vertex and triangle buffers, reusing

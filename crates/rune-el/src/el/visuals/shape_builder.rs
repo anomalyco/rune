@@ -45,6 +45,8 @@ use crate::shape::{Op, Shape};
         | Op::BeginLayer { .. }
         | Op::FillLayer { .. }
         | Op::EndGroup
+        | Op::PushClipRect(_)
+        | Op::PopClipRect
         | Op::Image(..) => true,
     })
 }

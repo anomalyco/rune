@@ -274,7 +274,7 @@ fn write_stops(defs: &mut String, stops: &[(f32, Color)]) {
                 push_stroke(&mut body, &[*a, *b], false, *width, *cap, None, *c);
             }
             Op::Hidden => {}
-            Op::FillLayer { .. } | Op::Image(..) => {}
+            Op::FillLayer { .. } | Op::Image(..) | Op::PushClipRect(_) | Op::PopClipRect => {}
             Op::BeginGroup { opacity } | Op::BeginLayer { opacity, .. } => {
                 flush(&mut body, &mut fill, &mut fill_buf);
                 body.push_str("<g opacity=\"");

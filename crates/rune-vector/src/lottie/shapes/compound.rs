@@ -510,7 +510,7 @@ pub(super) fn lift_group_geoms(
             let charged = base_verts.max(ctx.vertices_seen.saturating_sub(before_verts));
             out.push((
                 parent_idx,
-                ShapeGeom::Path { track: transformed, areas: AreaCache::default(), charged },
+                ShapeGeom::Path { track: transformed, corners: None, areas: AreaCache::default(), charged },
                 emitted,
                 false,
             ));
@@ -528,7 +528,7 @@ pub(super) fn lift_group_geoms(
         let charged = base_verts.saturating_add(ctx.vertices_seen.saturating_sub(before_verts));
         out.push((
             parent_idx,
-            ShapeGeom::Path { track: transformed, areas: AreaCache::default(), charged },
+            ShapeGeom::Path { track: transformed, corners: None, areas: AreaCache::default(), charged },
             emitted,
             false,
         ));
@@ -563,7 +563,7 @@ pub(super) fn lift_group_geoms_affine(
                 .unwrap_or_else(|| Track::constant(transform_path(&track.sample(0.0), m)))
         };
         let charged = base_verts.max(ctx.vertices_seen.saturating_sub(before));
-        out.push((parent_idx, ShapeGeom::Path { track: transformed, areas: AreaCache::default(), charged }, emitted, false));
+        out.push((parent_idx, ShapeGeom::Path { track: transformed, corners: None, areas: AreaCache::default(), charged }, emitted, false));
     }
     Ok(())
 }

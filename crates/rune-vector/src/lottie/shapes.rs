@@ -82,6 +82,7 @@ impl AreaCache {
 enum ShapeGeom {
     Path {
         track: Track<Path>,
+        corners: Option<Box<crate::scene::ext::CornerTangents>>,
         areas: AreaCache,
         charged: usize,
     },
@@ -145,11 +146,19 @@ fn lower_shape_items_inner(
     // Pre-scan for `rd` (round corners) and its index so preceding `sh` and `sr` geometries can
     // round their sharp Bézier anchors before flattening.
     let mut local_round: Option<(usize, Track<f32>)> = None;
+    let mut has_miter_stroke = false;
     for (idx, iv) in items.iter().enumerate() {
         let Some(item) = iv.as_object() else { continue };
-        if !field_bool(item, "hd") && field_str(item, "ty") == Some("rd") {
-            let r = parse_scalar_track(obj_get(item, "r"), 0.0, 1.0, time, ctx)?;
-            local_round = Some((idx, r));
+        if field_bool(item, "hd") { continue; }
+        match field_str(item, "ty") {
+            Some("rd") => {
+                let r = parse_scalar_track(obj_get(item, "r"), 0.0, 1.0, time, ctx)?;
+                local_round = Some((idx, r));
+            }
+            Some("st" | "gs") if field_i64(item, "lj").unwrap_or(2) == 1 => {
+                has_miter_stroke = true;
+            }
+            _ => {}
         }
     }
     let round_for = |idx: usize| -> Option<&Track<f32>> {
@@ -179,11 +188,12 @@ fn lower_shape_items_inner(
                 ctx.count_shape()?;
                 let rev = field_i64(item, "d").unwrap_or(1) == 3;
                 let before_verts = ctx.vertices_seen;
-                let track = parse_path_track_rounded(obj_get(item, "ks"), rev, round_for(idx), time, ctx)?;
+                let mut corners = None;
+                let track = parse_path_track_rounded(obj_get(item, "ks"), rev, round_for(idx), has_miter_stroke.then_some(&mut corners), time, ctx)?;
                 let charged = ctx.vertices_seen.saturating_sub(before_verts);
                 geoms.push((
                     idx,
-                    ShapeGeom::Path { track, areas: AreaCache::default(), charged },
+                    ShapeGeom::Path { track, corners, areas: AreaCache::default(), charged },
                     false,
                     false,
                 ));
@@ -519,8 +529,8 @@ fn emit_painted_geoms(
         *emitted = true;
         paint_used = true;
         let mut shape = match geom {
-            ShapeGeom::Path { track, areas, charged } => {
-                if track.is_constant() {
+            ShapeGeom::Path { track, corners, areas, charged } => {
+                let mut s = if track.is_constant() {
                     if let Some(rule) = fill_rule {
                         let area = areas.get_or_insert(rule, charged, ctx, || {
                             match track.as_constant() {
@@ -534,7 +544,13 @@ fn emit_painted_geoms(
                     }
                 } else {
                     VectorShape::morph(MorphPath::from_track_paired(track.clone()))
+                };
+                if let Some(ct) = corners
+                    && stroke.as_ref().is_some_and(|ps| ps.stroke.join == rune_shape::LineJoin::Miter)
+                {
+                    s.ext.get_or_insert_with(|| Box::new(ShapeExt::default())).corner_tangents = Some(ct.clone());
                 }
+                s
             }
             ShapeGeom::Rect { center, size, radius } => {
                 let origin = build_rect_origin_track(center, size);

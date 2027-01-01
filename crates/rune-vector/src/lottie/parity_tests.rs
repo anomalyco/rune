@@ -63,8 +63,11 @@ pub(super) fn shape_alpha(shape: &Shape, pt: [f32; 2]) -> f32 {
         }
     }
     let mut stack: Vec<(f32, f32, BlendMode)> = vec![(0.0, 1.0, BlendMode::Normal)];
+    let mut clips: Vec<[f32; 4]> = Vec::new();
     for op in &shape.ops {
         match op {
+            Op::PushClipRect(r) => clips.push(*r),
+            Op::PopClipRect => { clips.pop(); }
             Op::BeginGroup { opacity } => stack.push((0.0, opacity.clamp(0.0, 1.0), BlendMode::Normal)),
             Op::BeginLayer { opacity, blend, .. } => stack.push((0.0, opacity.clamp(0.0, 1.0), *blend)),
             Op::FillLayer { color, blend } => {
@@ -81,7 +84,8 @@ pub(super) fn shape_alpha(shape: &Shape, pt: [f32; 2]) -> f32 {
                 }
             }
             _ => {
-                if let Some(sa) = op_hit_alpha(shape, op, pt)
+                let in_clip = clips.iter().all(|&[x0, y0, x1, y1]| pt[0] >= x0 && pt[0] <= x1 && pt[1] >= y0 && pt[1] <= y1);
+                if in_clip && let Some(sa) = op_hit_alpha(shape, op, pt)
                     && let Some(top) = stack.last_mut()
                 {
                     top.0 = sa + top.0 * (1.0 - sa);

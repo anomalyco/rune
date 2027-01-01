@@ -44,7 +44,7 @@ pub use stroke::{
 pub use stroke::{
     clear_stroke_scratch, expand_opaque_dashed_stroke_clipped_into,
     expand_opaque_dashed_stroke_into, expand_stroke, expand_stroke_clipped_into,
-    expand_stroke_contours, expand_stroke_into, trim_stroke_scratch,
+    expand_stroke_contours, expand_stroke_contours_with_tangents, expand_stroke_into, trim_stroke_scratch,
 };
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
@@ -129,6 +129,10 @@ pub enum Op {
     FillLayer { color: Color, blend: BlendMode },
     /// Closes the innermost [`Self::BeginGroup`] or [`Self::BeginLayer`] scope.
     EndGroup,
+    /// Intersects the active scissor clip with axis-aligned `[x0, y0, x1, y1]` (shape coords).
+    PushClipRect([f32; 4]),
+    /// Restores the clip saved by the most recent [`Self::PushClipRect`].
+    PopClipRect,
     /// Draws an embedded encoded raster image transformed by a column-major 2×3 affine.
     Image(Box<ImageOp>),
 }
@@ -552,7 +556,7 @@ impl Shape {
                     .saturating_add(vec_bytes(tris.points.capacity(), std::mem::size_of::<[f32; 2]>()))
                     .saturating_add(vec_bytes(tris.colors.capacity(), std::mem::size_of::<Color>())),
                 Op::Image(_) => std::mem::size_of::<ImageOp>(),
-                Op::Segment { .. } | Op::Hidden | Op::Rect { .. } | Op::RectGradient { .. } | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup => 0,
+                Op::Segment { .. } | Op::Hidden | Op::Rect { .. } | Op::RectGradient { .. } | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup | Op::PushClipRect(_) | Op::PopClipRect => 0,
             };
             bytes = bytes.saturating_add(op_bytes);
         }
@@ -565,7 +569,7 @@ impl Shape {
     #[doc(hidden)]
     pub fn overlaps(&self) -> bool {
         let pieces = |op: &Op| match op {
-            Op::Hidden | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup => 0,
+            Op::Hidden | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup | Op::PushClipRect(_) | Op::PopClipRect => 0,
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
             Op::Segment { .. }
             | Op::StrokeStyled(..)
@@ -686,6 +690,8 @@ impl Shape {
                 Op::BeginLayer { opacity, blend, blur, isolated } => ops.push(Op::BeginLayer { opacity: *opacity, blend: *blend, blur: *blur, isolated: *isolated }),
                 Op::FillLayer { color, blend } => ops.push(Op::FillLayer { color: *color, blend: *blend }),
                 Op::EndGroup => ops.push(Op::EndGroup),
+                Op::PushClipRect(r) => ops.push(Op::PushClipRect(*r)),
+                Op::PopClipRect => ops.push(Op::PopClipRect),
                 _ => {
                     let a = fill_fade(total, done, at, t);
                     if !a.is_finite() || a <= 0.0 {
@@ -707,7 +713,7 @@ impl Shape {
                             *gradient = push_gradient_into(&mut gradients, self.gradient(*gradient).with_alpha(a));
                         }
                         Op::Image(img) => img.opacity *= a,
-                        Op::Stroke { .. } | Op::StrokeStyled(..) | Op::Segment { .. } | Op::Hidden | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup => unreachable!(),
+                        Op::Stroke { .. } | Op::StrokeStyled(..) | Op::Segment { .. } | Op::Hidden | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup | Op::PushClipRect(_) | Op::PopClipRect => unreachable!(),
                     }
                     ops.push(next);
                 }

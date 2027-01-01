@@ -557,8 +557,10 @@ fn upload_images_minimal(
             }
         }
         let texture = &renderer.images[index].as_ref().unwrap().0;
-        let can_disjoint =
-            shared_textures && (recreated || rune_gpu::is_shared_texture_idle(texture));
+        let can_disjoint = shared_textures
+            && (recreated
+                || rune_gpu::is_shared_texture_idle(texture)
+                || (!force_full && images.page_writes_all_disjoint(index)));
         let mut rects = super::images::UploadedRects::new(recreated || force_full);
         deferred_budgeted |= images.drain_page_uploads_budgeted(
             index,

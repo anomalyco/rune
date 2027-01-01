@@ -669,15 +669,15 @@ pub(super) fn parse_path_track(
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Track<Path>, LottieError> {
-    parse_path_track_rounded(prop_val, reverse, None, time, ctx)
+    parse_path_track_rounded(prop_val, reverse, None, None, time, ctx)
 }
 
-/// Like [`parse_path_track`], optionally applying a Bodymovin `rd` (round corners) radius track
-/// to sharp Bézier anchors before flattening.
+/// Like [`parse_path_track`], optionally applying `rd` and recording exact sharp-corner tangents.
 pub(super) fn parse_path_track_rounded(
     prop_val: Option<&Value>,
     reverse: bool,
     round_radius: Option<&Track<f32>>,
+    out_corners: Option<&mut Option<Box<crate::scene::ext::CornerTangents>>>,
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Track<Path>, LottieError> {
@@ -716,6 +716,9 @@ pub(super) fn parse_path_track_rounded(
                 keys.push(TrackKey::with_easing(t, p, ease));
             }
             return Ok(Track::try_from_keys(keys).unwrap_or_else(|| Track::constant(Path::new())));
+        }
+        if let Some(slot) = out_corners && raw.has_sharp_curved_corner() {
+            *slot = Some(Box::new(crate::scene::ext::CornerTangents::Static(raw.sharp_curved_corners())));
         }
         return Ok(Track::constant(flatten_raw_bezier(&raw, ctx)?));
     }
@@ -775,6 +778,11 @@ pub(super) fn parse_path_track_rounded(
     } else {
         None
     };
+    if let Some(slot) = out_corners && uniform_steps.is_some() && parsed.iter().any(|(_, b, _)| b.as_ref().is_some_and(RawBezier::has_sharp_curved_corner)) {
+        let mut ck: Vec<_> = parsed.iter().filter_map(|(t, b, e)| b.as_ref().map(|r| crate::scene::ext::CornerTangentKey { time: *t, easing: *e, anchors: r.anchor_tangents() })).collect();
+        rune_core::sort::sort_by_u64_key_stable(&mut ck, |k| f64_sort_key(k.time));
+        *slot = Some(Box::new(crate::scene::ext::CornerTangents::Animated(ck)));
+    }
     let mut raw: Vec<RawKey<Path>> = Vec::with_capacity(parsed.len());
     for (t, bez, easing) in parsed {
         let path = match (bez, uniform_steps.as_deref()) {

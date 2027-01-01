@@ -216,6 +216,58 @@ impl RawBezier {
         (in_v[0] * out_v[0] + in_v[1] * out_v[1]) / (li * lo) < 0.995
     }
 
+    /// Returns `(anchor, in_tangent_vec, out_tangent_vec)` for every anchor (using raw Bézier
+    /// handles when non-zero, else the adjacent chord).
+    pub(super) fn anchor_tangents(&self) -> Vec<crate::scene::ext::AnchorTangent> {
+        let n = self.verts.len();
+        if n < 2 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(n);
+        for idx in 0..n {
+            let prev = if idx == 0 { n - 1 } else { idx - 1 };
+            let next = (idx + 1) % n;
+            let cur = self.verts[idx];
+            let in_v = if self.ins[idx][0].hypot(self.ins[idx][1]) > 1e-5 {
+                [-self.ins[idx][0], -self.ins[idx][1]]
+            } else {
+                [cur[0] - self.verts[prev][0], cur[1] - self.verts[prev][1]]
+            };
+            let out_v = if self.outs[idx][0].hypot(self.outs[idx][1]) > 1e-5 {
+                self.outs[idx]
+            } else {
+                [self.verts[next][0] - cur[0], self.verts[next][1] - cur[1]]
+            };
+            out.push((cur, in_v, out_v));
+        }
+        out
+    }
+
+    /// Returns `true` when at least one non-endpoint anchor is a sharp corner with a curved
+    /// incoming or outgoing handle.
+    pub(super) fn has_sharp_curved_corner(&self) -> bool {
+        let n = self.verts.len();
+        (0..n).any(|idx| {
+            let curved = self.ins[idx][0].hypot(self.ins[idx][1]) > 1e-5
+                || self.outs[idx][0].hypot(self.outs[idx][1]) > 1e-5;
+            curved && self.is_sharp_corner(idx)
+        })
+    }
+
+    /// Returns only sharp curved corners for static miter-stroke tangent checks.
+    pub(super) fn sharp_curved_corners(&self) -> Vec<crate::scene::ext::AnchorTangent> {
+        let all = self.anchor_tangents();
+        all.into_iter()
+            .enumerate()
+            .filter(|&(idx, _)| {
+                let curved = self.ins[idx][0].hypot(self.ins[idx][1]) > 1e-5
+                    || self.outs[idx][0].hypot(self.outs[idx][1]) > 1e-5;
+                curved && self.is_sharp_corner(idx)
+            })
+            .map(|(_, t)| t)
+            .collect()
+    }
+
     pub(super) fn rounded(&self, radius: f32) -> Self {
         let (verts, ins, outs) =
             crate::scene::ext::round_bezier_corners(&self.verts, &self.ins, &self.outs, self.closed, radius);
@@ -285,9 +337,8 @@ fn eval_cubic_pt(p0: [f32; 2], c1: [f32; 2], c2: [f32; 2], p1: [f32; 2], u: f32)
     ]
 }
 
-/// Adaptively flattens a [`RawBezier`] into a Rune [`Path`], honoring `ctx.flatten_scale` and
-/// placing tight near-corner samples on curved segments meeting sharp corners so miter-limit
-/// angles match the analytical Bézier tangents.
+/// Adaptively flattens a [`RawBezier`] into a Rune [`Path`], honoring `ctx.flatten_scale` without
+/// inserting near-corner sliver vertices (exact miter-limit angles use `CornerTangents` instead).
 pub(super) fn flatten_raw_bezier(
     raw: &RawBezier,
     ctx: &mut LowerCtx<'_>,
@@ -295,7 +346,6 @@ pub(super) fn flatten_raw_bezier(
     let n = raw.verts.len();
     let seg_count = raw.seg_count();
     let sc = ctx.flatten_scale.clamp(1.0, 256.0);
-    let min_step = 1e-2 / sc;
     let mut path = Path::new().move_to(raw.verts[0]);
     for idx in 0..seg_count {
         let next = (idx + 1) % n;
@@ -307,28 +357,14 @@ pub(super) fn flatten_raw_bezier(
         }
         let c1 = [p0[0] + raw.outs[idx][0], p0[1] + raw.outs[idx][1]];
         let c2 = [p1[0] + raw.ins[next][0], p1[1] + raw.ins[next][1]];
-        let sharp_start = raw.is_sharp_corner(idx) && raw.outs[idx][0].hypot(raw.outs[idx][1]) > min_step;
-        let sharp_end = raw.is_sharp_corner(next) && raw.ins[next][0].hypot(raw.ins[next][1]) > min_step;
         let before = path.subpaths.last().map_or(0, |s| s.points.len());
-        if sc <= 1.01 && !sharp_start && !sharp_end {
+        if sc <= 1.01 {
             path = path.cubic_to(c1, c2, p1);
         } else {
             let steps = raw.seg_steps(idx, sc);
-            if sharp_start {
-                let q = eval_cubic_pt(p0, c1, c2, p1, 0.005);
-                if (q[0] - p0[0]).hypot(q[1] - p0[1]) > min_step {
-                    path = path.line_to(q);
-                }
-            }
             for k in 1..steps {
                 let u = k as f32 / steps as f32;
                 path = path.line_to(eval_cubic_pt(p0, c1, c2, p1, u));
-            }
-            if sharp_end {
-                let q = eval_cubic_pt(p0, c1, c2, p1, 0.995);
-                if (q[0] - p1[0]).hypot(q[1] - p1[1]) > min_step {
-                    path = path.line_to(q);
-                }
             }
             path = path.line_to(p1);
         }
