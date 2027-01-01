@@ -487,16 +487,14 @@ impl LayersRestSpare2FxExt for crate::Renderer {
     fn give_back_layers_pre_impl(
         &mut self,
         all: bool,
-        evict_active_caches: bool,
         resident: &mut rune_core::HashMap<u64, u64>,
     ) {
-        if all && evict_active_caches {
+        if all {
             self.layers.plan.clear();
             self.layers.target_binds.clear();
             self.layers.hazards.clear();
             self.layers.top_scopes = Vec::new();
-        }
-        if !all {
+        } else {
             self.layers.encode_tracker.prune_finished();
         }
         let max_targets = self.layers.spare_policy.max_targets;
@@ -513,40 +511,22 @@ impl LayersRestSpare2FxExt for crate::Renderer {
         }
         fx.trim_spare_impl(0, max_targets);
         if all {
-            if evict_active_caches {
-                for slot in fx.targets.drain(..) {
-                    if let Some((node, _)) = slot.and_then(|t| t.cache) {
-                        resident.remove(&node);
-                    }
+            for slot in fx.targets.drain(..) {
+                if let Some((node, _)) = slot.and_then(|t| t.cache) {
+                    resident.remove(&node);
                 }
-                for al in fx.tiled.active.drain(..) {
-                    resident.remove(&al.node);
-                }
-                fx.tiled.by_layer.clear();
-                fx.tiled.clear_resize_flight();
-                fx.plan.clear();
-                fx.inline_cutouts.clear();
-                fx.planner.dispositions.clear();
-                fx.plan_guard = None;
-                fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
-                fx.has_invalidated_image_cache = false;
-            } else {
-                for slot in &mut fx.targets {
-                    if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
-                        *slot = None;
-                    } else if let Some(t) = slot.as_mut() {
-                        if !t.cached_images.is_empty() {
-                            if let Some((node, _)) = t.cache.take() {
-                                resident.remove(&node);
-                            }
-                            *slot = None;
-                        } else {
-                            t.blur = None;
-                        }
-                    }
-                }
-                let _ = fx.tiled.evict_image_backed_active(Some(resident));
             }
+            for al in fx.tiled.active.drain(..) {
+                resident.remove(&al.node);
+            }
+            fx.tiled.by_layer.clear();
+            fx.tiled.clear_resize_flight();
+            fx.plan.clear();
+            fx.inline_cutouts.clear();
+            fx.planner.dispositions.clear();
+            fx.plan_guard = None;
+            fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+            fx.has_invalidated_image_cache = false;
             fx.scroll_fade_blur.release_targets();
             fx.drop_shadow.release_targets();
             if let Some(re) = fx.render_effect.as_mut() { re.release(); }
@@ -636,7 +616,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait LayersRestSpare2FxExt {
     fn invalidate_layer_format_layers_impl(&mut self);
-    fn give_back_layers_pre_impl(&mut self, p0: bool, p1: bool, p2: &mut rune_core::HashMap<u64, u64>);
+    fn give_back_layers_pre_impl(&mut self, p0: bool, p1: &mut rune_core::HashMap<u64, u64>);
     fn give_back_layers_post_impl(&mut self, p0: bool);
     fn trim_unused_layers_pre_impl(&mut self, p0: &mut rune_core::HashMap<u64, u64>);
     fn trim_unused_layers_post_impl(&mut self, p0: u64, p1: bool);

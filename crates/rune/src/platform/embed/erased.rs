@@ -194,10 +194,7 @@ impl ErasedLayerHost {
             .renderer
             .core
             .sync_outline_used_rows(rt.text.atlas.outlines.rows());
-        let released_damage =
-            self.core
-                .renderer
-                .give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+        let released_damage = self.core.renderer.give_back_runtime(rt, all);
         if all {
             self.core.damage.reset();
             rune_gpu::health::poll(&self.core.gpu.device, rune_gpu::PollType::Poll).ok();

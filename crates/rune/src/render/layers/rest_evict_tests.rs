@@ -1,4 +1,4 @@
-//! Full active layer-cache eviction (`wasm32` tab-hide `give_back(true)`), `release_hidden()`
+//! Full active layer-cache eviction (out-of-sight `give_back(true)`), `release_hidden()`
 //! outline/atlas shrink, and clean post-resume rebuild tests.
 
 use super::*;
@@ -168,6 +168,152 @@ fn give_back_evicting_active_clears_monolithic_and_tiled_caches_and_rebuilds_cle
         assert!(
             before.abs_diff(after) <= 2,
             "post-eviction rebuild pixel mismatch at byte {i}: before={before} after={after}",
+        );
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn unseen_retire_give_back_evicts_elided_cached_layers_and_redraws_cleanly() {
+    use std::sync::Arc;
+
+    use crate::render::residency::ResidencyDetail;
+    use crate::window::retire::Retire;
+
+    const W: u32 = 640;
+    const H: u32 = 640;
+
+    fn view(&(): &(), _: &mut Cx<()>) -> El {
+        let tiled = el()
+            .key("tiled-backdrop")
+            .absolute(0.0, 0.0)
+            .size(640.0, 6000.0)
+            .motion(Spring::NONE)
+            .opacity(0.75)
+            .fill(Color { r: 0.15, g: 0.25, b: 0.45, a: 1.0 })
+            .child(el().absolute(480.0, 480.0).size(80.0, 80.0).fill(Color {
+                r: 0.9,
+                g: 0.3,
+                b: 0.1,
+                a: 1.0,
+            }))
+            .cache();
+        let mono = el()
+            .key("mono-backdrop")
+            .absolute(24.0, 24.0)
+            .size(160.0, 96.0)
+            .motion(Spring::NONE)
+            .opacity(0.85)
+            .fill(Color { r: 0.2, g: 0.7, b: 0.4, a: 1.0 })
+            .child(el().absolute(12.0, 12.0).size(48.0, 48.0).fill(Color {
+                r: 0.95,
+                g: 0.85,
+                b: 0.2,
+                a: 1.0,
+            }))
+            .cache();
+        el().size(W as f32, H as f32)
+            .fill(Color { r: 0.08, g: 0.09, b: 0.12, a: 1.0 })
+            .child(tiled)
+            .child(mono)
+    }
+
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let gpu = Arc::new(gpu);
+    let fmt = rune_gpu::TextureFormat::Bgra8Unorm;
+    let out = Offscreen::with_format(&gpu.device, W, H, fmt);
+    let mut renderer = Renderer::new(&gpu.device, fmt);
+    renderer.set_cache_budget(96 * 1024 * 1024);
+    let mut rt = Runtime::new((), view, (W as f32, H as f32), Env::new(true, 1.0));
+    rt.set_srgb_blend(true);
+    let mut retire = Retire::default();
+
+    // Frame 1 seeds both caches; frame 2 settles with resident caches elided.
+    rt.frame(0.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
+    let before_hide = out.read(&gpu.device);
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
+    let _ = out.read(&gpu.device);
+    assert!(!rt.core().commit.dirty);
+    assert!(rt.core().text.atlas.resident_caches.len() >= 2);
+    assert!(!rt.core().text.atlas.resident_cache_tiles.is_empty());
+    let live_bytes = renderer.layer_stats().bytes;
+    assert!(live_bytes > 0);
+
+    // Visible idle rest (`all = false`) keeps active monolithic and tiled `El::cache` targets warm.
+    rt.core_mut().rest();
+    retire.give_back(
+        &gpu,
+        &mut renderer,
+        rt.core_mut(),
+        false,
+        crate::time::now(),
+        ResidencyDetail::Owners,
+    );
+    assert_eq!(renderer.layer_stats().bytes, live_bytes);
+    assert!(rt.core().text.atlas.resident_caches.len() >= 2);
+    assert!(!rt.core().text.atlas.resident_cache_tiles.is_empty());
+    assert!(!rt.core().commit.dirty);
+
+    // Out-of-sight rest (`all = true`) evicts every active `El::cache` target, clears residency
+    // maps (including tiled entries), frees layer slabs, and marks the runtime to repaint.
+    rt.core_mut().drop_images();
+    rt.core_mut().rest();
+    retire.give_back(
+        &gpu,
+        &mut renderer,
+        rt.core_mut(),
+        true,
+        crate::time::now(),
+        ResidencyDetail::Owners,
+    );
+    assert_eq!(renderer.layer_stats().targets, 0);
+    assert_eq!(renderer.layer_stats().bytes, 0);
+    assert!(renderer.layers_fx().targets.is_empty());
+    assert!(renderer.layers_fx().retained.is_empty());
+    assert!(renderer.layers_fx().tiled.active.is_empty());
+    assert!(renderer.layers_fx().tiled.retained.is_empty());
+    assert_eq!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
+    assert!(rt.core().text.atlas.resident_caches.is_empty());
+    assert!(rt.core().text.atlas.resident_cache_tiles.is_empty());
+    assert!(rt.core().commit.dirty, "evicting active caches must schedule a fresh paint on reveal");
+
+    // First frame on return rebuilds both caches cleanly without a manual `rt.invalidate()`.
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
+    assert!(renderer.layers_fx().targets.iter().any(Option::is_some));
+    assert!(!renderer.layers_fx().tiled.active.is_empty());
+    assert!(rt.core().text.atlas.resident_caches.len() >= 2);
+    let after_return = out.read(&gpu.device);
+    for (i, (&before, &after)) in before_hide.iter().zip(&after_return).enumerate() {
+        assert!(
+            before.abs_diff(after) <= 2,
+            "post-reveal rebuild pixel mismatch at byte {i}: before={before} after={after}",
+        );
+    }
+
+    // Re-elide on the next frame, then verify direct `Renderer::give_back(true)` (without calling
+    // `rt.invalidate()`) also clears the idle paint stamp for non-image elided caches on wake.
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
+    let _ = out.read(&gpu.device);
+    {
+        let core = rt.core_mut();
+        let _ = renderer.give_back(true, &mut core.text.atlas.resident_caches, &core.images);
+        let resident = &core.text.atlas.resident_caches;
+        core.text.atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
+    }
+    assert_eq!(renderer.layer_stats().bytes, 0);
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
+    let after_direct = out.read(&gpu.device);
+    for (i, (&before, &after)) in before_hide.iter().zip(&after_direct).enumerate() {
+        assert!(
+            before.abs_diff(after) <= 2,
+            "direct give_back(true) rebuild pixel mismatch at byte {i}: before={before} after={after}",
         );
     }
 }

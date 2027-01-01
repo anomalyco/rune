@@ -231,7 +231,7 @@ fn invalidate_resident_cache_idle(ps: &mut PaintState, resident_caches: &HashMap
             let is_res = resident_caches.get(&id.0) == Some(&c.signature);
             if c.awaiting_elision && is_res {
                 clear = true;
-            } else if c.elided && !c.pixels.is_empty() && !is_res {
+            } else if c.elided && !is_res {
                 c.elided = false;
                 clear = true;
             }

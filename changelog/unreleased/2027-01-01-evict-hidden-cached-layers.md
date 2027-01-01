@@ -1,0 +1,1 @@
+- Release active `El::cache` GPU layer textures (monolithic and tiled) when a window, overlay, or embedded surface goes out of sight and runs full rest (`give_back(true)`), matching web and CPU-painter behavior, while keeping them resident across visible idle rest and invalidating previously elided caches so the first frame back in sight redraws cleanly (#13932).

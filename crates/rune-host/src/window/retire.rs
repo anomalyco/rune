@@ -353,7 +353,7 @@ impl Retire<Weak<Gpu>> {
         let oversized_in_flight = !all && !lost_before && renderer.has_oversized_uploads_in_flight();
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         renderer.core.sync_atlas_used_rows(&rt.text.atlas);
-        let released_damage = renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+        let released_damage = renderer.give_back_runtime(rt, all);
         let mut after = (!all).then(|| renderer.gpu_resource_usage_for(wid));
         if all {
             // Poll once so completed submissions retire and hand back staging chunks before
