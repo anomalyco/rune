@@ -582,15 +582,17 @@ impl TextSystem {
                     Some(hint),
                     &mut es.analysis,
                 );
-                es.shape_analyzed_paragraph_with_recycled(
-                    text,
-                    &default_span,
-                    &[],
-                    &[],
-                    true,
-                    &self.font_state.fonts,
-                    recycled_shaped,
-                )
+                crate::fonts::web_fallback::with_platform_scale(scale, || {
+                    es.shape_analyzed_paragraph_with_recycled(
+                        text,
+                        &default_span,
+                        &[],
+                        &[],
+                        true,
+                        &self.font_state.fonts,
+                        recycled_shaped,
+                    )
+                })
             },
         );
         self.engine_scratch.shaper.ascii_font_hint = None;

@@ -537,6 +537,22 @@ pub fn with_platform_family_scope<R, S: AsRef<[FontFamilyName<'static>]>>(
     )
 }
 
+/// Runs `f` with the active layout device-pixel scale installed on `wasm32` (`web-browser`) so
+/// Canvas 2D keeps the logical CSS font size in `ctx.font` (preserving optical sizing such as the
+/// macOS system font) and scales the canvas transform instead.
+#[inline]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), allow(unused_variables))]
+pub fn with_platform_scale<R>(scale: f32, f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    {
+        crate::fonts::platform_face::with_scale(scale, f)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+    {
+        f()
+    }
+}
+
 #[cfg(test)]
 #[path = "web_fallback_tests.rs"]
 mod tests;
