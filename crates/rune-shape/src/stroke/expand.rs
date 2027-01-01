@@ -97,6 +97,77 @@ pub(super) fn expand_stroke_contours_impl(
     }))
 }
 
+/// Attempts to expand an undashed polyline stroke using only the `O(N)` direct ribbon and
+/// localized hybrid ribbon paths. Returns `false` without invoking full-polyline planar
+/// `triangulate_compound` when the stroke would fall back to planar arrangement (leaving callers
+/// free to rasterize contours straight into a coverage mask instead).
+pub(super) fn try_expand_stroke_no_planar_into_impl(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+) -> bool {
+    out_verts.clear();
+    out_tris.clear();
+    if !style.dash_array.is_empty()
+        || points.len() < 2
+        || !width.is_finite()
+        || width <= 0.0
+        || width > MAX_STROKE_WIDTH
+    {
+        return false;
+    }
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in points {
+        if !x.is_finite() || !y.is_finite() || x.abs() > MAX_STROKE_COORD || y.abs() > MAX_STROKE_COORD {
+            return true;
+        }
+        let (fx, fy) = (f64::from(x), f64::from(y));
+        min_x = min_x.min(fx);
+        max_x = max_x.max(fx);
+        min_y = min_y.min(fy);
+        max_y = max_y.max(fy);
+    }
+    let span = (max_x - min_x).max(max_y - min_y);
+    if !span.is_finite() || span > f64::from(MAX_STROKE_SPAN) {
+        return true;
+    }
+    let anchor = [min_x + (max_x - min_x) * 0.5, min_y + (max_y - min_y) * 0.5];
+    let hw = f64::from(width) * 0.5;
+    let miter_limit = f64::from(style.miter_limit.clamp(1.0, MAX_MITER_LIMIT));
+    with_stroke_scratch(|scratch| {
+        scratch.local.clear();
+        scratch.local.reserve(points.len());
+        for &[x, y] in points {
+            scratch.local.push([f64::from(x) - anchor[0], f64::from(y) - anchor[1]]);
+        }
+        match try_expand_direct_ribbon(
+            &scratch.local, closed, anchor, hw, style.cap, style.join, miter_limit, &mut scratch.ribbon,
+        ) {
+            DirectOutcome::Done => {
+                append_direct_world_mesh(&scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris);
+                true
+            }
+            DirectOutcome::NeedHybrid { failed_seg } => {
+                if try_expand_hybrid_ribbon(
+                    closed, anchor, hw, style.cap, style.join, miter_limit, failed_seg, &mut scratch.ribbon,
+                )
+                .is_some()
+                {
+                    append_direct_world_mesh(&scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris);
+                    true
+                } else {
+                    false
+                }
+            }
+            DirectOutcome::Fallback => false,
+        }
+    })
+}
+
 /// Core stroke expansion implementation. Returns `(mode, clip_culled)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn expand_stroke_into_impl(

@@ -362,6 +362,70 @@ pub(crate) enum CornerTangents {
 }
 
 impl CornerTangents {
+    /// Transforms anchor positions by `m` and tangent vectors by `m`'s 2×2 linear part.
+    pub(crate) fn transformed_affine(&self, m: crate::transform::Affine2) -> Self {
+        let map_one = |&(p, iv, ov): &AnchorTangent| -> AnchorTangent {
+            let [a, b, c, d, _, _] = m.0;
+            let lv = |v: [f32; 2]| [a * v[0] + c * v[1], b * v[0] + d * v[1]];
+            (m.transform_point(p), lv(iv), lv(ov))
+        };
+        match self {
+            Self::Static(v) => Self::Static(v.iter().map(map_one).collect()),
+            Self::Animated(keys) => Self::Animated(
+                keys.iter()
+                    .map(|k| CornerTangentKey {
+                        time: k.time,
+                        easing: k.easing,
+                        anchors: k.anchors.iter().map(map_one).collect(),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Transforms anchor positions and tangent vectors by an animated `Transform2D` track.
+    pub(crate) fn transformed_track(
+        &self,
+        xform: &Track<crate::transform::Transform2D>,
+        max_keys: usize,
+    ) -> Self {
+        if xform.is_constant() {
+            return self.transformed_affine(xform.sample(0.0).to_affine());
+        }
+        let mut times: Vec<f32> = Vec::new();
+        xform.collect_key_times(&mut times);
+        if let Self::Animated(keys) = self {
+            for k in keys {
+                times.push(k.time.max(0.0) as f32);
+            }
+        }
+        if times.is_empty() {
+            times.push(0.0);
+        }
+        rune_core::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
+        times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+        if times.len() > max_keys && max_keys > 1 {
+            let last = times.len() - 1;
+            times = (0..max_keys).map(|i| times[(i * last) / (max_keys - 1)]).collect();
+        }
+        let out: Vec<CornerTangentKey> = times
+            .into_iter()
+            .map(|t| {
+                let tf = t as f64;
+                let m = xform.sample(tf).to_affine();
+                let [a, b, c, d, _, _] = m.0;
+                let lv = |v: [f32; 2]| [a * v[0] + c * v[1], b * v[0] + d * v[1]];
+                let anchors = self
+                    .sample_at(tf)
+                    .into_iter()
+                    .map(|(p, iv, ov)| (m.transform_point(p), lv(iv), lv(ov)))
+                    .collect();
+                CornerTangentKey { time: tf, easing: crate::track::TrackEasing::Linear, anchors }
+            })
+            .collect();
+        Self::Animated(out)
+    }
+
     pub(crate) fn sample_at(&self, time_secs: f64) -> Vec<AnchorTangent> {
         match self {
             Self::Static(v) => v.clone(),
@@ -440,8 +504,28 @@ pub(crate) fn needs_exact_miter(path: &Path, corners: &[AnchorTangent], miter_li
                 if dx * dx + dy * dy > 1e-4 {
                     continue;
                 }
-                let prev = sub.points[if i == 0 { n - 1 } else { i - 1 }];
-                let next = sub.points[if i + 1 == n { 0 } else { i + 1 }];
+                // Skip coincident vertices (e.g. a closed path whose last point duplicates points[0]).
+                let find_neighbor = |step: isize| -> Option<[f32; 2]> {
+                    for k in 1..n {
+                        let raw = i as isize + step * k as isize;
+                        let idx = if sub.closed {
+                            raw.rem_euclid(n as isize) as usize
+                        } else if raw >= 0 && (raw as usize) < n {
+                            raw as usize
+                        } else {
+                            return None;
+                        };
+                        let q = sub.points[idx];
+                        let (qx, qy) = (q[0] - p[0], q[1] - p[1]);
+                        if qx * qx + qy * qy > 1e-10 {
+                            return Some(q);
+                        }
+                    }
+                    None
+                };
+                let (Some(prev), Some(next)) = (find_neighbor(-1), find_neighbor(1)) else {
+                    continue;
+                };
                 let (Some(ci), Some(co)) = (
                     unit([p[0] - prev[0], p[1] - prev[1]]),
                     unit([next[0] - p[0], next[1] - p[1]]),

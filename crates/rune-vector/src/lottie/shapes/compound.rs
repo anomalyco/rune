@@ -505,12 +505,16 @@ pub(super) fn lift_group_geoms(
             }
             let before_verts = ctx.vertices_seen;
             let (base_verts, _) = geom_cost(&geom);
+            let corners = match &geom {
+                ShapeGeom::Path { corners: Some(ct), .. } => Some(Box::new(ct.transformed_affine(m))),
+                _ => None,
+            };
             let track = geom_to_path_track(&geom, rev, None, ctx)?;
             let transformed = transform_path_track(&track, xform, ctx)?;
             let charged = base_verts.max(ctx.vertices_seen.saturating_sub(before_verts));
             out.push((
                 parent_idx,
-                ShapeGeom::Path { track: transformed, corners: None, areas: AreaCache::default(), charged },
+                ShapeGeom::Path { track: transformed, corners, areas: AreaCache::default(), charged },
                 emitted,
                 false,
             ));
@@ -523,12 +527,18 @@ pub(super) fn lift_group_geoms(
     for (_, geom, emitted, rev) in sub_geoms {
         let before_verts = ctx.vertices_seen;
         let (base_verts, _) = geom_cost(&geom);
+        let corners = match &geom {
+            ShapeGeom::Path { corners: Some(ct), .. } => {
+                Some(Box::new(ct.transformed_track(eff_xform, ctx.limits.max_keyframes)))
+            }
+            _ => None,
+        };
         let track = geom_to_path_track(&geom, rev, None, ctx)?;
         let transformed = transform_path_track(&track, eff_xform, ctx)?;
         let charged = base_verts.saturating_add(ctx.vertices_seen.saturating_sub(before_verts));
         out.push((
             parent_idx,
-            ShapeGeom::Path { track: transformed, corners: None, areas: AreaCache::default(), charged },
+            ShapeGeom::Path { track: transformed, corners, areas: AreaCache::default(), charged },
             emitted,
             false,
         ));
@@ -562,8 +572,12 @@ pub(super) fn lift_group_geoms_affine(
             Track::try_from_keys(keys)
                 .unwrap_or_else(|| Track::constant(transform_path(&track.sample(0.0), m)))
         };
+        let corners = match &geom {
+            ShapeGeom::Path { corners: Some(ct), .. } => Some(Box::new(ct.transformed_affine(m))),
+            _ => None,
+        };
         let charged = base_verts.max(ctx.vertices_seen.saturating_sub(before));
-        out.push((parent_idx, ShapeGeom::Path { track: transformed, corners: None, areas: AreaCache::default(), charged }, emitted, false));
+        out.push((parent_idx, ShapeGeom::Path { track: transformed, corners, areas: AreaCache::default(), charged }, emitted, false));
     }
     Ok(())
 }

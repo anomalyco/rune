@@ -20,6 +20,9 @@ fn prewarm_effects_needs_uber_shader_matches_isolation_and_plus_lighter_only() {
 
     assert!(PrewarmEffects::ISOLATION.needs_uber_shader());
     assert!(PrewarmEffects::PLUS_LIGHTER.needs_uber_shader());
+    assert!(PrewarmEffects::BLEND_MODES.needs_uber_shader());
+    assert!(!PrewarmEffects::ALL.contains(PrewarmEffects::BLEND_MODES));
+    assert!(!PrewarmEffects::SECONDARY.contains(PrewarmEffects::BLEND_MODES));
     assert!((PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR).needs_uber_shader());
     assert!((PrewarmEffects::PLUS_LIGHTER | PrewarmEffects::LAYER_BLUR).needs_uber_shader());
     assert!(PrewarmEffects::ALL.needs_uber_shader());

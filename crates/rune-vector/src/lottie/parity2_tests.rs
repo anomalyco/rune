@@ -597,3 +597,38 @@ fn cases_47_48_49_51_52_followup_parity_and_perf() {
     assert_eq!(ns.ops.iter().filter(|op| matches!(op, Op::PushClipRect(_))).count(), 5);
     assert!(shape_contains(&ns, [25.0, 25.0]) && !shape_contains(&ns, [55.0, 55.0]));
 }
+
+#[test]
+fn case_54_miter_corner_at_closed_start_and_in_nested_group() {
+    // Ratio 5.5 (> 15% over ml=4.0, so it must hit the chord-comparison branch in needs_exact_miter,
+    // NOT the 15% shortcut), while the wide chord from (10,80)/(90,80) would look under ml=4.0.
+    let half = (1.0f64 / 5.5).asin();
+    let (hx, hy) = (half.sin() * 20.0, half.cos() * 20.0);
+
+    // 54a: Closed outline starting at the sharp corner v[0] = (50, 20) (closing segment duplicates v[0]).
+    let closed_start = format!(
+        r##"{{"w":100,"h":100,"fr":30,"ip":0,"op":30,"layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+          {{"ty":"sh","ks":{{"a":0,"k":{{"c":true,"v":[[50,20],[90,80],[10,80]],"i":[[{:.6},{:.6}],[0,0],[0,0]],"o":[[{:.6},{:.6}],[0,0],[0,0]]}}}}}},
+          {{"ty":"st","lc":1,"lj":1,"ml":4,"c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}},"w":{{"a":0,"k":10}}}}
+        ]}}]}}"##,
+        -hx, hy, hx, hy
+    );
+    let cs = LottieAnimation::from_json_str(&closed_start).unwrap().sample_shape(0.0);
+    assert!(cs.ops.iter().any(|op| matches!(op, Op::FillCompound { .. } | Op::Fill { .. })), "closed start corner must trigger exact-tangent bevel expansion");
+    assert!(!shape_contains(&cs, [50.0, 8.0]), "closed start corner (ratio 5.5 > ml 4) must bevel");
+
+    // 54b: Outline inside a translated inner group with the miter stroke outside the group.
+    let in_group = format!(
+        r##"{{"w":120,"h":100,"fr":30,"ip":0,"op":30,"layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+          {{"ty":"gr","it":[
+            {{"ty":"sh","ks":{{"a":0,"k":{{"c":false,"v":[[10,80],[50,20],[90,80]],"i":[[0,0],[{:.6},{:.6}],[0,0]],"o":[[0,0],[{:.6},{:.6}],[0,0]]}}}}}},
+            {{"ty":"tr","p":{{"a":0,"k":[10,0]}}}}
+          ]}},
+          {{"ty":"st","lc":1,"lj":1,"ml":4,"c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}},"w":{{"a":0,"k":10}}}}
+        ]}}]}}"##,
+        -hx, hy, hx, hy
+    );
+    let ig = LottieAnimation::from_json_str(&in_group).unwrap().sample_shape(0.0);
+    assert!(ig.ops.iter().any(|op| matches!(op, Op::FillCompound { .. } | Op::Fill { .. })), "nested-group corner must keep exact tangents for outer miter stroke");
+    assert!(!shape_contains(&ig, [60.0, 8.0]), "nested-group corner (ratio 5.5 > ml 4) must bevel");
+}

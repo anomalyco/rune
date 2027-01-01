@@ -47,6 +47,9 @@ impl PrewarmEffects {
     pub const MASK: Self = Self(1 << 5);
     /// Opt-in `ScrollFade::blur` two-pass pipelines (precompiled DXBC on Windows).
     pub const SCROLL_FADE_BLUR: Self = Self(1 << 6);
+    /// Opt-in fixed-function Porter-Duff composite pipelines (`DstIn`, `DstOut`, `SrcIn`) used by
+    /// `El::clip_path` and Lottie track mattes, mask stacks, and Fill/DropShadow effects.
+    pub const BLEND_MODES: Self = Self(1 << 7);
     /// All four primary FXC-free effects (`ISOLATION | PLUS_LIGHTER | LAYER_BLUR | BACKDROP_BLUR`).
     pub const ALL: Self = Self(0b0000_1111);
     /// All three opt-in secondary layer effects (`AFFINE | MASK | SCROLL_FADE_BLUR`).
@@ -68,7 +71,7 @@ impl PrewarmEffects {
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     pub const fn needs_uber_shader(self) -> bool {
-        self.contains(Self::ISOLATION) || self.contains(Self::PLUS_LIGHTER)
+        self.contains(Self::ISOLATION) || self.contains(Self::PLUS_LIGHTER) || self.contains(Self::BLEND_MODES)
     }
 }
 

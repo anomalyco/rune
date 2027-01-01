@@ -60,6 +60,10 @@ pub struct WarmedIsolation {
 /// Pipelines the background worker has handed over so far, held aside until first use. The
 /// worker sends each primary effect immediately, then optional secondary passes separately so
 /// `warmed_for` never stalls an ordinary opacity or blur frame on affine/mask/scroll-fade compiles.
+/// Prewarmed fixed-function Porter-Duff composite pipelines (`(format, mode, pipeline)`).
+#[cfg(not(target_arch = "wasm32"))]
+pub type WarmedBlendModes = Vec<(rune_gpu::TextureFormat, rune_core::BlendMode, rune_gpu::RenderPipeline)>;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct WarmedEffects {
@@ -74,6 +78,7 @@ pub struct WarmedEffects {
     pub mask: Option<layers::mask::MaskPipelines>,
     pub scroll_fade_blur: Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>,
     pub blur_atlas: Option<layers::blur_atlas::BlurAtlasPipelines>,
+    pub blend_modes: Option<WarmedBlendModes>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub refused: Option<breaker::Feature>,
 }
@@ -89,6 +94,7 @@ impl WarmedEffects {
             && self.mask.is_none()
             && self.scroll_fade_blur.is_none()
             && self.blur_atlas.is_none()
+            && self.blend_modes.is_none()
     }
 
     /// Takes in what the worker handed over for one more effect or secondary pass.
@@ -102,6 +108,7 @@ impl WarmedEffects {
         if part.mask.is_some() { self.mask = part.mask; }
         if part.scroll_fade_blur.is_some() { self.scroll_fade_blur = part.scroll_fade_blur; }
         if part.blur_atlas.is_some() { self.blur_atlas = part.blur_atlas; }
+        if part.blend_modes.is_some() { self.blend_modes = part.blend_modes; }
         #[cfg(any(test, feature = "test-hooks"))]
         if part.refused.is_some() { self.refused = part.refused; }
     }
@@ -115,6 +122,7 @@ impl WarmedEffects {
         if built.contains(PrewarmEffects::AFFINE) { self.affine = None; }
         if built.contains(PrewarmEffects::MASK) { self.mask = None; }
         if built.contains(PrewarmEffects::SCROLL_FADE_BLUR) { self.scroll_fade_blur = None; }
+        if built.contains(PrewarmEffects::BLEND_MODES) { self.blend_modes = None; }
         if blur_atlas { self.blur_atlas = None; }
     }
 }

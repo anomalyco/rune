@@ -197,6 +197,83 @@ pub(super) fn build_plus_lighter(
     Ok((primary, composite))
 }
 
+
+/// Porter-Duff composite blend modes warmed by [`PrewarmEffects::BLEND_MODES`] (used by
+/// `El::clip_path`, Lottie alpha/inverted-alpha track mattes, mask stacks, and Fill/DropShadow).
+pub(crate) const PREWARM_BLEND_MODES: [rune_core::BlendMode; 3] = [
+    rune_core::BlendMode::DstIn,
+    rune_core::BlendMode::DstOut,
+    rune_core::BlendMode::SrcIn,
+];
+
+/// Builds fixed-function Porter-Duff composite pipelines from the uber shader for `format` and
+/// `layer_format` (deduplicated).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_blend_modes(
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    shader: &mut Option<dxbc::Shaders>,
+    uber_key: crate::pipelines::cache::UberKey,
+    is_software_adapter: bool,
+    format: rune_gpu::TextureFormat,
+    layer_format: rune_gpu::TextureFormat,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<super::WarmedBlendModes> {
+    let device_cache = crate::pipelines::cache::for_device(device);
+    let mut local_shader = shader.clone();
+    if local_shader.is_none() {
+        local_shader = device_cache
+            .as_ref()
+            .and_then(|c| c.get_uber(uber_key))
+            .and_then(|u| u.shader);
+    }
+    let formats: &[rune_gpu::TextureFormat] = if format == layer_format {
+        &[format]
+    } else {
+        &[format, layer_format]
+    };
+    let mut out = Vec::with_capacity(formats.len() * PREWARM_BLEND_MODES.len());
+    let mut any_rebuilt = false;
+    for &mode in &PREWARM_BLEND_MODES {
+        let blend = crate::blend_mode_state(mode);
+        for &fmt in formats {
+            if cancelled() {
+                return None;
+            }
+            let built = checked_build(device, || {
+                if let Some(pinned) = crate::pipelines::warp_pinned_layer_composite(
+                    device, layout, uber_key, is_software_adapter, fmt, "layer blend", blend,
+                ) {
+                    return pinned;
+                }
+                let make = |s: &dxbc::Shaders| {
+                    Renderer::pipeline_with(device, layout, s, fmt, "vs", "layer blend", blend)
+                };
+                if let Some(s) = local_shader.as_ref() {
+                    make(s)
+                } else {
+                    let (rebuilt, p) = Renderer::compile_uber_for_key(device, uber_key, make);
+                    local_shader = Some(rebuilt);
+                    any_rebuilt = true;
+                    p
+                }
+            });
+            if let Ok(p) = built {
+                out.push((fmt, mode, p));
+            }
+        }
+    }
+    if let Some(s) = local_shader {
+        if any_rebuilt && let Some(c) = &device_cache {
+            c.set_uber_shader(uber_key, s.clone());
+        }
+        if shader.is_none() {
+            *shader = Some(s);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 pub(crate) fn build_layer_blur_impl(
     device: &rune_gpu::Device,
     layer_format: rune_gpu::TextureFormat,

@@ -736,7 +736,8 @@ fn mark_prewarm_effects(effects: crate::PrewarmEffects) {
     if !layer.is_empty() {
         let shader_layer = layer
             .without(crate::PrewarmEffects::ISOLATION)
-            .without(crate::PrewarmEffects::PLUS_LIGHTER);
+            .without(crate::PrewarmEffects::PLUS_LIGHTER)
+            .without(crate::PrewarmEffects::BLEND_MODES);
         if shader_layer.is_empty() {
             rune_core::render_used::mark_layer_isolation();
         } else {

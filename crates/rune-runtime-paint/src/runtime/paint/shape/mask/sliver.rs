@@ -58,8 +58,8 @@ pub(super) fn has_small_fill_subpixel_tri(
     tris: &[([usize; 3], u32)],
     k: [f32; 2],
 ) -> bool {
-    const MAX_SMALL_SPAN: f64 = 16.0;
-    const MAX_ALT_SQ: f64 = 0.5625; // < 0.75 device px
+    const MAX_SMALL_SPAN: f64 = 28.0;
+    const MAX_ALT_SQ: f64 = 1.0; // < 1.0 device px (full 1 px AA ramp)
     if tris.len() < 3 || verts.is_empty() {
         return false;
     }
