@@ -1,0 +1,1 @@
+- Speed up `rune_svg::Mask` on runs of rows with two opposite-winding, non-crossing straight edges (such as short pen strokes and straight-sided fills) by skipping per-row active-edge sorting and grouping, writing disjoint 1- to 2-pixel-wide edge spans directly to the alpha row, and shrinking inline stack-buffer zeroing on narrow masks.
