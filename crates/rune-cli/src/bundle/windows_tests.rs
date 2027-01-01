@@ -455,6 +455,19 @@ fn win_setup_handles_missing_marker_warning_and_rejects_non_pe_and_trailing_junk
     let receipt = execute_bundle_for_host(&cfg_ok, BundleTargetOs::Linux).unwrap();
     assert!(receipt.artifacts[0].path.is_file());
 
+    let warning = crate::bundle::windows::setup::missing_win_install_marker_warning(
+        Path::new("target/release/probe.exe"),
+        &receipt.artifacts[0].path,
+    );
+    assert!(warning.contains("RNWININSTALL_V1"), "warning: {warning}");
+    assert!(warning.contains("win-install"), "warning: {warning}");
+    assert!(warning.contains("rune-update"), "warning: {warning}");
+    assert!(
+        warning.contains("rune_update::win_install::run_if_asked_with_product"),
+        "warning: {warning}"
+    );
+    assert!(!warning.contains("maybe_run_cli"), "warning: {warning}");
+
     // Non-PE binary is rejected cleanly.
     let bad_bin = td.path().join("not-a-pe.exe");
     fs::write(&bad_bin, b"not a valid PE file").unwrap();
