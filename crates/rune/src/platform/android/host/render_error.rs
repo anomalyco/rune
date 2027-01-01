@@ -293,6 +293,7 @@ impl Host {
                     };
                     (res, surface.gpu_generation() != prev_gpu_gen)
                 } else {
+                    let initial_gpu = self.stack.take_initial_gpu();
                     // SAFETY: `self.native_window` is live until `detach_surface` / drop.
                     let res = unsafe {
                         AndroidSurface::from_native_window(
@@ -303,6 +304,7 @@ impl Host {
                             transparent,
                             present_mode,
                             features,
+                            initial_gpu,
                         )
                     }
                     .map(|(surface, size, applied_scale)| {

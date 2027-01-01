@@ -116,6 +116,7 @@ impl PageEntry {
             start_visible: erased.start_visible,
             transparent: erased.transparent,
             present_mode: erased.present_mode,
+            initial_gpu: erased.gpu.map(Arc::new),
             #[cfg(all(
                 not(target_arch = "wasm32"),
                 any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)
@@ -202,6 +203,8 @@ pub(super) struct TypedPage {
     pub(super) transparent: bool,
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(super) present_mode: Option<rune_gpu::PresentMode>,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) initial_gpu: Option<Arc<crate::render::Gpu>>,
     #[cfg(all(
         not(target_arch = "wasm32"),
         any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)

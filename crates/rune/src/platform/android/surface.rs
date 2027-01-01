@@ -393,6 +393,7 @@ pub(crate) struct AndroidSurface {
     /// any in-flight `queue.present(frame)` before `surface` or `gpu` drops.
     present: Option<crate::frame::present_worker::PresentWorker>,
     gpu: Arc<Gpu>,
+    explicit_gpu: bool,
     is_vulkan: bool,
     surface: Option<AttachedSurface>,
     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
@@ -426,6 +427,7 @@ impl AndroidSurface {
     /// # Safety
     /// `native_window` must be a valid `ANativeWindow *` outliving the attached surface until
     /// [`Self::detach_surface`] or drop.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn from_native_window(
         native_window: *mut c_void,
         viewport: (f32, f32),
@@ -434,10 +436,12 @@ impl AndroidSurface {
         transparent: bool,
         present_mode: Option<rune_gpu::PresentMode>,
         features: rune_gpu::Features,
+        initial_gpu: Option<Arc<Gpu>>,
     ) -> Result<(Self, (f32, f32), f32), String> {
+        let explicit_gpu = initial_gpu.is_some();
         // SAFETY: caller upholds `from_native_window`'s safety contract.
         let acquired = unsafe {
-            super::prewarm::gpu_and_surface_configured(native_window, transparent, features, |gpu, surface| {
+            super::prewarm::gpu_and_surface_configured(native_window, transparent, features, initial_gpu, |gpu, surface| {
                 Self::configure_surface_on(gpu, surface, viewport, scale, srgb_blend, transparent, present_mode)
             })
         }?;
@@ -450,7 +454,7 @@ impl AndroidSurface {
         let is_vulkan = acquired.gpu.adapter.get_info().backend == rune_gpu::Backend::Vulkan;
         let surface = Self {
             present: None,
-            gpu: acquired.gpu,
+            gpu: acquired.gpu, explicit_gpu,
             is_vulkan,
             surface: Some(AttachedSurface { surface: acquired.surface, config }),
             alpha,
@@ -599,7 +603,7 @@ impl AndroidSurface {
         // SAFETY: caller upholds `attach_native_window`'s safety contract.
         let acquired = unsafe {
             super::prewarm::reattach_gpu_and_surface_configured(
-                &self.gpu,
+                &self.gpu, self.explicit_gpu,
                 self.has_presented,
                 native_window,
                 transparent,

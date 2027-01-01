@@ -57,6 +57,7 @@ impl ErasedLayerHost {
         wide_color_blend: crate::WideColorBlend,
         wide_color_depth: crate::WideColorDepth,
         frame_latency: Option<u32>,
+        initial_gpu: Option<std::sync::Arc<crate::render::Gpu>>,
     ) -> Result<Self, String> {
         let options = match frame_latency {
             Some(frames) => LayerHostOptions::default().frame_latency(frames),
@@ -75,6 +76,7 @@ impl ErasedLayerHost {
                 options.is_transparent(),
                 options.requested_frame_latency(),
                 features,
+                initial_gpu,
             )
         }
         .map_err(String::from)?;

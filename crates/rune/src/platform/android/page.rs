@@ -50,7 +50,7 @@ pub(super) trait AndroidPage {
     fn start_visible(&self) -> bool;
     fn transparent(&self) -> bool;
     #[cfg(any(target_os = "android", test))] fn present_mode(&self) -> Option<rune_gpu::PresentMode>;
-    #[cfg(any(target_os = "android", test))] fn compositor_features(&self) -> rune_gpu::Features;
+    #[cfg(any(target_os = "android", test))] fn compositor_features(&self) -> rune_gpu::Features; #[cfg(any(target_os = "android", test))] fn take_initial_gpu(&mut self) -> Option<std::sync::Arc<crate::render::Gpu>>;
     fn exclude_from_capture(&self) -> bool;
     fn set_exclude_from_capture(&mut self, exclude: bool); fn set_inhibit_shortcuts(&mut self, inhibit: bool) -> bool;
     fn handle(&self) -> &WindowHandle;
@@ -259,7 +259,7 @@ impl AndroidPage for TypedPage {
     fn start_visible(&self) -> bool { self.start_visible }
     fn transparent(&self) -> bool { self.transparent }
     #[cfg(any(target_os = "android", test))] fn present_mode(&self) -> Option<rune_gpu::PresentMode> { self.present_mode }
-    #[cfg(any(target_os = "android", test))] fn compositor_features(&self) -> rune_gpu::Features { self.state.compositor_features() }
+    #[cfg(any(target_os = "android", test))] fn compositor_features(&self) -> rune_gpu::Features { self.state.compositor_features() } #[cfg(any(target_os = "android", test))] fn take_initial_gpu(&mut self) -> Option<std::sync::Arc<crate::render::Gpu>> { self.initial_gpu.take() }
     fn exclude_from_capture(&self) -> bool { self.exclude_from_capture }
     fn set_exclude_from_capture(&mut self, exclude: bool) { self.exclude_from_capture = exclude; } fn set_inhibit_shortcuts(&mut self, inhibit: bool) -> bool { self.set_inhibit_shortcuts_inner(inhibit) }
     fn handle(&self) -> &WindowHandle { &self.handle }

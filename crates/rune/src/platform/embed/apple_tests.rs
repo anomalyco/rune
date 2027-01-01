@@ -236,7 +236,88 @@ fn layer_host_attaches_large_state_on_main_thread_on_main(_mtm: MainThreadMarker
     drop(layer_ios);
 }
 
+#[test]
+fn layer_host_app_with_gpu_reuses_device_and_queue() { crate::testing::on_main(); }
+
+fn layer_host_app_with_gpu_reuses_device_and_queue_on_main(_mtm: MainThreadMarker) {
+    use std::sync::Mutex;
+    use crate::compose::{Compositor, Frame};
+    use crate::render::Gpu;
+
+    let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), rune_gpu::Features::empty()) else {
+        return;
+    };
+    let expected_key = gpu.device.key();
+    let expected_queue = gpu.queue.try_raw_metal_queue_ptr().map(|p| p.addr());
+
+    let seen = Arc::new(Mutex::new(None));
+    struct QueueProbe(Arc<Mutex<Option<(rune_gpu::DeviceKey, Option<usize>)>>>);
+    impl Compositor<()> for QueueProbe {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            *self.0.lock().unwrap() = Some((
+                f.device.key(),
+                f.queue.try_raw_metal_queue_ptr().map(|p| p.addr()),
+            ));
+            f.draw_ui();
+        }
+    }
+
+    let layer = CAMetalLayer::new();
+    let app = App::new(AppSpec::new("embed-with-gpu", (120.0, 80.0), || (), |_: &(), _| col()))
+        .with_gpu(gpu)
+        .compositor(QueueProbe(Arc::clone(&seen)));
+    // SAFETY: `layer` is a live retained `CAMetalLayer` owned by this test and outlives `host`.
+    let mut host = unsafe {
+        LayerHost::from_core_animation_layer_app(
+            Retained::as_ptr(&layer) as *mut c_void,
+            app,
+            (120.0, 80.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+        )
+    }
+    .expect("LayerHost must adopt App::with_gpu");
+    assert!(host.frame().drew, "first frame must draw on supplied GPU");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some((expected_key, expected_queue)),
+        "Compositor::render must receive the exact device and Metal command queue from App::with_gpu",
+    );
+    drop(host);
+    drop(layer);
+
+    // A lost caller-supplied GPU must be rejected instead of silently falling back to SHARED_GPU.
+    let Ok(lost_gpu) = Gpu::try_for_display(Gpu::instance(), rune_gpu::Features::empty()) else {
+        return;
+    };
+    lost_gpu.device.destroy();
+    let _ = lost_gpu.device.poll(rune_gpu::PollType::Poll);
+    assert!(lost_gpu.is_lost());
+    let lost_layer = CAMetalLayer::new();
+    let lost_app = App::new(AppSpec::new("embed-lost-gpu", (120.0, 80.0), || (), |_: &(), _| col()))
+        .with_gpu(lost_gpu);
+    // SAFETY: `lost_layer` is a live retained `CAMetalLayer` owned by this test.
+    let res = unsafe {
+        LayerHost::from_core_animation_layer_app(
+            Retained::as_ptr(&lost_layer) as *mut c_void,
+            lost_app,
+            (120.0, 80.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+        )
+    };
+    let err = match res {
+        Ok(_) => panic!("lost App::with_gpu must be rejected"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("lost"), "unexpected error: {err}");
+    drop(lost_layer);
+}
+
 crate::testing::register_main_thread_tests! {
     layer_host_honors_frame_latency_across_resize_and_reattach => layer_host_honors_frame_latency_across_resize_and_reattach_on_main,
     layer_host_attaches_large_state_on_main_thread => layer_host_attaches_large_state_on_main_thread_on_main,
+    layer_host_app_with_gpu_reuses_device_and_queue => layer_host_app_with_gpu_reuses_device_and_queue_on_main,
 }

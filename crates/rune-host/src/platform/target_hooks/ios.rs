@@ -480,6 +480,7 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
     #[doc(hidden)] pub wide_color_blend: WideColorBlend,
     #[doc(hidden)] pub wide_color_depth: WideColorDepth,
     #[doc(hidden)] pub frame_latency: Option<u32>,
+    #[doc(hidden)] pub gpu: Option<crate::render::Gpu>,
     #[doc(hidden)] pub prewarm_effects: crate::PrewarmEffects,
     #[doc(hidden)] pub prewarm_shaders: Vec<crate::ShaderSpec>,
     #[doc(hidden)] pub observability: WindowObservability,
@@ -517,6 +518,7 @@ impl PreparedIosApp {
             app.wide_color_depth,
             app.frame_latency,
         );
+        let gpu = app.gpu.take();
         let prewarm_effects = app.prewarm_effects;
         let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let compositor = app.compositor.take();
@@ -552,6 +554,7 @@ impl PreparedIosApp {
             wide_color_blend,
             wide_color_depth,
             frame_latency,
+            gpu,
             prewarm_effects,
             prewarm_shaders,
             observability,

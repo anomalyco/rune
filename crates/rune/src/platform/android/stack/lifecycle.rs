@@ -504,4 +504,19 @@ impl PageStack {
             acc | page.compositor_features()
         })
     }
+
+    /// Takes the first caller-supplied [`crate::App::with_gpu`] device from pages in the stack,
+    /// clearing any remaining per-page handles so the shared Android surface owns it once.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn take_initial_gpu(&mut self) -> Option<std::sync::Arc<crate::render::Gpu>> {
+        let mut chosen = None;
+        for page in self.slots.iter_mut().flatten() {
+            if let Some(gpu) = page.take_initial_gpu()
+                && chosen.is_none()
+            {
+                chosen = Some(gpu);
+            }
+        }
+        chosen
+    }
 }

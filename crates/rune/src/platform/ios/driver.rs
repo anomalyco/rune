@@ -53,6 +53,7 @@ pub(super) use api::IosApp;
 
 pub(super) struct BoxedApp {
     pub(super) host: Option<ErasedLayerHost>,
+    initial_gpu: Option<Arc<crate::render::Gpu>>,
     pub(super) state: Box<dyn IosAppState>,
     pending_observability: Option<WindowObservability>,
     pub(super) color_scheme: ColorScheme,
@@ -123,6 +124,7 @@ impl BoxedApp {
             state: prepared.state,
             pending_observability: Some(prepared.observability),
             host: None,
+            initial_gpu: prepared.gpu.map(Arc::new),
             color_scheme: prepared.color_scheme,
             surface_config,
             prewarm_shaders: prepared.prewarm_shaders,
@@ -334,8 +336,10 @@ impl IosApp for BoxedApp {
                 self.surface_config.wide_color_blend,
                 self.surface_config.wide_color_depth,
                 self.surface_config.frame_latency,
+                self.initial_gpu.clone(),
             )
         }?;
+        self.initial_gpu = None;
         host.set_prewarm(self.surface_config.prewarm_effects, &self.prewarm_shaders);
         host.enable_system_clipboard();
         if let Some(observability) = self.pending_observability.take() {

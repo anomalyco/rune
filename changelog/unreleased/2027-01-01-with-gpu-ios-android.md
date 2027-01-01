@@ -1,0 +1,1 @@
+- Fix `App::with_gpu` on iOS and Android (including `rune::ios::view`, `LayerHost::from_core_animation_layer_app*`, and `LayerHost::from_native_window_app*`) so the host reuses the caller-supplied `Gpu` device and command queue instead of dropping it and creating a new one, reporting an error on lost or surface-incompatible devices without silently falling back (#13910).
