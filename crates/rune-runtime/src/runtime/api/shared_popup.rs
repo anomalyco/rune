@@ -111,6 +111,7 @@ mod imp {
         pub parent_clock: f64,
         pub parent_memory_clipboard: Option<crate::clipboard::MemoryClipboard>,
         pub parent_claimed_focus: bool,
+        pub parent_blurred: bool,
         pub parent_has_focus: bool,
         pub parent_window_focused: bool,
         pub parent_unresolved_focus: Option<UnresolvedFocus>,
@@ -136,7 +137,8 @@ mod imp {
         pub handled: bool,
         /// True when a shared popup currently owns the unified logical focus.
         pub popup_focused: bool,
-        /// True when a shared popup newly claimed focus and the parent window should blur itself.
+        /// True when a shared popup newly claimed focus or called `Tx::blur` and the parent window
+        /// should blur itself.
         pub blur_parent: bool,
         /// True when `parent_unresolved_focus` matched and focused an element in a shared popup.
         pub resolved_parent_focus: bool,
@@ -161,6 +163,7 @@ mod imp {
         /// True on a shared popup while a peer surface (another shared popup or the parent window)
         /// owns the group's single logical focus.
         pub peer_focused: bool,
+        pub pending_blur: bool,
         pub suppress_unresolved: bool,
         pub suppress_unresolved_scrolls: bool,
         pub last_seen_focus_gen: u64,
@@ -189,7 +192,9 @@ mod imp {
             let Some(sp) = self.kbd.shared_popup.as_deref() else {
                 return false;
             };
-            sp.popup_focused && !(self.kbd.has_focus() && self.kbd.focus_gen != sp.last_seen_focus_gen)
+            sp.popup_focused
+                && !sp.pending_blur
+                && !(self.kbd.has_focus() && self.kbd.focus_gen != sp.last_seen_focus_gen)
         }
 
         /// Returns `true` when this surface has no local focus and a peer surface in the same
@@ -223,7 +228,8 @@ mod imp {
             let Some(sp) = self.kbd.shared_popup.as_deref() else {
                 return false;
             };
-            sp.unresolved_focus.is_some()
+            sp.pending_blur
+                || sp.unresolved_focus.is_some()
                 || !sp.unresolved_scrolls.is_empty()
                 || (self.kbd.has_focus() && self.kbd.focus_gen != sp.last_seen_focus_gen)
         }
@@ -291,6 +297,32 @@ mod imp {
             }
         }
 
+        #[inline]
+        pub(crate) fn note_shared_focus_blur(&mut self) {
+            let Some(sp) = self.kbd.shared_popup.as_deref_mut() else {
+                return;
+            };
+            sp.pending_blur = true;
+            sp.unresolved_focus = None;
+            sp.suppress_unresolved = false;
+        }
+
+        #[inline]
+        pub(crate) fn clear_shared_focus_blur(&mut self) {
+            if let Some(sp) = self.kbd.shared_popup.as_deref_mut() {
+                sp.pending_blur = false;
+            }
+        }
+
+        /// Takes any explicit `Tx::blur` latched since the last shared-popup focus observation.
+        #[doc(hidden)]
+        pub fn take_shared_focus_blur(&mut self) -> bool {
+            self.kbd
+                .shared_popup
+                .as_deref_mut()
+                .is_some_and(|sp| std::mem::take(&mut sp.pending_blur))
+        }
+
         /// Takes any unresolved `Tx::focus*` recorded during the last focus sync.
         #[doc(hidden)]
         pub fn take_unresolved_shared_focus(&mut self) -> Option<UnresolvedFocus> {
@@ -323,6 +355,7 @@ mod imp {
         #[doc(hidden)]
         pub fn queue_shared_focus_request(&mut self, req: UnresolvedFocus) {
             if let Some(sp) = self.kbd.shared_popup.as_deref_mut() {
+                sp.pending_blur = false;
                 sp.suppress_unresolved = true;
                 sp.unresolved_focus = None;
             }
@@ -411,18 +444,30 @@ mod imp {
             }
             self.enable_shared_popup_focus();
             let parent_has_focus = self.kbd.has_focus();
-            let (parent_claimed_focus, parent_unresolved_focus, parent_unresolved_scrolls) = {
+            let (
+                parent_claimed_focus,
+                parent_blurred,
+                parent_unresolved_focus,
+                parent_unresolved_scrolls,
+            ) = {
                 let focus_gen = self.kbd.focus_gen;
                 let sp = self.kbd.shared_popup.get_or_insert_with(Default::default);
                 let claimed = parent_has_focus && focus_gen != sp.last_seen_focus_gen;
                 sp.last_seen_focus_gen = focus_gen;
-                (claimed, sp.unresolved_focus.take(), std::mem::take(&mut sp.unresolved_scrolls))
+                let blurred = std::mem::take(&mut sp.pending_blur);
+                (
+                    claimed,
+                    blurred,
+                    sp.unresolved_focus.take(),
+                    std::mem::take(&mut sp.unresolved_scrolls),
+                )
             };
             let req = SharedPopupSyncReq {
                 parent_commit_gen: self.commit.commit_gen(),
                 parent_clock: self.clock,
                 parent_memory_clipboard: self.memory_clipboard().cloned(),
                 parent_claimed_focus,
+                parent_blurred,
                 parent_has_focus,
                 parent_window_focused: self.host.window_focused != Some(false),
                 parent_unresolved_focus,
@@ -636,6 +681,10 @@ impl crate::runtime::RuntimeCore {
     ) -> Option<()> {
         None
     }
+    #[inline(always)]
+    pub(crate) fn note_shared_focus_blur(&mut self) {}
+    #[inline(always)]
+    pub(crate) fn clear_shared_focus_blur(&mut self) {}
     #[inline(always)]
     pub(crate) fn finish_shared_focus_ask(&mut self, _asked: Option<()>, _resolved: bool) {}
     #[inline(always)]

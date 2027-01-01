@@ -1,4 +1,5 @@
-//! Cross-surface `Tx::focus` routing tests for shared-state `PopupHost` popups (#13960).
+//! Cross-surface `Tx::focus` and `Tx::blur` routing tests for shared-state `PopupHost` popups
+//! (#13959, #13960).
 
 use crate::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Tx, el};
 
@@ -68,6 +69,19 @@ fn first_view(_: &State, _: &mut Cx<State>) -> El {
             open_second(s);
             tx.focus("no-such-key", false);
         }))
+        .child(action_btn("blur", 90.0, |_, tx| tx.blur()))
+        .child(
+            el().key("blur-then-focus-second")
+                .role("button")
+                .label("blur-then-focus-second")
+                .absolute(0.0, 60.0)
+                .size(90.0, 24.0)
+                .preserve_focus_on_press(true)
+                .on_press(|_: &mut State, tx: &mut Tx| {
+                    tx.blur();
+                    tx.focus("second-field", false);
+                }),
+        )
 }
 
 fn second_view(_: &State, _: &mut Cx<State>) -> El {
@@ -176,4 +190,83 @@ fn popup_handler_focus_missing_target_after_open_keeps_focus() {
     settle(&mut rt);
     assert_eq!(focused_keys(&mut rt), vec!["first:first-field"]);
     assert!(rt.state.events.is_empty(), "{:?}", rt.state.events);
+}
+
+#[test]
+fn tx_blur_drops_focus_across_window_and_shared_popups() {
+    // Window -> window
+    let mut rt = setup("win-field");
+    rt.update(|_, tx| tx.blur());
+    settle(&mut rt);
+    assert!(focused_keys(&mut rt).is_empty(), "{:?}", focused_keys(&mut rt));
+    assert_eq!(rt.state.events, vec![("win-field", false)]);
+
+    // Popup -> same popup
+    let mut rt = setup("first-field");
+    let first = rt.state.first.expect("first popup open");
+    rt.state.host.simulate_click_key(first, "blur").expect("click blur");
+    settle(&mut rt);
+    assert!(focused_keys(&mut rt).is_empty(), "{:?}", focused_keys(&mut rt));
+    assert_eq!(rt.state.events, vec![("first-field", false)]);
+
+    // Window -> popup
+    let mut rt = setup("first-field");
+    rt.update(|_, tx| tx.blur());
+    settle(&mut rt);
+    assert!(focused_keys(&mut rt).is_empty(), "{:?}", focused_keys(&mut rt));
+    assert_eq!(rt.state.events, vec![("first-field", false)]);
+
+    // Popup -> window
+    let mut rt = setup("win-field");
+    let first = rt.state.first.expect("first popup open");
+    rt.state.host.simulate_click_key(first, "blur").expect("click blur");
+    settle(&mut rt);
+    assert!(focused_keys(&mut rt).is_empty(), "{:?}", focused_keys(&mut rt));
+    assert_eq!(rt.state.events, vec![("win-field", false)]);
+
+    // Popup -> sibling popup
+    let mut rt = setup("first-field");
+    rt.update(|s, tx| {
+        open_second(s);
+        tx.focus("second-field", false);
+    });
+    settle(&mut rt);
+    assert_eq!(focused_keys(&mut rt), vec!["second:second-field"]);
+    rt.state.events.clear();
+    let first = rt.state.first.expect("first popup open");
+    rt.state.host.simulate_click_key(first, "blur").expect("click blur");
+    settle(&mut rt);
+    assert!(focused_keys(&mut rt).is_empty(), "{:?}", focused_keys(&mut rt));
+    assert_eq!(rt.state.events, vec![("second-field", false)]);
+}
+
+#[test]
+fn tx_blur_from_window_stops_forwarding_keys_to_popup() {
+    let mut rt = setup("first-field");
+    rt.update(|_, tx| tx.blur());
+    rt.key(KeyEvent { key: Key::Text("o".into()), mods: Mods::default() });
+    settle(&mut rt);
+    assert!(rt.state.second.is_none(), "blurred popup must not receive forwarded key");
+    assert!(focused_keys(&mut rt).is_empty(), "{:?}", focused_keys(&mut rt));
+}
+
+#[test]
+fn tx_blur_then_focus_in_same_handler_keeps_new_focus() {
+    let mut rt = setup("first-field");
+    rt.update(|_, tx| {
+        tx.blur();
+        tx.focus("win-field", false);
+    });
+    settle(&mut rt);
+    assert_eq!(focused_keys(&mut rt), vec!["window:win-field"]);
+
+    rt.update(|s, _| open_second(s));
+    settle(&mut rt);
+    let first = rt.state.first.expect("first popup open");
+    rt.state
+        .host
+        .simulate_click_key(first, "blur-then-focus-second")
+        .expect("click blur-then-focus-second");
+    settle(&mut rt);
+    assert_eq!(focused_keys(&mut rt), vec!["second:second-field"]);
 }

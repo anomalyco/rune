@@ -1,0 +1,1 @@
+- Popups: `Tx::blur` now drops logical focus across the parent window and all open shared-state popups (`PopupHost::open_shared`) regardless of which surface's handler called it, running `on_focus_change` on the previously focused element and cancelling any pending cross-surface focus request (#13959).
