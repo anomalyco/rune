@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use super::KeymapError;
+use super::{KeymapError, index::NameIndex};
 
 const MAX_PREDICATE_DEPTH: usize = 64;
 const MODE_KEY: &str = "mode";
@@ -14,17 +14,25 @@ const MODE_KEY: &str = "mode";
 /// - Tags accumulate along the chain unless a descendant explicitly unsets a tag with
 ///   [`KeyContext::with_unset_tag`] or [`El::unset_key_context`](crate::El::unset_key_context).
 /// - Key-value entries shadow ancestor entries that share the same key.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct KeyContext {
     tags: Vec<(String, bool)>,
     values: Vec<(String, String)>,
+    tag_index: NameIndex,
+    value_index: NameIndex,
+}
+
+impl fmt::Debug for KeyContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyContext").field("tags", &self.tags).field("values", &self.values).finish()
+    }
 }
 
 impl KeyContext {
     /// An empty key context with no tags or key-value entries.
     #[inline]
     pub const fn new() -> Self {
-        Self { tags: Vec::new(), values: Vec::new() }
+        Self { tags: Vec::new(), values: Vec::new(), tag_index: NameIndex::new(), value_index: NameIndex::new() }
     }
 
     /// Returns `true` when this context defines no tags (including unsets) and no key-value entries.
@@ -68,10 +76,10 @@ impl KeyContext {
             return self;
         }
         let name = if trimmed.len() == tag.len() { tag } else { trimmed.to_owned() };
-        if let Some((_, slot)) = self.tags.iter_mut().find(|(t, _)| *t == name) {
-            *slot = present;
+        if let Some(i) = self.tag_pos(&name) {
+            self.tags[i].1 = present;
         } else {
-            self.tags.push((name, present));
+            self.push_tag(name, present);
         }
         self
     }
@@ -113,17 +121,38 @@ impl KeyContext {
             return self;
         }
         let name = if trimmed.len() == key.len() { key } else { trimmed.to_owned() };
-        if let Some((_, existing)) = self.values.iter_mut().find(|(k, _)| *k == name) {
-            *existing = value;
+        if let Some(i) = self.value_pos(&name) {
+            self.values[i].1 = value;
         } else {
-            self.values.push((name, value));
+            self.push_value(name, value);
         }
         self
+    }
+
+    #[inline]
+    fn tag_pos(&self, tag: &str) -> Option<usize> {
+        self.tag_index.find(tag, self.tags.len(), |i| &self.tags[i].0)
+    }
+
+    fn push_tag(&mut self, tag: String, present: bool) {
+        self.tags.push((tag, present));
+        self.tag_index.pushed(self.tags.len(), |i| &self.tags[i].0);
+    }
+
+    #[inline]
+    fn value_pos(&self, key: &str) -> Option<usize> {
+        self.value_index.find(key, self.values.len(), |i| &self.values[i].0)
+    }
+
+    fn push_value(&mut self, key: String, value: String) {
+        self.values.push((key, value));
+        self.value_index.pushed(self.values.len(), |i| &self.values[i].0);
     }
 
     /// Merges `other` onto `self`, with `other`'s tags, unsets, and key-value entries winning on
     /// conflict.
     pub fn merge_from(&mut self, other: &Self) {
+        if self.is_empty() { self.clone_from(other); return; }
         for (tag, present) in &other.tags {
             if *present {
                 self.insert_tag(tag.clone());
@@ -141,48 +170,56 @@ impl KeyContext {
     pub fn resolve<'a>(innermost_to_root: impl IntoIterator<Item = &'a Self>) -> Self {
         let mut resolved = Self::new();
         for ctx in innermost_to_root {
-            for (tag, present) in &ctx.tags {
-                if !resolved.tags.iter().any(|(t, _)| t == tag) {
-                    resolved.tags.push((tag.clone(), *present));
+            if resolved.tags.is_empty() && !ctx.tags.is_empty() {
+                resolved.tags.clone_from(&ctx.tags);
+                resolved.tag_index.clone_from(&ctx.tag_index);
+            } else {
+                for (tag, present) in &ctx.tags {
+                    if resolved.tag_pos(tag).is_none() { resolved.push_tag(tag.clone(), *present); }
                 }
             }
-            for (key, value) in &ctx.values {
-                if !resolved.values.iter().any(|(k, _)| k == key) {
-                    resolved.values.push((key.clone(), value.clone()));
+            if resolved.values.is_empty() && !ctx.values.is_empty() {
+                resolved.values.clone_from(&ctx.values);
+                resolved.value_index.clone_from(&ctx.value_index);
+            } else {
+                for (key, value) in &ctx.values {
+                    if resolved.value_pos(key).is_none() { resolved.push_value(key.clone(), value.clone()); }
                 }
             }
         }
         // Drop explicit `false` markers once merged so resolved equality compares observable state.
+        let before = resolved.tags.len();
         resolved.tags.retain(|(_, present)| *present);
+        if resolved.tags.len() != before {
+            resolved.tag_index.rebuild(resolved.tags.len(), |i| &resolved.tags[i].0);
+        }
         resolved
     }
 
     /// Whether boolean tag `tag` is active in this context.
     #[inline]
     pub fn has_tag(&self, tag: &str) -> bool {
-        self.tags.iter().find(|(t, _)| t == tag).is_some_and(|(_, present)| *present)
+        self.tag_pos(tag).is_some_and(|i| self.tags[i].1)
     }
 
     /// The string value associated with `key`, if set.
     #[inline]
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.values.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.value_pos(key).map(|i| self.values[i].1.as_str())
     }
 
     /// Whether `name` is explicitly defined (as a tag/unset or key-value entry) on this single
     /// context layer.
     #[inline]
     #[doc(hidden)] pub fn defines(&self, name: &str) -> bool {
-        self.tags.iter().any(|(t, _)| t == name) || self.values.iter().any(|(k, _)| k == name)
+        self.tag_pos(name).is_some() || self.value_pos(name).is_some()
     }
 
     /// Evaluates whether `name` is truthy for a bare identifier predicate: active tag, or a
     /// key-value entry whose value is neither empty nor `"false"`.
     #[inline]
     fn is_truthy(&self, name: &str) -> bool {
-        if let Some((_, present)) = self.tags.iter().find(|(t, _)| t == name) {
-            return *present;
-        }
+        if let Some(i) = self.tag_pos(name) { return self.tags[i].1; }
         self.get(name).is_some_and(|v| !v.is_empty() && v != "false")
     }
 

@@ -12,6 +12,7 @@ use crate::{Chord, Key, KeyEvent, KeyModifierState, KeyPlatform, PhysicalKeyCode
 mod analysis;
 mod binding;
 mod bindings;
+pub(crate) mod index;
 #[doc(hidden)] pub mod machine;
 mod modal;
 mod predicate;
