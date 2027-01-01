@@ -22,6 +22,8 @@ const MAX_EXACT_GROUP_WORK: usize = 1_024;
 /// a constant coverage byte. Must exceed the 5-tap subpixel FIR width (4) so adjacent subpixel
 /// flushes never overlap.
 const SPAN_FLUSH_GAP: usize = 8;
+/// Smaller inline row accumulator for narrow masks so tiny strokes avoid zeroing a full 1 KiB.
+const SMALL_ROW_ACCUM: usize = 32;
 /// Maximum scanline accumulator / subpixel coverage length kept inline on the stack before
 /// spilling to [`ScanScratch::row_accum`] / [`ScanScratch::row_cov`].
 pub(super) const STACK_ROW_ACCUM: usize = 256;
@@ -39,7 +41,7 @@ pub(super) struct RenderPlan {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct ClipEdge {
+pub(super) struct ClipEdge {
     ay: f32,
     by: f32,
     ax: f32,
@@ -49,7 +51,7 @@ struct ClipEdge {
 
 impl ClipEdge {
     #[inline]
-    fn x_at(&self, y: f32) -> f32 {
+    pub(super) fn x_at(&self, y: f32) -> f32 {
         self.ax + (y - self.ay) * self.dx_dy
     }
 }
@@ -471,8 +473,13 @@ pub(super) fn rasterize_segments(
     scan.bucket_heads.clear();
     scan.bucket_heads.resize(h, u32::MAX);
     scan.active.clear();
-    let mut accum_stack = [0.0f32; STACK_ROW_ACCUM];
-    let accum_buf: &mut [f32] = if accum_len <= STACK_ROW_ACCUM {
+    let mut accum_small;
+    let mut accum_stack;
+    let accum_buf: &mut [f32] = if accum_len <= SMALL_ROW_ACCUM {
+        accum_small = [0.0f32; SMALL_ROW_ACCUM];
+        &mut accum_small[..accum_len]
+    } else if accum_len <= STACK_ROW_ACCUM {
+        accum_stack = [0.0f32; STACK_ROW_ACCUM];
         &mut accum_stack[..accum_len]
     } else {
         if scan.row_accum.len() < accum_len {
@@ -483,10 +490,11 @@ pub(super) fn rasterize_segments(
         slice
     };
     let mut acc = RowAccum::new(accum_buf, padded_grid_w);
-    let mut cov_stack = [0.0f32; STACK_ROW_ACCUM];
+    let mut cov_stack;
     let row_cov: &mut [f32] = if !subpixel {
         &mut []
     } else if padded_grid_w <= STACK_ROW_ACCUM {
+        cov_stack = [0.0f32; STACK_ROW_ACCUM];
         &mut cov_stack[..padded_grid_w]
     } else {
         if scan.row_cov.len() < padded_grid_w {
@@ -540,7 +548,39 @@ pub(super) fn rasterize_segments(
         scan.bucket_heads[row_start] = idx;
     }
 
-    for row in 0..h {
+    let mut open_y = [(0u32, 0i32); MAX_OPEN_Y];
+    let mut next_row = 0usize;
+    while next_row < h {
+        let row = next_row;
+        let row_f = row as f32;
+        let row1_f = (row + 1) as f32;
+        let mut head = scan.bucket_heads[row];
+        if !subpixel && head == u32::MAX && scan.active.len() == 2 {
+            let (i0, i1) = (scan.active[0], scan.active[1]);
+            let (e0, e1) = (scan.edges[i0 as usize], scan.edges[i1 as usize]);
+            let min_by = e0.by.min(e1.by);
+            if e0.dir != e1.dir && e0.ay <= row_f && e1.ay <= row_f && min_by >= row1_f {
+                let after = acc.rasterize_two_edge_run(
+                    (i0, e0),
+                    (i1, e1),
+                    min_by,
+                    row,
+                    h,
+                    &scan.bucket_heads,
+                    &mut scan.active,
+                    buffer,
+                    out_stride,
+                    row_bytes,
+                    plan.crisp_edges,
+                    SPAN_FLUSH_GAP,
+                );
+                if after > row {
+                    next_row = after;
+                    continue;
+                }
+            }
+        }
+        next_row = row + 1;
         let Some(start) = row.checked_mul(out_stride) else {
             break;
         };
@@ -550,10 +590,6 @@ pub(super) fn rasterize_segments(
         let Some(dst) = buffer.get_mut(start..end) else {
             break;
         };
-        let row_f = row as f32;
-        let row1_f = (row + 1) as f32;
-
-        let mut head = scan.bucket_heads[row];
         if plan.cell_accumulation && !subpixel {
             scan.active.retain(|&idx| scan.edges[idx as usize].by > row_f);
             while head != u32::MAX {
@@ -636,7 +672,13 @@ pub(super) fn rasterize_segments(
             continue;
         }
         if row + 1 < h {
-            scan.active.extend(scan.row_edges.iter().map(|re| re.edge_idx));
+            let edges = &scan.edges;
+            scan.active.extend(
+                scan.row_edges
+                    .iter()
+                    .map(|re| re.edge_idx)
+                    .filter(|&idx| edges[idx as usize].by > row1_f),
+            );
         }
 
         // Split the row into x-disjoint groups whose net winding is constant across `[row_f,
@@ -668,7 +710,6 @@ pub(super) fn rasterize_segments(
                 g_end = n_edges;
             } else {
                 let mut group_x_max = f32::NEG_INFINITY;
-                let mut open_y = [(0u32, 0i32); MAX_OPEN_Y];
                 let mut open_len = 0usize;
                 let mut open_overflow = false;
                 while g_end < n_edges {

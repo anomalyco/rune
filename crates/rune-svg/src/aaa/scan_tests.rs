@@ -543,3 +543,148 @@ fn dense_512_point_miter_polyline_on_large_mask_is_deterministic_and_clean() {
     scratch.reset();
     assert_eq!(scratch.heap_bytes(), 0);
 }
+
+#[test]
+fn two_edge_run_matches_general_scanline_path_bit_for_bit() {
+    // Appending a balanced, off-screen-right vertical pair spanning the full mask height keeps
+    // `row_balanced` true and exits grouping at `g_x_min >= grid_w_f`, forcing the general
+    // scanline path as an exact reference for the two-edge run fast path.
+    struct Case {
+        name: &'static str,
+        w: usize,
+        h: usize,
+        segs: Vec<[f32; 4]>,
+    }
+    let quad = |lx0: f32, lx1: f32, rx0: f32, rx1: f32, y0: f32, y1: f32, flip: bool| {
+        if flip {
+            vec![[lx1, y1, lx0, y0], [rx0, y0, rx1, y1]]
+        } else {
+            vec![[lx0, y0, lx1, y1], [rx1, y1, rx0, y0]]
+        }
+    };
+    let mut cases = vec![
+        Case { name: "vert_int", w: 8, h: 8, segs: quad(2.0, 2.0, 5.0, 5.0, 0.0, 8.0, false) },
+        Case { name: "vert_frac", w: 12, h: 10, segs: quad(2.25, 2.25, 3.75, 3.75, 0.5, 9.25, true) },
+        Case { name: "vert_subpx", w: 8, h: 8, segs: quad(3.2, 3.2, 3.7, 3.7, 0.0, 8.0, false) },
+        Case { name: "vert_adj", w: 8, h: 8, segs: quad(2.3, 2.3, 3.4, 3.4, 0.0, 8.0, false) },
+        Case { name: "diag_steep_pos", w: 24, h: 35, segs: quad(1.3, 19.7, 3.7, 22.1, 0.4, 34.6, false) },
+        Case { name: "diag_steep_neg", w: 24, h: 35, segs: quad(19.7, 1.3, 22.1, 3.7, 0.4, 34.6, true) },
+        Case { name: "diag_45_thin", w: 20, h: 20, segs: quad(1.1, 16.1, 2.3, 17.3, 1.0, 16.0, false) },
+        Case { name: "diag_45_wide", w: 24, h: 35, segs: quad(0.2, 12.2, 10.8, 22.8, 1.0, 33.0, false) },
+        Case { name: "diag_shallow", w: 40, h: 12, segs: quad(1.2, 31.2, 4.6, 34.6, 0.5, 11.5, false) },
+        Case { name: "diag_overlap", w: 32, h: 16, segs: quad(2.0, 26.0, 2.6, 26.6, 0.0, 16.0, false) },
+        Case { name: "wide_gap_heap", w: 300, h: 12, segs: quad(4.2, 9.8, 280.3, 286.1, 0.0, 12.0, false) },
+        Case { name: "left_clip", w: 16, h: 12, segs: quad(-6.5, 2.5, 3.25, 10.75, -2.0, 14.0, false) },
+        Case { name: "right_clip", w: 16, h: 12, segs: quad(6.25, 14.5, 12.5, 22.0, 0.0, 12.0, true) },
+        Case { name: "full_span", w: 16, h: 10, segs: quad(-5.0, -1.0, 17.0, 22.0, 0.0, 10.0, false) },
+        Case { name: "exact_bounds", w: 16, h: 10, segs: quad(0.0, 0.0, 16.0, 16.0, 0.0, 10.0, false) },
+        Case { name: "last_pixel", w: 16, h: 10, segs: quad(13.2, 14.8, 15.1, 15.9, 0.0, 10.0, false) },
+        Case { name: "off_left", w: 16, h: 8, segs: quad(-10.0, -4.0, -8.0, -1.0, 0.0, 8.0, false) },
+        Case { name: "off_right", w: 16, h: 8, segs: quad(18.0, 22.0, 20.0, 25.0, 0.0, 8.0, false) },
+        Case { name: "bowtie_mid", w: 20, h: 16, segs: quad(2.2, 17.4, 17.1, 2.6, 0.0, 16.0, false) },
+        Case { name: "bowtie_exact_row", w: 20, h: 16, segs: quad(2.0, 18.0, 18.0, 2.0, 0.0, 16.0, false) },
+        Case { name: "same_dir", w: 16, h: 8, segs: vec![[3.2, 0.0, 3.2, 8.0], [10.4, 0.0, 10.4, 8.0]] },
+    ];
+    // Include a shape where a third edge enters mid-run and exits before the bottom.
+    let mut mid_enter = quad(2.25, 6.25, 16.75, 20.75, 0.0, 20.0, false);
+    push_rect_segs(&mut mid_enter, 8.5, 7.3, 12.5, 11.7);
+    cases.push(Case { name: "mid_enter_hole", w: 24, h: 20, segs: mid_enter });
+
+    let mut scan_fast = ScanScratch::default();
+    let mut scan_ref = ScanScratch::default();
+    for case in &cases {
+        let mut ref_segs = case.segs.clone();
+        let gx = case.w as f32 + 100.0;
+        push_rect_segs(&mut ref_segs, gx, 0.0, gx + 1.0, case.h as f32);
+        for fill in [Fill::NonZero, Fill::EvenOdd] {
+            for crisp in [false, true] {
+                for cell_acc in [false, true] {
+                    // For degenerate same-direction unclosed edges, only compare balanced cases
+                    // because adding a trailing group changes `is_last_group` on an unclosed span.
+                    if case.name == "same_dir" && !cell_acc {
+                        continue;
+                    }
+                    let plan = RenderPlan {
+                        placement: Placement {
+                            left: 0,
+                            top: 0,
+                            width: case.w as u32,
+                            height: case.h as u32,
+                        },
+                        format: Format::Alpha,
+                        origin: Origin::TopLeft,
+                        fill,
+                        shift_x: 0.0,
+                        shift_y: 0.0,
+                        crisp_edges: crisp,
+                        embolden_aux: false,
+                        cell_accumulation: cell_acc,
+                    };
+                    let mut got = vec![0xA5u8; case.w * case.h];
+                    let mut exp = vec![0x5Au8; case.w * case.h];
+                    rasterize_segments(&case.segs, &plan, &mut scan_fast, &mut got, None);
+                    rasterize_segments(&ref_segs, &plan, &mut scan_ref, &mut exp, None);
+                    assert_eq!(
+                        got, exp,
+                        "case={} fill={fill:?} crisp={crisp} cell={cell_acc}",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify custom pitch preserves row padding bytes and short buffers stop cleanly.
+    let (w, h, pitch) = (16usize, 12usize, 24usize);
+    let segs = quad(2.3, 9.7, 5.1, 12.5, 0.0, h as f32, false);
+    let mut plan = row_plan(w as u32, Fill::NonZero);
+    plan.placement.height = h as u32;
+    let mut pitched = vec![0xEEu8; pitch * h];
+    rasterize_segments(&segs, &plan, &mut scan_fast, &mut pitched, Some(pitch));
+    let mut tight = vec![0xA5u8; w * h];
+    rasterize_segments(&segs, &plan, &mut scan_ref, &mut tight, None);
+    for r in 0..h {
+        assert_eq!(&pitched[r * pitch..r * pitch + w], &tight[r * w..(r + 1) * w], "row={r}");
+        assert!(pitched[r * pitch + w..(r + 1) * pitch].iter().all(|&b| b == 0xEE), "pad row={r}");
+    }
+    let mut short = vec![0xA5u8; w * 4 + 3];
+    rasterize_segments(&segs, &plan, &mut scan_fast, &mut short, None);
+    assert_eq!(&short[..w * 4], &tight[..w * 4]);
+    assert_eq!(&short[w * 4..], &[0xA5, 0xA5, 0xA5]);
+}
+
+#[test]
+fn two_edge_stroked_masks_match_general_path_across_sizes_and_origins() {
+    let mut scratch = Scratch::new();
+    let mut got = Vec::new();
+    let mut exp = Vec::new();
+    for (w, h, width) in [(8u32, 8u32, 2.0f32), (24, 35, 2.0), (24, 35, 10.0), (35, 24, 2.0), (100, 100, 2.0)] {
+        let m = width * 0.5 + 1.0;
+        let line = [
+            Command::MoveTo(Point::new(m, m)),
+            Command::LineTo(Point::new(w as f32 - m, h as f32 - m)),
+        ];
+        // Guard line far off-screen right forces >2 active edges on every row without touching
+        // any pixel inside `[0, w)`.
+        let gx = w as f32 + 200.0 + width;
+        let mut guarded = line.to_vec();
+        guarded.push(Command::MoveTo(Point::new(gx, -10.0)));
+        guarded.push(Command::LineTo(Point::new(gx, h as f32 + 10.0)));
+        for cap in [Cap::Butt, Cap::Square, Cap::Round] {
+            for origin in [Origin::TopLeft, Origin::BottomLeft] {
+                let stroke = Stroke { width, miter_limit: 10.0, cap, join: Join::Miter };
+                Mask::with_scratch(&line, &mut scratch)
+                    .style(stroke)
+                    .origin(origin)
+                    .size(w, h)
+                    .render_into_vec(&mut got);
+                Mask::with_scratch(&guarded, &mut scratch)
+                    .style(stroke)
+                    .origin(origin)
+                    .size(w, h)
+                    .render_into_vec(&mut exp);
+                assert_eq!(got, exp, "{w}x{h} width={width} cap={cap:?} origin={origin:?}");
+            }
+        }
+    }
+}
