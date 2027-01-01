@@ -89,13 +89,14 @@ fn all_static_wl_interface_tables_are_consistent() {
         assert_eq!(c.method_count as usize, iface.requests.len());
         assert_eq!(c.event_count as usize, iface.events.len());
 
-        validate_messages(c_name, "request", c.methods, iface.requests);
-        validate_messages(c_name, "event", c.events, iface.events);
+        validate_messages(c_name, iface.version, "request", c.methods, iface.requests);
+        validate_messages(c_name, iface.version, "event", c.events, iface.events);
     }
 }
 
 fn validate_messages(
     iface_name: &str,
+    iface_version: u32,
     kind: &str,
     c_ptr: *const WlMessage,
     descs: &[super::types::MessageDesc],
@@ -118,9 +119,19 @@ fn validate_messages(
         assert_eq!(m_name, desc.name, "{iface_name}.{kind}[{idx}]");
 
         let mut chars = sig.bytes().peekable();
+        let mut since_len = 0usize;
         while chars.peek().is_some_and(u8::is_ascii_digit) {
             chars.next();
+            since_len += 1;
         }
+        let expected_since =
+            if since_len == 0 { 1 } else { sig[..since_len].parse::<u32>().expect("since") };
+        assert_eq!(desc.since, expected_since, "{iface_name}.{m_name} since vs '{sig}'");
+        assert!(
+            (1..=iface_version).contains(&desc.since),
+            "{iface_name}.{m_name} since {} outside 1..={iface_version}",
+            desc.since
+        );
         let mut wire_slots = 0usize;
         let mut obj_idx = 0usize;
         for arg in desc.signature {
@@ -183,10 +194,18 @@ fn opcodes_signatures_and_destructors_match_spec() {
     assert_eq!(bind_sig, "usun");
     assert!(reg.requests[0].child_interface.is_none());
 
+    assert_eq!(reg.requests[0].since, 1);
+
     let surf = WlSurface::interface();
     assert_eq!(surf.requests[wl_surface::REQ_DESTROY_OPCODE as usize].name, "destroy");
+    assert_eq!(surf.requests[wl_surface::REQ_DESTROY_OPCODE as usize].since, wl_surface::REQ_DESTROY_SINCE);
     assert!(surf.requests[wl_surface::REQ_DESTROY_OPCODE as usize].is_destructor);
     assert!(!surf.requests[wl_surface::REQ_COMMIT_OPCODE as usize].is_destructor);
+    assert_eq!(surf.requests[wl_surface::REQ_SET_BUFFER_SCALE_OPCODE as usize].since, wl_surface::REQ_SET_BUFFER_SCALE_SINCE);
+    assert_eq!(surf.requests[wl_surface::REQ_DAMAGE_BUFFER_OPCODE as usize].since, 4);
+    assert_eq!(surf.requests[wl_surface::REQ_GET_RELEASE_OPCODE as usize].since, 7);
+    assert_eq!(surf.events[wl_surface::EVT_PREFERRED_BUFFER_SCALE_OPCODE as usize].since, wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE);
+    assert_eq!(surf.events[wl_surface::EVT_PREFERRED_BUFFER_SCALE_OPCODE as usize].since, 6);
 
     let cb = WlCallback::interface();
     assert_eq!(cb.events[wl_callback::EVT_DONE_OPCODE as usize].name, "done");

@@ -79,6 +79,11 @@ fn external_descriptors_reference_builtin_interfaces() {
     assert_eq!(mgr.events.len(), 2);
     assert!(mgr.requests[0].is_destructor);
     assert!(!mgr.requests[1].is_destructor);
+    assert_eq!(mgr.requests[0].since, 1);
+    assert_eq!(mgr.requests[1].since, 1);
+    assert_eq!(mgr.events[0].since, 1);
+    assert_eq!(mgr.events[1].since, rune_test_manager_v1::EVT_ITEM_ADDED_SINCE);
+    assert_eq!(mgr.events[1].since, 2);
     assert!(ptr::eq(
         mgr.requests[1].child_interface.expect("get_item child"),
         item

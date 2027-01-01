@@ -294,7 +294,7 @@ function emitInterface(iface, { external = false, stubs = EMPTY_STUBS } = {}) {
       const objIfaces = m.args
         .filter((a) => a.type === "object" && a.interface && !activeStubs.has(a.interface))
         .map((a) => `&all::${a.interface}::${upper(a.interface)}_DESC`);
-      return `MessageDesc { name: "${m.name}", signature: &[${sigTokens.join(", ")}], is_destructor: ${m.isDestructor}, child_interface: ${childExpr}, arg_interfaces: &[${objIfaces.join(", ")}] }`;
+      return `MessageDesc { name: "${m.name}", signature: &[${sigTokens.join(", ")}], since: ${m.since}, is_destructor: ${m.isDestructor}, child_interface: ${childExpr}, arg_interfaces: &[${objIfaces.join(", ")}] }`;
     };
     for (const m of msgs) {
       const hasTyped = m.args.some((a) => (a.type === "object" || a.type === "new_id") && a.interface);
