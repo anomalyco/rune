@@ -51,6 +51,13 @@ use super::{
     )
     .ok_or_else(|| SurfaceSetupError::unsupported(unsupported))?;
     let answer = adjust(&mut config, translucent)?;
+    #[cfg(target_os = "linux")]
+    if params.frame_callback_paced {
+        let info = gpu.adapter.get_info();
+        let compositor = crate::gpu::pick::compositor_pci();
+        crate::gpu::pick::probe_wayland_cross_gpu_present(&info, &gpu.device, compositor.as_deref())
+            .map_err(SurfaceSetupError::unsupported)?;
+    }
     apply_wide_color_depth(surface, params.wide_color_depth);
     // A refused configuration (the driver's, or a device that is gone) leaves a surface wgpu
     // panics on its next drawable; on a live device with an automatic pick, the fallback chain
