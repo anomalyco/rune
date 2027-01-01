@@ -145,6 +145,11 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     hooks.on_clock_change = spec.on_clock_change;
     core.host.has_on_clock_change = spec.on_clock_change.is_some();
     hooks.on_popup_menu = spec.on_popup_menu;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(sync) = spec.shared_popup_sync.clone() {
+        core.enable_shared_popup_focus();
+        hooks.shared_popup_sync = Some(sync);
+    }
     hooks.on_field_menu = spec.on_field_menu;
     hooks.on_file_drag = spec.on_file_drag.as_ref().map(|f| {
         let f = std::sync::Arc::clone(f);

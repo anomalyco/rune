@@ -36,6 +36,8 @@ pub struct SharedWindowSpec<S: 'static> {
     #[doc(hidden)] pub on_input_source_change: Option<fn(&mut S, crate::InputSource, &mut Tx)>,
     #[doc(hidden)] pub on_clock_change: Option<crate::clock::OnClockChange<S>>,
     #[doc(hidden)] pub on_popup_menu: Option<fn(&mut S, rune_el::popup_menu::PopupMenuRequest, &mut Tx)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub shared_popup_sync: Option<crate::runtime::api::config::SharedPopupSync<S>>,
     #[doc(hidden)] pub on_field_menu: Option<fn(&mut S, rune_el::popup_menu::FieldMenuRequest, &mut Tx)>,
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub on_file_drag: Option<std::sync::Arc<dyn Fn(&mut S, bool, &mut Tx) + Send + Sync>>,
@@ -195,7 +197,10 @@ impl<S: 'static> SharedWindowSpec<S> {
             key, title, size, min_size: None, view,
             poll: None, on_key: None, on_key_capture: None, on_key_up_capture: None,
             on_focus: None, on_mods: None, on_visibility: None, on_network_change: None, on_input_source_change: None, on_clock_change: None,
-            on_popup_menu: None, on_field_menu: None, on_file_drag: None, on_frame_landed: None, on_ime: None,
+            on_popup_menu: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_popup_sync: None,
+            on_field_menu: None, on_file_drag: None, on_frame_landed: None, on_ime: None,
             on_back_gesture: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_window_event: None,
@@ -326,6 +331,57 @@ impl<S: 'static> SharedWindowSpec<S> {
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => on_clock_change;
         /// Routes pop-up and context menus in this window to `f`, like [`App::on_popup_menu`](crate::App::on_popup_menu).
         on_popup_menu(f: fn(&mut S, rune_el::popup_menu::PopupMenuRequest, &mut Tx)) => on_popup_menu;
+    }
+
+    /// Connects a `PopupHost` stored inside the shared app state `S` to this window, like
+    /// [`App::popup_host`](crate::App::popup_host).
+    ///
+    /// Popups opened with `PopupHost::open_shared` on that host run their views and handlers
+    /// against `S`, share logical focus with this window (receiving keys, text, IME, and modifier
+    /// updates while focused), inherit its scroll settings, redraw automatically when either side
+    /// changes, and dismiss with `PopupDismissReason::ParentClosed` before [`Self::on_close`] when
+    /// this window closes.
+    ///
+    /// Use [`Self::popup_host_with_key`] when several shared windows share the same setup and look
+    /// up their host by window key. Replaces any earlier `popup_host` or `popup_host_with_key` on
+    /// this spec. No-op on `wasm32`, where native `PopupHost` surfaces are unavailable.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn popup_host<H: crate::app::SharedPopupHost>(mut self, host: fn(&mut S) -> &mut H) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.shared_popup_sync = Some(std::sync::Arc::new(move |state, op, tx| {
+                H::shared_popup_op_for(state, host, op, tx)
+            }));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = host;
+        self
+    }
+
+    /// Like [`Self::popup_host`], but passes this window's key (from [`Self::new`]) so windows
+    /// opened dynamically via [`Tx::open_shared_window`](crate::Tx::open_shared_window) or
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) can look up their
+    /// own `PopupHost` in `S`.
+    ///
+    /// Open popups on the host are dismissed before [`Self::on_close`] runs, so `on_close` may
+    /// safely remove a per-window `PopupHost` entry from `S`. Replaces any earlier `popup_host` or
+    /// `popup_host_with_key` on this spec. No-op on `wasm32`.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn popup_host_with_key<H: crate::app::SharedPopupHost>(
+        mut self,
+        host: for<'a> fn(&'a mut S, &str) -> &'a mut H,
+    ) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let key: Box<str> = self.key.as_str().into();
+            self.shared_popup_sync = Some(std::sync::Arc::new(move |state, op, tx| {
+                let k = &*key;
+                H::shared_popup_op_with(state, &|s| host(s, k), op, tx)
+            }));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = host;
+        self
     }
 
     /// Handles IME events for a custom editor in this window.

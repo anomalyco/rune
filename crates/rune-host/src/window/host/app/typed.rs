@@ -319,6 +319,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
 
     fn run_on_close(&mut self) {
         self.keep_layout();
+        self.rt.close_shared_popups();
         if let Some(f) = self.on_close {
             #[cfg(feature = "hot")]
             self.rt.update(|s, tx| crate::app::tooling_hooks::patched_or_original!("on_close", f, s, tx));

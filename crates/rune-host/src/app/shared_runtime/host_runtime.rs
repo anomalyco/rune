@@ -180,6 +180,15 @@ impl<S: 'static> HostRuntime<S> {
         }
     }
 
+    /// Dismisses any open popups on this window's attached `PopupHost` before `on_close` runs.
+    #[inline]
+    #[doc(hidden)] pub fn close_shared_popups(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.core().has_shared_popup_focus() {
+            self.with_driver(&mut |core, app| core.close_shared_popups(app));
+        }
+    }
+
     #[inline]
     #[doc(hidden)] pub fn update(&mut self, f: impl FnOnce(&mut S, &mut Tx)) {
         let mut f = Some(f);

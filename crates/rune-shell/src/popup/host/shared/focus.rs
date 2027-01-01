@@ -164,7 +164,7 @@ fn mark_focus_gen_seen(host: &mut PopupHost, id: PopupId) {
 /// Blurs shared popup `id` and returns `(mutated, reclaimed_focus)`.
 fn blur_shared_popup<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     id: PopupId,
     now: Instant,
 ) -> (bool, bool) {
@@ -214,7 +214,7 @@ fn blur_shared_popup<S: 'static>(
 
 fn blur_other_shared_popups<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     keep: Option<PopupId>,
     now: Instant,
 ) -> (bool, Option<PopupId>) {
@@ -236,7 +236,7 @@ fn blur_other_shared_popups<S: 'static>(
 
 fn claim_popup_focus<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     mut id: PopupId,
     now: Instant,
 ) -> bool {
@@ -275,7 +275,7 @@ fn claim_popup_focus<S: 'static>(
 /// own blur) and clears any pending cross-surface focus request.
 fn clear_group_focus<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     skip: Option<PopupId>,
     blur_parent: ParentBlur,
     now: Instant,
@@ -301,7 +301,7 @@ fn clear_group_focus<S: 'static>(
 /// `exclude`. Returns `(matched, mutated)`.
 fn try_focus_in_popups<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     req: &UnresolvedFocus,
     exclude: Option<PopupId>,
     now: Instant,
@@ -350,7 +350,7 @@ fn try_focus_in_popups<S: 'static>(
 /// `RuntimeCore` finishes a frame or input step.
 pub(super) fn observe_popup_focus<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     id: PopupId,
     now: Instant,
 ) -> bool {
@@ -420,7 +420,7 @@ pub(super) fn observe_popup_focus<S: 'static>(
 
 fn present_dirty_shared_popups<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     now: Instant,
 ) -> bool {
     let work: Vec<(PopupId, super::super::super::types::PopupAnchorRect, f32)> = {
@@ -451,7 +451,7 @@ fn present_dirty_shared_popups<S: 'static>(
 
 fn sync_owner_window_focus<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     parent_window_focused: bool,
     now: Instant,
 ) -> bool {
@@ -555,7 +555,7 @@ fn collect_outcome(host: &mut PopupHost, mutated: bool, handled: bool) -> Shared
 
 fn run_guarded<S: 'static, R: Default>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     f: impl FnOnce(&mut S) -> R,
 ) -> Option<R> {
     {
@@ -583,7 +583,7 @@ fn run_guarded<S: 'static, R: Default>(
 
 fn handle_sync<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     req: SharedPopupSyncReq,
     tx: &mut Tx,
 ) -> SharedPopupOutcome {
@@ -702,7 +702,7 @@ fn handle_sync<S: 'static>(
 
 fn handle_blur_all<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     tx: &mut Tx,
 ) -> SharedPopupOutcome {
     let mutated = run_guarded(state, get_host, |s| {
@@ -730,7 +730,7 @@ fn handle_blur_all<S: 'static>(
 
 pub(super) fn run_shared_popup_op<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     op: SharedPopupOp,
     tx: &mut Tx,
 ) -> SharedPopupOutcome {
@@ -740,5 +740,13 @@ pub(super) fn run_shared_popup_op<S: 'static>(
             forward::handle_forward_input(state, get_host, input, tx)
         }
         SharedPopupOp::BlurAll => handle_blur_all(state, get_host, tx),
+        SharedPopupOp::ParentClosed => {
+            let h = get_host(state);
+            h.handle_parent_closed();
+            if let Some(shared) = h.shared.as_deref_mut() {
+                shared.focus = SharedFocusState::default();
+            }
+            SharedPopupOutcome::default()
+        }
     }
 }

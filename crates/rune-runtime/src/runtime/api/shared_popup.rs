@@ -126,6 +126,7 @@ mod imp {
         Sync(SharedPopupSyncReq),
         ForwardInput(SharedPopupInput),
         BlurAll,
+        ParentClosed,
     }
 
     /// Result of executing a [`SharedPopupOp`].
@@ -185,6 +186,27 @@ mod imp {
                     last_seen_focus_gen: self.kbd.focus_gen,
                     ..Default::default()
                 }));
+            }
+        }
+
+        /// Returns `true` when shared-popup focus tracking is attached to this `RuntimeCore`.
+        #[inline]
+        #[doc(hidden)]
+        pub fn has_shared_popup_focus(&self) -> bool { self.kbd.shared_popup.is_some() }
+
+        /// Dismisses any open popups on the attached `PopupHost` when its parent window closes and
+        /// clears cached popup focus/IME state (so a `keep_running` window reopens cleanly).
+        #[doc(hidden)]
+        pub fn close_shared_popups(&mut self, app: &mut dyn AppDriver) {
+            if !app.has_shared_popup_sync() { return; }
+            let mut tx = self.transaction(app);
+            let _ = app.shared_popup_op(SharedPopupOp::ParentClosed, &mut tx);
+            if let Some(sp) = self.kbd.shared_popup.as_deref_mut() {
+                sp.popup_focused = false;
+                sp.pending_blur = false;
+                sp.unresolved_focus = None;
+                sp.unresolved_scrolls.clear();
+                sp.ime = SharedPopupIme::default();
             }
         }
 
@@ -727,6 +749,12 @@ impl crate::runtime::RuntimeCore {
         _tx: &mut crate::Tx,
         _snaps: bool,
     ) {}
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn has_shared_popup_focus(&self) -> bool { false }
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn close_shared_popups(&mut self, _app: &mut dyn crate::runtime::driver::AppDriver) {}
     #[inline(always)]
     #[doc(hidden)]
     pub fn shared_popup_owns_focus(&self) -> bool {

@@ -601,7 +601,7 @@ mod hosted {
             Some(resp)
         }
         fn run_on_close(&mut self) {
-            if let Some(f) = self.on_close { self.rt.update(f); }
+            self.rt.close_shared_popups(); if let Some(f) = self.on_close { self.rt.update(f); }
         }
         fn run_on_quit(&mut self) {
             if let Some(f) = self.on_quit { self.rt.update(f); }
