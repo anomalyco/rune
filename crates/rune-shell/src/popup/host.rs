@@ -20,6 +20,7 @@ mod drop_target;
 #[doc(hidden)] pub mod input;
 #[doc(hidden)] pub mod motion;
 #[doc(hidden)] pub mod runtime;
+mod settings;
 #[doc(hidden)] pub mod shared;
 #[doc(hidden)] pub mod simulated;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
@@ -164,6 +165,8 @@ pub struct PopupHost {
     system_dark: bool,
     srgb_blend: bool,
     trackpad_scroll_multiplier: f32,
+    #[cfg(not(target_arch = "wasm32"))]
+    parent_settings: Option<Box<crate::runtime::api::shared_popup::SharedPopupSystemSettings>>,
     next_popup_id: u64,
     next_reposition_token: u32,
     serials: SerialTracker,
@@ -244,6 +247,8 @@ impl PopupHost {
             system_dark: true,
             srgb_blend: true,
             trackpad_scroll_multiplier: 1.0,
+            #[cfg(not(target_arch = "wasm32"))]
+            parent_settings: None,
             next_popup_id: 1,
             next_reposition_token: 1,
             serials: SerialTracker::new(),
@@ -664,6 +669,7 @@ impl PopupHost {
     pub fn poll_events(&mut self) -> Vec<PopupNotification> {
         let now = self.clock.now();
         let deferred = self.drain_backend_events(now);
+        self.refresh_standalone_native_preferences();
         self.poll_clipboard(now);
         self.poll_a11y_receive(now);
         self.flush_dirty_popups(&deferred, now);

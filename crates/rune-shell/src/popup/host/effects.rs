@@ -190,21 +190,15 @@ impl PopupHost {
         now: Instant,
     ) -> bool {
         let need_runtime = self.backend.as_ref().needs_runtime();
-        let (dark, srgb, mult) = (self.system_dark, self.srgb_blend, self.trackpad_scroll_multiplier);
+        let (dark, srgb) = (self.system_dark, self.srgb_blend);
         let should_alloc = self
             .entries
             .get(&id)
             .is_some_and(|e| e.content.is_none() && need_runtime);
         let sender = should_alloc.then(|| self.ensure_action_queue().sender(id));
         let bleed = self.effective_shadow_insets(id);
-        let clipboard = &self.clipboard;
-        let Some(entry) = self.entries.get_mut(&id) else {
-            return false;
-        };
         let surface_rect = expand_surface_rect(rect, bleed);
-        if entry.content.is_none()
-            && let Some(sender) = sender
-        {
+        let fresh = sender.map(|sender| {
             let mut content = PopupContent::new_context(
                 sender,
                 (surface_rect.width(), surface_rect.height()),
@@ -212,9 +206,16 @@ impl PopupHost {
                 dark,
                 srgb,
             );
-            content.core_mut().set_trackpad_scroll_multiplier(mult);
-            clipboard.configure(&mut content);
-            entry.content = Some(Box::new(content));
+            self.configure_content(&mut content);
+            Box::new(content)
+        });
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return false;
+        };
+        if entry.content.is_none()
+            && let Some(content) = fresh
+        {
+            entry.content = Some(content);
         }
         if let Some(content) = entry.content.as_deref_mut() {
             content.prepare(surface_rect, scale_factor, dark, srgb, now);

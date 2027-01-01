@@ -728,7 +728,7 @@ impl RuntimeCore {
         let changed = self.host.set_system_caret_blink(timing);
         if changed {
             if timing.is_none() { self.edit.caret_blink.deactivate(); }
-            if self.focused_input().is_some() || self.caret_browsing_focused_host().is_some() {
+            if self.focused_input().is_some() || self.caret_browsing_focused_host().is_some() || self.shared_popup_owns_focus() {
                 self.commit.dirty = true;
             }
         }

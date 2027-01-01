@@ -488,27 +488,38 @@ impl PopupContent {
 }
 
 impl PopupHost {
+    fn build_context_content(&mut self, id: PopupId) -> Option<Box<PopupContent>> {
+        let sender = self.ensure_action_queue().sender(id);
+        let bleed = self.effective_shadow_insets(id);
+        let (scale, size) = self
+            .entries
+            .get(&id)
+            .map(|e| (e.effective_scale(self.scale_factor), e.surface_size(bleed)))?;
+        let mut content = PopupContent::new_context(sender, size, scale, self.system_dark, self.srgb_blend);
+        self.configure_content(&mut content);
+        Some(Box::new(content))
+    }
+
     fn install_context_source(&mut self, id: PopupId, source: ContentSource) -> bool {
         if !self.entries.get(&id).is_some_and(|e| e.state.is_open()) {
             return false;
         }
         self.ensure_context_runtime(id);
-        let sender = self.ensure_action_queue().sender(id);
-        let (dark, srgb, mult) = (self.system_dark, self.srgb_blend, self.trackpad_scroll_multiplier);
-        let default_scale = self.scale_factor;
-        let bleed = self.effective_shadow_insets(id);
-        let clipboard = &self.clipboard;
+        let fresh = self
+            .entries
+            .get(&id)
+            .is_some_and(|e| e.content.is_none())
+            .then(|| self.build_context_content(id))
+            .flatten();
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
-        let scale = entry.effective_scale(default_scale);
-        let size = entry.surface_size(bleed);
-        let slot = entry.content.get_or_insert_with(|| {
-            let mut content = PopupContent::new_context(sender, size, scale, dark, srgb);
-            content.core_mut().set_trackpad_scroll_multiplier(mult);
-            clipboard.configure(&mut content);
-            Box::new(content)
-        });
+        if let Some(content) = fresh {
+            entry.content = Some(content);
+        }
+        let Some(slot) = entry.content.as_deref_mut() else {
+            return false;
+        };
         let _ = slot.set_context_source(source);
         entry.frame_wait.on_new_work();
         self.reset_frame_retry();
@@ -530,18 +541,10 @@ impl PopupHost {
         if !is_non_context {
             return;
         }
-        let sender = self.ensure_action_queue().sender(id);
-        let (dark, srgb, mult) = (self.system_dark, self.srgb_blend, self.trackpad_scroll_multiplier);
-        let default_scale = self.scale_factor;
-        let bleed = self.effective_shadow_insets(id);
-        let clipboard = &self.clipboard;
-        if let Some(entry) = self.entries.get_mut(&id) {
-            let scale = entry.effective_scale(default_scale);
-            let size = entry.surface_size(bleed);
-            let mut content = PopupContent::new_context(sender, size, scale, dark, srgb);
-            content.core_mut().set_trackpad_scroll_multiplier(mult);
-            clipboard.configure(&mut content);
-            entry.content = Some(Box::new(content));
+        if let Some(content) = self.build_context_content(id)
+            && let Some(entry) = self.entries.get_mut(&id)
+        {
+            entry.content = Some(content);
         }
     }
 
@@ -627,19 +630,18 @@ impl PopupHost {
             let id = handle.id();
             let sender = self.ensure_action_queue().sender(id);
             let state = make_state(sender);
-            let (dark, srgb, mult) = (self.system_dark, self.srgb_blend, self.trackpad_scroll_multiplier);
-            let default_scale = self.scale_factor;
             let bleed = self.effective_shadow_insets(id);
-            let clipboard = &self.clipboard;
-            if let Some(entry) = self.entries.get_mut(&id) {
-                let scale = entry.effective_scale(default_scale);
-                let size = entry.surface_size(bleed);
-                let mut content =
-                    PopupContent::new_stateful(state, view, size, scale, dark, srgb);
-                content.core_mut().set_trackpad_scroll_multiplier(mult);
-                clipboard.configure(&mut content);
-                entry.content = Some(Box::new(content));
-                entry.frame_wait.on_new_work();
+            if let Some((scale, size)) = self
+                .entries
+                .get(&id)
+                .map(|e| (e.effective_scale(self.scale_factor), e.surface_size(bleed)))
+            {
+                let mut content = PopupContent::new_stateful(state, view, size, scale, self.system_dark, self.srgb_blend);
+                self.configure_content(&mut content);
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    entry.content = Some(Box::new(content));
+                    entry.frame_wait.on_new_work();
+                }
             }
             self.reset_frame_retry();
         }

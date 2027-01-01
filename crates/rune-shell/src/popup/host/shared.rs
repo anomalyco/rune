@@ -172,18 +172,20 @@ impl PopupHost {
                 }
                 shared.revision
             };
-            let (dark, srgb, mult) = (self.system_dark, self.srgb_blend, self.trackpad_scroll_multiplier);
+            let (dark, srgb) = (self.system_dark, self.srgb_blend);
             let default_scale = self.scale_factor;
             let bleed = self.effective_shadow_insets(id);
-            let clipboard = &self.clipboard;
-            if let Some(entry) = self.entries.get_mut(&id) {
-                let scale = entry.effective_scale(default_scale);
-                let size = entry.surface_size(bleed);
+            if let Some((scale, size)) = self
+                .entries
+                .get(&id)
+                .map(|e| (e.effective_scale(default_scale), e.surface_size(bleed)))
+            {
                 let mut content = PopupContent::new_shared(view, size, scale, dark, srgb, rev);
-                content.core_mut().set_trackpad_scroll_multiplier(mult);
-                clipboard.configure(&mut content);
-                entry.content = Some(Box::new(content));
-                entry.frame_wait.on_new_work();
+                self.configure_content(&mut content);
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    entry.content = Some(Box::new(content));
+                    entry.frame_wait.on_new_work();
+                }
             }
             self.reset_frame_retry();
         }
@@ -221,6 +223,7 @@ impl PopupHost {
                 if parent_commit_gen.is_none() {
                     let now = h.clock.now();
                     let deferred = h.drain_backend_events(now);
+                    h.refresh_standalone_native_preferences();
                     h.poll_clipboard(now);
                     h.poll_a11y_receive(now);
                     h.flush_dirty_popups(&deferred, now);
@@ -251,6 +254,9 @@ impl PopupHost {
                     let h = get_host(state);
                     let now = h.clock.now();
                     let deferred = h.drain_backend_events(now);
+                    if parent_commit_gen.is_none() {
+                        h.refresh_standalone_native_preferences();
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     focus::sync_peer_focus_flags(h);
                     h.poll_clipboard(now);
@@ -393,6 +399,7 @@ impl PopupHost {
         parent_clock: f64,
         parent_clipboard: Option<&crate::clipboard::MemoryClipboard>,
         parent_trackpad_scroll_multiplier: f32,
+        parent_system_settings: crate::runtime::api::shared_popup::SharedPopupSystemSettings,
     ) {
         self.adopt_headless_viewport_if_unbound();
         if self.is_simulated() {
@@ -400,6 +407,7 @@ impl PopupHost {
         }
         self.sync_parent_memory_clipboard(parent_clipboard);
         self.set_trackpad_scroll_multiplier(parent_trackpad_scroll_multiplier);
+        self.sync_parent_system_settings(parent_system_settings);
     }
 
     pub(super) fn shared_popup_a11y_focused(&self, id: PopupId, os_focused: bool) -> bool {

@@ -591,6 +591,7 @@ fn handle_sync<S: 'static>(
         req.parent_clock,
         req.parent_memory_clipboard.as_ref(),
         req.parent_trackpad_scroll_multiplier,
+        req.parent_system_settings,
     );
     if get_host(state).shared.is_none() {
         let _ = get_host(state).schedule_retry_wake(tx);
