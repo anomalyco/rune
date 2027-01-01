@@ -150,6 +150,9 @@ mod imp {
         pub scrolls_to_parent: Vec<UnresolvedScroll>,
         /// Keys received on a grabbing shared popup while the parent window owns logical focus.
         pub keys_to_parent: Vec<ForwardedParentKey>,
+        /// Modifier updates received directly on an open shared popup surface (for example while
+        /// holding an OS keyboard grab), forwarded so the parent's `App::on_modifiers` stays in sync.
+        pub mods_to_parent: Vec<(crate::Mods, KeyModifierState)>,
         /// IME snapshot of the currently focused shared popup, when `popup_focused` is true.
         pub ime: Option<SharedPopupIme>,
     }
@@ -553,6 +556,15 @@ mod imp {
                 changed = true;
             }
 
+            if !outcome.mods_to_parent.is_empty() {
+                for (mods, modifier_state) in outcome.mods_to_parent {
+                    self.set_key_modifier_state(modifier_state);
+                    self.observe_mods(&PhysicalInput::Modifiers(mods));
+                    let (mut live, mut local, mut retained) = (None, None, None);
+                    changed |= self.dispatch_mods(app, tx, &mut live, &mut local, &mut retained);
+                }
+            }
+
             if !outcome.keys_to_parent.is_empty() {
                 for key in outcome.keys_to_parent {
                     self.set_key_modifier_state(key.modifier_state);
@@ -654,15 +666,26 @@ mod imp {
 
             let outcome = app.shared_popup_op(SharedPopupOp::ForwardInput(input), one);
             let handled = outcome.handled;
-            let changed = self.apply_shared_popup_outcome(app, outcome, one);
+            let mut changed = self.apply_shared_popup_outcome(app, outcome, one);
             if !handled {
                 return Err(action);
             }
-            if is_physical {
-                self.kbd.tick_pending_disarms();
-            }
             if is_key_press {
                 self.kbd.note_key_consumed(true);
+            }
+            if is_physical {
+                let mut live = changed.then_some(false);
+                let mut local = changed.then_some(false);
+                let mut retained = changed.then_some(false);
+                if self.dispatch_mods(app, one, &mut live, &mut local, &mut retained) {
+                    changed = true;
+                    one.live_only = live == Some(true);
+                    one.local_only = !one.live_only && local == Some(true);
+                    if !one.live_only && retained == Some(true) {
+                        one.cold_mut().retained_only = true;
+                    }
+                }
+                self.kbd.tick_pending_disarms();
             }
             Ok(changed)
         }
