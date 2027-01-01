@@ -247,6 +247,23 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
     USED_FRAME_CAPTURE.store(true, Ordering::Release);
 }
 
+/// Marks the offscreen layer latch required by `t` for `El::transition` and
+/// `Cx::default_transition`: shader-backed layer effects for blur or scale (including GPU
+/// `LayerTransform::Affine` presence-scale hoisting), isolation-only for any other non-`none`
+/// transition, and nothing for `Transition::none()`.
+#[inline(always)]
+pub(crate) fn mark_transition(t: &rune_motion::Transition) {
+    if t.insertion.blur > 0.0
+        || t.removal.blur > 0.0
+        || t.insertion.scale != 1.0
+        || t.removal.scale != 1.0
+    {
+        rune_core::render_used::mark_layer_effects();
+    } else if *t != rune_motion::Transition::none() {
+        rune_core::render_used::mark_layer_isolation();
+    }
+}
+
 /// Marks 2D virtual-grid layout (`El::virtual_grid*`) used so 1-column `virtual_rows` keeps
 /// `VirtualList::apply_grid_style` (and `USED_CSS_GRID`) unreachable under LTO.
 #[inline(always)]
