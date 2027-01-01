@@ -97,14 +97,16 @@ fn known_answer_checksums_and_incremental() {
     assert_eq!(adler32(b"123456789"), 0x091E_01DE);
     assert_eq!(adler32(b"Hello, world!"), 0x205E_048A);
 
-    // Exercise slicing-by-8 and Adler-32 NMAX=5552 boundaries.
+    // Exercise slicing-by-16/slicing-by-8 and Adler-32 NMAX=5552 boundaries.
     let data = prng_bytes(20_000, 0x1234);
     let full_crc = crc32(&data);
     let full_adler = adler32(&data);
 
     let mut ch = Crc32::new();
     let mut ah = Adler32::new();
-    for step in [1usize, 3, 7, 8, 9, 15, 16, 17, 1024, 5552, 5553] {
+    for step in [
+        1usize, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 1024, 5552, 5553,
+    ] {
         ch.reset();
         ah.reset();
         for chunk in data.chunks(step) {
@@ -142,6 +144,88 @@ fn known_answer_checksums_and_incremental() {
         b = (b + a) % 65_521;
     }
     assert_eq!(adler32(&ff), ((b << 16) | a) as u32);
+}
+
+fn crc32_bitwise(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[test]
+fn crc32_vectors_lengths_alignments_and_streaming() {
+    let vectors: &[(&[u8], u32)] = &[
+        (b"", 0x0000_0000),
+        (b"a", 0xE8B7_BE43),
+        (b"abc", 0x3524_41C2),
+        (b"123456789", 0xCBF4_3926),
+        (b"Hello, world!", 0xEBE6_C6E6),
+        (b"The quick brown fox jumps over the lazy dog", 0x414F_A339),
+        (&[0x00; 32], 0x190A_55AD),
+        (&[0xff; 32], 0xFF6C_AB0B),
+    ];
+    for &(input, expected) in vectors {
+        assert_eq!(crc32_bitwise(input), expected);
+        assert_eq!(crc32(input), expected);
+    }
+
+    #[repr(align(16))]
+    struct Aligned([u8; 256 + 16]);
+
+    let mut buf = Aligned([0u8; 256 + 16]);
+    let sample = prng_bytes(buf.0.len(), 0xC0FF_EE42);
+    buf.0.copy_from_slice(&sample);
+
+    // Every length 0..=256 across all 17 starting offsets (0..=16) so 16-byte, 8-byte, and
+    // 1-byte tails are exercised on aligned and unaligned slices.
+    for offset in 0..=16 {
+        for len in 0..=256 {
+            let slice = &buf.0[offset..offset + len];
+            let expected = crc32_bitwise(slice);
+            assert_eq!(crc32(slice), expected, "offset={offset} len={len}");
+        }
+    }
+
+    // Split updates and `crc32_combine` at every boundary on an unaligned 256-byte slice.
+    let unaligned = &buf.0[3..3 + 256];
+    let expected = crc32_bitwise(unaligned);
+    for split in 0..=unaligned.len() {
+        let (head, tail) = unaligned.split_at(split);
+        let mut hasher = Crc32::new();
+        hasher.update(head);
+        hasher.update(tail);
+        assert_eq!(hasher.finalize(), expected, "split={split}");
+        assert_eq!(
+            crc32_combine(crc32(head), crc32(tail), tail.len() as u64),
+            expected,
+            "combine split={split}"
+        );
+    }
+
+    // Irregular streaming chunk sizes including empty, sub-8, 8..15, exact-16, and >16 slices.
+    let mut hasher = Crc32::new();
+    let mut pos = 0usize;
+    for &n in [0usize, 1, 15, 16, 3, 8, 9, 17, 7, 24, 31, 32, 33, 12, 48]
+        .iter()
+        .cycle()
+    {
+        if pos == unaligned.len() {
+            break;
+        }
+        let end = (pos + n).min(unaligned.len());
+        hasher.update(&unaligned[pos..end]);
+        pos = end;
+    }
+    assert_eq!(hasher.finalize(), expected);
 }
 
 #[test]

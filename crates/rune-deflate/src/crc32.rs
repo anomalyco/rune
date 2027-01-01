@@ -1,10 +1,17 @@
-//! IEEE 802.3 CRC-32 (`0xEDB8_8320`) using a compile-time slicing-by-8 lookup table (8 KiB).
+//! IEEE 802.3 CRC-32 (`0xEDB8_8320`) using a compile-time slicing-by-16 lookup table (16 KiB), or
+//! slicing-by-8 (8 KiB) on `wasm32` to keep web bundles compact.
 
 const POLY: u32 = 0xEDB8_8320;
 
-// Single shared 8 KiB slicing-by-8 table so inlined/cross-CGU callers do not duplicate it.
-static CRC_TABLES: [[u32; 256]; 8] = {
-    let mut tables = [[0u32; 256]; 8];
+#[cfg(target_arch = "wasm32")]
+const SLICES: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const SLICES: usize = 16;
+
+// Single shared slicing table (16 KiB, or 8 KiB on wasm32) so inlined/cross-CGU callers do not
+// duplicate it.
+static CRC_TABLES: [[u32; 256]; SLICES] = {
+    let mut tables = [[0u32; 256]; SLICES];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -17,7 +24,7 @@ static CRC_TABLES: [[u32; 256]; 8] = {
         i += 1;
     }
     let mut t = 1usize;
-    while t < 8 {
+    while t < SLICES {
         let mut i = 0usize;
         while i < 256 {
             let prev = tables[t - 1][i];
@@ -64,7 +71,41 @@ impl Crc32 {
     /// Feeds `bytes` into the running CRC-32 checksum.
     pub fn update(&mut self, bytes: &[u8]) {
         let mut crc = self.state;
-        let chunks = bytes.chunks_exact(8);
+        #[cfg(not(target_arch = "wasm32"))]
+        let remainder = {
+            let chunks = bytes.chunks_exact(16);
+            let remainder = chunks.remainder();
+            for chunk in chunks {
+                let w0 = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let w1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                let w2 = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                let w3 = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+                // Keep the `crc`-dependent lookups in a balanced pair and fold the independent
+                // 12-byte suffix separately so out-of-order execution stays off the critical path.
+                let c0 = (CRC_TABLES[15][(w0 & 0xff) as usize]
+                    ^ CRC_TABLES[14][((w0 >> 8) & 0xff) as usize])
+                    ^ (CRC_TABLES[13][((w0 >> 16) & 0xff) as usize]
+                        ^ CRC_TABLES[12][(w0 >> 24) as usize]);
+                let c1 = (CRC_TABLES[11][(w1 & 0xff) as usize]
+                    ^ CRC_TABLES[10][((w1 >> 8) & 0xff) as usize])
+                    ^ (CRC_TABLES[9][((w1 >> 16) & 0xff) as usize]
+                        ^ CRC_TABLES[8][(w1 >> 24) as usize]);
+                let c2 = (CRC_TABLES[7][(w2 & 0xff) as usize]
+                    ^ CRC_TABLES[6][((w2 >> 8) & 0xff) as usize])
+                    ^ (CRC_TABLES[5][((w2 >> 16) & 0xff) as usize]
+                        ^ CRC_TABLES[4][(w2 >> 24) as usize]);
+                let c3 = (CRC_TABLES[3][(w3 & 0xff) as usize]
+                    ^ CRC_TABLES[2][((w3 >> 8) & 0xff) as usize])
+                    ^ (CRC_TABLES[1][((w3 >> 16) & 0xff) as usize]
+                        ^ CRC_TABLES[0][(w3 >> 24) as usize]);
+                crc = c0 ^ ((c1 ^ c2) ^ c3);
+            }
+            remainder
+        };
+        #[cfg(target_arch = "wasm32")]
+        let remainder = bytes;
+
+        let chunks = remainder.chunks_exact(8);
         let remainder = chunks.remainder();
         for chunk in chunks {
             let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
