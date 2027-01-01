@@ -17,11 +17,21 @@ impl SurfaceImporter {
     /// unleased platform copy pools, deduplicating frames shared between `cache` and `pending_submit`.
     pub fn residency(&self) -> ImportResidency {
         let (mut out, mut seen, mut seen_len) = (ImportResidency::default(), [0usize; 64], 0usize);
-        if let Ok(pending) = self.pending_submit.try_lock() {
-            for imp in pending.iter() {
+        let mut seen_overflow = false;
+        let pending = self.pending_submit.try_lock().ok();
+        if let Some(pending) = pending.as_deref() {
+            for (idx, imp) in pending.iter().enumerate() {
                 let ptr = Arc::as_ptr(imp).addr();
-                if seen[..seen_len].contains(&ptr) { continue; }
-                if seen_len < seen.len() { seen[seen_len] = ptr; seen_len += 1; }
+                let dup = seen[..seen_len].contains(&ptr)
+                    || (seen_overflow
+                        && pending.iter().take(idx).any(|p| Arc::as_ptr(p).addr() == ptr));
+                if dup { continue; }
+                if seen_len < seen.len() {
+                    seen[seen_len] = ptr;
+                    seen_len += 1;
+                } else {
+                    seen_overflow = true;
+                }
                 let (bytes, planes) = imp.logical_plane_bytes();
                 out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
                 out.used_bytes = out.used_bytes.saturating_add(bytes);
@@ -32,7 +42,12 @@ impl SurfaceImporter {
         let frame_gen = self.frame_gen.load(Ordering::Acquire);
         for entry in self.cache.values() {
             let ptr = Arc::as_ptr(&entry.imported).addr();
-            if !seen[..seen_len].contains(&ptr) {
+            let in_pending = seen[..seen_len].contains(&ptr)
+                || (seen_overflow
+                    && pending
+                        .as_deref()
+                        .is_some_and(|p| p.iter().any(|imp| Arc::as_ptr(imp).addr() == ptr)));
+            if !in_pending {
                 let (bytes, planes) = entry.imported.logical_plane_bytes();
                 out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
                 out.used_bytes = out.used_bytes.saturating_add(bytes);
@@ -44,6 +59,7 @@ impl SurfaceImporter {
                 out.allocations = out.allocations.saturating_add(planes);
             }
         }
+        drop(pending);
         #[cfg(target_os = "windows")]
         if let Some(win) = &self.windows {
             let (bytes, slots) = win.idle_pool_residency();

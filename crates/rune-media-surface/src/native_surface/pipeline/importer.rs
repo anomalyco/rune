@@ -11,13 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod frame;
 mod residency;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 
 use frame::ImportResult;
-
-/// Maximum tracked frames queued in `pending_submit` when a standalone `SurfaceImporter` user
-/// never calls `SurfaceImporter::submit`, preventing unbounded retention.
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux", target_os = "android"))]
-const MAX_PENDING_SUBMIT: usize = 64;
 
 struct CachedImport {
     imported: Arc<Imported>,
@@ -166,9 +163,16 @@ impl SurfaceImporter {
     /// signaling Windows hardware-decoder release fences, and advancing the frame generation so
     /// surfaces that are no longer sampled are evicted on the next import.
     ///
-    /// For macOS `PixelBuffer` and portable `ByteFrame` surfaces, textures are self-retaining and
-    /// plain `Queue::submit` is also safe (for `PixelBuffer::on_release`, `submit` also wakes the
-    /// completion worker so callbacks fire promptly without polling manually).
+    /// Every imported frame that needs submission tracking (pooled copy leases, Linux dmabufs,
+    /// Android `AHardwareBuffer`s, direct-sampled Windows shared textures, Windows decoded frames,
+    /// and fenced macOS/iOS `PixelBuffer`s) stays queued without a count cap until `submit` or
+    /// [`Self::clear`] runs, so paints with many shared frames never drop earlier barriers or
+    /// completion holds.
+    ///
+    /// For unfenced macOS `PixelBuffer` and portable `ByteFrame` surfaces, textures are
+    /// self-retaining and plain `Queue::submit` is also safe (for `PixelBuffer::on_release`,
+    /// `submit` also wakes the completion worker so callbacks fire promptly without polling
+    /// manually).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn submit(&self, queue: &rune_gpu::Queue, encoder: rune_gpu::CommandEncoder) -> rune_gpu::SubmissionIndex {
         let in_flight = self.take_pending_submit();
@@ -629,17 +633,9 @@ impl SurfaceImporter {
             m.mark_wake();
         }
         if !needs_submit_tracking(imported) { return; }
-        let evicted = {
-            let mut pending = self.pending_submit.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.iter().any(|existing| Arc::ptr_eq(&existing.frame, &imported.frame)) { return; }
-            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux", target_os = "android"))]
-            let evicted = if pending.len() >= MAX_PENDING_SUBMIT { pending.pop_front() } else { None };
-            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux", target_os = "android")))]
-            let evicted: Option<Arc<Imported>> = None;
-            pending.push_back(imported.clone());
-            evicted
-        };
-        drop(evicted);
+        let mut pending = self.pending_submit.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.iter().any(|existing| Arc::ptr_eq(&existing.frame, &imported.frame)) { return; }
+        pending.push_back(imported.clone());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
