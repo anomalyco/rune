@@ -455,3 +455,91 @@ fn thin_diagonal_line_and_wide_outline_on_4k_mask() {
     assert_eq!(row[3830], 255);
     assert!(row[3832..].iter().all(|&v| v == 0));
 }
+
+#[test]
+fn incremental_active_edge_sort_and_merge_matches_reference_across_rows() {
+    // Mixes long surviving edges that reverse order mid-mask (exceeding the insertion-sort move
+    // budget), staggered bursts of newly entering edges at left/middle/right (exercising backward
+    // merge and append fast paths), and edges ending on exact integer row boundaries.
+    let (w, h) = (96usize, 24usize);
+    let mut segs = Vec::new();
+    // 24 crossing slanted strips that reverse left-to-right order between row 0 and row 24.
+    for i in 0..24 {
+        let x_top = 4.0 + i as f32 * 3.5;
+        let x_bot = 88.0 - i as f32 * 3.5;
+        segs.push([x_top, 0.0, x_bot, h as f32]);
+        segs.push([x_bot + 1.25, h as f32, x_top + 1.25, 0.0]);
+    }
+    // Staggered rectangles entering and leaving on different rows (left, middle, and far right).
+    for r in 0..h {
+        let y0 = r as f32 + 0.25;
+        let y1 = (r as f32 + 2.0).min(h as f32);
+        push_rect_segs(&mut segs, 0.5, y0, 2.0, y1);
+        let xm = 10.0 + ((r * 19) % 60) as f32;
+        push_rect_segs(&mut segs, xm, y0, xm + 2.5, y1);
+        push_rect_segs(&mut segs, 92.0, y0, 94.5, y1);
+    }
+
+    let mut scan = ScanScratch::default();
+    for fill in [Fill::NonZero, Fill::EvenOdd] {
+        let mut plan = row_plan(w as u32, fill);
+        plan.placement.height = h as u32;
+        let mut out = vec![0xA5u8; w * h];
+        rasterize_segments(&segs, &plan, &mut scan, &mut out, None);
+
+        // Compare every row against rendering that row in isolation (fresh active list, no
+        // carried order from prior rows).
+        let mut single_scan = ScanScratch::default();
+        let mut single = vec![0u8; w];
+        for r in 0..h {
+            let mut rp = row_plan(w as u32, fill);
+            rp.shift_y = -(r as f32);
+            rasterize_segments(&segs, &rp, &mut single_scan, &mut single, None);
+            let got = &out[r * w..(r + 1) * w];
+            for (x, (&g, &e)) in got.iter().zip(&single).enumerate() {
+                assert!(
+                    g.abs_diff(e) <= 1,
+                    "fill={fill:?} row={r} x={x}: got {g}, isolated {e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_512_point_miter_polyline_on_large_mask_is_deterministic_and_clean() {
+    let (w, h) = (640u32, 360u32);
+    let path: Vec<Command> = (0..512usize)
+        .map(|i| {
+            let t = i as f32;
+            let x = w as f32 * t / 512.0;
+            let y = h as f32 * (0.5 + 0.35 * (t * t * 0.13).sin());
+            let p = Point::new(x, y);
+            if i == 0 { Command::MoveTo(p) } else { Command::LineTo(p) }
+        })
+        .collect();
+    let stroke = Stroke {
+        width: 2.0,
+        miter_limit: 2.0,
+        cap: Cap::Square,
+        join: Join::Miter,
+    };
+    let mut scratch = Scratch::new();
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    let p1 = Mask::with_scratch(&path, &mut scratch)
+        .style(stroke)
+        .size(w, h)
+        .render_into_vec(&mut first);
+    let p2 = Mask::new(&path)
+        .style(stroke)
+        .size(w, h)
+        .render_into_vec(&mut second);
+    assert_eq!(p1, p2);
+    assert_eq!(first, second);
+    assert!(first.contains(&255));
+    assert!(first[..w as usize].iter().all(|&v| v == 0));
+    assert!(first[((h - 1) * w) as usize..].iter().all(|&v| v == 0));
+    scratch.reset();
+    assert_eq!(scratch.heap_bytes(), 0);
+}

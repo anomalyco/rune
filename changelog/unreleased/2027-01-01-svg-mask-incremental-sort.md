@@ -1,0 +1,1 @@
+- Speed up `rune_svg::Mask` on dense multi-row paths (such as tall waveforms and overlapping polylines) by keeping surviving active edges in the previous row's x-order with a bounded insertion sort, sorting and merging newly entering edges separately in linear time, and using the same bounded insertion sort for per-slab edges and Y events.
