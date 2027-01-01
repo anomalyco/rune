@@ -659,6 +659,24 @@ pub fn build_win_setup_archive(
     Ok(zip_bytes)
 }
 
+/// Formats the warning emitted when a `win-setup` launcher binary lacks [`WIN_INSTALL_MARKER`].
+pub(crate) fn missing_win_install_marker_warning(
+    launcher_binary: &Path,
+    setup_path: &Path,
+) -> String {
+    let setup_name = setup_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("setup.exe");
+    format!(
+        "warning: '{}' does not contain the `RNWININSTALL_V1` marker; \
+         ensure the launcher binary enables `rune-update`'s `win-install` feature and calls \
+         `rune_update::win_install::run_if_asked_with_product` \
+         so `{setup_name}` self-extracts on Windows",
+        launcher_binary.display()
+    )
+}
+
 /// Builds `<out_dir>/<stem>-windows-<arch>-setup.exe` by packing `win_dir` into a deterministic
 /// ZIP, stripping any pre-existing `WIN_CERTIFICATE` table from a fresh copy of `launcher_binary`,
 /// and appending the 8-byte aligned `RNWINSETUP_V1` payload + `SetupMeta` JSON + 80-byte footer.
@@ -676,15 +694,9 @@ pub fn build_win_setup(
     })?;
 
     if !has_win_install_marker(&pe_bytes) {
-        let setup_name = setup_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("setup.exe");
         eprintln!(
-            "warning: '{}' does not contain the `RNWININSTALL_V1` marker; \
-             ensure the launcher binary calls `rune_update::win_install::cli::maybe_run_cli` \
-             so `{setup_name}` self-extracts on Windows",
-            launcher_binary.display()
+            "{}",
+            missing_win_install_marker_warning(launcher_binary, &setup_path)
         );
     }
 
