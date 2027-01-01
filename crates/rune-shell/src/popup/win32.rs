@@ -16,6 +16,7 @@
 #[doc(hidden)] pub mod geometry;
 #[doc(hidden)] pub mod input;
 #[doc(hidden)] pub mod machine;
+#[doc(hidden)] pub mod reactive;
 #[doc(hidden)] pub mod surface;
 #[doc(hidden)] pub mod window;
 
@@ -58,6 +59,7 @@ use self::window::{
     #[doc(hidden)] pub state: Win32PopupState,
     #[doc(hidden)] pub hwnd: HWND,
     #[doc(hidden)] pub parent_popup: Option<PopupId>,
+    #[doc(hidden)] pub placement: PopupPlacement,
     #[doc(hidden)] pub translucent: bool,
     #[doc(hidden)] pub requested_shadow_insets: f32,
     #[doc(hidden)] pub effective_shadow_insets: f32,
@@ -513,6 +515,7 @@ impl PopupBackend for Win32PopupBackend {
                 state,
                 hwnd,
                 parent_popup: req.parent_popup,
+                placement: *req.placement,
                 translucent,
                 requested_shadow_insets,
                 effective_shadow_insets,
@@ -600,6 +603,7 @@ impl PopupBackend for Win32PopupBackend {
             .popups
             .get_mut(&id)
             .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+        entry.placement = *placement;
         entry.effective_shadow_insets = effective_bleed;
         entry.window_data.set_scale(resolved.scale_factor);
         let effects = step_lifecycle(
@@ -744,7 +748,7 @@ impl PopupBackend for Win32PopupBackend {
                 })),
                 Win32Event::FileDrop { id, step } => BackendEvent::FileDrop { id, step },
                 Win32Event::OutsidePointerPress => BackendEvent::OutsidePointerPress,
-                Win32Event::ParentMoved => BackendEvent::ParentMoved,
+                Win32Event::ParentMoved => { self.handle_parent_moved(&mut out); continue; }
                 Win32Event::ParentMinimized => {
                     self.focused_grab_popup = None;
                     BackendEvent::ParentMinimized

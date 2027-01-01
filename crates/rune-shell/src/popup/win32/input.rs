@@ -208,6 +208,11 @@ impl Win32EventInbox {
 
     #[doc(hidden)] pub fn push(&self, event: Win32Event) {
         if let Ok(mut q) = self.events.try_borrow_mut() {
+            if matches!(event, Win32Event::ParentMoved)
+                && matches!(q.back(), Some(Win32Event::ParentMoved))
+            {
+                return;
+            }
             if q.len() >= MAX_WIN32_EVENTS {
                 q.pop_front();
             }
