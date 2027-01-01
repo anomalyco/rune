@@ -71,6 +71,9 @@ impl WindowPool {
         if let Some(idx) = self.scoped_key_window() {
             return idx;
         }
+        if rune_host::app::headless_run::find_headless_popup_shown(key).is_some() {
+            return self.default_target();
+        }
         self.probe_order()
             .into_iter()
             .find(|&i| self.windows[i].visible() && self.windows[i].app.rt().find_shown(key).is_ok())
@@ -102,11 +105,18 @@ impl WindowPool {
             }
             self.focus(Some(target_idx));
         }
+        let popup_pointer_at = self.popup_pointer.pointer_at();
         let win = &mut self.windows[target_idx];
         if e.kind.is_down() {
             win.drag_target = None;
         }
-        let pt = script_point(win.app.rt(), e, win.last_down, &mut win.drag_target)?;
+        let pt = resolve_window_script_point(
+            win.app.rt(),
+            e,
+            win.last_down,
+            &mut win.drag_target,
+            popup_pointer_at,
+        )?;
         if e.kind.is_down() {
             win.last_down = pt;
             self.pointer_captured = Some(target_idx);
@@ -119,6 +129,9 @@ impl WindowPool {
     }
 
     #[doc(hidden)] pub fn any_has_key(&self, key: &str) -> bool {
+        if rune_host::app::headless_run::headless_popup_has_key(key) {
+            return true;
+        }
         if let Some(idx) = self.scoped_key_window() {
             return self.windows[idx].app.rt().find(key).is_some();
         }
@@ -136,5 +149,42 @@ impl WindowPool {
                 patch.apply_to(w.app.rt_mut());
             }
         }
+    }
+}
+
+fn find_shown_with_popups(
+    rt: &crate::runtime::RuntimeCore,
+    key: &str,
+) -> Result<(f32, f32), String> {
+    if let Some(found) = rune_host::app::headless_run::find_headless_popup_shown(key) {
+        let z = rt.zoom();
+        return found.map(|(wx, wy)| (wx / z, wy / z));
+    }
+    rt.find_shown(key)
+}
+
+fn resolve_window_script_point(
+    rt: &crate::runtime::RuntimeCore,
+    e: &Ev,
+    last_down: (f32, f32),
+    drag_target: &mut Option<(f32, f32)>,
+    popup_pointer_at: Option<(f32, f32)>,
+) -> Result<(f32, f32), String> {
+    match &e.pos {
+        Pos::Key(key) => find_shown_with_popups(rt, key),
+        Pos::Toward(key, f) => {
+            let target = match *drag_target {
+                Some(t) => t,
+                None => *drag_target.insert(find_shown_with_popups(rt, key)?),
+            };
+            Ok((
+                last_down.0 + (target.0 - last_down.0) * *f,
+                last_down.1 + (target.1 - last_down.1) * *f,
+            ))
+        }
+        Pos::Rel(_, _) if e.kind.at_pointer() => {
+            Ok(popup_pointer_at.or_else(|| rt.pointer()).unwrap_or((0.0, 0.0)))
+        }
+        _ => script_point(rt, e, last_down, drag_target),
     }
 }

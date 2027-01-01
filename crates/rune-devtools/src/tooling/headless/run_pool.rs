@@ -134,6 +134,12 @@ fn run_headless_pool_dyn(
 
     let desktop = try_desktop(&args, source.as_ref()).map_err(StartError::Headless)?;
     let _popup_capture = rune_host::app::headless_run::HeadlessPopupCaptureGuard::enter(args.snap.is_some());
+    #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+    if args.tree.is_some() {
+        rune_host::app::headless_run::set_headless_popup_elements_fn(Some(
+            crate::tooling::trace::tree::popup_elements_json,
+        ));
+    }
     let wake = HeadlessWake::default();
     let initial = build_initial(&args, scale, dark, wake.clone())?;
     let state_ms = launched.elapsed().as_secs_f64() * 1000.0;
@@ -396,7 +402,7 @@ fn run_headless_pool_dyn(
                         w.size = w.app.rt().window_viewport();
                     }
                     kind => {
-                        pool.windows[target_idx].app.script_input_at(kind, (x, y), e.t);
+                        pool.dispatch_script_input(target_idx, kind, (x, y), e.t);
                     }
                 }
                 if let Some(g) = state.gpu.as_deref_mut() && let Some((ov, _)) = g.overlay.as_mut() {
@@ -544,6 +550,7 @@ fn run_headless_pool_dyn(
                 return Err(StartError::Headless(pool.missing_window_error()));
             }
             let idle = !pool.cleanup_waiting() && pool.capture.is_some()
+                && !rune_host::app::headless_run::has_pending_headless_popup_inputs()
                 && pool.windows.iter().filter(|w| !w.finished()).all(clip::window_idle);
             let can_stop = stop.frame(k, dt, idle, next_ev == script.len(), args.until_idle);
             // Explicit snapshots/tree checkpoints are obligations even if motion already stopped.

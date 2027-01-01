@@ -490,9 +490,7 @@ static ACTIVE_SCOPED_HEADLESS: AtomicUsize = AtomicUsize::new(0);
     #[cfg(feature = "media")]
     prev_audio: Option<bool>,
     #[cfg(not(target_arch = "wasm32"))]
-    prev_popup_viewport: Option<(f32, f32, f32)>,
-    #[cfg(not(target_arch = "wasm32"))]
-    prev_popup_snapshots: Vec<HeadlessPopupSnapshot>,
+    prev_popup: popup::SavedHeadlessPopupScope,
 }
 
 #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
@@ -504,9 +502,7 @@ impl HeadlessRuntimeGuard {
         #[cfg(feature = "media")]
         let prev_audio = crate::audio::swap_headless_audio_for_thread(Some(true));
         #[cfg(not(target_arch = "wasm32"))]
-        let prev_popup_viewport = HEADLESS_POPUP_VIEWPORT.with(|slot| slot.replace(None));
-        #[cfg(not(target_arch = "wasm32"))]
-        let prev_popup_snapshots = HEADLESS_POPUP_SNAPSHOTS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        let prev_popup = popup::enter_headless_popup_scope(false, false);
         ACTIVE_SCOPED_HEADLESS.fetch_add(1, Ordering::Relaxed);
         Self {
             prev_runtime,
@@ -514,9 +510,7 @@ impl HeadlessRuntimeGuard {
             #[cfg(feature = "media")]
             prev_audio,
             #[cfg(not(target_arch = "wasm32"))]
-            prev_popup_viewport,
-            #[cfg(not(target_arch = "wasm32"))]
-            prev_popup_snapshots,
+            prev_popup,
         }
     }
 }
@@ -524,11 +518,7 @@ impl HeadlessRuntimeGuard {
 impl Drop for HeadlessRuntimeGuard {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            HEADLESS_POPUP_VIEWPORT.with(|slot| slot.set(self.prev_popup_viewport));
-            let prev = std::mem::take(&mut self.prev_popup_snapshots);
-            HEADLESS_POPUP_SNAPSHOTS.with(|slot| *slot.borrow_mut() = prev);
-        }
+        popup::restore_headless_popup_scope(std::mem::take(&mut self.prev_popup));
         #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(self.prev_audio);
         rune_core::headless::set_headless_for_thread(self.prev_core);
@@ -579,6 +569,4 @@ impl Drop for HeadlessRuntimeGuard {
 }
 
 mod popup;
-#[cfg(not(target_arch = "wasm32"))]
-use popup::{HEADLESS_POPUP_SNAPSHOTS, HEADLESS_POPUP_VIEWPORT};
 #[doc(hidden)] pub use popup::*;

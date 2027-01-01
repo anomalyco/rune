@@ -101,6 +101,9 @@ pub mod capture {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     #[path = "headless/capture_tests.rs"]
     mod tests;
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[path = "headless/popup_tests.rs"]
+    mod popup_tests;
 }
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[doc(hidden)]
