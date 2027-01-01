@@ -9,7 +9,7 @@ use crate::types::{
 };
 use crate::win_com::DxWrapper;
 use crate::win_com::d3d12::{
-    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
     D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_RESOURCE_STATE_COPY_DEST,
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, ID3D12CommandQueue,
@@ -35,10 +35,12 @@ fn sample_tex_desc<'a>() -> TextureDescriptor<'a> {
 
 #[test]
 fn adopt_raw_d3d12_rejects_null_and_disabled_backend() {
+    let mut disabled_factory = InstanceDescriptor::new_without_display_handle();
+    disabled_factory.backends = Backends::empty();
+    // SAFETY: null pointer is explicitly rejected without dereferencing.
+    assert!(unsafe { Instance::from_raw_dxgi_factory(ptr::null_mut(), disabled_factory) }.is_err());
     let mut disabled = InstanceDescriptor::new_without_display_handle();
     disabled.backends = Backends::empty();
-    // SAFETY: null pointer is explicitly rejected without dereferencing.
-    assert!(unsafe { Instance::from_raw_dxgi_factory(ptr::null_mut(), disabled.clone()) }.is_err());
     // SAFETY: null pointer is explicitly rejected without dereferencing.
     assert!(
         unsafe {
@@ -106,7 +108,7 @@ fn adopt_raw_d3d12_shares_handles_and_transitions_imported_texture() {
 
     // Reject a non-direct (compute) queue.
     let compute_desc = D3D12_COMMAND_QUEUE_DESC {
-        Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        Type: D3D12_COMMAND_LIST_TYPE(2), // D3D12_COMMAND_LIST_TYPE_COMPUTE
         Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
         Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
         NodeMask: 0,
