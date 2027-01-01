@@ -245,6 +245,8 @@ pub mod runtime {
             mod modal_index_tests;
             #[path = "input/focus/ring_tests.rs"]
             mod ring_tests;
+            #[path = "input/focus/stale_press_focus_tests.rs"]
+            mod stale_press_focus_tests;
             #[path = "input/focus/step_in_tests.rs"]
             mod step_in_tests;
             #[path = "input/focus/tab_always_tests.rs"]
