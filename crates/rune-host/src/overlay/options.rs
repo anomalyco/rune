@@ -307,6 +307,7 @@ pub struct OverlaySpec<T: 'static> {
     #[doc(hidden)] pub wheel_glide: Option<bool>,
     #[doc(hidden)] pub wheel_curve: Option<crate::WheelCurve>,
     #[doc(hidden)] pub wheel_line: Option<Option<f32>>,
+    #[doc(hidden)] pub trackpad_scroll_multiplier: Option<f32>,
     #[doc(hidden)] pub trackpad_momentum: Option<bool>,
     #[doc(hidden)] pub in_window_popup_menus: Option<bool>,
     #[doc(hidden)] pub macos_level: Option<isize>,

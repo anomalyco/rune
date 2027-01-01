@@ -409,6 +409,17 @@ impl Tx {
     pub fn set_trackpad_momentum(&mut self, on: bool) {
         self.cold_mut().trackpad_momentum = Some(on);
     }
+    /// Sets the multiplier applied to precise trackpad/touchpad scroll deltas for this window from
+    /// now on, as [`App::trackpad_scroll_multiplier`](crate::App::trackpad_scroll_multiplier)
+    /// configures at launch (default `1.0`).
+    ///
+    /// Positive finite values scale subsequent precise deltas before pan and velocity tracking (so
+    /// coasting scales too); zero, negative, or non-finite values restore `1.0`. Discrete
+    /// mouse-wheel notches, touchscreen pans, and pinch zoom are unaffected.
+    pub fn set_trackpad_scroll_multiplier(&mut self, multiplier: f32) {
+        self.cold_mut().trackpad_scroll_multiplier =
+            Some(crate::runtime_pods::app::normalize_trackpad_scroll_multiplier(multiplier));
+    }
     /// [`Tx::scroll_to`] without the glide. An app stepping its own glide calls it each frame:
     /// hover under a still pointer then holds while the content moves and resolves once the
     /// frame after the last step, as it does for a glide.

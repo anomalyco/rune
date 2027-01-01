@@ -202,6 +202,14 @@ impl<S: 'static> Runtime<S> {
         /// Positive finite values override the platform default; `None`, zero, negative, or
         /// non-finite values restore the platform default.
         core_mut pub fn set_wheel_line(&mut self, points: Option<f32>);
+        /// Multiplier applied to precise trackpad/touchpad scroll deltas (default `1.0`, configured
+        /// by [`App::trackpad_scroll_multiplier`](crate::App::trackpad_scroll_multiplier),
+        /// [`OverlaySpec::trackpad_scroll_multiplier`](crate::OverlaySpec::trackpad_scroll_multiplier),
+        /// or [`Tx::set_trackpad_scroll_multiplier`](crate::Tx::set_trackpad_scroll_multiplier)).
+        core pub fn trackpad_scroll_multiplier(&self) -> f32;
+        /// Sets the multiplier applied to precise trackpad/touchpad scroll deltas on this runtime.
+        /// Positive finite values are kept; zero, negative, or non-finite values restore `1.0`.
+        core_mut pub fn set_trackpad_scroll_multiplier(&mut self, multiplier: f32);
         core_mut pub fn fling(&mut self, x: f32, y: f32, velocity: f32);
         core pub fn has_pending_input(&self) -> bool;
         #[cfg(any(test, feature = "test-helpers"))]

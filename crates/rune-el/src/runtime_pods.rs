@@ -21,6 +21,17 @@ pub mod app {
         (points.is_finite() && points > 0.0).then_some(points)
     }
 
+    /// Normalizes a precise trackpad/touchpad scroll multiplier: positive finite values are kept;
+    /// zero, negative, NaN, and infinite values restore the default `1.0`.
+    #[inline]
+    pub fn normalize_trackpad_scroll_multiplier(multiplier: f32) -> f32 {
+        if multiplier.is_finite() && multiplier > 0.0 {
+            multiplier
+        } else {
+            1.0
+        }
+    }
+
     /// Normalizes a wake-rate cap (Hz) for `El::reveal` word fades: finite positive values clamp
     /// to at least `1.0` Hz, while zero, negative, NaN and infinite values normalize to `0.0`
     /// (uncapped display rate).

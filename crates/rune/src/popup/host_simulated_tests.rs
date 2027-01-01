@@ -623,3 +623,62 @@ fn simulated_stateful_popup_receives_drop_files_immediately() {
     assert!(host.simulate_drop_files(id, vec![file.clone()], Some((50.0, 40.0))));
     assert_eq!(*dropped.borrow(), vec![file]);
 }
+
+#[test]
+fn popup_host_inherits_and_syncs_trackpad_scroll_multiplier() {
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+        popup: Option<super::super::PopupId>,
+    }
+
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full()
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full()
+    }
+
+    let app = App::new(AppSpec::new("popup-tp-mult", (400.0, 300.0), State::default, view))
+        .trackpad_scroll_multiplier(2.5)
+        .popup_host(|s| &mut s.host);
+    let mut rt = app.headless_runtime((400.0, 300.0), Env::default());
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.host.trackpad_scroll_multiplier(), 2.5);
+
+    rt.update(|s, _| {
+        let spec = PopupSpec::new(PopupPlacement::at_point(100.0, 40.0, (180.0, 100.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec, popup_view) {
+            s.popup = Some(h.id());
+        }
+    });
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    let id = rt.state.popup.expect("shared popup opened");
+    assert_eq!(
+        rt.state.host.content_core_mut(id).expect("popup core").trackpad_scroll_multiplier(),
+        2.5
+    );
+
+    // Live Tx update propagates to the host and already-open popup; non-positive resets to 1.0.
+    rt.update(|_, tx| tx.set_trackpad_scroll_multiplier(4.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.host.trackpad_scroll_multiplier(), 4.0);
+    assert_eq!(
+        rt.state.host.content_core_mut(id).expect("popup core").trackpad_scroll_multiplier(),
+        4.0
+    );
+
+    rt.update(|_, tx| tx.set_trackpad_scroll_multiplier(0.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.host.trackpad_scroll_multiplier(), 1.0);
+    assert_eq!(
+        rt.state.host.content_core_mut(id).expect("popup core").trackpad_scroll_multiplier(),
+        1.0
+    );
+}

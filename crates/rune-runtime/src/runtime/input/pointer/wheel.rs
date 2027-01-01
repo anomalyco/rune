@@ -656,6 +656,34 @@ impl RuntimeCore {
         self.scroll.set_wheel_line(points);
     }
 
+    #[inline]
+    #[doc(hidden)] pub fn trackpad_scroll_multiplier(&self) -> f32 {
+        self.scroll.trackpad_scroll_multiplier()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_trackpad_scroll_multiplier(&mut self, multiplier: f32) {
+        self.scroll.set_trackpad_scroll_multiplier(multiplier);
+    }
+
+    /// Scales precise non-notch, non-page, non-touch wheel deltas by `trackpad_scroll_multiplier`
+    /// before axis locking, `on_wheel`, pan, and velocity tracking.
+    #[inline]
+    pub(crate) fn scale_trackpad_wheel(&self, mut ev: crate::WheelEvent) -> crate::WheelEvent {
+        let m = self.scroll.trackpad_scroll_multiplier();
+        if m == 1.0 || !ev.precise || ev.notch || ev.page || ev.touch {
+            return ev;
+        }
+        let scale = |v: f32| {
+            let s = v * m;
+            if s.is_finite() { if s == 0.0 { 0.0 } else { s } } else { v }
+        };
+        ev.dx = scale(ev.dx);
+        ev.dy = scale(ev.dy);
+        ev.unrouted_dy = ev.unrouted_dy.map(scale);
+        ev
+    }
+
     /// Whole notches of a mouse wheel, `dy` points (positive moves content down): the offset
     /// eases to where they send it on the configured `WheelCurve` (`runtime/scroll/wheel.rs`),
     /// a notch that comes while it moves sending it on from where it is. A run of notches keeps

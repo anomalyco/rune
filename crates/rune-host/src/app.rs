@@ -117,7 +117,7 @@ use app_args::{app_id_in, set_app_id_in};
 #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub use web_island::RedrawKey;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test, feature = "test-hooks"))] #[doc(hidden)] pub use web_island::{WebWindowEventTarget, classify_web_window_event};
-#[doc(hidden)] pub use config::{ambient_period_from_fps, normalize_wheel_line, OnFrameLanded, RuntimeConfig};
+#[doc(hidden)] pub use config::{ambient_period_from_fps, normalize_trackpad_scroll_multiplier, normalize_wheel_line, OnFrameLanded, RuntimeConfig};
 pub use config::SharedPopupHost;
 #[cfg(any(debug_assertions, test, feature = "test-hooks"))]
 #[doc(hidden)] pub use dev_state::DevState;
@@ -549,7 +549,7 @@ impl<S: 'static> App<S> {
                 font_smoothing: self.runtime.font_smoothing,
                 wheel_glide: self.runtime.wheel_glide,
                 wheel_curve: self.runtime.wheel_curve,
-                wheel_line: self.runtime.wheel_line,
+                wheel_line: self.runtime.wheel_line, trackpad_scroll_multiplier: self.runtime.trackpad_scroll_multiplier,
                 trackpad_momentum: self.runtime.trackpad_momentum,
                 in_window_popup_menus: self.runtime.in_window_popup_menus,
             };
@@ -588,7 +588,7 @@ impl<S: 'static> App<S> {
             font_smoothing: self.runtime.font_smoothing,
             wheel_glide: self.runtime.wheel_glide,
             wheel_curve: self.runtime.wheel_curve,
-            wheel_line: self.runtime.wheel_line,
+            wheel_line: self.runtime.wheel_line, trackpad_scroll_multiplier: self.runtime.trackpad_scroll_multiplier,
             trackpad_momentum: self.runtime.trackpad_momentum,
             in_window_popup_menus: self.runtime.in_window_popup_menus,
         }

@@ -68,6 +68,7 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     core.set_wheel_glide(p.wheel_glide.unwrap_or(p.defaults.wheel_glide));
     core.set_wheel_curve(p.defaults.wheel_curve);
     core.set_wheel_line(p.defaults.wheel_line);
+    core.set_trackpad_scroll_multiplier(p.defaults.trackpad_scroll_multiplier);
     if let Some(on) = p.defaults.trackpad_momentum {
         core.set_trackpad_momentum(on);
     }

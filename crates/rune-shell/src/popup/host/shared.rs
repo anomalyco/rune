@@ -172,8 +172,7 @@ impl PopupHost {
                 }
                 shared.revision
             };
-            let dark = self.system_dark;
-            let srgb = self.srgb_blend;
+            let (dark, srgb, mult) = (self.system_dark, self.srgb_blend, self.trackpad_scroll_multiplier);
             let default_scale = self.scale_factor;
             let bleed = self.effective_shadow_insets(id);
             let clipboard = &self.clipboard;
@@ -181,6 +180,7 @@ impl PopupHost {
                 let scale = entry.effective_scale(default_scale);
                 let size = entry.surface_size(bleed);
                 let mut content = PopupContent::new_shared(view, size, scale, dark, srgb, rev);
+                content.core_mut().set_trackpad_scroll_multiplier(mult);
                 clipboard.configure(&mut content);
                 entry.content = Some(Box::new(content));
                 entry.frame_wait.on_new_work();
@@ -360,16 +360,45 @@ impl PopupHost {
         any_mutated
     }
 
+    /// Returns the multiplier applied to precise trackpad/touchpad scroll deltas in this host's
+    /// popups (default `1.0`).
+    #[inline]
+    pub fn trackpad_scroll_multiplier(&self) -> f32 {
+        self.trackpad_scroll_multiplier
+    }
+
+    /// Sets the multiplier applied to precise trackpad/touchpad scroll deltas for every existing
+    /// and future popup owned by this host (default `1.0`).
+    ///
+    /// Positive finite values are kept; zero, negative, or non-finite values restore `1.0`. Hosts
+    /// connected via [`App::popup_host`](rune_host::app::App::popup_host) inherit and stay synced
+    /// with the parent window's [`App::trackpad_scroll_multiplier`](rune_host::app::App::trackpad_scroll_multiplier)
+    /// and [`Tx::set_trackpad_scroll_multiplier`] automatically.
+    pub fn set_trackpad_scroll_multiplier(&mut self, multiplier: f32) {
+        let multiplier = rune_el::runtime_pods::app::normalize_trackpad_scroll_multiplier(multiplier);
+        if self.trackpad_scroll_multiplier == multiplier {
+            return;
+        }
+        self.trackpad_scroll_multiplier = multiplier;
+        for entry in self.entries.values_mut() {
+            if let Some(content) = entry.content.as_deref_mut() {
+                content.core_mut().set_trackpad_scroll_multiplier(multiplier);
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn sync_parent_headless_env(
         &mut self,
         parent_clock: f64,
         parent_clipboard: Option<&crate::clipboard::MemoryClipboard>,
+        parent_trackpad_scroll_multiplier: f32,
     ) {
         if self.is_simulated() {
             self.clock.sync_parent_clock(parent_clock);
         }
         self.sync_parent_memory_clipboard(parent_clipboard);
+        self.set_trackpad_scroll_multiplier(parent_trackpad_scroll_multiplier);
     }
 
     pub(super) fn shared_popup_a11y_focused(&self, id: PopupId, os_focused: bool) -> bool {

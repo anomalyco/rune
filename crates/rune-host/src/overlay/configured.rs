@@ -32,7 +32,7 @@ impl<T: 'static> OverlaySpec<T> {
             name, size, edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 0.0, interactive: false, view,
             options: OverlayOptions::default(), on_key: None, on_created: None, on_availability: None, poll: None, compositor: None,
             setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
-            wheel_curve: None, wheel_line: None, trackpad_momentum: None, in_window_popup_menus: None, macos_level: None,
+            wheel_curve: None, wheel_line: None, trackpad_scroll_multiplier: None, trackpad_momentum: None, in_window_popup_menus: None, macos_level: None,
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true, present_mode: None, retain_large_damage: false, layer_cache_budget: None,
             keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched,
@@ -601,6 +601,10 @@ impl<T: 'static> OverlaySpec<T> {
         /// values set an explicit distance; zero, negative, or non-finite values restore the
         /// platform default for this overlay even if the app sets a custom distance.
         wheel_line(points: f32) => wheel_line = Some(crate::app::normalize_wheel_line(points));
+        /// Multiplier applied to precise trackpad/touchpad scroll deltas for this overlay,
+        /// overriding [`App::trackpad_scroll_multiplier`](crate::App::trackpad_scroll_multiplier).
+        /// Positive finite values are kept; zero, negative, or non-finite values restore `1.0`.
+        trackpad_scroll_multiplier(multiplier: f32) => trackpad_scroll_multiplier = Some(crate::app::normalize_trackpad_scroll_multiplier(multiplier));
         /// Cap the swap chain's frame latency on desktop platforms — macOS, Windows, and desktop
         /// Unix/Linux (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady
         /// default `2` across all refresh rates, with explicit `.frame_latency(1)` opt-in for

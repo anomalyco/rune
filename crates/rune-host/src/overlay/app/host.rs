@@ -21,6 +21,7 @@ use crate::app::AppSpec;
     #[doc(hidden)] pub wheel_glide: bool,
     #[doc(hidden)] pub wheel_curve: crate::WheelCurve,
     #[doc(hidden)] pub wheel_line: Option<f32>,
+    #[doc(hidden)] pub trackpad_scroll_multiplier: f32,
     #[doc(hidden)] pub trackpad_momentum: Option<bool>,
     #[doc(hidden)] pub in_window_popup_menus: bool,
 }
@@ -32,6 +33,7 @@ impl Default for AppOverlayDefaults {
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
+            trackpad_scroll_multiplier: 1.0,
             trackpad_momentum: None,
             in_window_popup_menus: false,
         }
@@ -127,6 +129,7 @@ macro_rules! inherit_overlay_settings {
     wheel_glide: bool,
     wheel_curve: bool,
     wheel_line: bool,
+    trackpad_scroll_multiplier: bool,
     trackpad_momentum: bool,
     in_window_popup_menus: bool,
     prewarm_shaders: bool,
@@ -153,6 +156,7 @@ struct OverlayRuntimeOverrides {
     wheel_glide: Option<bool>,
     wheel_curve: Option<crate::WheelCurve>,
     wheel_line: Option<Option<f32>>,
+    trackpad_scroll_multiplier: Option<f32>,
     trackpad_momentum: Option<bool>,
     in_window_popup_menus: Option<bool>,
     has_prewarm_shaders: bool,
@@ -211,6 +215,7 @@ fn prepare_overlay_runtime(
         wheel_glide: overrides.wheel_glide.is_none(),
         wheel_curve: overrides.wheel_curve.is_none(),
         wheel_line: overrides.wheel_line.is_none(),
+        trackpad_scroll_multiplier: overrides.trackpad_scroll_multiplier.is_none(),
         trackpad_momentum: overrides.trackpad_momentum.is_none(),
         in_window_popup_menus: overrides.in_window_popup_menus.is_none(),
         prewarm_shaders: !overrides.has_prewarm_shaders,
@@ -219,6 +224,9 @@ fn prepare_overlay_runtime(
     runtime.wheel_glide = overrides.wheel_glide.unwrap_or(defaults.app.wheel_glide);
     runtime.wheel_curve = overrides.wheel_curve.unwrap_or(defaults.app.wheel_curve);
     runtime.wheel_line = overrides.wheel_line.unwrap_or(defaults.app.wheel_line);
+    runtime.trackpad_scroll_multiplier = overrides
+        .trackpad_scroll_multiplier
+        .unwrap_or(defaults.app.trackpad_scroll_multiplier);
     runtime.trackpad_momentum = Some(
         overrides
             .trackpad_momentum
@@ -331,6 +339,7 @@ fn build_overlay_core(
         wheel_glide,
         wheel_curve,
         wheel_line,
+        trackpad_scroll_multiplier,
         trackpad_momentum,
         in_window_popup_menus,
         macos_level,
@@ -381,6 +390,7 @@ fn build_overlay_core(
             wheel_glide,
             wheel_curve,
             wheel_line,
+            trackpad_scroll_multiplier,
             trackpad_momentum,
             in_window_popup_menus,
             has_prewarm_shaders: prewarm_shaders.is_some(),
@@ -502,6 +512,7 @@ impl OverlayHost {
         inherit_wheel_glide(wheel_glide: bool) => set_wheel_glide;
         inherit_wheel_curve(wheel_curve: crate::WheelCurve) => set_wheel_curve;
         inherit_wheel_line(wheel_line: Option<f32>) => set_wheel_line;
+        inherit_trackpad_scroll_multiplier(trackpad_scroll_multiplier: f32) => set_trackpad_scroll_multiplier;
         inherit_trackpad_momentum(trackpad_momentum: bool) => set_trackpad_momentum;
         inherit_in_window_popup_menus(in_window_popup_menus: bool) => set_in_window_popup_menus;
     }

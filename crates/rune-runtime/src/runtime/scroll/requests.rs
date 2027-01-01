@@ -60,7 +60,7 @@ use crate::machine::{Attempt, Effects};
     /// Easing curve used for whole mouse-wheel notches (`App::wheel_curve` / `Tx::set_wheel_curve`).
     wheel_curve: crate::WheelCurve,
     /// Optional override for window points scrolled per mouse-wheel line/notch (`None` = platform default).
-    wheel_line: Option<f32>,
+    wheel_line: Option<f32>, trackpad_scroll_multiplier: f32,
     /// Active `Tx::forward_wheel_to` target bound to its gesture `Attempt`, so follow-up deltas
     /// (including after a zero-delta `Began`, diagonal slop, edge reversal, or mouse drift past
     /// `RUN_SLOP`) keep resolving from the forwarded viewport instead of `(ev.x, ev.y)`.
@@ -103,7 +103,7 @@ impl ScrollTables {
             physics: Default::default(), key_scroll: crate::KeyScroll::new(), focus_reveal: crate::FocusReveal::new(),
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
-            wheel_line: None,
+            wheel_line: None, trackpad_scroll_multiplier: 1.0,
             wheel_forward: None,
             web_wheel_claim: None,
             web_wheel_phase: Default::default(),
@@ -174,6 +174,8 @@ impl ScrollTables {
     #[doc(hidden)] pub fn set_wheel_line(&mut self, points: Option<f32>) {
         self.wheel_line = points.and_then(rune_el::runtime_pods::app::normalize_wheel_line);
     }
+    #[inline] #[doc(hidden)] pub fn trackpad_scroll_multiplier(&self) -> f32 { self.trackpad_scroll_multiplier }
+    #[inline] #[doc(hidden)] pub fn set_trackpad_scroll_multiplier(&mut self, m: f32) { self.trackpad_scroll_multiplier = rune_el::runtime_pods::app::normalize_trackpad_scroll_multiplier(m); }
 
     #[inline]
     #[doc(hidden)] pub fn wheel_gesture(&self) -> Attempt {

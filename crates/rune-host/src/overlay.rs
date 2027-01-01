@@ -236,6 +236,7 @@ pub enum Availability {
     fn inherit_wheel_glide(&mut self, on: bool);
     fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve);
     fn inherit_wheel_line(&mut self, points: Option<f32>);
+    fn inherit_trackpad_scroll_multiplier(&mut self, multiplier: f32);
     fn inherit_trackpad_momentum(&mut self, on: bool);
     fn inherit_in_window_popup_menus(&mut self, enabled: bool);
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects);
@@ -253,6 +254,8 @@ pub enum Availability {
     fn wheel_curve(&self) -> crate::WheelCurve;
     #[cfg(any(test, feature = "test-hooks"))]
     fn wheel_line(&self) -> Option<f32>;
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn trackpad_scroll_multiplier(&self) -> f32;
     #[cfg(any(test, feature = "test-hooks"))]
     fn trackpad_momentum(&self) -> bool;
     #[cfg(any(test, feature = "test-hooks"))]

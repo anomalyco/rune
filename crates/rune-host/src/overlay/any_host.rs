@@ -712,6 +712,9 @@ impl PendingOverlay for OverlayHost {
     fn inherit_wheel_line(&mut self, points: Option<f32>) {
         OverlayHost::inherit_wheel_line(self, points);
     }
+    fn inherit_trackpad_scroll_multiplier(&mut self, multiplier: f32) {
+        OverlayHost::inherit_trackpad_scroll_multiplier(self, multiplier);
+    }
     fn inherit_trackpad_momentum(&mut self, on: bool) {
         OverlayHost::inherit_trackpad_momentum(self, on);
     }
@@ -750,6 +753,10 @@ impl PendingOverlay for OverlayHost {
     #[cfg(any(test, feature = "test-hooks"))]
     fn wheel_line(&self) -> Option<f32> {
         self.app.rt().wheel_line()
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn trackpad_scroll_multiplier(&self) -> f32 {
+        self.app.rt().trackpad_scroll_multiplier()
     }
     #[cfg(any(test, feature = "test-hooks"))]
     fn trackpad_momentum(&self) -> bool {

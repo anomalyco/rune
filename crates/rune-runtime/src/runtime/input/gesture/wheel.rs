@@ -163,6 +163,7 @@ impl RuntimeCore {
             self.touch_wheel_event_at(ev, (x, y));
             return (true, true);
         }
+        let ev = self.scale_trackpad_wheel(ev);
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
@@ -722,6 +723,7 @@ impl RuntimeCore {
         if let Some(on) = tx.take_cold(|cold| &mut cold.trackpad_momentum) {
             self.set_trackpad_momentum(on);
         }
+        if let Some(m) = tx.take_cold(|cold| &mut cold.trackpad_scroll_multiplier) { self.set_trackpad_scroll_multiplier(m); }
     }
 
     /// Element `path`'s `on_wheel` on `ev`, in its own points; [`WheelCall::Gone`] when gone.
