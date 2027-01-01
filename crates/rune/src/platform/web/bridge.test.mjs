@@ -19239,3 +19239,107 @@ test('focusA11y targets the semantic element for scrollable containers instead o
         bridge.destroy(h);
     }
 });
+
+test('syncA11y pins aria-label and hides positioned spans on multi-run buttons and links without disturbing single-run controls or combobox values (#14023)', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            {
+                k: 'button', p: 'root/b', t: 'blue-kite-20270101', r: [0, 0, 90, 40], s: 14,
+                f: ['sans', 400, 20, 0, false, 'start'],
+                u: [{ t: 'blue-kite-', r: [0, 0, 90, 20] }, { t: '20270101', r: [0, 20, 90, 20] }],
+            },
+            {
+                k: 'link', p: 'root/l', h: 'https://example.com', t: 'blue-kite-20270101', r: [0, 44, 90, 40], s: 14,
+                f: ['sans', 400, 20, 0, false, 'start'],
+                u: [{ t: 'blue-kite-', r: [0, 0, 90, 20] }, { t: '20270101', r: [0, 20, 90, 20] }],
+            },
+            {
+                k: 'button', p: 'root/one', t: 'blue-kite-20270101', r: [0, 88, 180, 24], s: 14,
+                f: ['sans', 400, 20, 0, false, 'start'],
+                u: [{ t: 'blue-kite-20270101', r: [0, 0, 180, 20] }],
+            },
+            {
+                k: 'button', p: 'root/cb', o: 'combobox', t: 'Branch', lo: true, v: 'blue-kite-20270101',
+                r: [0, 116, 90, 40], s: 14, f: ['sans', 400, 20, 0, false, 'start'],
+                u: [{ t: 'blue-kite-', r: [0, 0, 90, 20] }, { t: '20270101', r: [0, 20, 90, 20] }],
+            },
+            {
+                k: 'button', p: 'root/unnamed', r: [0, 160, 90, 40], s: 14,
+                f: ['sans', 400, 20, 0, false, 'start'],
+                u: [{ t: 'blue-kite-', r: [0, 0, 90, 20] }, { t: '20270101', r: [0, 20, 90, 20] }],
+            },
+            {
+                k: 'button', p: 'root/lo-span', t: 'Delete item', lo: true, r: [0, 204, 24, 24], s: 14,
+                f: ['sans', 400, 20, 0, false, 'start'],
+                u: [{ t: '×', r: [6, 2, 12, 20] }],
+            },
+        ]));
+
+        const btn = h.a11yNodes.get('button:root/b');
+        assert.equal(btn.getAttribute('aria-label'), 'blue-kite-20270101');
+        assert.equal(btn.children.length, 2);
+        assert.equal(btn.children.map(c => c.textContent).join(''), 'blue-kite-20270101');
+        assert.equal(btn.children[0].getAttribute('aria-hidden'), 'true');
+        assert.equal(btn.children[1].getAttribute('aria-hidden'), 'true');
+
+        const link = h.a11yNodes.get('a:root/l');
+        assert.equal(link.getAttribute('aria-label'), 'blue-kite-20270101');
+        assert.equal(link.href, 'https://example.com');
+        assert.equal(link.children.length, 2);
+        assert.equal(link.children.map(c => c.textContent).join(''), 'blue-kite-20270101');
+        assert.equal(link.children[0].getAttribute('aria-hidden'), 'true');
+        assert.equal(link.children[1].getAttribute('aria-hidden'), 'true');
+
+        const one = h.a11yNodes.get('button:root/one');
+        assert.equal(one.getAttribute('aria-label'), null);
+        assert.equal(one.children.length, 1);
+        assert.equal(one.children[0].getAttribute('aria-hidden'), null);
+
+        const cb = h.a11yNodes.get('button:root/cb');
+        assert.equal(cb.getAttribute('aria-label'), 'Branch');
+        assert.equal(cb.children.length, 2);
+        assert.equal(cb.children[0].getAttribute('aria-hidden'), null);
+        assert.equal(cb.children[1].getAttribute('aria-hidden'), null);
+
+        const unnamed = h.a11yNodes.get('button:root/unnamed');
+        assert.equal(unnamed.getAttribute('aria-label'), null);
+        assert.equal(unnamed.children[0].getAttribute('aria-hidden'), null);
+        assert.equal(unnamed.children[1].getAttribute('aria-hidden'), null);
+
+        const loSpan = h.a11yNodes.get('button:root/lo-span');
+        assert.equal(loSpan.getAttribute('aria-label'), 'Delete item');
+        assert.equal(loSpan.children[0].getAttribute('aria-hidden'), 'true');
+
+        // Unwrapping back to a single line clears aria-label and restores non-hidden spans;
+        // clearing lo on the single-run button does the same even when runs are unchanged.
+        bridge.syncA11y(h, JSON.stringify([
+            {
+                k: 'button', p: 'root/b', t: 'blue-kite-20270101', r: [0, 0, 180, 24], s: 14,
+                f: ['sans', 400, 20, 0, false, 'start'],
+                u: [{ t: 'blue-kite-20270101', r: [0, 0, 180, 20] }],
+            },
+            {
+                k: 'link', p: 'root/l', h: 'https://example.com', t: 'blue-kite-20270101', r: [0, 44, 180, 24], s: 14,
+                f: ['sans', 400, 20, 0, false, 'start'],
+                u: [{ t: 'blue-kite-20270101', r: [0, 0, 180, 20] }],
+            },
+            {
+                k: 'button', p: 'root/lo-span', t: '×', r: [0, 204, 24, 24], s: 14,
+                f: ['sans', 400, 20, 0, false, 'start'],
+                u: [{ t: '×', r: [6, 2, 12, 20] }],
+            },
+        ]));
+
+        assert.equal(btn.getAttribute('aria-label'), null);
+        assert.equal(btn.children.length, 1);
+        assert.equal(btn.children[0].getAttribute('aria-hidden'), null);
+        assert.equal(link.getAttribute('aria-label'), null);
+        assert.equal(link.children.length, 1);
+        assert.equal(link.children[0].getAttribute('aria-hidden'), null);
+        assert.equal(loSpan.getAttribute('aria-label'), null);
+        assert.equal(loSpan.children[0].getAttribute('aria-hidden'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});

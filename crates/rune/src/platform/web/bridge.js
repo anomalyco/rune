@@ -5421,7 +5421,21 @@ function firstItem(el) {
     return c;
 }
 
-function runs(h, el, item) {
+// `position:absolute` spans are blockified by CSS Display Level 3 §2.7, so browsers insert a
+// space between consecutive positioned spans when computing a control's accessible name from
+// contents. Detect multi-run items with any positioned run so buttons and links can pin their
+// exact accessible name via `aria-label` without losing per-line spans for Ctrl+F.
+function hasPositionedMultiRun(item) {
+    const list = item.u;
+    if (!Array.isArray(list) || list.length < 2) return false;
+    for (let i = 0; i < list.length; i++) {
+        const r = list[i]?.r;
+        if (Array.isArray(r) && r.length === 4) return true;
+    }
+    return false;
+}
+
+function runs(h, el, item, hideRuns = false) {
     const document = handleDoc(h);
     const calRuns = [];
     const isCtrl = item.k === 'button' || item.k === 'link' || item.k === 'textbox';
@@ -5463,6 +5477,7 @@ function runs(h, el, item) {
             if (pos) {
                 const span = document.createElement(mkTag);
                 span.textContent = run.t;
+                if (hideRuns) span.setAttribute('aria-hidden', 'true');
                 if (run.lg !== undefined) span.setAttribute('lang', run.lg);
                 const tail = run.mk ? mkCss : 'color:transparent;';
                 span.style.cssText = `${posCss}${tail}`;
@@ -5485,6 +5500,7 @@ function runs(h, el, item) {
                 if (body || !trail) {
                     const span = document.createElement(mkTag);
                     span.textContent = body;
+                    if (hideRuns) span.setAttribute('aria-hidden', 'true');
                     if (run.lg !== undefined) span.setAttribute('lang', run.lg);
                     if (run.tw > 0) {
                         const ls = calibrateLetterSpacing(h, body, baseFs, item.f, run.tw);
@@ -5500,12 +5516,14 @@ function runs(h, el, item) {
                 if (trail) {
                     const pad = document.createElement(mkTag);
                     pad.textContent = trail;
+                    if (hideRuns) pad.setAttribute('aria-hidden', 'true');
                     pad.style.cssText = `display:inline;${mkCss}padding-right:${sw}px;`;
                     target.append(pad);
                 }
-            } else if (run.mk || run.lg !== undefined) {
+            } else if (run.mk || run.lg !== undefined || hideRuns) {
                 const span = document.createElement(mkTag);
                 span.textContent = run.t;
+                if (hideRuns) span.setAttribute('aria-hidden', 'true');
                 if (run.lg !== undefined) span.setAttribute('lang', run.lg);
                 if (run.mk) span.style.cssText = mkCss;
                 target.append(span);
@@ -6143,7 +6161,9 @@ function applyA11yItem(h, el, item, tag, origin) {
     const textbox = item.k === 'textbox';
     const rangeControl = item.k === 'button' && (item.o === 'slider' || item.o === 'spinbutton' || item.o === 'scrollbar');
     const labelOnly = !!item.lo && (item.k === 'button' || item.k === 'link');
-    if (item.k === 'group' || item.k === 'image' || item.k === 'progressbar' || combobox || textbox || rangeControl || (labelOnly && item.k === 'button')) {
+    const posMultiRun = (item.k === 'button' || item.k === 'link') && hasPositionedMultiRun(item);
+    const controlAriaLabel = (labelOnly || posMultiRun) && !!item.t;
+    if (item.k === 'group' || item.k === 'image' || item.k === 'progressbar' || combobox || textbox || rangeControl || (controlAriaLabel && item.k === 'button')) {
         if (item.t) {
             if (semEl.getAttribute('aria-label') !== item.t) semEl.setAttribute('aria-label', item.t);
         } else if (semEl.getAttribute('aria-label') !== null) {
@@ -6152,7 +6172,7 @@ function applyA11yItem(h, el, item, tag, origin) {
     } else if (item.k === 'button') {
         if (el.getAttribute('aria-label') !== null) el.removeAttribute('aria-label');
     } else if (item.k === 'link') {
-        if (labelOnly && item.t) {
+        if (controlAriaLabel) {
             if (el.getAttribute('aria-label') !== item.t) el.setAttribute('aria-label', item.t);
         } else if (el.getAttribute('aria-label') !== null) {
             el.removeAttribute('aria-label');
@@ -6213,13 +6233,14 @@ function applyA11yItem(h, el, item, tag, origin) {
             finally { h.syncing = prevSync; }
         }
     }
+    const hideRuns = controlAriaLabel && !combobox && !rangeControl;
     const content = labelOnly ? '' : (combobox || textbox) ? (item.v ?? '') : rangeControl ? '' : (item.t ?? '');
-    const sig = noContent ? '' : item.u?.length ? `${item.dis ? '1' : '0'}:${item.s ?? ''}:${item.f ? item.f.join(',') : ''}:${item.cb ? item.cb.join(',') : ''}:${JSON.stringify(item.u)}` : content;
+    const sig = noContent ? '' : item.u?.length ? `${item.dis ? '1' : '0'}:${hideRuns ? '1' : '0'}:${item.s ?? ''}:${item.f ? item.f.join(',') : ''}:${item.cb ? item.cb.join(',') : ''}:${JSON.stringify(item.u)}` : content;
     if (!noContent && el._sig !== sig) {
         el._sig = sig;
         if (item.u?.length) {
             el.replaceChildren();
-            runs(h, el, item);
+            runs(h, el, item, hideRuns);
         } else {
             delete el._calRuns;
             if (el.firstElementChild) el.replaceChildren();
