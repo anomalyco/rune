@@ -13,6 +13,8 @@ pub(crate) mod walk;
 
 #[cfg(test)]
 mod compile_fast_tests;
+#[cfg(test)]
+mod resource_style_tests;
 
 use rune_core::HashSet as FxHashSet;
 

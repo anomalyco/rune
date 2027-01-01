@@ -40,7 +40,7 @@ impl CompileEngine {
                 self.use_cycle = use_cycle;
             }
             WalkTask::StartMarker {
-                doc_idx, marker_node, ctm, clip, vp, color, sub_depth,
+                doc_idx, marker_node, ctm, clip, vp, sub_depth,
             } => {
                 if !self.guard.enter(doc_idx, marker_node, budget)? {
                     return Ok(());
@@ -63,13 +63,25 @@ impl CompileEngine {
                     self.tasks.push(WalkTask::PushCmd(DrawCmd::PopLayer));
                 }
                 let ctx = ChildCtx { doc_idx, ctm, vp, xml_depth: 1, sub_depth };
-                self.push_isolated_children(marker_node, ctx, color);
+                if let Err(e) =
+                    self.push_isolated_children(marker_node, ctx, options.current_color, budget)
+                {
+                    self.guard.exit();
+                    return Err(e);
+                }
             }
             WalkTask::StartPattern {
                 target_sink_idx, cmd_idx, is_stroke, doc_idx, pat, sub_depth,
             } => {
                 self.start_pattern(
-                    target_sink_idx, cmd_idx, is_stroke, doc_idx, pat, sub_depth, budget,
+                    target_sink_idx,
+                    cmd_idx,
+                    is_stroke,
+                    doc_idx,
+                    pat,
+                    sub_depth,
+                    options.current_color,
+                    budget,
                 )?;
             }
             WalkTask::FinishPattern { target_sink_idx, cmd_idx, is_stroke } => {
@@ -90,7 +102,7 @@ impl CompileEngine {
                 }
             }
             WalkTask::StartMask { target, mask_id } => {
-                self.enqueue_mask(target, &mask_id, 1, budget)?;
+                self.enqueue_mask(target, &mask_id, 1, options.current_color, budget)?;
             }
             WalkTask::StartFilterImages {
                 target_sink_idx, push_cmd_idx, doc_idx, filter_node, vp, current_color,
@@ -135,7 +147,13 @@ impl CompileEngine {
                     attach_mask_tail(mask, new_mask);
                 }
                 let continued = match parent_mask_id {
-                    Some(pid) => match self.enqueue_mask(target, &pid, mask_chain_depth + 1, budget)
+                    Some(pid) => match self.enqueue_mask(
+                        target,
+                        &pid,
+                        mask_chain_depth + 1,
+                        options.current_color,
+                        budget,
+                    )
                     {
                         Ok(c) => c,
                         Err(e) => {
@@ -179,6 +197,7 @@ impl CompileEngine {
         target: MaskTarget,
         mask_id: &str,
         mask_chain_depth: usize,
+        root_color: [u8; 4],
         budget: &mut CompileBudget,
     ) -> Result<bool, SvgError> {
         let Some(prep) = prepare_mask_level(
@@ -211,7 +230,10 @@ impl CompileEngine {
             xml_depth: 1,
             sub_depth: target.sub_depth,
         };
-        self.push_isolated_children(prep.mask_node, ctx, target.current_color);
+        if let Err(e) = self.push_isolated_children(prep.mask_node, ctx, root_color, budget) {
+            self.guard.exit();
+            return Err(e);
+        }
         Ok(true)
     }
 
@@ -226,12 +248,55 @@ impl CompileEngine {
         self.tasks.push(WalkTask::RestoreContext { ancestors, use_cycle });
     }
 
+    /// Pushes `parent`'s direct children with inherited CSS and presentation properties resolved
+    /// along `self.ancestors` (document root through `parent`).
+    ///
+    /// Per SVG and CSS Masking, `<mask>`, `<pattern>`, and `<marker>` inherit from their own
+    /// definition ancestors rather than from the referencing element. Non-inherited local
+    /// properties (such as `opacity` and `display: none`) are discarded so they neither leak to
+    /// children nor suppress referenced definitions.
     #[cold]
     #[inline(never)]
-    fn push_isolated_children(&mut self, parent: NodeId, ctx: ChildCtx, color: [u8; 4]) {
-        if let Some(last_child) = self.docs[ctx.doc_idx].doc.node(parent).last_child {
-            self.push_children(last_child, ctx, Rc::new(InheritedStyle::root(color)), None);
+    pub(in crate::compile) fn push_isolated_children(
+        &mut self,
+        parent: NodeId,
+        ctx: ChildCtx,
+        root_color: [u8; 4],
+        budget: &mut CompileBudget,
+    ) -> Result<(), SvgError> {
+        let Some(last_child) = self.docs[ctx.doc_idx].doc.node(parent).last_child else {
+            return Ok(());
+        };
+        let mut style = InheritedStyle::root(root_color);
+        let mut scratch = std::mem::take(&mut self.css_scratch);
+        let owned = &self.docs[ctx.doc_idx];
+        for end in 1..=self.ancestors.len() {
+            let prefix = &self.ancestors[..end];
+            let node = prefix[end - 1];
+            if let Some(sp) = owned.doc.xml_attr(node, "space") {
+                style.xml_space_preserve = sp == "preserve";
+            }
+            let props = owned
+                .sheet
+                .resolve_props_with(&owned.doc, prefix, budget, scratch)?;
+            #[cfg(feature = "animated")]
+            {
+                let mut local = style.apply_props(&props, None, ctx.vp);
+                if ctx.doc_idx == 0
+                    && let Some(ov) = self.anim_snap.as_ref().and_then(|s| s.get(node))
+                {
+                    crate::anim::apply::apply_root_style_override(&mut style, &mut local, ov);
+                }
+            }
+            #[cfg(not(feature = "animated"))]
+            {
+                let _ = style.apply_props(&props, None, ctx.vp);
+            }
+            scratch = props.into_scratch();
         }
+        self.css_scratch = scratch;
+        self.push_children(last_child, ctx, Rc::new(style), None);
+        Ok(())
     }
 
     fn exit_guards(&mut self, count: usize) {

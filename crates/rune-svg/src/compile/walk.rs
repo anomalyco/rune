@@ -84,7 +84,6 @@ pub(super) struct MaskTarget {
     pub(super) owner_bbox: Option<[f32; 4]>,
     pub(super) vp: [f32; 2],
     pub(super) font_size: f32,
-    pub(super) current_color: [u8; 4],
     pub(super) sub_depth: usize,
 }
 
@@ -119,7 +118,6 @@ pub(super) enum WalkTask {
         ctm: Transform,
         clip: Option<([f32; 4], Transform)>,
         vp: [f32; 2],
-        color: [u8; 4],
         sub_depth: usize,
     },
     StartPattern {
@@ -621,7 +619,6 @@ impl CompileEngine {
                     owner_bbox: layer.bbox_local,
                     vp: layer.vp,
                     font_size: layer.font_size,
-                    current_color: layer.current_color,
                     sub_depth: layer.sub_depth,
                 },
                 mask_id,
