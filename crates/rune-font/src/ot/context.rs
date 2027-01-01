@@ -365,10 +365,14 @@ pub(crate) fn match_chain_context_budgeted<'a>(
             let last = match_cov_forward_tail(
                 sub, in_offs, glyphs, pos, limit, filter, gdef, header, &mut positions[1..in_count],
             )?;
-            if !match_cov_backward(sub, back_offs, back_count, glyphs, outer, pos, gdef, header) {
+            if !match_cov_backward(
+                sub, back_offs, back_count, glyphs, outer, pos, filter.syllable, gdef, header,
+            ) {
                 return None;
             }
-            if !match_cov_lookahead(sub, look_offs, look_count, glyphs, outer, last, gdef, header) {
+            if !match_cov_lookahead(
+                sub, look_offs, look_count, glyphs, outer, last, filter.syllable, gdef, header,
+            ) {
                 return None;
             }
             Some(ContextMatch {
@@ -565,7 +569,9 @@ fn match_vals_backward(
 ) -> bool {
     let mut cur = BackCursor::Buf(pos);
     for i in 0..count {
-        let Some((next, gid)) = prev_gid(ctx.glyphs, ctx.outer, cur, ctx.gdef, ctx.header) else {
+        let Some((next, gid)) =
+            prev_gid(ctx.glyphs, ctx.outer, cur, ctx.filter.syllable, ctx.gdef, ctx.header)
+        else {
             return false;
         };
         let Some(expected) = u16_at(seq, i * 2) else {
@@ -588,9 +594,9 @@ fn match_vals_lookahead(
 ) -> bool {
     let mut cur = FwdCursor::Buf(last);
     for i in 0..count {
-        let Some((next, gid)) =
-            next_lookahead_gid(ctx.glyphs, ctx.outer, cur, ctx.gdef, ctx.header)
-        else {
+        let Some((next, gid)) = next_lookahead_gid(
+            ctx.glyphs, ctx.outer, cur, ctx.filter.syllable, ctx.gdef, ctx.header,
+        ) else {
             return false;
         };
         let Some(expected) = u16_at(seq, i * 2) else {
@@ -635,12 +641,13 @@ pub(crate) fn match_cov_backward(
     glyphs: &[GlyphInfo],
     outer: OuterContext<'_>,
     pos: usize,
+    syllable: u8,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> bool {
     let mut cur = BackCursor::Buf(pos);
     for i in 0..count {
-        let Some((next, gid)) = prev_gid(glyphs, outer, cur, gdef, header) else {
+        let Some((next, gid)) = prev_gid(glyphs, outer, cur, syllable, gdef, header) else {
             return false;
         };
         let Some(cov) = cov_at(parent, cov_offs, i) else {
@@ -661,12 +668,14 @@ pub(crate) fn match_cov_lookahead(
     glyphs: &[GlyphInfo],
     outer: OuterContext<'_>,
     last: usize,
+    syllable: u8,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> bool {
     let mut cur = FwdCursor::Buf(last);
     for i in 0..count {
-        let Some((next, gid)) = next_lookahead_gid(glyphs, outer, cur, gdef, header) else {
+        let Some((next, gid)) = next_lookahead_gid(glyphs, outer, cur, syllable, gdef, header)
+        else {
             return false;
         };
         let Some(cov) = cov_at(parent, cov_offs, i) else {
@@ -690,6 +699,7 @@ fn prev_gid(
     glyphs: &[GlyphInfo],
     outer: OuterContext<'_>,
     cursor: BackCursor,
+    syllable: u8,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<(BackCursor, GlyphId)> {
@@ -697,9 +707,15 @@ fn prev_gid(
         BackCursor::Buf(mut i) => {
             while i > 0 {
                 i -= 1;
+                if syllable != 0 && glyphs[i].syllable != syllable {
+                    return None;
+                }
                 if !glyphs[i].hidden_ignorable && !header.should_skip(gdef, glyphs[i].gid) {
                     return Some((BackCursor::Buf(i), glyphs[i].gid));
                 }
+            }
+            if syllable != 0 {
+                return None;
             }
             let pre = outer.pre();
             (pre, pre.len())
@@ -725,6 +741,7 @@ fn next_lookahead_gid(
     glyphs: &[GlyphInfo],
     outer: OuterContext<'_>,
     cursor: FwdCursor,
+    syllable: u8,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<(FwdCursor, GlyphId)> {
@@ -732,10 +749,16 @@ fn next_lookahead_gid(
         FwdCursor::Buf(mut i) => {
             i = i.checked_add(1)?;
             while i < glyphs.len() {
+                if syllable != 0 && glyphs[i].syllable != syllable {
+                    return None;
+                }
                 if !glyphs[i].hidden_ignorable && !header.should_skip(gdef, glyphs[i].gid) {
                     return Some((FwdCursor::Buf(i), glyphs[i].gid));
                 }
                 i += 1;
+            }
+            if syllable != 0 {
+                return None;
             }
             (outer.post(), 0)
         }

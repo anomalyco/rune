@@ -335,7 +335,9 @@ impl<'a> Gsub<'a> {
                 }
                 // Reverse chaining lookups cannot be nested per OpenType spec and HarfBuzz.
                 GSUB_REVERSE_CHAIN if depth == 0 => {
-                    apply_reverse_chain(sub, env.glyphs, env.outer, pos, env.gdef, header)
+                    apply_reverse_chain(
+                        sub, env.glyphs, env.outer, pos, filter.syllable, env.gdef, header,
+                    )
                 }
                 _ => None,
             };
@@ -714,12 +716,8 @@ fn apply_ligature(
 }
 
 fn apply_reverse_chain(
-    sub: &[u8],
-    glyphs: &mut [GlyphInfo],
-    outer: OuterContext<'_>,
-    pos: usize,
-    gdef: Option<&Gdef<'_>>,
-    header: &LookupHeader<'_>,
+    sub: &[u8], glyphs: &mut [GlyphInfo], outer: OuterContext<'_>, pos: usize, syllable: u8,
+    gdef: Option<&Gdef<'_>>, header: &LookupHeader<'_>,
 ) -> Option<usize> {
     if u16_at(sub, 0) != Some(1) {
         return None;
@@ -747,10 +745,11 @@ fn apply_reverse_chain(
         return None;
     }
     let replacement = GlyphId(u16_at(sub, subst_pos + 2 + cov_idx * 2)?);
-    if !match_cov_backward(sub, back_offs, back_count, glyphs, outer, pos, gdef, header) {
-        return None;
-    }
-    if !match_cov_lookahead(sub, look_offs, look_count, glyphs, outer, pos, gdef, header) {
+    if !match_cov_backward(sub, back_offs, back_count, glyphs, outer, pos, syllable, gdef, header)
+        || !match_cov_lookahead(
+            sub, look_offs, look_count, glyphs, outer, pos, syllable, gdef, header,
+        )
+    {
         return None;
     }
     glyphs[pos].gid = replacement;
