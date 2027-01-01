@@ -6,10 +6,12 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod scroll;
+#[cfg(not(target_arch = "wasm32"))] mod settings;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     pub use super::scroll::{MAX_PENDING_SHARED_SCROLLS, UnresolvedScroll, push_bounded_scroll};
+    pub use super::settings::SharedPopupSystemSettings;
     use crate::runtime::driver::AppDriver;
     use crate::runtime::input::action::{Action, PasteTarget};
     use crate::runtime::input::focus_machine::FocusRequest;
@@ -111,6 +113,7 @@ mod imp {
         pub parent_clock: f64,
         pub parent_memory_clipboard: Option<crate::clipboard::MemoryClipboard>,
         pub parent_trackpad_scroll_multiplier: f32,
+        pub parent_system_settings: SharedPopupSystemSettings,
         pub parent_claimed_focus: bool,
         pub parent_blurred: bool,
         pub parent_has_focus: bool,
@@ -493,6 +496,7 @@ mod imp {
                 parent_clock: self.clock,
                 parent_memory_clipboard: self.memory_clipboard().cloned(),
                 parent_trackpad_scroll_multiplier: self.trackpad_scroll_multiplier(),
+                parent_system_settings: SharedPopupSystemSettings::capture(self),
                 parent_claimed_focus,
                 parent_blurred,
                 parent_has_focus,

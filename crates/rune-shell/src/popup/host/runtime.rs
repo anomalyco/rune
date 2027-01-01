@@ -52,6 +52,40 @@ pub(super) fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f3
     (pt.0.is_finite() && pt.1.is_finite()).then_some(pt)
 }
 
+/// Host-level runtime settings copied onto each newly allocated popup [`RuntimeCore`].
+#[derive(Clone, Copy)]
+pub(super) struct ChildCoreEnv {
+    trackpad_scroll_multiplier: f32,
+    #[cfg(not(target_arch = "wasm32"))]
+    system_settings: Option<crate::runtime::api::shared_popup::SharedPopupSystemSettings>,
+    #[cfg(not(target_arch = "wasm32"))]
+    sample_os_if_unset: bool,
+}
+
+impl ChildCoreEnv {
+    pub(super) fn apply(&self, core: &mut RuntimeCore) {
+        core.set_trackpad_scroll_multiplier(self.trackpad_scroll_multiplier);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(settings) = self.system_settings {
+            let _ = settings.apply(core);
+        } else if self.sample_os_if_unset {
+            crate::input::host_events::refresh_accessibility_preferences(core);
+        }
+    }
+}
+
+impl super::PopupHost {
+    pub(super) fn child_core_env(&self) -> ChildCoreEnv {
+        ChildCoreEnv {
+            trackpad_scroll_multiplier: self.trackpad_scroll_multiplier,
+            #[cfg(not(target_arch = "wasm32"))]
+            system_settings: self.system_settings,
+            #[cfg(not(target_arch = "wasm32"))]
+            sample_os_if_unset: self.backend.is_native(),
+        }
+    }
+}
+
 pub(super) fn configure_child_core(
     size: (f32, f32),
     scale: f32,

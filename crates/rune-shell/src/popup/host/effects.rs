@@ -190,7 +190,7 @@ impl PopupHost {
         now: Instant,
     ) -> bool {
         let need_runtime = self.backend.as_ref().needs_runtime();
-        let (dark, srgb, mult) = (self.system_dark, self.srgb_blend, self.trackpad_scroll_multiplier);
+        let (dark, srgb, env) = (self.system_dark, self.srgb_blend, self.child_core_env());
         let should_alloc = self
             .entries
             .get(&id)
@@ -212,7 +212,7 @@ impl PopupHost {
                 dark,
                 srgb,
             );
-            content.core_mut().set_trackpad_scroll_multiplier(mult);
+            env.apply(content.core_mut());
             clipboard.configure(&mut content);
             entry.content = Some(Box::new(content));
         }

@@ -587,13 +587,19 @@ fn handle_sync<S: 'static>(
     req: SharedPopupSyncReq,
     tx: &mut Tx,
 ) -> SharedPopupOutcome {
-    get_host(state).sync_parent_headless_env(
+    let settings_changed = get_host(state).sync_parent_headless_env(
         req.parent_clock,
         req.parent_memory_clipboard.as_ref(),
         req.parent_trackpad_scroll_multiplier,
+        req.parent_system_settings,
     );
     if get_host(state).shared.is_none() {
-        let _ = get_host(state).schedule_retry_wake(tx);
+        let h = get_host(state);
+        if settings_changed {
+            let now = h.clock.now();
+            h.flush_dirty_popups(&[], now);
+        }
+        let _ = h.schedule_retry_wake(tx);
         return SharedPopupOutcome::default();
     }
 
