@@ -555,17 +555,18 @@ impl LayersScanPrivFxExt for crate::Renderer {
             let parent_free = parent.is_some_and(|p| fx.plan[p].free);
             let free = turn.is_some() || parent_free;
             let frame = if free {
+                // A cached layer's raster outlives its outer clip and viewport, so bound
+                // free descendants by its full sealed rect rather than the visible frame.
                 let outer = match parent {
+                    Some(p) if fx.plan[p].cache.is_some() => fx.plan[p].edges,
                     Some(p) if parent_free => fx.plan[p].frame,
-                    _ => {
-                        let support = parent.map_or(0.0, |p| fx.plan[p].support);
-                        [
-                            -support,
-                            -support,
-                            viewport.0 as f32 + support,
-                            viewport.1 as f32 + support,
-                        ]
-                    }
+                    _ => match fx.stack.iter().rev().find(|&&p| fx.plan[p].cache.is_some()) {
+                        Some(&p) => fx.plan[p].edges,
+                        None => {
+                            let support = parent.map_or(0.0, |p| fx.plan[p].support);
+                            [-support, -support, viewport.0 as f32 + support, viewport.1 as f32 + support]
+                        }
+                    },
                 };
                 let shown = [
                     outer[0].max(i.clip[0]),
