@@ -222,7 +222,7 @@ fn apply_popup_dwm_chrome(hwnd: HWND, chrome: PopupWindowChrome) {
             );
         }
         match chrome.dwm {
-            PopupDwmChrome::TransparentDirectComposition => {
+            PopupDwmChrome::TransparentDirectComposition | PopupDwmChrome::TransparentLayeredCpu => {
                 let policy: i32 = DWMNCRP_DISABLED;
                 let _ = DwmSetWindowAttribute(
                     hwnd,

@@ -37,8 +37,9 @@ pub enum PopupFallbackReason {
     PopupLimitExceeded,
     /// The compositor's `xdg_wm_base` is older than version 3 and lacks `xdg_popup.reposition`.
     RepositionUnsupported,
-    /// No live, non-lost shared GPU device is currently available to render the popup surface;
-    /// Rune refuses to map an invisible unbuffered popup or hold an invisible seat grab.
+    /// Neither a live, non-lost shared GPU device nor a CPU surface renderer is currently
+    /// available to render the popup surface; Rune refuses to map an invisible unbuffered popup
+    /// or hold an invisible seat grab.
     NoSurfaceRenderer,
     /// A fractional HiDPI scale (or HiDPI scale on `wl_compositor` < v3) was requested on a
     /// compositor that does not advertise `wp_viewporter`, so committing a buffer would risk an
@@ -79,7 +80,7 @@ impl fmt::Display for PopupFallbackReason {
                 "compositor does not support xdg_popup.reposition (xdg_shell v3+)"
             }
             Self::NoSurfaceRenderer => {
-                "no live GPU device is available to render the popup surface"
+                "no live GPU device or CPU renderer is available to render the popup surface"
             }
             Self::UnsupportedFractionalScale => {
                 "compositor lacks wp_viewporter for fractional popup scaling"

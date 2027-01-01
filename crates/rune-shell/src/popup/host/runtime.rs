@@ -67,7 +67,19 @@ pub(super) fn configure_child_core(
     text.set_respect_user_font_smoothing(false);
     let mut core = RuntimeCore::new(size, Env::new(system_dark, scale), text);
     core.set_srgb_blend(srgb_blend);
-    core.set_renderer_kind(crate::RendererKind::Gpu);
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    let use_cpu = matches!(
+        super::super::cpu_surface::current_surface_kind(),
+        Ok(super::super::cpu_surface::PopupSurfaceKind::Cpu)
+    );
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    let use_cpu = false;
+    if use_cpu {
+        crate::render::cpu_boot::attach_text(&mut core.text.atlas);
+        core.set_renderer_kind(crate::RendererKind::Cpu);
+    } else {
+        core.set_renderer_kind(crate::RendererKind::Gpu);
+    }
     // Keep the default smooth mouse-wheel glide (paced by `PopupMotionState`) and match native
     // window/overlay trackpad momentum defaults so touchpad flings coast on platforms without
     // OS-supplied momentum phases (such as Linux).

@@ -202,7 +202,7 @@ thread_local! {
 /// `wgpu::Surface` instances and the cached controller (if already opened) is neither dead,
 /// unsupported, nor missing `wp_viewporter` for a fractional `scale_factor`.
 #[doc(hidden)] pub fn is_surface_renderer_ready(display_ptr: usize, scale_factor: f32) -> bool {
-    if !surface::has_live_gpu() {
+    if !surface::has_surface_renderer() {
         return false;
     }
     let needs_vp = requires_viewport_scale(scale_factor);
@@ -336,7 +336,7 @@ thread_local! {
     shadow_insets: f32,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     let _display_ptr = check_wayland_window(window)?;
-    if !surface::has_live_gpu() {
+    if !surface::has_surface_renderer() {
         return Err(PopupFallbackReason::NoSurfaceRenderer);
     }
     let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
@@ -390,7 +390,7 @@ thread_local! {
     shadow_insets: f32,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     verify_display_thread(parent.display_ptr, true)?;
-    if !surface::has_live_gpu() {
+    if !surface::has_surface_renderer() {
         return Err(PopupFallbackReason::NoSurfaceRenderer);
     }
     let display_nn = NonNull::new(std::ptr::with_exposed_provenance_mut::<c_void>(parent.display_ptr))

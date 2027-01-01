@@ -81,11 +81,11 @@ impl<S: 'static> App<S> {
         /// Defaults to [`crate::CpuFirst::Auto`], which opens opaque Windows/Linux windows and
         /// full-window web pages on `CpuPainter` before handing over to the GPU in the background
         /// (staying on `CpuPainter` at idle when only software GPU adapters exist).
-        /// [`crate::CpuFirst::Gpu`] also opens on `CpuPainter` first so startup never blocks on
-        /// synchronous GPU initialization, then always hands over to the GPU once ready in the
-        /// background—including software/fallback adapters (WARP, lavapipe/llvmpipe, software
-        /// WebGPU/WebGL2)—and stays gracefully on `CpuPainter` if no GPU device can be created at
-        /// all. [`crate::CpuFirst::Only`] keeps opaque windows on `CpuPainter` without starting
+        /// [`crate::CpuFirst::Gpu`] also opens on `CpuPainter` first, then hands over to a hardware
+        /// GPU once ready in the background (or browser WebGPU/WebGL2 on full-window web pages); on
+        /// Windows and Linux without `WGPU_ADAPTER_NAME`, software adapters (WARP, lavapipe,
+        /// llvmpipe) defer at idle like [`crate::CpuFirst::Auto`] unless a frame requires the GPU.
+        /// [`crate::CpuFirst::Only`] keeps opaque windows on `CpuPainter` without starting
         /// background GPU handover on idle (on Windows and Linux, a frame that hits a GPU-only
         /// feature still triggers GPU handover so it can render; on web full-window pages, inline
         /// `App::canvas_id` canvases, and web islands, stays on the 2D canvas without requesting

@@ -4,6 +4,12 @@
 pub use rune_shell::popup::*;
 #[path = "../../src/popup/popup_tests.rs"]
 mod tests;
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
+))]
+#[path = "../../src/popup/cpu_surface_tests.rs"]
+mod cpu_surface_tests;
 #[cfg(any(test, target_os = "macos"))]
 #[doc(hidden)]
 #[path = "../../src/popup"]

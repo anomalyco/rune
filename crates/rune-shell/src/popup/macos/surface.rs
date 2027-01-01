@@ -14,7 +14,10 @@ use winit::raw_window_handle::{
     AppKitDisplayHandle, AppKitWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
 
+use crate::platform::cpu_frames::{Frames, macos::Frames as MacCpuFrames};
 use crate::platform::macos::{PresumeShown, pin_contents_top_left, sync_contents_scale};
+#[doc(hidden)] pub use crate::popup::cpu_surface::has_surface_renderer;
+use crate::popup::cpu_surface::{PopupCpuPainter, PopupSurfaceKind, current_surface_kind};
 #[doc(hidden)] pub use crate::popup::gpu_surface::has_live_gpu;
 use crate::popup::gpu_surface::{PopupConfigOpts, PopupGpuSurface, live_gpu};
 use crate::popup::{PopupFallbackReason, PresentOutcome};
@@ -47,38 +50,80 @@ unsafe fn create_appkit_wgpu_surface(
     .ok()
 }
 
-/// Owned Metal GPU surface for a single macOS popup `NSPanel`, sharing the parent window's
-/// `Arc<Gpu>`.
-#[doc(hidden)] pub struct MacPopupSurface(PopupGpuSurface);
+struct MacCpuSurface {
+    frames: Frames,
+    painter: PopupCpuPainter,
+}
+
+enum MacSurfaceInner {
+    Gpu(PopupGpuSurface),
+    Cpu(Option<Box<MacCpuSurface>>),
+}
+
+/// Owned Metal GPU (or `CALayer` `CpuPainter` fallback) surface for a single macOS popup `NSPanel`.
+#[doc(hidden)] pub struct MacPopupSurface(MacSurfaceInner);
 
 impl MacPopupSurface {
-    /// Attaches a new Metal `wgpu::Surface<'static>` to `view`, sharing the parent's live `Gpu`.
+    /// Attaches a new Metal `wgpu::Surface<'static>` (sharing the parent's live `Gpu`) or, when no
+    /// live GPU is attached, a `CALayer`-backed CPU surface to `view`.
     ///
     /// # Safety
     /// Same preconditions as [`create_appkit_wgpu_surface`].
     #[allow(unsafe_code)]
-    #[doc(hidden)] pub unsafe fn try_create(view: &NSView) -> Result<Self, PopupFallbackReason> {
-        let gpu = live_gpu()?;
-        // SAFETY: caller upholds live main-thread `NSView` ownership until `teardown`.
-        let surface = unsafe { create_appkit_wgpu_surface(&gpu.instance, view) }
-            .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
-        Ok(Self(PopupGpuSurface::new(gpu, surface, true)?))
-    }
-
-    #[doc(hidden)] pub fn max_texture_dim(&self) -> u32 {
-        self.0.max_texture_dim()
-    }
-
-    #[doc(hidden)] pub fn sync_scale(&self, scale_factor: f32) {
-        if let Some(surface) = self.0.raw_surface() {
-            sync_contents_scale(surface, scale_factor);
+    #[doc(hidden)] pub unsafe fn try_create(
+        view: &NSView,
+        scale_factor: f32,
+    ) -> Result<Self, PopupFallbackReason> {
+        match current_surface_kind()? {
+            PopupSurfaceKind::Gpu => {
+                let gpu = live_gpu()?;
+                // SAFETY: caller upholds live main-thread `NSView` ownership until `teardown`.
+                let surface = unsafe { create_appkit_wgpu_surface(&gpu.instance, view) }
+                    .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+                Ok(Self(MacSurfaceInner::Gpu(PopupGpuSurface::new(
+                    gpu, surface, true,
+                )?)))
+            }
+            PopupSurfaceKind::Cpu => {
+                let frames = MacCpuFrames::new_for_view(
+                    view,
+                    true,
+                    f64::from(scale_factor),
+                    crate::MacColorSpace::Srgb,
+                    Default::default(),
+                )
+                .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+                Ok(Self(MacSurfaceInner::Cpu(Some(Box::new(MacCpuSurface {
+                    frames: Frames::MacOs(frames),
+                    painter: PopupCpuPainter::new(),
+                })))))
+            }
         }
     }
 
-    /// Configures the Metal swapchain if needed, renders `rt`, submits to the shared queue,
-    /// and presents the drawable. When `presume_shown` is `true` (initial frame before the panel
-    /// is ordered on screen), temporarily installs [`PresumeShown`] so `nextDrawable` is not
-    /// skipped as occluded before `orderFront`.
+    #[doc(hidden)] pub fn max_texture_dim(&self) -> u32 {
+        match &self.0 {
+            MacSurfaceInner::Gpu(gpu) => gpu.max_texture_dim(),
+            MacSurfaceInner::Cpu(_) => PopupCpuPainter::max_texture_dim(),
+        }
+    }
+
+    #[doc(hidden)] pub fn sync_scale(&mut self, scale_factor: f32) {
+        match &mut self.0 {
+            MacSurfaceInner::Gpu(gpu) => {
+                if let Some(surface) = gpu.raw_surface() {
+                    sync_contents_scale(surface, scale_factor);
+                }
+            }
+            MacSurfaceInner::Cpu(Some(cpu)) => cpu.frames.set_scale(f64::from(scale_factor)),
+            MacSurfaceInner::Cpu(None) => {}
+        }
+    }
+
+    /// Configures the surface if needed, renders `rt`, and presents the frame. On Metal, when
+    /// `presume_shown` is `true` (initial frame before the panel is ordered on screen),
+    /// temporarily installs [`PresumeShown`] so `nextDrawable` is not skipped as occluded before
+    /// `orderFront`.
     #[doc(hidden)] pub fn configure_and_present(
         &mut self,
         phys_size: (u32, u32),
@@ -86,35 +131,49 @@ impl MacPopupSurface {
         rt: &mut RuntimeCore,
         presume_shown: bool,
     ) -> Result<PresentOutcome, PopupFallbackReason> {
-        let opts = PopupConfigOpts::new(
-            "macOS popup",
-            "the GPU adapter can't present to this macOS popup",
-            true,
-            false,
-            false,
-        );
-        self.0.validate_and_configure_with(
-            phys_size,
-            rt,
-            opts,
-            |surface| sync_contents_scale(surface, scale_factor),
-            |surface| {
-                pin_contents_top_left(surface, crate::MacColorSpace::Srgb, None);
-                sync_contents_scale(surface, scale_factor);
-            },
-        )?;
-        let _shown_guard = if presume_shown {
-            self.0.raw_surface().and_then(PresumeShown::new)
-        } else {
-            None
-        };
-        self.0
-            .present_configured(phys_size, [0.0; 4], rt, &mut || {})
+        match &mut self.0 {
+            MacSurfaceInner::Gpu(gpu) => {
+                let opts = PopupConfigOpts::new(
+                    "macOS popup",
+                    "the GPU adapter can't present to this macOS popup",
+                    true,
+                    false,
+                    false,
+                );
+                gpu.validate_and_configure_with(
+                    phys_size,
+                    rt,
+                    opts,
+                    |surface| sync_contents_scale(surface, scale_factor),
+                    |surface| {
+                        pin_contents_top_left(surface, crate::MacColorSpace::Srgb, None);
+                        sync_contents_scale(surface, scale_factor);
+                    },
+                )?;
+                let _shown_guard = if presume_shown {
+                    gpu.raw_surface().and_then(PresumeShown::new)
+                } else {
+                    None
+                };
+                gpu.present_configured(phys_size, [0.0; 4], rt, &mut || {})
+            }
+            MacSurfaceInner::Cpu(slot) => {
+                let cpu = slot
+                    .as_deref_mut()
+                    .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+                cpu.frames.set_scale(f64::from(scale_factor));
+                cpu.painter
+                    .present_frames(&mut cpu.frames, phys_size, [0.0; 4], rt, false, &mut || {})
+            }
+        }
     }
 
-    /// Waits briefly for the last submission to retire and explicitly drops the Metal
-    /// `wgpu::Surface<'static>` strictly before the owning `NSPanel` detaches or closes.
+    /// Releases the Metal `wgpu::Surface<'static>` (or detaches the CPU `CALayer` sublayer)
+    /// strictly before the owning `NSPanel` detaches or closes.
     #[doc(hidden)] pub fn teardown(&mut self) {
-        self.0.teardown(false);
+        match &mut self.0 {
+            MacSurfaceInner::Gpu(gpu) => gpu.teardown(false),
+            MacSurfaceInner::Cpu(slot) => drop(slot.take()),
+        }
     }
 }

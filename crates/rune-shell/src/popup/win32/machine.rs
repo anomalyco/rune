@@ -568,6 +568,7 @@ impl Win32PopupState {
 #[doc(hidden)] pub const EX_WS_EX_TOPMOST: u32 = 0x0000_0008;
 #[doc(hidden)] pub const EX_WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 #[doc(hidden)] pub const EX_WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+#[doc(hidden)] pub const EX_WS_EX_LAYERED: u32 = 0x0008_0000;
 #[doc(hidden)] pub const EX_WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 #[doc(hidden)] pub const EX_WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
 
@@ -578,6 +579,10 @@ impl Win32PopupState {
     /// border painting (`DWMNCRP_DISABLED`) so Rune's own rounded corners and shadows composite
     /// cleanly with zero stray 1 px border.
     TransparentDirectComposition,
+    /// CPU-rendered per-pixel-alpha layered popup (`WS_EX_LAYERED` +
+    /// `UpdateLayeredWindowIndirect`, never `WS_EX_NOREDIRECTIONBITMAP`): disable DWM NC border
+    /// painting (`DWMNCRP_DISABLED`) so Rune's own rounded corners and shadows composite cleanly.
+    TransparentLayeredCpu,
     /// Opaque `DxgiFromHwnd` fallback on Windows 11 (build >= 22000): keep DWM NC rendering and
     /// request `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUNDSMALL` (rounded corners + native
     /// shadow).
@@ -588,9 +593,12 @@ impl Win32PopupState {
 }
 
 impl PopupDwmChrome {
-    /// True when this Win32 popup uses DirectComposition per-pixel alpha transparency.
+    /// True when this Win32 popup composites per-pixel alpha transparency.
     #[doc(hidden)] pub const fn supports_transparency(self) -> bool {
-        matches!(self, Self::TransparentDirectComposition)
+        matches!(
+            self,
+            Self::TransparentDirectComposition | Self::TransparentLayeredCpu
+        )
     }
 
     /// Resolves effective logical shadow insets for this chrome policy (`0.0` on opaque fallbacks
@@ -653,6 +661,30 @@ impl PopupDwmChrome {
         style,
         ex_style,
         dwm,
+        disable_transitions: true,
+    }
+}
+
+/// Pure style and DWM chrome resolver for a CPU-rendered (`WS_EX_LAYERED` +
+/// `UpdateLayeredWindowIndirect`) native Win32 popup `HWND`.
+///
+/// Never sets `WS_EX_NOREDIRECTIONBITMAP`, which is incompatible with layered DIB presentation.
+#[doc(hidden)] pub const fn resolve_cpu_popup_window_chrome(
+    parent_topmost: bool,
+    passive: bool,
+) -> PopupWindowChrome {
+    let style = STYLE_WS_POPUP | STYLE_WS_CLIPSIBLINGS | STYLE_WS_CLIPCHILDREN;
+    let mut ex_style = EX_WS_EX_NOACTIVATE | EX_WS_EX_TOOLWINDOW | EX_WS_EX_LAYERED;
+    if parent_topmost {
+        ex_style |= EX_WS_EX_TOPMOST;
+    }
+    if passive {
+        ex_style |= EX_WS_EX_TRANSPARENT;
+    }
+    PopupWindowChrome {
+        style,
+        ex_style,
+        dwm: PopupDwmChrome::TransparentLayeredCpu,
         disable_transitions: true,
     }
 }

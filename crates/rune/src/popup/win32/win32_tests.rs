@@ -8,7 +8,7 @@ use rune_win32::Win32::Foundation::HWND;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow, GetWindowLongPtrW, HTCLIENT,
     HTTRANSPARENT, IsWindow, IsWindowVisible, MA_NOACTIVATE, SendMessageW, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WM_NCHITTEST, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -17,7 +17,7 @@ use crate::popup::PopupId;
 use super::geometry::{PhysicalRect, dpi_to_scale};
 use super::input::{PopupWindowData, Win32EventInbox};
 use super::machine::{
-    EX_WS_EX_NOACTIVATE, EX_WS_EX_NOREDIRECTIONBITMAP, EX_WS_EX_TOOLWINDOW, EX_WS_EX_TOPMOST,
+    EX_WS_EX_LAYERED, EX_WS_EX_NOACTIVATE, EX_WS_EX_NOREDIRECTIONBITMAP, EX_WS_EX_TOOLWINDOW, EX_WS_EX_TOPMOST,
     EX_WS_EX_TRANSPARENT, STYLE_WS_CLIPCHILDREN, STYLE_WS_CLIPSIBLINGS, STYLE_WS_POPUP,
     resolve_popup_window_chrome,
 };
@@ -36,6 +36,7 @@ fn style_constants_match_windows_sys_definitions() {
     assert_eq!(EX_WS_EX_TRANSPARENT, WS_EX_TRANSPARENT);
     assert_eq!(EX_WS_EX_TOOLWINDOW, WS_EX_TOOLWINDOW);
     assert_eq!(EX_WS_EX_NOACTIVATE, WS_EX_NOACTIVATE);
+    assert_eq!(EX_WS_EX_LAYERED, WS_EX_LAYERED);
     assert_eq!(EX_WS_EX_NOREDIRECTIONBITMAP, WS_EX_NOREDIRECTIONBITMAP);
 }
 

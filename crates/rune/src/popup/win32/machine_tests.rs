@@ -445,3 +445,30 @@ fn step_reactive_move_updates_opening_popup_and_ignores_closed_states() {
             .is_empty()
     );
 }
+
+#[test]
+fn cpu_popup_window_chrome_uses_layered_without_noredirectionbitmap() {
+    use super::{EX_WS_EX_LAYERED, resolve_cpu_popup_window_chrome};
+
+    let cpu = resolve_cpu_popup_window_chrome(false, false);
+    assert_eq!(
+        cpu.style,
+        STYLE_WS_POPUP | STYLE_WS_CLIPSIBLINGS | STYLE_WS_CLIPCHILDREN
+    );
+    assert_ne!(cpu.ex_style & EX_WS_EX_NOACTIVATE, 0);
+    assert_ne!(cpu.ex_style & EX_WS_EX_TOOLWINDOW, 0);
+    assert_ne!(cpu.ex_style & EX_WS_EX_LAYERED, 0);
+    assert_eq!(cpu.ex_style & EX_WS_EX_NOREDIRECTIONBITMAP, 0);
+    assert_eq!(cpu.ex_style & EX_WS_EX_TOPMOST, 0);
+    assert_eq!(cpu.ex_style & EX_WS_EX_TRANSPARENT, 0);
+    assert_eq!(cpu.dwm, PopupDwmChrome::TransparentLayeredCpu);
+    assert!(cpu.dwm.supports_transparency());
+    assert_eq!(cpu.dwm.effective_shadow_insets(12.0), 12.0);
+    assert!(cpu.disable_transitions);
+
+    let topmost_passive = resolve_cpu_popup_window_chrome(true, true);
+    assert_ne!(topmost_passive.ex_style & EX_WS_EX_TOPMOST, 0);
+    assert_ne!(topmost_passive.ex_style & EX_WS_EX_TRANSPARENT, 0);
+    assert_ne!(topmost_passive.ex_style & EX_WS_EX_LAYERED, 0);
+    assert_eq!(topmost_passive.ex_style & EX_WS_EX_NOREDIRECTIONBITMAP, 0);
+}

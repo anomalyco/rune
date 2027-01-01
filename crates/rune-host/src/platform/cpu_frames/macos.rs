@@ -274,6 +274,21 @@ mod core_animation {
             Some(Self { root_layer, layer, color_space })
         }
 
+        #[doc(hidden)] pub fn for_view(
+            view: &rune_objc::app_kit::NSView,
+            alpha: bool,
+            scale: f64,
+            color_space: crate::MacColorSpace,
+            anchor: crate::ResizeAnchor,
+        ) -> Option<Self> {
+            view.set_wants_layer(true);
+            let root_layer = view.layer().map(|layer| {
+                // SAFETY: `CALayer` is an Objective-C object; `cast` preserves the `+1` retain count.
+                unsafe { layer.cast::<AnyObject>() }
+            });
+            Self::from_root_layer(root_layer?, alpha, scale, color_space, anchor)
+        }
+
         #[doc(hidden)] pub fn for_window(
             window: &winit::window::Window,
             alpha: bool,
@@ -282,12 +297,7 @@ mod core_animation {
             anchor: crate::ResizeAnchor,
         ) -> Option<Self> {
             let view = crate::platform::macos::content_view(window)?;
-            view.set_wants_layer(true);
-            let root_layer = view.layer().map(|layer| {
-                // SAFETY: `CALayer` is an Objective-C object; `cast` preserves the `+1` retain count.
-                unsafe { layer.cast::<AnyObject>() }
-            });
-            Self::from_root_layer(root_layer?, alpha, scale, color_space, anchor)
+            Self::for_view(&view, alpha, scale, color_space, anchor)
         }
 
         #[doc(hidden)] pub fn retained_layer(&self) -> &Retained<AnyObject> { &self.layer }
@@ -405,6 +415,19 @@ mod core_animation {
             anchor: crate::ResizeAnchor,
         ) -> Option<Self> {
             let sink = CoreAnimationSink::for_window(window, alpha, scale, color_space, anchor)?;
+            Some(Self::with_sink(sink, alpha, scale, anchor))
+        }
+
+        /// Attaches a dedicated `CALayer` sublayer directly to a live `NSView` (such as a native
+        /// popup `NSPanel`'s content view) on the AppKit main thread.
+        #[doc(hidden)] pub fn new_for_view(
+            view: &rune_objc::app_kit::NSView,
+            alpha: bool,
+            scale: f64,
+            color_space: crate::MacColorSpace,
+            anchor: crate::ResizeAnchor,
+        ) -> Option<Self> {
+            let sink = CoreAnimationSink::for_view(view, alpha, scale, color_space, anchor)?;
             Some(Self::with_sink(sink, alpha, scale, anchor))
         }
 

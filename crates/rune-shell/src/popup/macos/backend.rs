@@ -16,7 +16,7 @@ use super::geometry::{
 use super::input::{MacPopupMailbox, MacPopupMonitors, PanelHitEntry, ParentWindowObservers};
 use super::lifecycle::{self, PanelEffect, PanelEvent, PanelLifecycle};
 use super::panel::{NativePopupPanel, query_screen_metrics, window_content_origin_top_left};
-use super::surface::{MacPopupSurface, has_live_gpu};
+use super::surface::{MacPopupSurface, has_surface_renderer};
 use crate::WindowHandle;
 use crate::platform::macos::geometry::rune_ns_window;
 use crate::popup::{
@@ -214,7 +214,7 @@ impl PopupBackend for MacPopupBackend {
         let Some(winit_win) = parent.and_then(WindowHandle::native_window) else {
             return false;
         };
-        rune_ns_window(&winit_win).is_some() && has_live_gpu()
+        rune_ns_window(&winit_win).is_some() && has_surface_renderer()
     }
 
     fn needs_runtime(&self) -> bool {
@@ -282,7 +282,7 @@ impl PopupBackend for MacPopupBackend {
         if !NSThread::is_main_thread() {
             return Err(PopupFallbackReason::OffUiThread);
         }
-        if !has_live_gpu() {
+        if !has_surface_renderer() {
             return Err(PopupFallbackReason::NoSurfaceRenderer);
         }
         let (parent_window, parent_origin) =
@@ -308,7 +308,7 @@ impl PopupBackend for MacPopupBackend {
         // SAFETY: `panel.view()` is a live layer-backed `NSView` on the AppKit main thread, and
         // `MacPopupEntry` + `run_close_lifecycle` guarantee `surface.teardown()` runs strictly
         // before `removeChildWindow` / `orderOut` / `close`.
-        let surface = match unsafe { MacPopupSurface::try_create(panel.view()) } {
+        let surface = match unsafe { MacPopupSurface::try_create(panel.view(), resolved.scale_factor) } {
             Ok(surface) => surface,
             Err(reason) => {
                 panel.order_out_and_close();
@@ -531,7 +531,7 @@ impl PopupBackend for MacPopupBackend {
         for effect in effects {
             if let PanelEffect::SyncBackingScale(scale) = effect {
                 entry.resolved.scale_factor = scale;
-                if let Some(surface) = entry.surface.as_ref() {
+                if let Some(surface) = entry.surface.as_mut() {
                     surface.sync_scale(scale);
                 }
             }

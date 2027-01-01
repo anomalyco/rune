@@ -201,6 +201,10 @@ impl X11PopupConnection {
         self.screen
     }
 
+    #[doc(hidden)] pub const fn visual(&self) -> u32 {
+        self.visual
+    }
+
     #[doc(hidden)] pub const fn is_translucent(&self) -> bool {
         self.translucent
     }
