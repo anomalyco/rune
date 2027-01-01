@@ -23,6 +23,8 @@ const DETERMINISTIC_DOS_DATE: u16 = 0x0021;
 /// Maximum uncompressed size permitted when extracting a single ZIP/APK entry (512 MiB).
 const MAX_ZIP_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 
+pub use crate::android::libraries::extract::{ZipExtractLimits, extract_zip_to_dir};
+
 /// Compression mode for an entry written into a ZIP/APK archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZipCompression {
@@ -264,33 +266,40 @@ pub fn read_zip_entry_data(bytes: &[u8], entry_name: &str) -> Result<Vec<u8>, Cl
         .into_iter()
         .find(|e| e.name == target)
         .ok_or_else(|| error_fmt(format_args!("ZIP entry not found: {target}")))?;
+    decode_zip_entry(&entry, MAX_ZIP_ENTRY_BYTES)
+}
+
+pub(super) fn decode_zip_entry(
+    entry: &ParsedZipEntry<'_>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, CliError> {
+    let target = &entry.name;
     let uncompressed_size = u64::from(entry.uncompressed_size);
-    if uncompressed_size > MAX_ZIP_ENTRY_BYTES {
+    if uncompressed_size > max_bytes {
         return Err(error_fmt(format_args!(
-            "ZIP entry `{target}` exceeds maximum uncompressed size ({uncompressed_size} > {MAX_ZIP_ENTRY_BYTES} bytes)"
+            "ZIP entry `{target}` exceeds maximum uncompressed size ({uncompressed_size} > {max_bytes} bytes)"
         )));
     }
+    let expected_len = usize::try_from(entry.uncompressed_size).map_err(|_| {
+        error_fmt(format_args!("ZIP entry `{target}` exceeds addressable size"))
+    })?;
     let data = match entry.compression_method {
         METHOD_STORED => entry.payload.to_vec(),
-        METHOD_DEFLATED => rune_deflate::decompress_raw_limit(
-            entry.payload,
-            entry.uncompressed_size as usize,
-        )
-        .map_err(|err| {
-            error_fmt(format_args!(
-                "failed to inflate ZIP entry `{target}`: {err}"
-            ))
-        })?,
+        METHOD_DEFLATED => rune_deflate::decompress_raw_limit(entry.payload, expected_len)
+            .map_err(|err| {
+                error_fmt(format_args!(
+                    "failed to inflate ZIP entry `{target}`: {err}"
+                ))
+            })?,
         other => {
             return Err(error_fmt(format_args!(
                 "unsupported ZIP compression method {other} for `{target}`"
             )));
         }
     };
-    if data.len() != entry.uncompressed_size as usize {
+    if data.len() != expected_len {
         return Err(error_fmt(format_args!(
-            "ZIP entry `{target}` uncompressed size mismatch: expected {}, got {}",
-            entry.uncompressed_size,
+            "ZIP entry `{target}` uncompressed size mismatch: expected {expected_len}, got {}",
             data.len()
         )));
     }
@@ -305,22 +314,23 @@ pub fn read_zip_entry_data(bytes: &[u8], entry_name: &str) -> Result<Vec<u8>, Cl
     Ok(data)
 }
 
-struct ParsedZipEntry<'a> {
-    version_made_by: u16,
+pub(super) struct ParsedZipEntry<'a> {
+    pub(super) version_made_by: u16,
     version_needed: u16,
-    flags: u16,
-    compression_method: u16,
+    pub(super) flags: u16,
+    pub(super) compression_method: u16,
     mod_time: u16,
     mod_date: u16,
     crc32: u32,
-    compressed_size: u32,
-    uncompressed_size: u32,
-    name: String,
+    pub(super) compressed_size: u32,
+    pub(super) uncompressed_size: u32,
+    pub(super) name: String,
+    pub(super) raw_is_dir: bool,
     local_extra: &'a [u8],
     cd_extra: &'a [u8],
     comment: &'a [u8],
     internal_attrs: u16,
-    external_attrs: u32,
+    pub(super) external_attrs: u32,
     payload: &'a [u8],
 }
 
@@ -461,7 +471,7 @@ fn finish_zip(out: &mut Vec<u8>, records: &[CentralDirRecord]) -> Result<(), Cli
     Ok(())
 }
 
-fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> {
+pub(super) fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> {
     let eocd_pos = find_eocd(bytes)?;
     let total_entries = read_u16(bytes, eocd_pos + 10)?;
     let cd_size = read_u32(bytes, eocd_pos + 12)? as usize;
@@ -511,6 +521,7 @@ fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> 
 
         let raw_name = String::from_utf8(bytes[name_start..name_end].to_vec())
             .map_err(|_| CliError::new("non-UTF-8 entry name in base APK ZIP"))?;
+        let raw_is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
         let name = normalize_zip_path(&raw_name)?;
         if !seen_names.insert(name.clone()) {
             return Err(error_fmt(format_args!(
@@ -521,7 +532,10 @@ fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> 
         let comment = &bytes[extra_end..comment_end];
         pos = comment_end;
 
-        if lfh_offset + 30 > cd_offset {
+        let lfh_end = lfh_offset
+            .checked_add(30)
+            .ok_or_else(|| CliError::new("corrupt ZIP local header offset"))?;
+        if lfh_end > cd_offset {
             return Err(CliError::new("corrupt ZIP local header offset"));
         }
         if read_u32(bytes, lfh_offset)? != LFH_SIG {
@@ -529,8 +543,12 @@ fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> 
         }
         let lfh_name_len = read_u16(bytes, lfh_offset + 26)? as usize;
         let lfh_extra_len = read_u16(bytes, lfh_offset + 28)? as usize;
-        let local_extra_start = lfh_offset + 30 + lfh_name_len;
-        let data_start = local_extra_start + lfh_extra_len;
+        let local_extra_start = lfh_end
+            .checked_add(lfh_name_len)
+            .ok_or_else(|| CliError::new("corrupt ZIP local header name length"))?;
+        let data_start = local_extra_start
+            .checked_add(lfh_extra_len)
+            .ok_or_else(|| CliError::new("corrupt ZIP local header extra length"))?;
         let data_end = data_start
             .checked_add(compressed_size as usize)
             .ok_or_else(|| CliError::new("corrupt ZIP entry payload length"))?;
@@ -549,6 +567,7 @@ fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> 
             compressed_size,
             uncompressed_size,
             name,
+            raw_is_dir,
             local_extra: &bytes[local_extra_start..data_start],
             cd_extra,
             comment,

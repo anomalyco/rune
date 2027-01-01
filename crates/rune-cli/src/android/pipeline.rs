@@ -10,20 +10,24 @@ use std::process::{Command, Stdio};
 use crate::CliError;
 use crate::android::config::{ResolvedAndroidConfig, SigningConfig, resolve_android_config};
 use crate::android::manifest::{
-    DEFAULT_ACTIVITY, DEFAULT_MIN_SDK, ExtractNativeLibsPatch, load_android_manifest,
-    prepare_manifest_for_compressed_libs, resolve_activity_name, validate_android_activity_name,
+    DEFAULT_ACTIVITY, DEFAULT_MIN_SDK, load_android_manifest, prepare_manifest_for_compressed_libs,
+    resolve_activity_name, validate_android_activity_name,
 };
-use crate::android::dex::{collect_dex_files, run_dex_compiler};
+use crate::android::dex::{collect_dex_files, run_dex_compiler_with_libraries};
 use crate::android::jni_libs::{
     build_apk_zip_entries, collect_jni_libs, collect_jni_libs_for_abi, stage_abi_native_libs,
     validate_jni_lib_dirs,
 };
+use crate::android::libraries::{
+    compile_and_link_resources, prepare_libraries, stage_effective_manifest,
+    validate_library_paths,
+};
 use crate::android::metadata::query_cargo_metadata;
 use crate::android::plan::{
-    ApkOutputPlan, BuildResult, build_aapt2_compile_args, build_aapt2_link_args,
-    build_adb_install_args, build_adb_launch_args, build_cargo_command_spec, build_javac_args,
-    build_kotlinc_args, collect_source_files, plan_apk_outputs, resolve_rune_proguard_rules,
-    select_apk_for_device, walk_jvm_sources,
+    ApkOutputPlan, BuildResult, build_adb_install_args, build_adb_launch_args,
+    build_cargo_command_spec, build_javac_args_with_classpath, build_kotlinc_args_with_classpath,
+    collect_source_files, plan_apk_outputs, resolve_rune_proguard_rules, select_apk_for_device,
+    walk_jvm_sources,
 };
 use crate::android::sign::{
     build_apksigner_invocation, diagnose_zipalign_failure, keytool_debug_keystore_args,
@@ -154,6 +158,7 @@ fn execute_build(
         }
     }
     validate_jni_lib_dirs(&config.jni_libs)?;
+    validate_library_paths(&config.libraries)?;
 
     let cargo = cargo_program();
     let cargo_info = query_cargo_metadata(
@@ -237,6 +242,29 @@ fn execute_build(
         });
     }
 
+    if work_dir.exists() {
+        fs::remove_dir_all(&work_dir).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to clean work directory {}: {err}",
+                work_dir.display()
+            ))
+        })?;
+    }
+    let dex_dir = work_dir.join("dex");
+    let gen_dir = work_dir.join("gen");
+    fs::create_dir_all(&dex_dir).map_err(|err| {
+        error_fmt(format_args!("failed to create {}: {err}", dex_dir.display()))
+    })?;
+    fs::create_dir_all(&out_dir).map_err(|err| {
+        error_fmt(format_args!("failed to create {}: {err}", out_dir.display()))
+    })?;
+
+    let prepared_libs =
+        prepare_libraries(&config.libraries, &work_dir, &manifest_info.package, min_sdk)?;
+    validate_jni_lib_dirs(&prepared_libs.jni_dirs)?;
+    let mut effective_jni_libs = config.jni_libs.clone();
+    effective_jni_libs.extend(prepared_libs.jni_dirs.iter().cloned());
+
     let profile_dir = if config.release { "release" } else { "debug" };
     let mut built_sos: BTreeMap<AndroidAbi, PathBuf> = BTreeMap::new();
     let mut extra_sos_by_abi: BTreeMap<AndroidAbi, BTreeMap<String, PathBuf>> = BTreeMap::new();
@@ -263,12 +291,12 @@ fn execute_build(
         }
 
         let extra_sos =
-            collect_jni_libs_for_abi(&config.jni_libs, abi, &main_lib_filename)?;
+            collect_jni_libs_for_abi(&effective_jni_libs, abi, &main_lib_filename)?;
         if !config.skip_so_check {
             let report = verify_so_set(
                 &so_path,
                 &extra_sos,
-                !config.jni_libs.is_empty(),
+                !effective_jni_libs.is_empty(),
                 &abi_tools.clang,
                 &toolchain.llvm_nm,
                 &toolchain.llvm_readelf,
@@ -304,62 +332,25 @@ fn execute_build(
         }
     }
 
-    if work_dir.exists() {
-        fs::remove_dir_all(&work_dir).map_err(|err| {
-            error_fmt(format_args!(
-                "failed to clean work directory {}: {err}",
-                work_dir.display()
-            ))
-        })?;
-    }
-    let dex_dir = work_dir.join("dex");
-    let gen_dir = work_dir.join("gen");
-    fs::create_dir_all(&dex_dir).map_err(|err| {
-        error_fmt(format_args!("failed to create {}: {err}", dex_dir.display()))
-    })?;
-    fs::create_dir_all(&out_dir).map_err(|err| {
-        error_fmt(format_args!("failed to create {}: {err}", out_dir.display()))
-    })?;
-
-    let compiled_res_zip = if let Some(res_dir) = &active_res_dir {
-        println!("Compiling Android resources from {}...", res_dir.display());
-        let out_zip = work_dir.join("compiled-res.zip");
-        let args = build_aapt2_compile_args(res_dir, &out_zip);
-        run_checked_command(&toolchain.aapt2, &args, &[], "aapt2 compile")?;
-        fs::create_dir_all(&gen_dir).map_err(|err| {
-            error_fmt(format_args!("failed to create {}: {err}", gen_dir.display()))
-        })?;
-        Some(out_zip)
-    } else {
-        None
-    };
-
-    let effective_manifest = match &manifest_patch {
-        Some(ExtractNativeLibsPatch::Patched(patched_xml)) => {
-            let staged = work_dir.join("AndroidManifest.xml");
-            fs::write(&staged, patched_xml).map_err(|err| {
-                error_fmt(format_args!(
-                    "failed to write staged manifest {}: {err}",
-                    staged.display()
-                ))
-            })?;
-            staged
-        }
-        Some(ExtractNativeLibsPatch::AlreadyEnabled) | None => config.android_manifest.clone(),
-    };
+    let effective_manifest = stage_effective_manifest(
+        &config.android_manifest,
+        &manifest_info.package,
+        manifest_patch.as_ref(),
+        &prepared_libs.manifests,
+        &work_dir,
+    )?;
     let aapt2_proguard_path = config.minify.then(|| work_dir.join("aapt2-proguard-rules.pro"));
-
-    let base_apk_path = work_dir.join("base.apk");
-    let link_args = build_aapt2_link_args(
-        &toolchain.android_jar,
+    let base_apk_path = compile_and_link_resources(
+        toolchain,
         &effective_manifest,
         min_sdk,
-        compiled_res_zip.as_deref(),
-        compiled_res_zip.as_ref().map(|_| gen_dir.as_path()),
+        active_res_dir.as_deref(),
+        &prepared_libs,
         aapt2_proguard_path.as_deref(),
-        &base_apk_path,
-    );
-    run_checked_command(&toolchain.aapt2, &link_args, &[], "aapt2 link")?;
+        &work_dir,
+        &gen_dir,
+        |program, args, label| run_checked_command(program, args, &[], label),
+    )?;
 
     if crate::fs_safe::is_real_dir(&gen_dir) {
         walk_jvm_sources(&gen_dir, &mut kt_files, &mut java_files)?;
@@ -374,27 +365,37 @@ fn execute_build(
     );
     let classes_jar = work_dir.join("classes.jar");
     if java_files.is_empty() {
-        let kotlin_args =
-            build_kotlinc_args(&toolchain.android_jar, &classes_jar, &kt_files, &[]);
+        let kotlin_args = build_kotlinc_args_with_classpath(
+            toolchain.host,
+            &toolchain.android_jar,
+            &prepared_libs.jars,
+            &classes_jar,
+            &kt_files,
+            &[],
+        );
         run_checked_command(&toolchain.kotlinc, &kotlin_args, &[], "kotlinc")?;
     } else {
         let javac = toolchain.require_javac()?;
         let classes_dir = work_dir.join("classes");
         fs::create_dir_all(&classes_dir).map_err(|err| {
-            error_fmt(format_args!(
-                "failed to create {}: {err}",
-                classes_dir.display()
-            ))
+            error_fmt(format_args!("failed to create {}: {err}", classes_dir.display()))
         })?;
-        let kotlin_args =
-            build_kotlinc_args(&toolchain.android_jar, &classes_dir, &kt_files, &java_files);
+        let kotlin_args = build_kotlinc_args_with_classpath(
+            toolchain.host,
+            &toolchain.android_jar,
+            &prepared_libs.jars,
+            &classes_dir,
+            &kt_files,
+            &java_files,
+        );
         run_checked_command(&toolchain.kotlinc, &kotlin_args, &[], "kotlinc")?;
 
-        let javac_args = build_javac_args(
+        let javac_args = build_javac_args_with_classpath(
             toolchain.host,
             &toolchain.android_jar,
             &classes_dir,
             Some(toolchain.kotlin_stdlib_jar.as_path()),
+            &prepared_libs.jars,
             &classes_dir,
             &java_files,
         );
@@ -402,13 +403,15 @@ fn execute_build(
         bundle_dir_to_jar(&classes_dir, &classes_jar)?;
     }
 
-    let dex_tool = run_dex_compiler(
+    let dex_tool = run_dex_compiler_with_libraries(
         config,
         toolchain,
         min_sdk,
         &work_dir,
         &dex_dir,
         &classes_jar,
+        &prepared_libs.jars,
+        &prepared_libs.proguard_files,
         aapt2_proguard_path.as_deref(),
         rune_proguard_rules.as_deref(),
         |program, args, label| run_checked_command(program, args, &[], label),
@@ -737,13 +740,15 @@ pub(crate) fn format_dry_run_plan(
         ),
         format!("  signing:        {sign_kind}"),
     ];
+    let mut insert_idx = 7;
     if !config.jni_libs.is_empty() {
-        let dirs: Vec<String> = config
-            .jni_libs
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        lines.insert(7, format!("  jni_libs:       {}", dirs.join(", ")));
+        let dirs: Vec<String> = config.jni_libs.iter().map(|p| p.display().to_string()).collect();
+        lines.insert(insert_idx, format!("  jni_libs:       {}", dirs.join(", ")));
+        insert_idx += 1;
+    }
+    if !config.libraries.is_empty() {
+        let libs: Vec<String> = config.libraries.iter().map(|p| p.display().to_string()).collect();
+        lines.insert(insert_idx, format!("  libraries:      {}", libs.join(", ")));
     }
     for apk in apks {
         let apk_abis: Vec<&str> = apk.abis.iter().map(|a| a.as_str()).collect();

@@ -159,9 +159,19 @@ compact = true
 proguard_rules = ["android/proguard-rules.pro"]
 # Optional Gradle-style extra shared libraries (`<dir>/<abi>/*.so`):
 # jni_libs = ["android/jniLibs"]
+# Optional local .jar / .aar Android libraries (pre-downloaded; no Maven resolution):
+# libraries = ["libs/okhttp.jar", "libs/some-kit.aar"]
 ```
 
 Pass repeatable `--jni-libs <dir>` (or `jni_libs = [...]` in `[android]` / `[package.metadata.rune.android]`) to package extra native `.so` libraries laid out like Gradle's `jniLibs` (`<dir>/<abi>/*.so`). They are resolved during `.so` `DT_NEEDED` verification alongside the NDK sysroot, staged with the same `--strip` mode (without mutating the originals), and packed into `lib/<abi>/` with the same compression and 16 KiB alignment as the main library.
+
+Pass repeatable `--library <file>` (or `libraries = [...]` in `[android]` / `[package.metadata.rune.android]`) to include local `.jar` and `.aar` libraries in `rune android build` and `rune android run` (opt-in; builds without `libraries` are unchanged):
+
+- **Bytecode**: standalone `.jar` files plus each `.aar`'s `classes.jar` and `libs/*.jar` are appended to the `kotlinc` and `javac` classpaths and passed as program inputs to `d8` or R8.
+- **Resources and assets**: each `.aar`'s `res/` is compiled with `aapt2 compile` and linked via `aapt2 link -R` overlays (earlier libraries override later ones, and the app's own `res/` overrides all libraries), with `R.java` emitted for each library's `package` via `--extra-packages`. Non-empty `assets/` directories are passed with `-A`.
+- **Manifest**: each `.aar`'s `AndroidManifest.xml` is checked against the app's `minSdkVersion` and merged into a staged `AndroidManifest.xml` (top-level permissions, features, `queries`, and `supports-screens`, plus `<application>` activities, services, receivers, providers, `meta-data`, `uses-library`, `uses-native-library`, `property`, and `profileable`). App entries win on duplicate `(tag, android:name)`, shorthand component names (`.Foo`) resolve against the library's `package`, `${applicationId}` expands to the app's package ID, and `tools:*` attributes are stripped (`tools:node="remove"` / `"removeAll"` elements are skipped).
+- **Native libraries and R8 rules**: each `.aar`'s `jni/<abi>/*.so` is validated, `DT_NEEDED`-checked, stripped, and packed just like `jni_libs`, and `proguard.txt` is passed to R8 when `--minify` is enabled (before app `proguard_rules`).
+- **Scope**: Rune reads plain local files only and does not resolve Maven/Gradle transitive dependencies (download the full set of `.jar`/`.aar` files with Gradle or Coursier first, omitting duplicate `kotlin-stdlib` JARs). Full AGP manifest-merger directives (such as `tools:replace` or deep attribute-level merging), custom manifest placeholders other than `${applicationId}`, and ZIP64 `.aar` archives are not supported.
 
 ## Writing an Android Rune app
 

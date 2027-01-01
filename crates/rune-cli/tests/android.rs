@@ -45,6 +45,9 @@ fn cli_parses_android_build_run_and_rejects_invalid_args() {
         "--jni-libs",
         "apps/mobile/jniLibs",
         "--jni-libs=vendor/jniLibs",
+        "--library",
+        "libs/okhttp.jar",
+        "--library=libs/kit.aar",
         "--rune-kotlin-dir",
         "vendor/rune-kt",
         "--min-sdk",
@@ -95,6 +98,13 @@ fn cli_parses_android_build_run_and_rejects_invalid_args() {
                 vec![
                     PathBuf::from("apps/mobile/jniLibs"),
                     PathBuf::from("vendor/jniLibs")
+                ]
+            );
+            assert_eq!(
+                args.libraries,
+                vec![
+                    PathBuf::from("libs/okhttp.jar"),
+                    PathBuf::from("libs/kit.aar"),
                 ]
             );
             assert_eq!(args.rune_kotlin_dir, Some(PathBuf::from("vendor/rune-kt")));
@@ -417,6 +427,7 @@ fn rune_binary_android_help_lists_build_run_and_key_flags() {
     assert!(text.contains("--keystore"));
     assert!(text.contains("--res"));
     assert!(text.contains("--jni-libs"));
+    assert!(text.contains("--library"));
     assert!(text.contains("--keep-debug-symbols"));
     assert!(text.contains("--compress-native-libs"));
     assert!(text.contains("--minify"));

@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 use crate::CliError;
 use crate::android::config::ResolvedAndroidConfig;
 use crate::android::plan::{
-    DEFAULT_RUNE_PROGUARD_RULES, build_d8_args, build_r8_args, build_r8_version_probe_args,
+    DEFAULT_RUNE_PROGUARD_RULES, build_d8_args_with_libraries, build_r8_args_with_libraries,
+    build_r8_version_probe_args,
 };
 use crate::android::toolchain::AndroidToolchain;
 use crate::args::error_fmt;
@@ -50,6 +51,8 @@ pub fn assemble_r8_proguard_files(
 /// Uses `d8` by default. When `config.minify` is enabled, probes and runs `com.android.tools.r8.R8`
 /// from `<build-tools>/lib/d8.jar` via `java`, warning and falling back to `d8` if `java`,
 /// `lib/d8.jar`, or the R8 entrypoint is unavailable.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_dex_compiler<F>(
     config: &ResolvedAndroidConfig,
     toolchain: &AndroidToolchain,
@@ -57,6 +60,40 @@ pub(crate) fn run_dex_compiler<F>(
     work_dir: &Path,
     dex_dir: &Path,
     classes_jar: &Path,
+    aapt2_proguard: Option<&Path>,
+    rune_proguard_rules: Option<&Path>,
+    run_checked: F,
+) -> Result<&'static str, CliError>
+where
+    F: Fn(&Path, &[OsString], &str) -> Result<(), CliError>,
+{
+    run_dex_compiler_with_libraries(
+        config,
+        toolchain,
+        min_sdk,
+        work_dir,
+        dex_dir,
+        classes_jar,
+        &[],
+        &[],
+        aapt2_proguard,
+        rune_proguard_rules,
+        run_checked,
+    )
+}
+
+/// Same as [`run_dex_compiler`], also dexing `library_jars` and appending `library_proguard_rules`
+/// (from unpacked `.aar` `proguard.txt` files) ahead of consumer `config.proguard_rules` under R8.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_dex_compiler_with_libraries<F>(
+    config: &ResolvedAndroidConfig,
+    toolchain: &AndroidToolchain,
+    min_sdk: u32,
+    work_dir: &Path,
+    dex_dir: &Path,
+    classes_jar: &Path,
+    library_jars: &[PathBuf],
+    library_proguard_rules: &[PathBuf],
     aapt2_proguard: Option<&Path>,
     rune_proguard_rules: Option<&Path>,
     run_checked: F,
@@ -74,14 +111,19 @@ where
                     .output()
                 {
                     Ok(out) if out.status.success() => {
+                        let mut extra_rules = Vec::with_capacity(
+                            library_proguard_rules.len() + config.proguard_rules.len(),
+                        );
+                        extra_rules.extend(library_proguard_rules.iter().cloned());
+                        extra_rules.extend(config.proguard_rules.iter().cloned());
                         let pg_files = assemble_r8_proguard_files(
                             work_dir,
                             aapt2_proguard,
                             rune_proguard_rules,
-                            &config.proguard_rules,
+                            &extra_rules,
                         )?;
                         println!("Shrinking and dexing bytecode with R8...");
-                        let r8_args = build_r8_args(
+                        let r8_args = build_r8_args_with_libraries(
                             d8_jar,
                             &toolchain.android_jar,
                             min_sdk,
@@ -89,6 +131,7 @@ where
                             &pg_files,
                             classes_jar,
                             &toolchain.kotlin_stdlib_jar,
+                            library_jars,
                         );
                         run_checked(java, &r8_args, "r8")?;
                         return Ok("r8");
@@ -123,12 +166,13 @@ where
         }
     }
 
-    let d8_args = build_d8_args(
+    let d8_args = build_d8_args_with_libraries(
         &toolchain.android_jar,
         min_sdk,
         dex_dir,
         classes_jar,
         &toolchain.kotlin_stdlib_jar,
+        library_jars,
     );
     run_checked(&toolchain.d8, &d8_args, "d8")?;
     Ok("d8")

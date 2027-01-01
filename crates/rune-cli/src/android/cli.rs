@@ -37,6 +37,7 @@ Build options (shared by `build` and `run`):
   --res <dir>                     Android resources directory compiled via `aapt2 compile --dir`
   --source <path>                 Extra Kotlin/Java source directory or file (repeatable)
   --jni-libs <dir>                Extra native .so directory (`<dir>/<abi>/*.so`, repeatable)
+  --library <file>                Local `.jar` or `.aar` library to include (repeatable)
   --rune-kotlin-dir <dir>         Override Rune's Kotlin host sources (`dev.rune.*`)
   --min-sdk <api>                 Minimum Android API level (default: manifest minSdkVersion or 26)
   --compile-sdk <api>             Specific SDK platform API under $ANDROID_HOME/platforms
@@ -85,6 +86,7 @@ pub struct AndroidBuildArgs {
     pub res_dir: Option<PathBuf>,
     pub sources: Vec<PathBuf>,
     pub jni_libs: Vec<PathBuf>,
+    pub libraries: Vec<PathBuf>,
     pub rune_kotlin_dir: Option<PathBuf>,
     pub min_sdk: Option<u32>,
     pub compile_sdk: Option<u32>,
@@ -229,6 +231,13 @@ fn parse_build_or_run(args: &[String], is_run: bool) -> Result<Command, CliError
                     return Err(CliError::usage("--jni-libs requires a directory path"));
                 }
                 build.jni_libs.push(PathBuf::from(v));
+            }
+            "--library" => {
+                let v = value_or_next(args, &mut i, "--library", inline)?;
+                if v.trim().is_empty() {
+                    return Err(CliError::usage("--library requires a .jar or .aar file path"));
+                }
+                build.libraries.push(PathBuf::from(v));
             }
             "--rune-kotlin-dir" => {
                 let v = value_or_next(args, &mut i, "--rune-kotlin-dir", inline)?;
