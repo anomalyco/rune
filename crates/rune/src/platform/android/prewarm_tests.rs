@@ -778,7 +778,7 @@ fn explicit_android_gpu_reuses_supplied_device_and_reports_incompatibility() {
         |_| touched.set(true),
         |_, _| Ok(()),
     )
-    .expect_err("lost explicit GPU must fail");
+    .err().expect("lost explicit GPU must fail");
     assert!(err.contains("lost"), "unexpected error: {err}");
     assert!(!touched.get());
 
@@ -792,7 +792,7 @@ fn explicit_android_gpu_reuses_supplied_device_and_reports_incompatibility() {
         |_| touched.set(true),
         |_, _| Ok(()),
     )
-    .expect_err("surface creation error must fail");
+    .err().expect("surface creation error must fail");
     assert!(err.contains("VK_KHR_android_surface"), "unexpected error: {err}");
     assert!(!touched.get());
 
@@ -806,7 +806,7 @@ fn explicit_android_gpu_reuses_supplied_device_and_reports_incompatibility() {
         |_| touched.set(true),
         |_, _| { touched.set(true); Ok(()) },
     )
-    .expect_err("unsupported surface must fail");
+    .err().expect("unsupported surface must fail");
     assert!(err.contains("SwiftShader") && err.contains("cannot present"), "unexpected error: {err}");
     assert!(!touched.get());
 }
