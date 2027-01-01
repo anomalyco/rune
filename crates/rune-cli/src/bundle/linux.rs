@@ -19,8 +19,9 @@ use crate::bundle::config::{
     resolve_relative, validate_single_line_text,
 };
 pub use crate::bundle::linux_config::{
-    FileLinuxConfig, LinuxBundleConfig, StagedLinuxIcon, read_png_dimensions, resolve_linux_icons,
-    validate_deb_relation,
+    FileLinuxConfig, LinuxBundleConfig, LinuxFileEntry, StagedLinuxFile, StagedLinuxIcon,
+    parse_linux_file_spec, read_png_dimensions, resolve_linux_files, resolve_linux_icons,
+    validate_deb_relation, validate_linux_file_dst,
 };
 use crate::bundle::linux_config::{select_appdir_icon, validate_deb_relations};
 use crate::bundle::macos::icon_composer_stem;
@@ -441,7 +442,84 @@ pub fn assemble_linux_dir(cfg: &ResolvedBundleConfig, binary: &Path) -> Result<P
     for res in &cfg.resources {
         copy_path_recursive(&res.src, &res_root.join(&res.dst))?;
     }
+    stage_linux_files(&dir, &cfg.linux.files)?;
     Ok(dir)
+}
+
+fn stage_linux_files(dir: &Path, files: &[LinuxFileEntry]) -> Result<(), CliError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    for file in resolve_linux_files(files)? {
+        let mut dst = dir.to_path_buf();
+        let mut segs = file.rel_path.split('/').peekable();
+        while let Some(seg) = segs.next() {
+            dst.push(seg);
+            if segs.peek().is_some()
+                && let Ok(meta) = fs::symlink_metadata(&dst)
+                && (meta.file_type().is_symlink() || !meta.is_dir())
+            {
+                return Err(usage_fmt(format_args!(
+                    "`linux.files` destination `{}` conflicts with existing non-directory path in bundle",
+                    file.rel_path
+                )));
+            }
+        }
+        if fs::symlink_metadata(&dst).is_ok() {
+            return Err(usage_fmt(format_args!(
+                "`linux.files` destination `{}` conflicts with an existing bundled path",
+                file.rel_path
+            )));
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                error_fmt(format_args!(
+                    "failed to create parent directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        fs::copy(&file.src, &dst).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to copy {} -> {}: {err}",
+                file.src.display(),
+                dst.display()
+            ))
+        })?;
+        set_staged_file_permissions(&dst, file.executable)?;
+    }
+    Ok(())
+}
+
+fn set_staged_file_permissions(path: &Path, executable: bool) -> Result<(), CliError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o755 } else { 0o644 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to set permissions on {}: {err}",
+                path.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, executable);
+    }
+    Ok(())
+}
+
+/// Formats the warning emitted when building an `.AppImage` with `[bundle.linux].files`.
+pub(crate) fn appimage_linux_files_warning(files: &[LinuxFileEntry]) -> String {
+    let count = files.len();
+    let noun = if count == 1 { "entry" } else { "entries" };
+    format!(
+        "warning: AppImage cannot install system-wide files at runtime; \
+         {count} `[bundle.linux].files` {noun} will be staged inside the AppDir only \
+         (paths such as /etc or /usr/lib/udev are not installed onto the host system; \
+         ship a `.deb` or install them separately)"
+    )
 }
 
 /// Packs an assembled Linux FHS directory into a deterministic `.tar.gz`.
@@ -573,6 +651,9 @@ pub fn package_linux_with_options(
                 "AppImage runtime file not found: {}",
                 runtime.display()
             )));
+        }
+        if !cfg.linux.files.is_empty() {
+            eprintln!("{}", appimage_linux_files_warning(&cfg.linux.files));
         }
         let appdir = cfg.out_dir.join(format!("{}-linux-{}.AppDir", cfg.artifact_stem(), cfg.arch));
         stage_appdir(cfg, &linux_dir, &appdir)?;
