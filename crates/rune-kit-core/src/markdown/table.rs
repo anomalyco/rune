@@ -448,6 +448,7 @@ impl Renderer<'_> {
         let growing = self.has_streaming_motion();
         let live_cols = geom.live_cols(self);
         let is_opt = geom.optimal.is_some();
+        let lift_outlines = is_opt && fixed.is_some() && optimal::has_sticky_fills(s);
         let box_motion = |e: El| if is_opt { outer_motion(e, live_cols) } else { col_motion(e, live_cols) };
         if growing {
             match fixed {
@@ -465,6 +466,7 @@ impl Renderer<'_> {
             // the card clip their own overflow instead.
             if let Some(ring) = ring {
                 match fixed {
+                    Some(_) if lift_outlines => decor = decor.radius(s.table_radius),
                     Some(_) => decor = ringed(decor.radius(s.table_radius), ring),
                     None => frame = ringed(frame.radius(s.table_radius), ring),
                 }
@@ -508,7 +510,8 @@ impl Renderer<'_> {
                         .fill(body.fill)
                         .a11y_hidden();
                     let card_bg = box_motion(if growing { card_bg.growth_card(inset, 0.0) } else if is_opt && !live_cols { card_bg.instant_changes() } else { card_bg });
-                    decor = decor.child(body.shadows.iter().fold(card_bg, |c, sh| c.box_shadow(*sh)));
+                    let card_bg = if lift_outlines { card_bg } else { body.shadows.iter().fold(card_bg, |c, sh| c.box_shadow(*sh)) };
+                    decor = decor.child(card_bg);
                     frame = frame.child(rows.clip_in_scroll());
                 } else {
                     let card = col().key("tb").w_full().radius(body.radius).fill(body.fill);
@@ -519,6 +522,7 @@ impl Renderer<'_> {
         } else {
             let outline_clipped = ring.is_some() && !framed && fixed.is_none();
             match (ring, fixed.is_some()) {
+                (Some(_), true) if lift_outlines => decor = decor.radius(s.table_radius),
                 (Some(ring), true) => decor = ringed(decor.radius(s.table_radius), ring),
                 (Some(ring), false) => frame = ringed(frame.radius(s.table_radius), ring).clip_rounded(s.table_radius),
                 (None, true) => {}
@@ -564,6 +568,11 @@ impl Renderer<'_> {
             let sticky = opt.is_some_and(|o| o.sticky_first);
             let outer_live = live_cols && !opt.is_some_and(|o| o.snap_mount);
             let el = self.wide_frame(decor, frame.w(rows_w), over, inner_cap, nudge, unmirror, viewport_corners, live_cols, outer_live, growing, is_opt, sticky);
+            let el = if lift_outlines {
+                optimal::append_outline_overlays(el, s, ring, inset, !t.rows.is_empty(), growing, live_cols, outer_live)
+            } else {
+                el
+            };
             let outer_cap = (defer_outer && (center || cap_decor)).then_some(card);
             return TableRender { el, cap: outer_cap, center: defer_outer && center, nudge, unmirror, overflows: over, live_cols: outer_live };
         }
