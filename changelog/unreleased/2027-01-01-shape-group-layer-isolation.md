@@ -1,0 +1,1 @@
+- Fixed opacity-only `Shape` / Lottie groups (`Op::BeginGroup` and non-isolated normal-blend `Op::BeginLayer` without blur) drawing at full opacity when nothing else in the app has marked layer isolation (#13914): `shape::group::begin_layer` now always calls `rune_core::render_used::mark_layer_isolation()` whenever it does not mark `mark_layer_effects()`.

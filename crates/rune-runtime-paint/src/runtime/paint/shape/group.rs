@@ -179,7 +179,7 @@ pub(super) fn begin_layer(
 
     if blur_px > 0.0 || blend.reads_backdrop() {
         rune_core::render_used::mark_layer_effects();
-    } else if !blend.is_normal() || isolated {
+    } else {
         rune_core::render_used::mark_layer_isolation();
     }
 

@@ -26,11 +26,11 @@ use std::process::Command;
 use rune::render::{Gpu, OFFSCREEN_FORMAT};
 use rune::{
     App, AppSpec, BackGestureHandler, Color, Cx, DragItem, El, Env, ErasedMenuItem, Key, KeyEvent,
-    MenuActionHandler, MenuItem, Mods, PasteContentHandler, PasteHandler, PointerLockHandler,
-    PopupMenu, Runtime, ScrollSpec, SecretEditLens, SecretInput, TextEdit, TextStyle, Tx, a11y,
-    col, el, row, text, text_input,
+    LottieAnimation, MenuActionHandler, MenuItem, Mods, PasteContentHandler, PasteHandler,
+    PointerLockHandler, PopupMenu, Runtime, ScrollSpec, SecretEditLens, SecretInput, Shape,
+    TextEdit, TextStyle, Tx, a11y, canvas, col, el, row, text, text_input,
 };
-use rune_render_fx::layers::layer_effects_registered;
+use rune_render_fx::layers::{layer_effects_registered, layer_shader_effects_registered};
 use rune_render_core::{Kind, Renderer};
 
 const CHILD_ENV: &str = "RUNE_LAYER_HOOK_CASE";
@@ -150,6 +150,85 @@ fn run_flat_case() {
         (0, 0),
         "flat col must emit no Kind::Layer records"
     );
+}
+
+fn run_flat_shape_canvas_case() {
+    let shape = Shape::new()
+        .rect([10.0, 10.0, 40.0, 40.0], Color::WHITE)
+        .rect([30.0, 30.0, 40.0, 40.0], Color::BLACK);
+    let mut rt = App::new(AppSpec::new(
+        "FlatShape",
+        (100.0, 100.0),
+        Shape::new,
+        |s: &Shape, _: &mut Cx<Shape>| {
+            el().size(100.0, 100.0).child(canvas(s.clone()).size(100.0, 100.0))
+        },
+    ))
+    .init(move || shape.clone())
+    .headless_runtime((100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(
+        !layer_effects_registered(),
+        "plain flat Shape without BeginGroup/BeginLayer must leave LAYER_EFFECTS_HOOK unregistered"
+    );
+    assert!(
+        !layer_shader_effects_registered(),
+        "plain flat Shape must leave LAYER_SHADER_EFFECTS_HOOK unregistered"
+    );
+    assert_eq!(layer_counts(rt.instances()), (0, 0));
+}
+
+fn run_lottie_fading_layer_case() {
+    let json = r#"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{
+        "ind":1,"ty":4,"ip":0,"op":30,
+        "ks":{"o":{"a":0,"k":30}},
+        "shapes":[
+          {"ty":"rc","p":{"a":0,"k":[35,35]},"s":{"a":0,"k":[40,40]},"r":{"a":0,"k":0}},
+          {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}},
+          {"ty":"rc","p":{"a":0,"k":[60,60]},"s":{"a":0,"k":[40,40]},"r":{"a":0,"k":0}},
+          {"ty":"fl","c":{"a":0,"k":[0,0,1,1]},"o":{"a":0,"k":100}}
+        ]
+      }]
+    }"#;
+    let shape = LottieAnimation::from_json_str(json)
+        .expect("parse fading Lottie")
+        .sample_shape(0.0);
+    let mut rt = App::new(AppSpec::new(
+        "LottieFade",
+        (100.0, 100.0),
+        Shape::new,
+        |s: &Shape, _: &mut Cx<Shape>| {
+            el().size(100.0, 100.0).child(canvas(s.clone()).size(100.0, 100.0))
+        },
+    ))
+    .init(move || shape.clone())
+    .headless_runtime((100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(
+        layer_effects_registered(),
+        "opacity-only Op::BeginGroup / Lottie fading layer must register LAYER_EFFECTS_HOOK"
+    );
+    assert!(
+        !layer_shader_effects_registered(),
+        "opacity-only Op::BeginGroup must register only isolation, not LAYER_SHADER_EFFECTS_HOOK"
+    );
+    let (opens, closes) = layer_counts(rt.instances());
+    assert_eq!((opens, closes), (1, 1), "fading layer must emit one balanced Kind::Layer pair");
+    let layer = rt
+        .instances()
+        .iter()
+        .find(|i| i.kind() == Some(Kind::Layer))
+        .expect("fading layer Kind::Layer record");
+    assert!(
+        (layer.fill[3] - 0.3).abs() < 1e-3,
+        "fading layer opacity must stay 0.3, got {}",
+        layer.fill[3]
+    );
+    let gpu = Gpu::test_headless();
+    let mut renderer = gpu.as_ref().map(|g| Renderer::new(&g.device, OFFSCREEN_FORMAT));
+    prepare_ui_if_gpu(gpu.as_ref(), renderer.as_mut(), &mut rt, (100, 100));
 }
 
 fn run_effect_case(name: &str, build: fn(El) -> El) {
@@ -532,6 +611,8 @@ fn run_child_case(case: &str) {
     );
     match case {
         "flat" => run_flat_case(),
+        "flat_shape_canvas" => run_flat_shape_canvas_case(),
+        "lottie_fading_layer" => run_lottie_fading_layer_case(),
         "effect_backdrop" => run_effect_case(case, |e| e.effect_backdrop(true)),
         "effect_bleed" => run_effect_case(case, |e| e.effect_bleed(4.0)),
         "effect_backdrop_bounded" => run_effect_case(case, |e| e.effect_backdrop_bounded(true)),
@@ -579,6 +660,8 @@ fn layer_effects_hook_isolation_matrix() {
 
     let scenario_cases = [
         "flat",
+        "flat_shape_canvas",
+        "lottie_fading_layer",
         "effect_backdrop",
         "effect_bleed",
         "effect_backdrop_bounded",
