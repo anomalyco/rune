@@ -330,14 +330,17 @@ impl TextSystem {
         &mut self,
         family: Family,
         font_px: f32,
+        scale: f32,
         weight: f32,
         italic: bool,
     ) -> Option<f32> {
         let font = self.primary_font(family, weight, italic)?;
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
         if crate::fonts::WEB_PLATFORM_TEXT || crate::fonts::platform_face::is_blob(font.face.blob().id()) {
-            return self.platform_mono_cell_px(family, font_px, weight, italic);
+            return self.platform_mono_cell_px(family, font_px, scale, weight, italic);
         }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+        let _ = scale;
         let face = FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
         let cmap = face.cmap().ok()?;
         let gid = ['0', ' ', 'M', 'A'].into_iter().find_map(|c| cmap.map(c).filter(|&g| g != GlyphId::NOTDEF))?;
@@ -351,6 +354,7 @@ impl TextSystem {
         &mut self,
         family: Family,
         font_px: f32,
+        scale: f32,
         weight: f32,
         italic: bool,
     ) -> Option<f32> {
@@ -366,7 +370,7 @@ impl TextSystem {
             _ => mono_list,
         };
         let css = crate::fonts::web_fallback::format_css_family_stack(&stack, true);
-        crate::fonts::platform_face::advance("0", font_px, weight, italic, &css)
+        crate::fonts::platform_face::advance("0", font_px, scale, weight, italic, &css)
     }
 
     /// Computes per-range `LetterSpacing` and centering-brush overrides so non-ASCII monospace
@@ -514,7 +518,7 @@ impl TextSystem {
                     let font_cell_px = match cell_cache.get(cell_key) {
                         Some(v) => v,
                         None => {
-                            let v = self.primary_mono_cell_px(mono_family, font_px, weight, italic);
+                            let v = self.primary_mono_cell_px(mono_family, font_px, scale, weight, italic);
                             cell_cache.insert(cell_key, v);
                             v
                         }

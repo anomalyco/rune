@@ -4,8 +4,8 @@ use crate::fonts::locale::GenericFamily;
 use super::{
     DEFAULT_WEB_MONO, DEFAULT_WEB_SANS, EmojiScopeStack, PLATFORM_FAMILY_NAME, PlatformFamilyScope,
     build_platform_family_scope, canvas_weight_for_run, format_canvas_font,
-    format_css_family_stack, normalize_cjk_canvas_weight, web_default_families,
-    web_slot_families,
+    format_css_family_stack, logical_size_and_dpr, normalize_cjk_canvas_weight, normalize_dpr,
+    web_default_families, web_slot_families,
 };
 
 #[test]
@@ -230,6 +230,7 @@ fn platform_face_borrowed_units_handle_hits_and_hash_collisions() {
         italic: false,
         rtl: false,
         lang: "en",
+        dpr_bits: 1.0_f32.to_bits(),
         generation: 1,
     };
     let id_base = units.id_of_borrowed(base);
@@ -244,6 +245,7 @@ fn platform_face_borrowed_units_handle_hits_and_hash_collisions() {
         UnitKey { italic: true, ..base },
         UnitKey { rtl: true, ..base },
         UnitKey { lang: "ja", ..base },
+        UnitKey { dpr_bits: 2.0_f32.to_bits(), ..base },
         UnitKey { generation: 2, ..base },
     ];
     for (idx, key) in variants.into_iter().enumerate() {
@@ -552,4 +554,31 @@ fn platform_family_scope_splits_graphemes_only_when_resolved_css_changes() {
     assert_eq!(split.split_grapheme_families(&text[sun_start..cross1_start], &[0]), None);
     let external = emoji_run.to_owned();
     assert_eq!(split.split_grapheme_families(&external, &graphemes), None);
+}
+
+#[test]
+fn logical_size_and_dpr_normalizes_scales_and_scope_preserves_dpr() {
+    assert_eq!(normalize_dpr(2.0), 2.0);
+    assert_eq!(normalize_dpr(1.25), 1.25);
+    assert_eq!(normalize_dpr(0.75), 0.75);
+    for bad in [0.0, -0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(normalize_dpr(bad), 1.0, "bad scale {bad:?}");
+    }
+
+    assert_eq!(logical_size_and_dpr(24.0, 2.0), (12.0, 2.0));
+    assert_eq!(logical_size_and_dpr(28.0, 2.0), (14.0, 2.0));
+    assert_eq!(logical_size_and_dpr(44.0, 2.0), (22.0, 2.0));
+    assert_eq!(logical_size_and_dpr(18.0, 1.5), (12.0, 1.5));
+    assert_eq!(logical_size_and_dpr(10.5, 0.75), (14.0, 0.75));
+    assert_eq!(logical_size_and_dpr(14.0, f32::NAN), (14.0, 1.0));
+    // Extreme scale that overflows or underflows `size / scale` falls back to 1.0.
+    assert_eq!(logical_size_and_dpr(14.0, f32::MIN_POSITIVE), (14.0, 1.0));
+    assert_eq!(logical_size_and_dpr(f32::MIN_POSITIVE, f32::MAX), (f32::MIN_POSITIVE, 1.0));
+
+    let scope = PlatformFamilyScope::new("Tools", "system-ui, sans-serif".to_owned(), Vec::new());
+    assert_eq!(scope.scale(), 1.0);
+    assert_eq!(scope.with_scale(2.0).scale(), 2.0);
+    let bad_scope = PlatformFamilyScope::new("Tools", "system-ui, sans-serif".to_owned(), Vec::new())
+        .with_scale(0.0);
+    assert_eq!(bad_scope.scale(), 1.0);
 }

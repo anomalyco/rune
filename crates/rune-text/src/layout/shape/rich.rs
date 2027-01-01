@@ -301,7 +301,7 @@ pub(super) fn run_build_pass(
         let mut shaped = crate::fonts::web_fallback::with_platform_family_scope_routed(
             ctx.text, ctx.sans, ctx.mono, ctx.mono_style, ctx.spec.spans,
             &ctx.scratch.resolved_styles.families, emoji_routed, sys.preferred_emoji,
-            ctx.selected_emoji_sans, ctx.selected_emoji_mono,
+            ctx.selected_emoji_sans, ctx.selected_emoji_mono, ctx.scale,
             || {
                 sys.engine_scratch.shape_analyzed_paragraph_with_recycled(
                     ctx.text, &default_span, override_spans, engine_boxes, true, sys.fonts, recycled,

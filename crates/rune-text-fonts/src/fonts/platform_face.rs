@@ -22,6 +22,7 @@ use crate::fonts::collection::FontCollection as Collection;
 
 use super::web_fallback::{
     DEFAULT_WEB_SANS, PLATFORM_FAMILY_NAME, PlatformFamilyScope, format_canvas_font,
+    logical_size_and_dpr,
 };
 #[cfg(test)]
 use super::width_cache::{CachedWidths, SCRATCH_CAP, UnitMode, UnitPlan, WidthSource};
@@ -43,8 +44,9 @@ extern "C" {
         lang: &str,
         spans: &[u32],
         ends: &[u32],
+        dpr: f64,
     ) -> Vec<f64>;
-    fn rasterize(font: &str, text: &str, rtl: bool, lang: &str, phase: f64) -> Vec<u8>;
+    fn rasterize(font: &str, text: &str, rtl: bool, lang: &str, phase: f64, dpr: f64) -> Vec<u8>;
     #[wasm_bindgen(js_name = rasterizeBatch)]
     fn rasterize_batch_js(
         font: &str,
@@ -53,6 +55,7 @@ extern "C" {
         texts: &str,
         text_ends: &[u32],
         phases: &[f64],
+        dpr: f64,
     ) -> Vec<u8>;
 }
 
@@ -101,15 +104,23 @@ pub fn is(font: &crate::fonts::blob::FontData) -> bool {
 }
 
 /// Measures the horizontal advance in device pixels of `text` using the browser's Canvas 2D
-/// font stack for `css_family`, without touching layout or glyph caches.
-pub fn advance(text: &str, size_px: f32, weight: f32, italic: bool, css_family: &str) -> Option<f32> {
+/// font stack for `css_family` at display `scale`, without touching layout or glyph caches.
+pub fn advance(
+    text: &str,
+    size_px: f32,
+    scale: f32,
+    weight: f32,
+    italic: bool,
+    css_family: &str,
+) -> Option<f32> {
     if text.is_empty() || !(size_px.is_finite() && size_px > 0.0) {
         return None;
     }
     let len_utf16 = u32::try_from(text.encode_utf16().count()).ok()?;
     let canvas_weight = super::web_fallback::canvas_weight_for_run(weight, text);
-    let font = format_canvas_font(size_px, canvas_weight, italic, css_family);
-    let widths = measure_run(&font, text, false, "", &[0, len_utf16, 1], &[len_utf16]);
+    let (logical_size, dpr) = logical_size_and_dpr(size_px, scale);
+    let font = format_canvas_font(logical_size, canvas_weight, italic, css_family);
+    let widths = measure_run(&font, text, false, "", &[0, len_utf16, 1], &[len_utf16], f64::from(dpr));
     let adv = *widths.first()? as f32;
     (adv.is_finite() && adv > 0.0).then_some(adv)
 }
@@ -127,7 +138,7 @@ pub fn shape_engine_run(
 ) -> Vec<(u32, f32, f32)> {
     let mut out = Vec::with_capacity(graphemes.len());
     shape(
-        &PlatformText { text: run_text, size, weight, italic, rtl, language, units, graphemes },
+        &PlatformText { text: run_text, size, scale: 1.0, weight, italic, rtl, language, units, graphemes },
         &mut out,
     );
     out.into_iter().map(|g| (g.id, g.advance, g.x_offset)).collect()
@@ -197,28 +208,32 @@ impl ShapeStore for ThreadLocalStore {
 /// `measureRun` JS call.
 fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     let lang = run.language.unwrap_or("");
-    let (family, chunks): (String, Option<Vec<(std::ops::Range<usize>, String)>>) =
+    let (scale, family, chunks): (f32, String, Option<Vec<(std::ops::Range<usize>, String)>>) =
         FAMILY_SCOPE.with_borrow(|scope| match scope.as_ref() {
             Some(s) => match s.split_grapheme_families(run.text, run.graphemes) {
                 Some(split) => (
+                    s.scale(),
                     String::new(),
                     Some(split.into_iter().map(|(r, f)| (r, f.to_owned())).collect()),
                 ),
-                None => (s.resolve(run.text).to_owned(), None),
+                None => (s.scale(), s.resolve(run.text).to_owned(), None),
             },
-            None => (DEFAULT_WEB_SANS.to_owned(), None),
+            None => (1.0, DEFAULT_WEB_SANS.to_owned(), None),
         });
+    let scaled_run = PlatformText { scale, ..*run };
     let current_gen = generation();
     let mut scratch_guard = ShapeScratchGuard::take();
     let scratch = scratch_guard.0.as_mut().expect("ShapeScratchGuard active");
     shape_with_families(
-        run,
+        &scaled_run,
         &family,
         chunks.as_deref(),
         current_gen,
         scratch,
         &mut ThreadLocalStore,
-        |font, text, spans, ends| measure_run(font, text, run.rtl, lang, spans, ends),
+        |font, text, spans, ends, dpr| {
+            measure_run(font, text, run.rtl, lang, spans, ends, f64::from(dpr))
+        },
         out,
     );
 }
@@ -230,29 +245,31 @@ pub fn image(glyph: u32, size: f32, phase: f32) -> Option<Image> {
         return None;
     }
     let unit = UNITS.with_borrow(|u| u.get(glyph).cloned())?;
-    let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
-    let bytes = rasterize(&font, &unit.text, unit.rtl, &unit.lang, f64::from(phase));
+    let (logical_size, dpr) = logical_size_and_dpr(size, f32::from_bits(unit.dpr_bits));
+    let font = format_canvas_font(logical_size, unit.weight, unit.italic, &unit.family);
+    let bytes = rasterize(&font, &unit.text, unit.rtl, &unit.lang, f64::from(phase), f64::from(dpr));
     let head = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let (w, h, left, top, color) = (head(0)?, head(1)?, head(2)?, head(3)?, head(4)? == 1);
     Some(Image { w: w as u32, h: h as u32, left, top, color, data: bytes[20..].to_vec() })
 }
 
 /// Batched rasterization of `(glyph, size, phase)` requests onto horizontal 2D canvas strips so
-/// contiguous misses sharing `(font, rtl, lang)` complete in a single `getImageData` readback.
+/// contiguous misses sharing `(font, rtl, lang, dpr)` complete in a single `getImageData` readback.
 pub fn rasterize_batch(reqs: &[(u32, f32, f32)]) -> Vec<Option<Image>> {
     let mut results: Vec<Option<Image>> = (0..reqs.len()).map(|_| None).collect();
     if reqs.is_empty() {
         return results;
     }
-    let resolved: Vec<Option<(String, Unit, f64)>> = UNITS.with_borrow(|u| {
+    let resolved: Vec<Option<(String, Unit, f64, f32)>> = UNITS.with_borrow(|u| {
         reqs.iter()
             .map(|&(glyph, size, phase)| {
                 if !(size.is_finite() && size > 0.0) {
                     return None;
                 }
                 let unit = u.get(glyph)?.clone();
-                let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
-                Some((font, unit, f64::from(phase)))
+                let (logical_size, dpr) = logical_size_and_dpr(size, f32::from_bits(unit.dpr_bits));
+                let font = format_canvas_font(logical_size, unit.weight, unit.italic, &unit.family);
+                Some((font, unit, f64::from(phase), dpr))
             })
             .collect()
     });
@@ -262,22 +279,24 @@ pub fn rasterize_batch(reqs: &[(u32, f32, f32)]) -> Vec<Option<Image>> {
     let mut indices: Vec<usize> = Vec::new();
     let mut pos = 0usize;
     while pos < resolved.len() {
-        let Some((font, first_unit, _)) = &resolved[pos] else {
+        let Some((font, first_unit, _, first_dpr)) = &resolved[pos] else {
             pos += 1;
             continue;
         };
         let rtl = first_unit.rtl;
         let lang = first_unit.lang.as_str();
+        let dpr = *first_dpr;
+        let dpr_bits = dpr.to_bits();
         joined.clear();
         text_ends.clear();
         phases.clear();
         indices.clear();
         let mut utf16 = 0u32;
         while pos < resolved.len() {
-            let Some((f, u, phase)) = &resolved[pos] else {
+            let Some((f, u, phase, u_dpr)) = &resolved[pos] else {
                 break;
             };
-            if f != font || u.rtl != rtl || u.lang != lang {
+            if f != font || u.rtl != rtl || u.lang != lang || u_dpr.to_bits() != dpr_bits {
                 break;
             }
             joined.push_str(&u.text);
@@ -287,7 +306,7 @@ pub fn rasterize_batch(reqs: &[(u32, f32, f32)]) -> Vec<Option<Image>> {
             indices.push(pos);
             pos += 1;
         }
-        let packed = rasterize_batch_js(font, rtl, lang, &joined, &text_ends, &phases);
+        let packed = rasterize_batch_js(font, rtl, lang, &joined, &text_ends, &phases, f64::from(dpr));
         let mut off = 0usize;
         for &slot in &indices {
             let Some(hdr) = packed.get(off..off + 20) else {

@@ -559,7 +559,7 @@ impl TextSystem {
         self.engine_scratch.shaper.clear_last_certified_ascii_table();
         let no_families: &[(std::ops::Range<usize>, FamilyStack)] = &[];
         let shaped = crate::fonts::web_fallback::with_platform_family_scope(
-            text, sans, &[], mono_style, &[], no_families,
+            text, sans, &[], mono_style, &[], no_families, scale,
             || {
                 let mode = AnalysisMode {
                     byte_order_ltr: byte_order,

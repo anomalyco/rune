@@ -12,7 +12,7 @@ use std::rc::Rc;
 use rune_core::fx::FxHashMap;
 
 use super::system_fonts::is_cjk;
-use super::web_fallback::{DEFAULT_WEB_SANS, canvas_weight_for_run};
+use super::web_fallback::{DEFAULT_WEB_SANS, canvas_weight_for_run, logical_size_and_dpr};
 
 /// The glyph that draws nothing: a unit's graphemes after the one carrying its image, or a space.
 pub(super) const BLANK: u32 = 1;
@@ -26,8 +26,9 @@ pub(super) const MAX_WIDTH_CACHE_PREFIXES: usize = 32_768;
 /// dominate the cache budget.
 pub(super) const MAX_SINGLE_CACHED_PREFIXES: usize = 1024;
 
+#[derive(Clone, Copy)]
 pub(super) struct PlatformText<'a> {
-    pub(super) text: &'a str, pub(super) size: f32, pub(super) weight: f32,
+    pub(super) text: &'a str, pub(super) size: f32, pub(super) scale: f32, pub(super) weight: f32,
     pub(super) italic: bool, pub(super) rtl: bool, pub(super) language: Option<&'a str>,
     pub(super) units: &'a [u32], pub(super) graphemes: &'a [u32],
 }
@@ -72,17 +73,21 @@ pub(super) fn collect_cacheable_prefixes(
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct FontKey {
-    pub(super) font: String,
-    pub(super) rtl: bool,
-    pub(super) lang: String,
+    pub(super) font: String, pub(super) rtl: bool, pub(super) lang: String, pub(super) dpr_bits: u32,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct FontKeyRef<'a> { pub(super) font: &'a str, pub(super) rtl: bool, pub(super) lang: &'a str }
+pub(super) struct FontKeyRef<'a> {
+    pub(super) font: &'a str, pub(super) rtl: bool, pub(super) lang: &'a str, pub(super) dpr_bits: u32,
+}
 pub(super) type WordBucket = HashMap<Box<str>, CachedWidths>;
 impl FontKeyRef<'_> {
-    fn matches(self, key: &FontKey) -> bool { key.rtl == self.rtl && key.font == self.font && key.lang == self.lang }
-    fn owned(self) -> FontKey { FontKey { font: self.font.to_owned(), rtl: self.rtl, lang: self.lang.to_owned() } }
+    fn matches(self, key: &FontKey) -> bool {
+        key.dpr_bits == self.dpr_bits && key.rtl == self.rtl && key.font == self.font && key.lang == self.lang
+    }
+    fn owned(self) -> FontKey {
+        FontKey { font: self.font.to_owned(), rtl: self.rtl, lang: self.lang.to_owned(), dpr_bits: self.dpr_bits }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,14 +147,15 @@ impl WidthCache {
 
     #[inline]
     pub(super) fn get_bucket(&self, font_key: FontKeyRef<'_>) -> Option<&WordBucket> {
-        let idx = self.font_index(font_key, self.hasher.hash_one((font_key.font, font_key.rtl, font_key.lang)))?;
+        let digest = self.hasher.hash_one((font_key.font, font_key.rtl, font_key.lang, font_key.dpr_bits));
+        let idx = self.font_index(font_key, digest)?;
         Some(&self.fonts[idx].1)
     }
 
     pub(super) fn insert(&mut self, font_key: FontKeyRef<'_>, text: &str, widths: CachedWidths) {
         let new_len = widths.len();
         if new_len == 0 || new_len > MAX_SINGLE_CACHED_PREFIXES { return; }
-        let digest = self.hasher.hash_one((font_key.font, font_key.rtl, font_key.lang));
+        let digest = self.hasher.hash_one((font_key.font, font_key.rtl, font_key.lang, font_key.dpr_bits));
         let mut idx = self.font_index(font_key, digest);
         if let Some(i) = idx && let Some(slot) = self.fonts[i].1.get_mut(text) {
             let next_prefixes = self.total_prefixes.saturating_sub(slot.len()).saturating_add(new_len);
@@ -174,16 +180,12 @@ impl WidthCache {
     }
 }
 
-/// What a glyph id draws: a unit of text in a style and browser CSS family stack.
+/// What a glyph id draws: a unit of text in a style, display scale, and browser CSS family stack.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Unit {
-    pub(super) text: String,
-    pub(super) family: String,
-    pub(super) weight: u16,
-    pub(super) italic: bool,
-    pub(super) rtl: bool,
-    pub(super) lang: String,
-    pub(super) generation: u32,
+    pub(super) text: String, pub(super) family: String, pub(super) weight: u16,
+    pub(super) italic: bool, pub(super) rtl: bool, pub(super) lang: String,
+    pub(super) dpr_bits: u32, pub(super) generation: u32,
 }
 
 /// Inline index bucket for hash-indexed tables (zero heap allocation without collisions).
@@ -212,19 +214,16 @@ impl Bucket {
 /// Borrowed lookup key matching [`Unit`] without allocating owned strings on warm hits.
 #[derive(Clone, Copy)]
 pub(super) struct UnitKey<'a> {
-    pub(super) text: &'a str,
-    pub(super) family: &'a str,
-    pub(super) weight: u16,
-    pub(super) italic: bool,
-    pub(super) rtl: bool,
-    pub(super) lang: &'a str,
-    pub(super) generation: u32,
+    pub(super) text: &'a str, pub(super) family: &'a str, pub(super) weight: u16,
+    pub(super) italic: bool, pub(super) rtl: bool, pub(super) lang: &'a str,
+    pub(super) dpr_bits: u32, pub(super) generation: u32,
 }
 
 impl UnitKey<'_> {
     #[inline]
     fn matches(self, unit: &Unit) -> bool {
-        unit.weight == self.weight
+        unit.dpr_bits == self.dpr_bits
+            && unit.weight == self.weight
             && unit.italic == self.italic
             && unit.rtl == self.rtl
             && unit.generation == self.generation
@@ -235,13 +234,9 @@ impl UnitKey<'_> {
 
     fn owned(self) -> Unit {
         Unit {
-            text: self.text.to_owned(),
-            family: self.family.to_owned(),
-            weight: self.weight,
-            italic: self.italic,
-            rtl: self.rtl,
-            lang: self.lang.to_owned(),
-            generation: self.generation,
+            text: self.text.to_owned(), family: self.family.to_owned(), weight: self.weight,
+            italic: self.italic, rtl: self.rtl, lang: self.lang.to_owned(),
+            dpr_bits: self.dpr_bits, generation: self.generation,
         }
     }
 }
@@ -262,7 +257,7 @@ impl Units {
 
     pub(super) fn id_of_borrowed(&mut self, key: UnitKey<'_>) -> u32 {
         let digest = self.hasher.hash_one((
-            key.text, key.family, key.weight, key.italic, key.rtl, key.lang, key.generation,
+            key.text, key.family, key.weight, key.italic, key.rtl, key.lang, key.dpr_bits, key.generation,
         ));
         self.id_of_with_digest(digest, key)
     }
@@ -535,7 +530,7 @@ pub(super) fn shape_with(
     current_gen: u32,
     scratch: &mut ShapeScratch,
     store: &mut impl ShapeStore,
-    measure: impl FnOnce(&str, &[u32], &[u32]) -> Vec<f64>,
+    measure: impl FnOnce(&str, &[u32], &[u32], f32) -> Vec<f64>,
     out: &mut Vec<PlatformGlyph>,
 ) {
     debug_assert!(run.graphemes.is_sorted() && run.units.is_sorted() && run.units.last().is_none_or(|&u| u as usize <= run.text.len()));
@@ -547,6 +542,8 @@ pub(super) fn shape_with(
         }
         return;
     }
+    let (logical_size, dpr) = logical_size_and_dpr(run.size, run.scale);
+    let dpr_bits = dpr.to_bits();
     let weight = canvas_weight_for_run(run.weight, run.text);
     let lang = run.language.unwrap_or("");
     let run_ascii = run.text.is_ascii();
@@ -554,13 +551,13 @@ pub(super) fn shape_with(
     // Run-local storage of cached hits so clearing `WIDTH_CACHE` at capacity during insertion
     // can never drop widths needed by this run, plus within-run deduplication of uncached units.
     scratch.clear();
-    write_canvas_font(&mut scratch.font_buf, run.size, weight, run.italic, family);
+    write_canvas_font(&mut scratch.font_buf, logical_size, weight, run.italic, family);
     scratch.plans.reserve(run.units.len());
 
     let mut cursor = Utf16Cursor { byte: 0, utf16: 0, ascii: run_ascii };
     store.with_cache(|cache| {
         cache.sync_generation(current_gen);
-        let bucket = cache.get_bucket(FontKeyRef { font: &scratch.font_buf, rtl: run.rtl, lang });
+        let bucket = cache.get_bucket(FontKeyRef { font: &scratch.font_buf, rtl: run.rtl, lang, dpr_bits });
         let mut g_cursor = 0usize;
         for (u, &start) in run.units.iter().enumerate() {
             let (start, end) = (start as usize, end_of(run.text, u + 1, run.units));
@@ -612,12 +609,12 @@ pub(super) fn shape_with(
     let measured = if scratch.prefix_ends.is_empty() {
         Vec::new()
     } else {
-        measure(&scratch.font_buf, &scratch.spans, &scratch.prefix_ends)
+        measure(&scratch.font_buf, &scratch.spans, &scratch.prefix_ends, dpr)
     };
 
     if !scratch.uncached.is_empty() {
         let mut tmp: Vec<f32> = Vec::new();
-        let font_key = FontKeyRef { font: &scratch.font_buf, rtl: run.rtl, lang };
+        let font_key = FontKeyRef { font: &scratch.font_buf, rtl: run.rtl, lang, dpr_bits };
         store.with_cache(|cache| {
             cache.sync_generation(current_gen);
             for &(start, end, base, count) in &scratch.uncached {
@@ -656,13 +653,7 @@ pub(super) fn shape_with(
     };
     let mut unit = |text: &str| {
         store.intern_unit(UnitKey {
-            text,
-            family,
-            weight,
-            italic: run.italic,
-            rtl: run.rtl,
-            lang,
-            generation: current_gen,
+            text, family, weight, italic: run.italic, rtl: run.rtl, lang, dpr_bits, generation: current_gen,
         })
     };
 
@@ -725,7 +716,7 @@ pub(super) fn shape_with_families(
     current_gen: u32,
     scratch: &mut ShapeScratch,
     store: &mut impl ShapeStore,
-    mut measure: impl FnMut(&str, &str, &[u32], &[u32]) -> Vec<f64>,
+    mut measure: impl FnMut(&str, &str, &[u32], &[u32], f32) -> Vec<f64>,
     out: &mut Vec<PlatformGlyph>,
 ) {
     let Some(chunks) = chunks else {
@@ -735,7 +726,7 @@ pub(super) fn shape_with_families(
             current_gen,
             scratch,
             store,
-            |font, spans, ends| measure(font, run.text, spans, ends),
+            |font, spans, ends, dpr| measure(font, run.text, spans, ends, dpr),
             out,
         );
         return;
@@ -766,14 +757,9 @@ pub(super) fn shape_with_families(
             sub_units.push(u - base);
         }
         let sub_run = PlatformText {
-            text: sub_text,
-            size: run.size,
-            weight: run.weight,
-            italic: run.italic,
-            rtl: run.rtl,
-            language: run.language,
-            units: &sub_units,
-            graphemes: &sub_graphemes,
+            text: sub_text, size: run.size, scale: run.scale, weight: run.weight,
+            italic: run.italic, rtl: run.rtl, language: run.language,
+            units: &sub_units, graphemes: &sub_graphemes,
         };
         shape_with(
             &sub_run,
@@ -781,7 +767,7 @@ pub(super) fn shape_with_families(
             current_gen,
             scratch,
             store,
-            |font, spans, ends| measure(font, sub_text, spans, ends),
+            |font, spans, ends, dpr| measure(font, sub_text, spans, ends, dpr),
             out,
         );
     }

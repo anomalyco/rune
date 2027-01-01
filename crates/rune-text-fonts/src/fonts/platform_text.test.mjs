@@ -784,3 +784,150 @@ test('rasterize and rasterizeBatch keep subpixel-AA monochrome text as alpha mas
         else delete globalThis.OffscreenCanvas;
     }
 });
+
+test('dpr scales canvas transform and converts logical CSS widths, bounds, and draw coords to device px', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const ops = [];
+    const canvas = { width: 16, height: 16 };
+    let transform = [1, 0, 0, 1, 0, 0];
+    let draws = [];
+    const ctx = {
+        canvas,
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        fillStyle: '',
+        setTransform(a, b, c, d, e, f) {
+            transform = [a, b, c, d, e, f];
+            ops.push({ op: 'setTransform', m: transform });
+        },
+        measureText(text) {
+            // Simulate a font whose CSS advance depends on logical font size (`12px` vs `24px`)
+            // and is returned in untransformed CSS px (per Canvas 2D spec).
+            const cssPerChar = this.font.includes('12px') ? 6.042 : 5.47;
+            const width = text.length * cssPerChar;
+            ops.push({ op: 'measure', font: this.font, m: transform, text });
+            return {
+                width,
+                actualBoundingBoxLeft: 0.5,
+                actualBoundingBoxRight: width + 0.5,
+                actualBoundingBoxAscent: 9.25,
+                actualBoundingBoxDescent: 2.25,
+            };
+        },
+        clearRect(x, y, w, h) {
+            ops.push({ op: 'clearRect', m: transform, x, y, w, h });
+            draws = [];
+        },
+        fillText(text, x, y) {
+            // Track both CSS args and transformed device-pixel pen position.
+            const devX = x * transform[0];
+            const devY = y * transform[3];
+            ops.push({ op: 'fillText', font: this.font, fillStyle: this.fillStyle, m: transform, text, x, y, devX, devY });
+            draws.push({ text, devX, devY, fillStyle: this.fillStyle });
+        },
+        getImageData(_x, _y, w, h) {
+            const data = new Uint8ClampedArray(w * h * 4);
+            for (const d of draws) {
+                const px = Math.max(0, Math.min(w - 1, Math.floor(d.devX)));
+                const off = px * 4;
+                if (d.text === '🔥') {
+                    data[off] = 255; data[off + 1] = 100; data[off + 2] = 0; data[off + 3] = 200;
+                } else {
+                    const ch = d.fillStyle === '#000' ? 0 : 255;
+                    data[off] = ch; data[off + 1] = ch; data[off + 2] = ch; data[off + 3] = 220;
+                }
+            }
+            return { data };
+        },
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+
+        const font12 = '440 12px system-ui, sans-serif';
+        // 1. Short word at dpr = 2 keeps 12px CSS font, sets 2x transform, and returns device px (60.42).
+        const w2x = measureRun(font12, 'Tools', false, 'en', new Uint32Array([0, 5, 5]), new Uint32Array([1, 2, 3, 4, 5]), 2);
+        assert.ok(Math.abs(w2x[4] - 60.42) < 1e-9);
+        assert.deepEqual(ops.find((o) => o.op === 'measure').m, [2, 0, 0, 2, 0, 0]);
+        assert.equal(ops.find((o) => o.op === 'measure').font, font12);
+
+        // 2. Switching dpr for identical `(font, rtl, lang)` updates transform and returns 1x width (30.21).
+        ops.length = 0;
+        const w1x = measureRun(font12, 'Tools', false, 'en', new Uint32Array([0, 5, 5]), new Uint32Array([1, 2, 3, 4, 5]), 1);
+        assert.ok(Math.abs(w1x[4] - 30.21) < 1e-9);
+        assert.deepEqual(ops.find((o) => o.op === 'measure').m, [1, 0, 0, 1, 0, 0]);
+
+        // 3. `measurePrefixes` and long-word (>64) `measureRun` scale by fractional dpr = 1.5.
+        const pref15 = measurePrefixes(font12, 'ab', false, 'en', new Uint32Array([1, 2]), 1.5);
+        assert.ok(Math.abs(pref15[1] - 2 * 6.042 * 1.5) < 1e-9);
+        const long70 = 'a'.repeat(70);
+        const ends70 = Uint32Array.from({ length: 70 }, (_, i) => i + 1);
+        const wLong = measureRun(font12, long70, false, 'en', new Uint32Array([0, 70, 70]), ends70, 1.5);
+        assert.ok(Math.abs(wLong[69] - 70 * 6.042 * 1.5) < 1e-9);
+
+        // 4. Invalid dpr values fall back cleanly to 1.
+        for (const bad of [0, -2, Number.NaN, Number.POSITIVE_INFINITY]) {
+            const wBad = measurePrefixes(font12, 'a', false, 'en', new Uint32Array([1]), bad);
+            assert.ok(Math.abs(wBad[0] - 6.042) < 1e-9);
+        }
+
+        // 5. `rasterize` at dpr = 2 scales ink bounds to device px, resizes + restores transform,
+        //    clears exact device rect at identity transform, and draws at CSS coords.
+        ops.length = 0;
+        const mask2x = rasterize(font12, 'T', false, 'en', 0.25, 2);
+        const mh = new DataView(mask2x.buffer);
+        const [mw, mhPx, mLeft, mTop, mColor] = [0, 4, 8, 12, 16].map((o) => mh.getInt32(o, true));
+        assert.equal(mColor, 0);
+        assert.equal(mLeft, Math.floor(0.25 - 0.5 * 2) - 1);
+        assert.equal(mw, (Math.ceil(0.25 + (6.042 + 0.5) * 2) + 1) - mLeft);
+        assert.equal(mTop, Math.ceil(9.25 * 2) + 1);
+        assert.equal(mhPx, mTop + Math.ceil(2.25 * 2) + 1);
+        const clr = ops.find((o) => o.op === 'clearRect');
+        assert.deepEqual(clr.m, [1, 0, 0, 1, 0, 0], 'clearRect runs at identity transform');
+        assert.deepEqual([clr.w, clr.h], [mw, mhPx]);
+        const draw = ops.find((o) => o.op === 'fillText');
+        assert.deepEqual(draw.m, [2, 0, 0, 2, 0, 0], 'fillText restores 2x transform after resize + clearRect');
+        assert.ok(Math.abs(draw.devX - (0.25 - mLeft)) < 1e-9);
+        assert.ok(Math.abs(draw.devY - mTop) < 1e-9);
+
+        // 6. `rasterizeBatch` at zoomed-out dpr = 0.75 clears exact device rect (not 0.75x) and
+        //    aligns both #fff strip and #000 suspect probe draws to exact device coordinates.
+        ops.length = 0;
+        const packed = rasterizeBatch(font12, false, 'en', 'T🔥', new Uint32Array([1, 3]), new Float64Array([0.5, 0.25]), 0.75);
+        const clears = ops.filter((o) => o.op === 'clearRect');
+        assert.equal(clears.length, 2, 'white strip + black suspect probe');
+        for (const c of clears) {
+            assert.deepEqual(c.m, [1, 0, 0, 1, 0, 0], 'zoomed-out clearRect must use identity transform');
+        }
+        const fills = ops.filter((o) => o.op === 'fillText');
+        assert.equal(fills.length, 3, '2 white draws + 1 black probe draw');
+        for (const f of fills) {
+            assert.deepEqual(f.m, [0.75, 0, 0, 0.75, 0, 0]);
+        }
+        const pv = new DataView(packed.buffer);
+        const w0 = pv.getInt32(0, true), h0 = pv.getInt32(4, true), l0 = pv.getInt32(8, true), t0 = pv.getInt32(12, true);
+        const off1 = 20 + w0 * h0;
+        const w1 = pv.getInt32(off1, true), h1 = pv.getInt32(off1 + 4, true), l1 = pv.getInt32(off1 + 8, true), t1 = pv.getInt32(off1 + 12, true);
+        assert.equal(pv.getInt32(16, true), 0);
+        assert.equal(pv.getInt32(off1 + 16, true), 1);
+        assert.ok(Math.abs(fills[0].devX - (0.5 - l0)) < 1e-9);
+        assert.ok(Math.abs(fills[0].devY - t0) < 1e-9);
+        assert.ok(Math.abs(fills[1].devX - (w0 + 0.25 - l1)) < 1e-9);
+        assert.ok(Math.abs(fills[1].devY - t1) < 1e-9);
+        assert.ok(Math.abs(fills[2].devX - (0.25 - l1)) < 1e-9);
+        assert.ok(Math.abs(fills[2].devY - t1) < 1e-9);
+        assert.equal(off1 + 20 + w1 * h1 * 4, packed.length);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});

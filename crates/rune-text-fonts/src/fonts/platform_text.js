@@ -26,13 +26,31 @@ function createCanvas2d() {
     return null;
 }
 
-function setup(font, rtl, lang) {
+function normalizeDpr(dpr) {
+    return Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+}
+
+function clearDeviceRect(c, scale, w, h) {
+    if (scale !== 1 && typeof c.setTransform === 'function') {
+        c.setTransform(1, 0, 0, 1, 0, 0);
+        c.clearRect(0, 0, w, h);
+        c.setTransform(scale, 0, 0, scale, 0, 0);
+    } else {
+        c.clearRect(0, 0, w, h);
+    }
+}
+
+function setup(font, rtl, lang, dpr = 1) {
     context ??= createCanvas2d();
     const c = context;
     if (!c) return null;
-    const state = `${font}|${rtl}|${lang}`;
+    const scale = normalizeDpr(dpr);
+    const state = `${font}|${rtl}|${lang}|${scale}`;
     if (state === last) return c;
     last = state;
+    if (typeof c.setTransform === 'function') {
+        c.setTransform(scale, 0, 0, scale, 0, 0);
+    }
     c.font = font;
     c.direction = rtl ? 'rtl' : 'ltr';
     if ('lang' in c) c.lang = lang || 'inherit';
@@ -48,11 +66,12 @@ export function _resetCanvasForTests() {
     last = '';
 }
 
-// The width of each prefix of `text` that ends at the UTF-16 offsets `ends`, in px.
-export function measurePrefixes(font, text, rtl, lang, ends) {
-    const c = setup(font, rtl, lang);
+// The width of each prefix of `text` that ends at the UTF-16 offsets `ends`, in device px.
+export function measurePrefixes(font, text, rtl, lang, ends, dpr = 1) {
+    const scale = normalizeDpr(dpr);
+    const c = setup(font, rtl, lang, scale);
     if (!c) return new Float64Array(ends.length);
-    return Float64Array.from(ends, (end) => c.measureText(text.slice(0, end)).width);
+    return Float64Array.from(ends, (end) => c.measureText(text.slice(0, end)).width * scale);
 }
 
 // Above this grapheme count per word, measure prefixes linearly (whole word + unique isolated
@@ -61,10 +80,12 @@ const LONG_WORD_PREFIX_LIMIT = 64;
 
 // Batched prefix measurements across all words/spaces of one run in a single JS call.
 // `spans` holds triples `[startUtf16, endUtf16, prefixCount]`; `ends` holds the UTF-16 prefix
-// lengths relative to each span's `startUtf16`.
-export function measureRun(font, text, rtl, lang, spans, ends) {
+// lengths relative to each span's `startUtf16`. `font` carries the logical CSS size; `dpr` scales
+// the canvas context and converts measured CSS advances back to device px.
+export function measureRun(font, text, rtl, lang, spans, ends, dpr = 1) {
     const out = new Float64Array(ends.length);
-    const c = setup(font, rtl, lang);
+    const scale = normalizeDpr(dpr);
+    const c = setup(font, rtl, lang, scale);
     if (!c || ends.length === 0) return out;
     let outIdx = 0;
     for (let s = 0; s + 2 < spans.length; s += 3) {
@@ -73,11 +94,11 @@ export function measureRun(font, text, rtl, lang, spans, ends) {
         if (count <= 0) continue;
         if (count <= LONG_WORD_PREFIX_LIMIT) {
             for (let k = 0; k < count; k++, outIdx++) {
-                out[outIdx] = c.measureText(text.slice(start, start + ends[outIdx])).width;
+                out[outIdx] = c.measureText(text.slice(start, start + ends[outIdx])).width * scale;
             }
             continue;
         }
-        const rawFull = c.measureText(text.slice(start, start + ends[outIdx + count - 1])).width;
+        const rawFull = c.measureText(text.slice(start, start + ends[outIdx + count - 1])).width * scale;
         const full = Number.isFinite(rawFull) && rawFull > 0 ? rawFull : 0;
         if (full === 0) {
             outIdx += count;
@@ -180,18 +201,20 @@ function confirmsColorGlyph(white, whiteStride, whiteGx, black, blackStride, bla
     return false;
 }
 
-// `text` drawn with its pen at x = `phase` (0 to 1 px) on the baseline: a 20-byte header of
+// `text` drawn with its pen at x = `phase` (0 to 1 device px) on the baseline: a 20-byte header of
 // little-endian i32s (width, height, left of the pen, top above the baseline, 1 for a colour
 // image) and the pixels, one coverage byte each, or premultiplied RGBA for a colour image
-// (emoji). Empty when nothing is drawn.
-export function rasterize(font, text, rtl, lang, phase) {
-    const c = setup(font, rtl, lang);
+// (emoji). Empty when nothing is drawn. `font` carries the logical CSS size; `dpr` scales the
+// canvas context and converts CSS ink bounds back to device px.
+export function rasterize(font, text, rtl, lang, phase, dpr = 1) {
+    const scale = normalizeDpr(dpr);
+    const c = setup(font, rtl, lang, scale);
     if (!c) return new Uint8Array(0);
     const m = c.measureText(text);
-    const left = Math.floor(phase - m.actualBoundingBoxLeft) - 1;
-    const right = Math.ceil(phase + m.actualBoundingBoxRight) + 1;
-    const top = Math.ceil(m.actualBoundingBoxAscent) + 1;
-    const bottom = Math.ceil(m.actualBoundingBoxDescent) + 1;
+    const left = Math.floor(phase - m.actualBoundingBoxLeft * scale) - 1;
+    const right = Math.ceil(phase + m.actualBoundingBoxRight * scale) + 1;
+    const top = Math.ceil(m.actualBoundingBoxAscent * scale) + 1;
+    const bottom = Math.ceil(m.actualBoundingBoxDescent * scale) + 1;
     const w = right - left, h = top + bottom;
     if (!(w > 2 && h > 2) || w > 4096 || h > 4096) return new Uint8Array(0);
     const canvas = c.canvas;
@@ -200,20 +223,22 @@ export function rasterize(font, text, rtl, lang, phase) {
         canvas.height = Math.max(canvas.height, h);
         // A resized canvas forgets its state.
         last = '';
-        setup(font, rtl, lang);
+        setup(font, rtl, lang, scale);
     }
-    c.clearRect(0, 0, w, h);
+    const drawX = (phase - left) / scale;
+    const drawY = top / scale;
+    clearDeviceRect(c, scale, w, h);
     c.fillStyle = '#fff';
-    c.fillText(text, phase - left, top);
+    c.fillText(text, drawX, drawY);
     const rgba = c.getImageData(0, 0, w, h).data;
     const stride = w * 4;
     const state = scanWhitePass(rgba, stride, 0, w, h);
     if (state === GLYPH_EMPTY) return new Uint8Array(0);
     let color = false;
     if (state === GLYPH_SUSPECT) {
-        c.clearRect(0, 0, w, h);
+        clearDeviceRect(c, scale, w, h);
         c.fillStyle = '#000';
-        c.fillText(text, phase - left, top);
+        c.fillText(text, drawX, drawY);
         const black = c.getImageData(0, 0, w, h).data;
         color = confirmsColorGlyph(rgba, stride, 0, black, stride, 0, w, h);
     }
@@ -234,14 +259,15 @@ export function rasterize(font, text, rtl, lang, phase) {
     return out;
 }
 
-// Batched fallback glyph rasterizer: packs queued glyphs sharing `(font, rtl, lang)` onto
+// Batched fallback glyph rasterizer: packs queued glyphs sharing `(font, rtl, lang, dpr)` onto
 // horizontal canvas strips (up to `STRIP_MAX_W` px wide) so an entire strip completes in one
 // `getImageData` readback. Returns concatenated records (one per input): 20-byte LE i32 header
 // `[w, h, left, top, color]` followed by `0` (empty), `w*h` (alpha), or `w*h*4` (premul RGBA) bytes.
-export function rasterizeBatch(font, rtl, lang, texts, textEnds, phases) {
+export function rasterizeBatch(font, rtl, lang, texts, textEnds, phases, dpr = 1) {
     const count = textEnds.length;
     if (count === 0) return new Uint8Array(0);
-    const c = setup(font, rtl, lang);
+    const scale = normalizeDpr(dpr);
+    const c = setup(font, rtl, lang, scale);
     if (!c) return new Uint8Array(count * 20);
 
     const items = new Array(count);
@@ -252,10 +278,10 @@ export function rasterizeBatch(font, rtl, lang, texts, textEnds, phases) {
         prevEnd = end;
         const phase = phases[i] ?? 0;
         const m = c.measureText(slice);
-        const left = Math.floor(phase - m.actualBoundingBoxLeft) - 1;
-        const right = Math.ceil(phase + m.actualBoundingBoxRight) + 1;
-        const top = Math.ceil(m.actualBoundingBoxAscent) + 1;
-        const bottom = Math.ceil(m.actualBoundingBoxDescent) + 1;
+        const left = Math.floor(phase - m.actualBoundingBoxLeft * scale) - 1;
+        const right = Math.ceil(phase + m.actualBoundingBoxRight * scale) + 1;
+        const top = Math.ceil(m.actualBoundingBoxAscent * scale) + 1;
+        const bottom = Math.ceil(m.actualBoundingBoxDescent * scale) + 1;
         const w = right - left, h = top + bottom;
         const valid = (w > 2 && h > 2) && w <= 4096 && h <= 4096;
         items[i] = { slice, phase, left, top, w: valid ? w : 0, h: valid ? h : 0, gx: 0, bx: 0, color: false, data: null };
@@ -308,15 +334,15 @@ export function rasterizeBatch(font, rtl, lang, texts, textEnds, phases) {
             canvas.width = Math.max(canvas.width, maxStripW);
             canvas.height = Math.max(canvas.height, maxStripH);
             last = '';
-            setup(font, rtl, lang);
+            setup(font, rtl, lang, scale);
         }
         for (let s = 0; s < strips.length; s++) {
             const strip = strips[s];
-            c.clearRect(0, 0, strip.w, strip.h);
+            clearDeviceRect(c, scale, strip.w, strip.h);
             c.fillStyle = '#fff';
             for (let k = 0; k < strip.items.length; k++) {
                 const it = strip.items[k];
-                c.fillText(it.slice, it.gx + it.phase - it.left, it.top);
+                c.fillText(it.slice, (it.gx + it.phase - it.left) / scale, it.top / scale);
             }
             const rgba = c.getImageData(0, 0, strip.w, strip.h).data;
             const stride = strip.w * 4;
@@ -338,11 +364,11 @@ export function rasterizeBatch(font, rtl, lang, texts, textEnds, phases) {
                 }
             }
             if (suspects.length > 0) {
-                c.clearRect(0, 0, probeW, probeH);
+                clearDeviceRect(c, scale, probeW, probeH);
                 c.fillStyle = '#000';
                 for (let k = 0; k < suspects.length; k++) {
                     const it = suspects[k];
-                    c.fillText(it.slice, it.bx + it.phase - it.left, it.top);
+                    c.fillText(it.slice, (it.bx + it.phase - it.left) / scale, it.top / scale);
                 }
                 const black = c.getImageData(0, 0, probeW, probeH).data;
                 const blackStride = probeW * 4;

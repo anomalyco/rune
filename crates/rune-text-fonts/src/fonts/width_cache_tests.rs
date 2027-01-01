@@ -1,13 +1,15 @@
 use super::super::web_fallback::format_canvas_font;
 use super::*;
 
+const DPR1: u32 = 1.0_f32.to_bits();
+
 fn key(font: &str, rtl: bool, lang: &str) -> FontKey {
-    FontKey { font: font.to_owned(), rtl, lang: lang.to_owned() }
+    FontKey { font: font.to_owned(), rtl, lang: lang.to_owned(), dpr_bits: DPR1 }
 }
 
 impl FontKey {
     fn as_key(&self) -> FontKeyRef<'_> {
-        FontKeyRef { font: &self.font, rtl: self.rtl, lang: &self.lang }
+        FontKeyRef { font: &self.font, rtl: self.rtl, lang: &self.lang, dpr_bits: self.dpr_bits }
     }
 }
 
@@ -62,6 +64,7 @@ fn shape_run(
     let run = PlatformText {
         text,
         size: 16.0,
+        scale: 1.0,
         weight: 400.0,
         italic: false,
         rtl,
@@ -79,7 +82,7 @@ fn shape_run(
         0,
         scratch,
         &mut store,
-        |_font, spans, ends| {
+        |_font, spans, ends, _dpr| {
             measure_calls += 1;
             let mut widths = Vec::with_capacity(ends.len());
             let mut idx = 0usize;
@@ -614,6 +617,7 @@ fn shape_with_families_splits_merged_platform_run_across_css_boundaries() {
     let run = PlatformText {
         text,
         size: 16.0,
+        scale: 1.0,
         weight: 400.0,
         italic: false,
         rtl: false,
@@ -634,7 +638,7 @@ fn shape_with_families_splits_merged_platform_run_across_css_boundaries() {
         0,
         &mut scratch,
         &mut store,
-        |font, sub_text, _spans, ends| {
+        |font, sub_text, _spans, ends, _dpr| {
             calls.push((font.to_owned(), sub_text.to_owned()));
             let w = if font.contains("\"SpanColor\"") {
                 24.0
@@ -683,6 +687,7 @@ fn shape_with_snaps_fractional_cjk_weights_for_measure_and_raster_key() {
         let run = PlatformText {
             text,
             size: 16.0,
+            scale: 1.0,
             weight,
             italic: false,
             rtl: false,
@@ -699,7 +704,7 @@ fn shape_with_snaps_fractional_cjk_weights_for_measure_and_raster_key() {
             0,
             &mut scratch,
             &mut store,
-            |font, _spans, ends| {
+            |font, _spans, ends, _dpr| {
                 measured_font = Some(font.to_owned());
                 vec![16.0; ends.len()]
             },
@@ -727,6 +732,7 @@ fn shape_with_snaps_fractional_cjk_weights_for_measure_and_raster_key() {
     let run = PlatformText {
         text: "中文",
         size: 16.0,
+        scale: 1.0,
         weight: 400.0,
         italic: false,
         rtl: false,
@@ -741,7 +747,7 @@ fn shape_with_snaps_fractional_cjk_weights_for_measure_and_raster_key() {
         0,
         &mut scratch,
         &mut store,
-        |_font, _spans, ends| {
+        |_font, _spans, ends, _dpr| {
             remeasured = true;
             vec![16.0; ends.len()]
         },
@@ -800,7 +806,7 @@ fn font_key_buckets_isolate_distinct_keys_and_digest_collisions() {
     let kd = key("400 16px sans-serif", false, "fr");
 
     // Seed a synthetic outer-digest collision pointing `digest(kb)` at `ka`.
-    let digest_b = cache.hasher.hash_one((kb.font.as_str(), kb.rtl, kb.lang.as_str()));
+    let digest_b = cache.hasher.hash_one((kb.font.as_str(), kb.rtl, kb.lang.as_str(), kb.dpr_bits));
     let mut bucket_a = WordBucket::new();
     bucket_a.insert(Box::from("a"), CachedWidths::Single(5.0));
     cache.fonts.push((ka, bucket_a));
@@ -894,10 +900,10 @@ fn ascii_fast_path_and_monotonic_cursor_handle_edges() {
     scratch.font_buf.reserve(SCRATCH_CAP);
     let (buf_ptr, buf_cap) = (scratch.font_buf.as_ptr(), scratch.font_buf.capacity());
     let font_ptr = cache.fonts[0].0.font.as_ptr();
-    let run = PlatformText { text: "AV To", size: 16.0, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: &[0, 2, 2], graphemes: &[0, 1, 2, 3, 4] };
+    let run = PlatformText { text: "AV To", size: 16.0, scale: 1.0, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: &[0, 2, 2], graphemes: &[0, 1, 2, 3, 4] };
     let mut out = Vec::new();
     let mut store = DirectStore { cache: &mut cache, units: &mut units };
-    shape_with(&run, "sans-serif", 0, &mut scratch, &mut store, |_, _, _| panic!("expected cache hit"), &mut out);
+    shape_with(&run, "sans-serif", 0, &mut scratch, &mut store, |_, _, _, _| panic!("expected cache hit"), &mut out);
     assert_eq!((scratch.font_buf.as_ptr(), scratch.font_buf.capacity()), (buf_ptr, buf_cap));
     assert_eq!(cache.fonts[0].0.font.as_ptr(), font_ptr);
     assert_eq!(out, dup_glyphs);
@@ -921,27 +927,68 @@ fn non_positive_and_non_finite_sizes_emit_zero_advance_blanks_without_measuring(
 
     for size in [0.0_f32, -0.0, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         for &(text, unit_starts, graphemes, expected_len) in cases {
-            let run = PlatformText { text, size, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: unit_starts, graphemes };
+            let run = PlatformText { text, size, scale: 1.0, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: unit_starts, graphemes };
             let mut out = Vec::new();
             let mut store = DirectStore { cache: &mut cache, units: &mut units };
-            shape_with(&run, "ui-monospace, monospace", 0, &mut scratch, &mut store, |font, _, _| panic!("size {size:?} must not measure (got font {font:?})"), &mut out);
+            shape_with(&run, "ui-monospace, monospace", 0, &mut scratch, &mut store, |font, _, _, _| panic!("size {size:?} must not measure (got font {font:?})"), &mut out);
             assert_eq!(out, vec![blank; expected_len], "size={size:?} text={text:?}");
         }
     }
 
     // Multi-chunk `shape_with_families` at size 0 also emits zero-advance blanks without measuring.
-    let run = PlatformText { text: "ab", size: 0.0, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: &[0], graphemes: &[0, 1] };
+    let run = PlatformText { text: "ab", size: 0.0, scale: 1.0, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: &[0], graphemes: &[0, 1] };
     let chunks = [(0..1, "sans-serif".to_owned()), (1..2, "ui-monospace, monospace".to_owned())];
     let (mut out, mut store) = (Vec::new(), DirectStore { cache: &mut cache, units: &mut units });
-    shape_with_families(&run, "sans-serif", Some(&chunks), 0, &mut scratch, &mut store, |font, _, _, _| panic!("size-0 chunk must not measure (got font {font:?})"), &mut out);
+    shape_with_families(&run, "sans-serif", Some(&chunks), 0, &mut scratch, &mut store, |font, _, _, _, _| panic!("size-0 chunk must not measure (got font {font:?})"), &mut out);
     assert_eq!(out, vec![blank, blank]);
     assert_eq!((cache.entries, cache.total_prefixes, units.len()), (0, 0, 0));
 
     // Positive sizes keep measuring and caching normally.
-    let pos_run = PlatformText { text: pad, size: 14.0, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: &[0], graphemes: &pad_graphemes };
+    let pos_run = PlatformText { text: pad, size: 14.0, scale: 1.0, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: &[0], graphemes: &pad_graphemes };
     let (mut measured_font, mut pos_out) = (None, Vec::new());
     let mut store = DirectStore { cache: &mut cache, units: &mut units };
-    shape_with(&pos_run, "ui-monospace, monospace", 0, &mut scratch, &mut store, |font, _, ends| { measured_font = Some(font.to_owned()); vec![2.1; ends.len()] }, &mut pos_out);
+    shape_with(&pos_run, "ui-monospace, monospace", 0, &mut scratch, &mut store, |font, _, ends, _| { measured_font = Some(font.to_owned()); vec![2.1; ends.len()] }, &mut pos_out);
     assert_eq!(measured_font.as_deref(), Some("400 14px ui-monospace, monospace"));
     assert_eq!(pos_out, vec![PlatformGlyph { id: BLANK, advance: 2.1, x_offset: 0.0 }; 2]);
+}
+
+#[test]
+fn shape_uses_logical_font_size_and_isolates_width_and_unit_caches_by_dpr() {
+    let (mut cache, mut units, mut scratch) = (WidthCache::default(), Units::default(), ShapeScratch::default());
+    let graphemes = [0u32, 1, 2, 3, 4];
+    let shape_at = |size: f32, scale: f32, w: fn(usize) -> f64, cache: &mut WidthCache, units: &mut Units, scratch: &mut ShapeScratch| {
+        let run = PlatformText { text: "Tools", size, scale, weight: 440.0, italic: false, rtl: false, language: Some("en"), units: &[0], graphemes: &graphemes };
+        let (mut seen, mut out, mut store) = (None, Vec::new(), DirectStore { cache, units });
+        shape_with(&run, "system-ui, sans-serif", 0, scratch, &mut store, |font, _, ends, dpr| { seen = Some((font.to_owned(), dpr)); (0..ends.len()).map(w).collect() }, &mut out);
+        (seen, out)
+    };
+
+    // 12px logical at 2x (24 device px): formats 12px with dpr = 2.0, distinct from 1x caches.
+    let (seen_2x, out_2x) = shape_at(24.0, 2.0, |i| (i + 1) as f64 * 12.084, &mut cache, &mut units, &mut scratch);
+    assert_eq!(seen_2x, Some(("440 12px system-ui, sans-serif".to_owned(), 2.0)));
+    assert_eq!(units.get(out_2x[0].id).unwrap().dpr_bits, 2.0_f32.to_bits());
+
+    // 12px logical at 1x: same CSS font string, different dpr -> must not reuse 2x widths or unit IDs.
+    let (seen_1x_12, out_1x_12) = shape_at(12.0, 1.0, |i| (i + 1) as f64 * 6.042, &mut cache, &mut units, &mut scratch);
+    assert_eq!(seen_1x_12, Some(("440 12px system-ui, sans-serif".to_owned(), 1.0)));
+    assert_ne!(out_2x[0].id, out_1x_12[0].id);
+    assert!((out_2x.iter().map(|g| g.advance).sum::<f32>() - 60.42).abs() < 1e-3);
+    assert!((out_1x_12.iter().map(|g| g.advance).sum::<f32>() - 30.21).abs() < 1e-3);
+
+    // 24px logical at 1x (24 device px): same device size as 12px@2x, different logical font & dpr -> distinct unit IDs.
+    let (seen_1x_24, out_1x_24) = shape_at(24.0, 1.0, |i| (i + 1) as f64 * 10.94, &mut cache, &mut units, &mut scratch);
+    assert_eq!(seen_1x_24, Some(("440 24px system-ui, sans-serif".to_owned(), 1.0)));
+    assert_ne!(out_2x[0].id, out_1x_24[0].id);
+    assert_eq!(out_1x_12[0].id, out_1x_24[0].id, "same dpr shares interned unit across font sizes");
+
+    // Warm 12px@2x hits the cache without re-measuring.
+    let (seen_warm, out_warm) = shape_at(24.0, 2.0, |_| panic!("expected 2x cache hit"), &mut cache, &mut units, &mut scratch);
+    assert_eq!((seen_warm, out_warm), (None, out_2x));
+
+    // Multi-chunk `shape_with_families` forwards `scale` to every split chunk.
+    let run = PlatformText { text: "ab", size: 28.0, scale: 2.0, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: &[0], graphemes: &[0, 1] };
+    let chunks = [(0..1, "system-ui, sans-serif".to_owned()), (1..2, "ui-monospace, monospace".to_owned())];
+    let (mut seen_chunks, mut out, mut store) = (Vec::new(), Vec::new(), DirectStore { cache: &mut cache, units: &mut units });
+    shape_with_families(&run, "system-ui, sans-serif", Some(&chunks), 0, &mut scratch, &mut store, |font, _, _, ends, dpr| { seen_chunks.push((font.to_owned(), dpr)); vec![14.0; ends.len()] }, &mut out);
+    assert_eq!(seen_chunks, vec![("400 14px system-ui, sans-serif".to_owned(), 2.0), ("400 14px ui-monospace, monospace".to_owned(), 2.0)]);
 }

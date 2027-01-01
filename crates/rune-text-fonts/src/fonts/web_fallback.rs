@@ -187,6 +187,27 @@ pub(crate) fn canvas_weight_for_run(weight: f32, text: &str) -> u16 {
     if !text.is_ascii() && text.chars().any(is_cjk) { normalize_cjk_canvas_weight(w) } else { w }
 }
 
+/// Canonicalizes a display scale factor (`devicePixelRatio`) for Canvas 2D measurement and
+/// rasterization: finite positive values pass through unchanged; non-finite or non-positive values
+/// fall back to `1.0`.
+#[inline]
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
+pub(crate) fn normalize_dpr(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+/// Splits a device-pixel font size and display scale (`devicePixelRatio`) into the logical CSS
+/// font size (`device_size / dpr`) and canonical `dpr` passed to Canvas 2D. Falls back to
+/// `(device_size, 1.0)` when `scale` is invalid or `device_size / scale` is not finite and
+/// positive.
+#[inline]
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
+pub(crate) fn logical_size_and_dpr(device_size: f32, scale: f32) -> (f32, f32) {
+    let dpr = normalize_dpr(scale);
+    let logical = device_size / dpr;
+    if logical.is_finite() && logical > 0.0 { (logical, dpr) } else { (device_size, 1.0) }
+}
+
 /// Formats a CSS `font` shorthand string for Canvas 2D (`OffscreenCanvas` / `HTMLCanvasElement`).
 #[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub fn format_canvas_font(size_px: f32, weight: u16, italic: bool, css_family: &str) -> String {
@@ -253,11 +274,12 @@ fn css_keyword_name(name: &str) -> Option<&'static str> {
 }
 
 /// Active text-layout family context mapping subslice byte offsets of the layout's source string
-/// to their resolved browser CSS `font-family` stack.
+/// to their resolved browser CSS `font-family` stack and display scale (`devicePixelRatio`).
 #[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub struct PlatformFamilyScope {
     text_ptr: usize,
     text_len: usize,
+    scale: f32,
     default_css: String,
     overrides: Vec<(Range<usize>, String)>,
 }
@@ -272,9 +294,21 @@ impl PlatformFamilyScope {
         Self {
             text_ptr: text.as_ptr().addr(),
             text_len: text.len(),
+            scale: 1.0,
             default_css,
             overrides,
         }
+    }
+
+    #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = normalize_dpr(scale);
+        self
+    }
+
+    #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
+    pub fn scale(&self) -> f32 {
+        self.scale
     }
 
     fn run_byte_offset(&self, run_text: &str) -> Option<usize> {
@@ -473,7 +507,8 @@ pub fn build_platform_family_scope<'a, S: AsRef<[FontFamilyName<'static>]>>(
 }
 
 /// Runs `f` with the resolved browser CSS family scope installed on `wasm32` (`web-browser`),
-/// including `Route::Emoji` overrides constructed by [`build_platform_family_scope`].
+/// including `Route::Emoji` overrides constructed by [`build_platform_family_scope`] and the
+/// layout's display `scale` (`devicePixelRatio`).
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), allow(unused_variables))]
 pub fn with_platform_family_scope_routed<'a, R, S: AsRef<[FontFamilyName<'static>]>>(
@@ -487,6 +522,7 @@ pub fn with_platform_family_scope_routed<'a, R, S: AsRef<[FontFamilyName<'static
     preferred_emoji: Option<&str>,
     selected_emoji_sans: &[String],
     selected_emoji_mono: &[String],
+    scale: f32,
     f: impl FnOnce() -> R,
 ) -> R {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
@@ -502,7 +538,8 @@ pub fn with_platform_family_scope_routed<'a, R, S: AsRef<[FontFamilyName<'static
             preferred_emoji,
             selected_emoji_sans,
             selected_emoji_mono,
-        );
+        )
+        .with_scale(scale);
         crate::fonts::platform_face::with_family_scope(scope, f)
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
@@ -511,7 +548,8 @@ pub fn with_platform_family_scope_routed<'a, R, S: AsRef<[FontFamilyName<'static
     }
 }
 
-/// Runs `f` with the resolved browser CSS family scope installed on `wasm32` (`web-browser`).
+/// Runs `f` with the resolved browser CSS family scope and display `scale` installed on `wasm32`
+/// (`web-browser`).
 #[allow(clippy::too_many_arguments)]
 pub fn with_platform_family_scope<R, S: AsRef<[FontFamilyName<'static>]>>(
     text: &str,
@@ -520,6 +558,7 @@ pub fn with_platform_family_scope<R, S: AsRef<[FontFamilyName<'static>]>>(
     mono_style: bool,
     spans: &[rune_text_types::Span],
     span_families: &[(Range<usize>, S)],
+    scale: f32,
     f: impl FnOnce() -> R,
 ) -> R {
     with_platform_family_scope_routed(
@@ -533,6 +572,7 @@ pub fn with_platform_family_scope<R, S: AsRef<[FontFamilyName<'static>]>>(
         None,
         &[],
         &[],
+        scale,
         f,
     )
 }
