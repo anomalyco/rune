@@ -240,6 +240,15 @@ impl Win32EventInbox {
             .try_borrow()
             .is_ok_and(|live| !live.is_empty())
         {
+            if matches!(event, Win32Event::ParentMoved)
+                && self
+                    .events
+                    .try_borrow()
+                    .is_ok_and(|q| matches!(q.back(), Some(Win32Event::ParentMoved)))
+            {
+                self.wake();
+                return;
+            }
             self.push_and_wake(event);
         }
     }

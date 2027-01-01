@@ -13,6 +13,7 @@
 //!   click, and parent move/minimize/deactivate/close teardown parity with Wayland.
 
 #[doc(hidden)] pub mod drop_target;
+#[doc(hidden)] pub mod events;
 #[doc(hidden)] pub mod geometry;
 #[doc(hidden)] pub mod input;
 #[doc(hidden)] pub mod machine;
@@ -28,7 +29,7 @@ use crate::WindowHandle;
 use crate::machine::Effects;
 use crate::platform::win32::{dark_mode, hwnd as window_hwnd};
 use crate::popup::{
-    BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupAnchorRect, PopupBackend,
+    BackendEvent, BackendOpenRequest, PopupAnchorRect, PopupBackend,
     PopupFallbackReason, PopupId,
     PopupInputKind, PopupPlacement, PresentOutcome, sanitize_scale_factor,
 };
@@ -58,6 +59,7 @@ use self::window::{
     #[doc(hidden)] pub state: Win32PopupState,
     #[doc(hidden)] pub hwnd: HWND,
     #[doc(hidden)] pub parent_popup: Option<PopupId>,
+    #[doc(hidden)] pub placement: PopupPlacement,
     #[doc(hidden)] pub translucent: bool,
     #[doc(hidden)] pub requested_shadow_insets: f32,
     #[doc(hidden)] pub effective_shadow_insets: f32,
@@ -513,6 +515,7 @@ impl PopupBackend for Win32PopupBackend {
                 state,
                 hwnd,
                 parent_popup: req.parent_popup,
+                placement: *req.placement,
                 translucent,
                 requested_shadow_insets,
                 effective_shadow_insets,
@@ -600,6 +603,7 @@ impl PopupBackend for Win32PopupBackend {
             .popups
             .get_mut(&id)
             .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+        entry.placement = *placement;
         entry.effective_shadow_insets = effective_bleed;
         entry.window_data.set_scale(resolved.scale_factor);
         let effects = step_lifecycle(
@@ -694,77 +698,7 @@ impl PopupBackend for Win32PopupBackend {
     }
 
     fn drain_events(&mut self) -> Vec<BackendEvent> {
-        let raw = self.inbox.drain();
-        let mut out = Vec::with_capacity(raw.len());
-        for ev in raw {
-            let mapped = match ev {
-                Win32Event::Configured { id, serial, rect } => {
-                    BackendEvent::Configured { id, serial, rect }
-                }
-                Win32Event::Repositioned { id, token } => BackendEvent::Repositioned { id, token },
-                Win32Event::PreferredScale { id, scale_factor } => {
-                    BackendEvent::PreferredFractionalScale { id, scale_factor }
-                }
-                Win32Event::PointerEnter { id, x, y } => BackendEvent::PointerEnter { id, x, y },
-                Win32Event::PointerMotion { id, x, y } => BackendEvent::PointerMotion { id, x, y },
-                Win32Event::PointerLeave { id } => BackendEvent::PointerLeave { id },
-                Win32Event::PointerButton { id, seat, serial, button, pressed, x, y } => {
-                    BackendEvent::PointerButton { id, seat, serial, button, pressed, x, y }
-                }
-                Win32Event::PointerWheel { id, x, y, wheel } => {
-                    BackendEvent::PointerWheel { id, x, y, wheel }
-                }
-                Win32Event::KeyboardFocus { id, focused } => {
-                    BackendEvent::KeyboardFocus { id, focused }
-                }
-                Win32Event::KeyboardKey {
-                    id,
-                    seat,
-                    serial,
-                    physical,
-                    logical,
-                    text,
-                    mods,
-                    modifier_state,
-                    pressed,
-                    repeat,
-                } => BackendEvent::KeyboardKey(Box::new(BackendKeyEvent {
-                    id,
-                    seat,
-                    serial,
-                    physical,
-                    logical,
-                    text,
-                    consumed_mods: crate::Mods::default(),
-                    logical_modifier: None,
-                    mods,
-                    modifier_state,
-                    pressed,
-                    repeat,
-                })),
-                Win32Event::FileDrop { id, step } => BackendEvent::FileDrop { id, step },
-                Win32Event::OutsidePointerPress => BackendEvent::OutsidePointerPress,
-                Win32Event::ParentMoved => BackendEvent::ParentMoved,
-                Win32Event::ParentMinimized => {
-                    self.focused_grab_popup = None;
-                    BackendEvent::ParentMinimized
-                }
-                Win32Event::ParentDeactivated => {
-                    self.focused_grab_popup = None;
-                    BackendEvent::ParentDeactivated
-                }
-                Win32Event::ParentClosed => {
-                    self.focused_grab_popup = None;
-                    BackendEvent::ParentClosed
-                }
-                Win32Event::ExternalHwndDestroyed { id } => {
-                    self.teardown_popup(id, true);
-                    BackendEvent::PopupDone { id }
-                }
-            };
-            out.push(mapped);
-        }
-        out
+        self.drain_events_impl()
     }
 
     fn shutdown(&mut self) {

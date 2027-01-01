@@ -290,6 +290,8 @@ pub mod win32 {
         use crate::popup::{PopupAnchorRect, sanitize_scale_factor};
         #[path = "win32/machine_tests.rs"]
         mod tests;
+        #[path = "win32/reactive_tests.rs"]
+        mod reactive_tests;
     }
 }
 #[cfg(all(test, not(target_os = "windows")))]
@@ -324,6 +326,8 @@ pub mod win32 {
         use crate::popup::{PopupAnchorRect, sanitize_scale_factor};
         #[path = "win32/machine_tests.rs"]
         mod tests;
+        #[path = "win32/reactive_tests.rs"]
+        mod reactive_tests;
     }
 }
 #[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]

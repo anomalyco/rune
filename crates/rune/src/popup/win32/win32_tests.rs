@@ -242,26 +242,29 @@ fn passive_popup_hwnd_returns_httransparent_and_interactive_returns_htclient() {
     }
 }
 
-fn insert_open_test_popup(
+fn insert_open_test_popup_with(
     backend: &mut super::Win32PopupBackend,
     id: PopupId,
+    owner_hwnd: HWND,
+    parent_popup: Option<PopupId>,
+    placement: crate::popup::PopupPlacement,
+    rect: PhysicalRect,
+    logical_rect: crate::popup::PopupAnchorRect,
     passive: bool,
     scale: f32,
 ) -> (HWND, std::rc::Rc<PopupWindowData>) {
     use super::machine::{Win32PopupEvent, Win32PopupState, step_lifecycle};
-    use crate::popup::PopupAnchorRect;
 
-    let rect = PhysicalRect::new(80, 80, 200, 140);
     let data = PopupWindowData::new(id, passive, scale, backend.inbox.clone());
     let chrome = resolve_popup_window_chrome(Some(22621), false, false, passive);
-    let hwnd = create_popup_hwnd(std::ptr::null_mut(), rect, chrome, data.clone())
+    let hwnd = create_popup_hwnd(owner_hwnd, rect, chrome, data.clone())
         .expect("test popup HWND");
     let mut state = Win32PopupState::Closed;
     drop(step_lifecycle(
         &mut state,
         Win32PopupEvent::BeginOpen {
             physical_rect: rect,
-            logical_rect: PopupAnchorRect::new(80.0, 80.0, 200.0, 140.0),
+            logical_rect,
             scale_factor: scale,
             configure_serial: 1,
             grab_attached: false,
@@ -279,7 +282,8 @@ fn insert_open_test_popup(
             surface: None,
             state,
             hwnd,
-            parent_popup: None,
+            parent_popup,
+            placement,
             translucent: false,
             requested_shadow_insets: 0.0,
             effective_shadow_insets: 0.0,
@@ -289,6 +293,30 @@ fn insert_open_test_popup(
     backend.creation_order.push(id);
     backend.inbox.register_live_popup(id, false, false);
     (hwnd, data)
+}
+
+fn insert_open_test_popup(
+    backend: &mut super::Win32PopupBackend,
+    id: PopupId,
+    passive: bool,
+    scale: f32,
+) -> (HWND, std::rc::Rc<PopupWindowData>) {
+    use crate::popup::{PopupAnchorRect, PopupPlacement};
+
+    let rect = PhysicalRect::new(80, 80, 200, 140);
+    let logical_rect = PopupAnchorRect::new(80.0, 80.0, 200.0, 140.0);
+    let placement = PopupPlacement::at_point(80.0, 80.0, (200.0, 140.0));
+    insert_open_test_popup_with(
+        backend,
+        id,
+        std::ptr::null_mut(),
+        None,
+        placement,
+        rect,
+        logical_rect,
+        passive,
+        scale,
+    )
 }
 
 #[test]
@@ -447,4 +475,204 @@ fn popup_drop_target_revokes_immediately_on_external_hwnd_destroy() {
 
     let drained = backend.drain_events();
     assert!(drained.iter().any(|ev| matches!(ev, BackendEvent::PopupDone { id: got } if *got == id)));
+}
+
+#[test]
+fn reactive_popup_follows_parent_hwnd_move_while_non_reactive_dismisses() {
+    use rune_win32::Win32::Foundation::RECT;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+    use winit::platform::windows::{create_standalone_hwnd, destroy_standalone_hwnd};
+
+    use super::window::query_client_origin;
+    use crate::popup::{BackendEvent, PopupBackend, PopupPlacement};
+
+    let raw_parent =
+        create_standalone_hwnd(WS_POPUP, 0, [60, 60, 400, 300], false).expect("parent HWND");
+    let parent_hwnd = raw_parent as HWND;
+
+    let mut backend = super::Win32PopupBackend::new();
+    backend.ensure_parent_subclass(parent_hwnd);
+
+    let origin0 = query_client_origin(parent_hwnd).expect("initial parent origin");
+    let reactive_placement = PopupPlacement::at_point(40.0, 40.0, (200.0, 100.0)).reactive(true);
+    let (resolved0, _) = super::Win32PopupBackend::resolve_placement_for_owner(
+        parent_hwnd,
+        origin0,
+        &reactive_placement,
+        1.0,
+        4096,
+        0.0,
+    );
+    let static_placement = PopupPlacement::at_point(10.0, 10.0, (120.0, 60.0));
+    let (static_resolved, _) = super::Win32PopupBackend::resolve_placement_for_owner(
+        parent_hwnd,
+        origin0,
+        &static_placement,
+        1.0,
+        4096,
+        0.0,
+    );
+
+    // 1. Default non-reactive popup alone still emits BackendEvent::ParentMoved on WM_MOVE.
+    let solo_static = PopupId::from_raw(100);
+    let _ = insert_open_test_popup_with(
+        &mut backend,
+        solo_static,
+        parent_hwnd,
+        None,
+        static_placement,
+        static_resolved.physical_rect,
+        static_resolved.logical_rect,
+        false,
+        static_resolved.scale_factor,
+    );
+    // SAFETY: moves our own test parent HWND on this thread, triggering WM_MOVE.
+    unsafe {
+        SetWindowPos(
+            parent_hwnd,
+            std::ptr::null_mut(),
+            90,
+            80,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    let solo_events = backend.drain_events();
+    assert!(
+        solo_events.iter().any(|ev| matches!(ev, BackendEvent::ParentMoved)),
+        "non-reactive popup must preserve default ParentMoved dismissal: {solo_events:?}"
+    );
+    backend.destroy(solo_static);
+
+    // 2. Mixed stack: reactive parent + reactive child follow the moved parent HWND while a
+    //    non-reactive sibling emits ParentMovedPopup without dismissing reactive popups.
+    let origin1 = query_client_origin(parent_hwnd).expect("origin after first move");
+    let (r_res1, _) = super::Win32PopupBackend::resolve_placement_for_owner(
+        parent_hwnd,
+        origin1,
+        &reactive_placement,
+        resolved0.scale_factor,
+        4096,
+        0.0,
+    );
+    let reactive_id = PopupId::from_raw(101);
+    let (reactive_hwnd, _) = insert_open_test_popup_with(
+        &mut backend,
+        reactive_id,
+        parent_hwnd,
+        None,
+        reactive_placement,
+        r_res1.physical_rect,
+        r_res1.logical_rect,
+        false,
+        r_res1.scale_factor,
+    );
+    let child_placement = PopupPlacement::at_point(20.0, 20.0, (100.0, 50.0)).reactive(true);
+    let (c_res1, _) = super::Win32PopupBackend::resolve_placement_for_owner(
+        reactive_hwnd,
+        (r_res1.physical_rect.x, r_res1.physical_rect.y),
+        &child_placement,
+        r_res1.scale_factor,
+        4096,
+        0.0,
+    );
+    let child_id = PopupId::from_raw(102);
+    let (child_hwnd, _) = insert_open_test_popup_with(
+        &mut backend,
+        child_id,
+        reactive_hwnd,
+        Some(reactive_id),
+        child_placement,
+        c_res1.physical_rect,
+        c_res1.logical_rect,
+        false,
+        c_res1.scale_factor,
+    );
+    let static_id = PopupId::from_raw(103);
+    let _ = insert_open_test_popup_with(
+        &mut backend,
+        static_id,
+        parent_hwnd,
+        None,
+        static_placement,
+        static_resolved.physical_rect,
+        static_resolved.logical_rect,
+        false,
+        static_resolved.scale_factor,
+    );
+
+    // Move parent by (+50, +30).
+    // SAFETY: moves our own test parent HWND on this thread, triggering WM_MOVE.
+    unsafe {
+        SetWindowPos(
+            parent_hwnd,
+            std::ptr::null_mut(),
+            140,
+            110,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    let origin2 = query_client_origin(parent_hwnd).expect("origin after second move");
+    let dx = origin2.0 - origin1.0;
+    let dy = origin2.1 - origin1.1;
+    assert_ne!((dx, dy), (0, 0), "SetWindowPos must move parent client origin");
+
+    let mixed_events = backend.drain_events();
+    assert!(
+        !mixed_events.iter().any(|ev| matches!(ev, BackendEvent::ParentMoved)),
+        "reactive popups must suppress host-wide ParentMoved: {mixed_events:?}"
+    );
+    assert!(
+        mixed_events
+            .iter()
+            .any(|ev| matches!(ev, BackendEvent::ParentMovedPopup { id } if *id == static_id)),
+        "non-reactive sibling must dismiss via ParentMovedPopup: {mixed_events:?}"
+    );
+    assert!(
+        !mixed_events.iter().any(|ev| matches!(
+            ev,
+            BackendEvent::ParentMovedPopup { id } if *id == reactive_id || *id == child_id
+        )),
+        "reactive chain must not dismiss: {mixed_events:?}"
+    );
+
+    let (expected_r, _) = super::Win32PopupBackend::resolve_placement_for_owner(
+        parent_hwnd,
+        origin2,
+        &reactive_placement,
+        r_res1.scale_factor,
+        4096,
+        0.0,
+    );
+    let (expected_c, _) = super::Win32PopupBackend::resolve_placement_for_owner(
+        reactive_hwnd,
+        (expected_r.physical_rect.x, expected_r.physical_rect.y),
+        &child_placement,
+        expected_r.scale_factor,
+        4096,
+        0.0,
+    );
+    // SAFETY: read-only GetWindowRect on live test HWNDs owned by this thread.
+    unsafe {
+        let mut r_rect: RECT = std::mem::zeroed();
+        assert_ne!(GetWindowRect(reactive_hwnd, &mut r_rect), 0);
+        assert_eq!(
+            (r_rect.left, r_rect.top),
+            (expected_r.physical_rect.x, expected_r.physical_rect.y)
+        );
+        let mut c_rect: RECT = std::mem::zeroed();
+        assert_ne!(GetWindowRect(child_hwnd, &mut c_rect), 0);
+        assert_eq!(
+            (c_rect.left, c_rect.top),
+            (expected_c.physical_rect.x, expected_c.physical_rect.y)
+        );
+    }
+
+    backend.shutdown();
+    destroy_standalone_hwnd(raw_parent);
 }
