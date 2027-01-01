@@ -5,6 +5,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::el::{El, Tx, TxHandler};
+use crate::input::keymap::index::NameIndex;
 use crate::input::keymap::{Action, KeyContext};
 use super::zst_cache::{
     CachedHandler, HandleAny, HandleFromErased, HandleNew, HandleTryNew, OnActionAny, OnActionId,
@@ -110,6 +111,7 @@ impl fmt::Debug for ActionHandler {
 #[doc(hidden)] pub struct KeymapElSpec {
     pub context: KeyContext,
     pub actions: Vec<ActionEntry>,
+    action_index: NameIndex,
 }
 
 impl KeymapElSpec {
@@ -122,15 +124,21 @@ impl KeymapElSpec {
         if id.is_empty() {
             return;
         }
-        if let Some(existing) = self.actions.iter_mut().find(|a| a.id == id) {
-            existing.handler = handler;
+        if let Some(i) = self.action_pos(&id) {
+            self.actions[i].handler = handler;
         } else {
             self.actions.push(ActionEntry { id, handler });
+            self.action_index.pushed(self.actions.len(), |i| &self.actions[i].id);
         }
     }
 
+    #[inline]
+    fn action_pos(&self, id: &str) -> Option<usize> {
+        self.action_index.find(id, self.actions.len(), |i| &self.actions[i].id)
+    }
+
     #[doc(hidden)] pub fn handler_for(&self, id: &str) -> Option<&ActionFn> {
-        self.actions.iter().find(|a| a.id == id).map(|a| &a.handler)
+        self.action_pos(id).map(|i| &self.actions[i].handler)
     }
 
     #[doc(hidden)] pub fn same(&self, other: &Self) -> bool {
@@ -198,7 +206,12 @@ impl El {
         if context.is_empty() {
             return self;
         }
-        self.handlers.keymap.get_or_insert_with(Default::default).context.merge_from(&context);
+        let dst = &mut self.handlers.keymap.get_or_insert_with(Default::default).context;
+        if dst.is_empty() {
+            *dst = context;
+        } else {
+            dst.merge_from(&context);
+        }
         self
     }
 

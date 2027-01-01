@@ -1,0 +1,1 @@
+- Index per-element action handlers (`El::on_action*`) and `KeyContext` tags and key-value entries lazily once a list exceeds 32 entries, and reuse the first non-empty layer's entries and index in `KeyContext::resolve`, removing quadratic time on view builds and per-event keymap snapshots for elements with many actions or context entries (#13895).
