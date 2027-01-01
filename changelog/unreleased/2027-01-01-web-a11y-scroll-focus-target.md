@@ -1,0 +1,1 @@
+- Web accessibility: focusing a labelled scroll container (such as a scrolling `dialog` or `region`) now points `<canvas aria-activedescendant>` at the outer semantic mirror element instead of its nameless `role="none"` scroll-content wrapper, while scrolling `ul`/`ol` lists continue targeting their inner list element (#13938).

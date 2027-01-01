@@ -6629,13 +6629,21 @@ function isVisibleInA11yMirror(h, el) {
     return cur === h.a11y;
 }
 
+function mirrorSemanticEl(el) {
+    if (!el) return null;
+    const wrap = el._scrollContent;
+    // Only scrolling ul/ol lists move their role, id, and label onto `_scrollContent`;
+    // other scroll containers keep semantics on `el` and wrap children in `role="none"`.
+    return wrap && wrap.getAttribute('role') !== 'none' ? wrap : el;
+}
+
 function resolveMirrorFocusTarget(h, f, fieldOwns) {
     if (fieldOwns || !f || typeof f.p !== 'string' || !f.p || f.sec || f.sel || f.o === 'textbox') {
         return null;
     }
     const raw = h.a11yByPath.get(f.p);
     if (!raw || raw._a11yAction) return null;
-    const target = raw._scrollContent || raw;
+    const target = mirrorSemanticEl(raw);
     return isVisibleInA11yMirror(h, target) ? target : null;
 }
 
@@ -6677,7 +6685,7 @@ function resyncMirrorFocus(h) {
     const current = h.focusMirrorEl;
     const mapped = h.a11yByPath.get(h.focusLastPath);
     if (current) {
-        const stillSame = mapped === current || mapped?._scrollContent === current;
+        const stillSame = mirrorSemanticEl(mapped) === current;
         if (!stillSame || !isVisibleInA11yMirror(h, current)) {
             focusA11y(h, h.focusLastJson);
         } else if (current.id && h.canvas.getAttribute('aria-activedescendant') !== current.id) {
