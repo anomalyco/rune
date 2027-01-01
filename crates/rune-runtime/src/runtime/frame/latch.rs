@@ -219,6 +219,7 @@ impl RuntimeCore {
             self.kbd.pending_virtual_focus = None;
         }
         if std::mem::take(&mut tx.blur) {
+            self.note_shared_focus_blur();
             if self.kbd.focus.path().is_some() || self.kbd.modal_top().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
                 self.commit.dirty = true;
@@ -234,6 +235,7 @@ impl RuntimeCore {
             self.kbd.focus.step(focus_machine::FocusEvent::Settled);
         }
         if let Some((scope, key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
+            self.clear_shared_focus_blur();
             self.kbd.focus_request = Some(match ask {
                 crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn => {
                     focus_machine::FocusRequest::StepIn {
@@ -247,6 +249,7 @@ impl RuntimeCore {
             self.commit.dirty = true;
         } else if !had_explicit && matches!(return_op, Some(crate::el::MenuReturnFocusOp::Restore)) {
             if let Some(saved) = self.kbd.access_keys.take_saved_focus() {
+                self.clear_shared_focus_blur();
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(None, saved, true, crate::el::FocusAsk::Return));
                 self.commit.dirty = true;
             } else if self.kbd.focus.path().is_some() {
