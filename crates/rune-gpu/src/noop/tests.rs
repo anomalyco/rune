@@ -8,7 +8,8 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, Xcb
 use crate::types::{
     Backends, BufferDescriptor, BufferSize, BufferUsages, CommandEncoderDescriptor,
     CompositeAlphaMode, DeviceDescriptor, DeviceLostReason, ErrorFilter, Extent3d,
-    ImageSubresourceRange, InstanceDescriptor, Limits, MapMode, Origin3d, PollError, PollType,
+    ImageSubresourceRange, InstanceDescriptor, Limits, MapMode, Origin3d, PollError, PollStatus,
+    PollType,
     PresentMode, RequestAdapterOptions, SubmissionIndex, SurfaceConfiguration, SurfaceTargetUnsafe,
     TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
     TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
@@ -845,4 +846,31 @@ fn buffer_and_texture_destroy_reclaim_backing_memory_and_ignore_post_destroy_ops
     device.poll(PollType::wait_indefinitely()).unwrap();
     assert_eq!(&*live_buf.slice(..).get_mapped_range().unwrap(), &[0x44; 16]);
     live_buf.unmap();
+}
+
+#[test]
+fn wait_without_submission_index_reports_queue_empty_unless_callback_submits() {
+    let (_adapter, device, queue) = open_device(&enabled_instance());
+    let wait_all = || PollType::Wait {
+        submission_index: None,
+        timeout: Some(core::time::Duration::from_millis(10)),
+    };
+    assert_eq!(device.poll(wait_all()).unwrap(), PollStatus::QueueEmpty);
+
+    let enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    let follow_up_done = Arc::new(AtomicBool::new(false));
+    let follow_up_flag = Arc::clone(&follow_up_done);
+    let dev_cb = device.clone();
+    let queue_cb = queue.clone();
+    enc.on_submitted_work_done(move || {
+        let next = dev_cb.create_command_encoder(&CommandEncoderDescriptor::default());
+        next.on_submitted_work_done(move || follow_up_flag.store(true, Ordering::SeqCst));
+        queue_cb.submit([next.finish()]);
+    });
+    queue.submit([enc.finish()]);
+
+    assert_eq!(device.poll(wait_all()).unwrap(), PollStatus::WaitSucceeded);
+    assert!(!follow_up_done.load(Ordering::SeqCst));
+    assert_eq!(device.poll(wait_all()).unwrap(), PollStatus::QueueEmpty);
+    assert!(follow_up_done.load(Ordering::SeqCst));
 }

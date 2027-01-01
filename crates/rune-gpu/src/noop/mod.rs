@@ -363,18 +363,20 @@ impl NoopDevice {
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
         self.inner.hub.fire_pending_destroy_on_poll();
         let last = self.inner.last_submission.load(Ordering::Acquire);
-        let (target, status) = match poll_type {
+        let (target, wait_all) = match poll_type {
             PollType::Wait { submission_index: Some(idx), .. } => {
                 if idx.index > last {
                     return Err(PollError::WrongSubmissionIndex(idx.index, last));
                 }
-                (idx.index, PollStatus::WaitSucceeded)
+                self.inner.drain_callbacks_through(idx.index);
+                return Ok(PollStatus::WaitSucceeded);
             }
-            PollType::Wait { submission_index: None, .. } => (last, PollStatus::WaitSucceeded),
-            PollType::Poll => (last, PollStatus::QueueEmpty),
+            PollType::Wait { submission_index: None, .. } => (last, true),
+            PollType::Poll => (last, false),
         };
         self.inner.drain_callbacks_through(target);
-        Ok(status)
+        let busy = wait_all && self.inner.last_submission.load(Ordering::Acquire) > target;
+        Ok(if busy { PollStatus::WaitSucceeded } else { PollStatus::QueueEmpty })
     }
 
     #[must_use]

@@ -1,4 +1,6 @@
 mod read_worker;
+#[cfg(test)]
+mod tests;
 
 #[allow(unused_imports)]
 pub(crate) use read_worker::*;
@@ -216,7 +218,8 @@ impl CompletionWorker {
     pub(crate) fn spawn(device: rune_gpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
         Self::spawn_with(move || {
             let submitted = resolves.submit();
-            let status = rune_gpu::health::poll(&device, rune_gpu::PollType::Poll)?;
+            let kind = poll_type_for(cfg!(target_os = "linux"), submitted);
+            let status = rune_gpu::health::poll(&device, kind)?;
             Ok(if submitted {
                 status
             } else {
@@ -620,14 +623,40 @@ pub(crate) fn step_backoff(state: &mut BackoffState, event: BackoffEvent) -> Bac
     }
 }
 
+/// Bounded wait slice for blocking GPU completion waits on Linux (Vulkan).
+///
+/// Normal frames complete well inside one slice, so the worker wakes straight from
+/// `vkWaitSemaphores` / `vkWaitForFences` without timer polling. Bounding the slice lets
+/// [`CompletionWorker::stop`] return promptly if the GPU stalls or if another thread calls `stop`
+/// from inside a completion callback that `CallbackRetireTracker` is waiting on.
+pub(crate) const WAIT_SLICE: Duration = Duration::from_millis(100);
+
+/// Selects the `PollType` for one [`CompletionWorker`] step.
+///
+/// On Linux, Rune's Vulkan backend releases its sync mutex before calling `vkWaitSemaphores` /
+/// `vkWaitForFences` (pinning fence slots so `Queue::submit` and `present` never block behind the
+/// wait), so `blocking_wait` waits up to [`WAIT_SLICE`] whenever no deferred resolve is held back
+/// by a surface configure. Other backends and parked-resolve retries stay non-blocking.
+#[inline]
+pub(crate) fn poll_type_for(blocking_wait: bool, resolves_submitted: bool) -> rune_gpu::PollType {
+    if blocking_wait && resolves_submitted {
+        rune_gpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(WAIT_SLICE),
+        }
+    } else {
+        rune_gpu::PollType::Poll
+    }
+}
+
 fn run_loop(
     shared: &Shared,
     poll: &mut impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>,
 ) {
-    // Nonblocking poll releases wgpu's snatch lock before sleeping. A fence wait here
-    // would keep that read lock and serialize queue.present's write lock behind GPU work.
-    // Wakeups are coalesced; the final frame still completes after the window goes idle.
-    // A lost device's work never finishes: the worker stops rather than poll it forever.
+    // On Linux, `CompletionWorker::spawn` blocks in bounded `PollType::Wait` slices without holding
+    // Vulkan's sync mutex; other backends (and parked-resolve retries during surface configure)
+    // return `PollStatus::Poll` and sleep on the 1 -> 4 -> 8 ms backoff. Wakeups are coalesced;
+    // the final frame still completes after the window goes idle. A lost device stops the worker.
     let mut backoff = BackoffState::default();
     loop {
         {
@@ -674,7 +703,26 @@ fn run_loop(
                         Signal::Idle | Signal::Pending | Signal::Stopped => unreachable!(),
                     }
                 }
-                Ok(_) => {
+                Ok(rune_gpu::PollStatus::WaitSucceeded)
+                | Err(rune_gpu::health::PollFailed::Wait(rune_gpu::PollError::Timeout)) => {
+                    // A blocking wait either finished its target while newer work arrived, or hit
+                    // its bounded `WAIT_SLICE`. Re-check shutdown and loop straight back without
+                    // adding a 1–8 ms polling sleep.
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.stop_requested || state.signal == Signal::Stopped {
+                        return;
+                    }
+                    match state.signal {
+                        Signal::Polling { rewake: true } => {
+                            state.signal = Signal::Polling { rewake: false };
+                            drop(state);
+                            let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
+                        }
+                        Signal::Polling { rewake: false } => {}
+                        Signal::Idle | Signal::Pending | Signal::Stopped => unreachable!(),
+                    }
+                }
+                Ok(rune_gpu::PollStatus::Poll) => {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     if state.stop_requested || state.signal == Signal::Stopped {
                         return;
