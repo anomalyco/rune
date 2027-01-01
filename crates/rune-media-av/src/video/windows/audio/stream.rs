@@ -3,8 +3,10 @@
 
 #![allow(unsafe_code)]
 
+use super::super::super::pcm::decode_f32_samples;
 use super::super::super::playout::heard_wait;
 use super::super::mf::Sound;
+use crate::win_com::mf::IMFSample;
 use crate::audio::wasapi::{
     OwnedEvent, SHARED_STREAM_FLAGS, WasapiErrorKind, WasapiSampleFormat, classify_wasapi_hresult,
     is_wasapi_rebind_hresult, wave_format_ex,
@@ -508,6 +510,26 @@ impl Stream {
         let qpc = reading.map(|_| query_performance_counter());
         let wait = heard_wait(self.latency, padding, rate, bias, written, reading, qpc);
         Duration::try_from_secs_f64(wait).ok().and_then(|d| now.checked_add(d)).unwrap_or(now)
+    }
+}
+
+/// A decoded float sample's interleaved values.
+pub(in super::super) fn samples(sample: &IMFSample) -> Option<Vec<f32>> {
+    // SAFETY: the buffer is locked for the copy and unlocked unconditionally by
+    // `MfBufferLockGuard` on return or unwind; Media Foundation promises neither alignment nor a
+    // non-null pointer for an empty buffer, so the bytes are read as bytes.
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer().ok()?;
+        let (mut base, mut len) = (std::ptr::null_mut(), 0u32);
+        buffer.Lock(&mut base, None, Some(&mut len)).ok()?;
+        let _lock = super::super::mf::MfBufferLockGuard::OneD(&buffer);
+        let len = usize::try_from(len).ok().filter(|&n| n <= isize::MAX as usize)?;
+        let bytes: &[u8] = if base.is_null() || len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(base, len)
+        };
+        Some(decode_f32_samples(bytes))
     }
 }
 

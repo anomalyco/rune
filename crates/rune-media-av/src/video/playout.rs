@@ -13,6 +13,9 @@ use std::time::Duration;
 
 /// Sound decoded ahead of the write cursor; the decoder waits beyond it.
 pub(super) const AHEAD: f64 = 1.0;
+/// Minimum WASAPI buffer padding (seconds) kept before writing underrun silence past the last
+/// queued chunk, so a brief decoder stall or loop wrap does not lock in premature silence.
+pub(super) const LOW_WATER_SECS: f64 = 0.04;
 /// Sound retained behind the currently heard media time so pausing (which holds at the displayed
 /// video frame, up to ~1–2 frames behind the audio clock) or switching output devices mid-clip
 /// can re-queue exact unheard samples without skipping.
@@ -413,6 +416,43 @@ impl Feed {
             }
         }
         total
+    }
+
+    /// Drops pre-queued next-loop chunks from the back of the queue while preserving chunks of the
+    /// current pass ending at or before `prev_end`.
+    pub(super) fn discard_staged(&mut self, prev_end: Option<f64>, first_pts: f64, channels: usize, rate: f64) {
+        if channels == 0 || !rate.is_finite() || rate <= 0.0 || !first_pts.is_finite() {
+            return;
+        }
+        while let Some(c) = self.chunks.back() {
+            let end = c.pts + (c.samples.len() / channels) as f64 / rate;
+            if c.pts < first_pts || prev_end.is_some_and(|p| p.is_finite() && end <= p) {
+                break;
+            }
+            self.samples = self.samples.saturating_sub(c.samples.len());
+            self.chunks.pop_back();
+        }
+    }
+
+    /// Output frames a running stream should write this tick (at most `free`). When no decoded
+    /// audio remains past `cursor`, holds back silence while `padding` stays at or above
+    /// [`LOW_WATER_SECS`] so an arriving loop wrap or delayed packet is not overwritten.
+    pub(super) fn writable_frames(&self, channels: usize, rate: f64, speed: f64, padding: u32, free: u32) -> u32 {
+        if channels == 0 || !rate.is_finite() || rate <= 0.0 || !is_audible_rate(speed) {
+            return free;
+        }
+        let Some(cursor) = self.cursor.filter(|c| c.is_finite()) else { return free };
+        let tail_end = self.chunks.iter().rev().find_map(|c| {
+            let frames = c.samples.len() / channels;
+            (c.pts.is_finite() && frames > 0).then_some(c.pts + frames as f64 / rate)
+        });
+        let avail = match tail_end.filter(|&end| end > cursor + 0.5 / rate) {
+            Some(end) if is_unity_rate(speed) => ((end - cursor) * rate).round().clamp(0.0, f64::from(free)) as u32,
+            Some(_) => return free,
+            None => 0,
+        };
+        let low_water = (rate * LOW_WATER_SECS).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+        avail.max(low_water.saturating_sub(padding)).min(free)
     }
 
     /// Whether enough future audio is buffered that the decoder may wait.

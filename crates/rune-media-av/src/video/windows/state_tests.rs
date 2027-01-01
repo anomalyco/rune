@@ -761,3 +761,20 @@ fn next_loop_epoch_ignores_codec_padding_and_preserves_trailing_audio() {
         assert_eq!(loop_audio_skip(10.0, Some(bad)), 10.0);
     }
 }
+
+#[test]
+fn loop_landing_reads_sound_before_first_picture_and_keeps_from_zero() {
+    let seek = Landing::at(0.0);
+    assert!(!seek.landed());
+    assert_eq!(next_read(true, true, seek.landed(), 0), Some(Stream::Picture));
+
+    let mut wrapped = Landing::for_loop();
+    assert!(wrapped.landed());
+    assert_eq!(wrapped.skip_before(), Some(0.0));
+    assert_eq!(next_read(true, true, wrapped.landed(), 0), Some(Stream::Sound));
+    assert_eq!(next_read(true, true, wrapped.landed(), SOUND_BURST), Some(Stream::Picture));
+    assert!(!wrapped.keeps(-0.1, FRAME));
+    assert!(wrapped.keeps(0.0, FRAME));
+    assert!(wrapped.keeps(FRAME, FRAME));
+    assert_eq!(wrapped.ended(), None);
+}

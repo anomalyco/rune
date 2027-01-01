@@ -1,3 +1,4 @@
+use super::super::super::pcm::decode_f32_samples;
 use super::super::super::playout::{Playout, ramp_frames};
 use super::*;
 use crate::audio::wasapi::WasapiSampleFormat;

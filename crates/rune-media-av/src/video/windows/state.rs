@@ -414,6 +414,13 @@ impl Landing {
         if exact { Self::at(target) } else { Self::keyframe() }
     }
 
+    /// Landing state for a seamless loop wrap back to `0.0`: keeps pictures at or after `0.0`
+    /// while remaining `landed()` so `next_read` refills active audio before decoding and waiting
+    /// on the next pass's first picture.
+    pub(super) fn for_loop() -> Self {
+        Self::Landed { skip_before: Some(0.0) }
+    }
+
     /// Current exact-seek cutoff, or `None` for a keyframe seek.
     #[cfg(test)]
     pub(super) fn skip_before(&self) -> Option<f64> {

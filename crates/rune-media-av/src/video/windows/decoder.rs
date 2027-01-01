@@ -9,6 +9,7 @@
 #![allow(unsafe_code)]
 
 mod format;
+mod loop_audio;
 mod paired;
 mod picture;
 
@@ -23,12 +24,12 @@ use super::mf::Decode;
 use super::mf::{self, Picture, Sound};
 use super::state::{
     AudioSkip, EosEvent, LAYER_LEAD, Landing, LayerAction, LayerEvent, MUTE_MARGIN, Stream, StreamTrack,
-    drain_end, empty_audio_eos, loop_audio_skip, muted_audio_target, muted_audio_want, next_loop_epoch,
+    drain_end, empty_audio_eos, muted_audio_target, muted_audio_want, next_loop_epoch,
     next_read, step_eos,
     step_layer, superseded,
 };
 #[cfg(test)]
-use super::state::{LAYER_STARVED, SOUND_BURST, clip_done};
+use super::state::{LAYER_STARVED, SOUND_BURST, clip_done, loop_audio_skip};
 use super::super::{Kind, MediaSource, Meta};
 use rune_core::time::Instant;
 use self::format::{PendingAction, earlier_deadline};
@@ -224,6 +225,7 @@ struct Decoder {
     audio_queue: Option<Queue>,
     output: Option<Output>,
     pending_audio: VecDeque<PendingAudio>,
+    loop_head: loop_audio::LoopHead,
     /// Unwrapped end time of the newest sample pushed into `audio_queue` (survives loop wrap).
     audio_queued_end: Option<f64>,
     /// Whether the UI currently asks for sound output; tracks transitions so a failed device
@@ -289,7 +291,7 @@ impl Decoder {
         let audio_queue = opened.sound.map(Queue::new);
         let video = StreamTrack::from_index(opened.video);
         let audio = StreamTrack::from_index(opened.audio);
-        let mut d = Self { reader: opened.reader, audio_reader, video_duration, facts, ring, direct, audio_queue, output: None, pending_audio: VecDeque::new(), audio_queued_end: None, output_on: false, output_device: None, video, audio, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
+        let mut d = Self { reader: opened.reader, audio_reader, video_duration, facts, ring, direct, audio_queue, output: None, pending_audio: VecDeque::new(), loop_head: loop_audio::LoopHead::new(job.start), audio_queued_end: None, output_on: false, output_device: None, video, audio, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
         if job.start > 0.0 { d.seek_readers(job.start)?; }
         d.set_output(job.sound, &job.output_device, &job.clock);
         Ok(d)
@@ -344,7 +346,7 @@ impl Decoder {
         // Sound samples read since the last picture (`next_read`).
         let mut burst = 0;
         loop {
-            let stream;
+            let (stream, looping);
             // Take the UI's asks, then wait for room in the queue and a free texture.
             {
                 let mut s = pipe.lock();
@@ -368,6 +370,7 @@ impl Decoder {
                             audio_skip = AudioSkip::for_seek(ask.to, ask.exact, self.video.is_present());
                             self.seek_readers(ask.to)?;
                             self.reopen_streams();
+                            self.loop_head.on_pass_start(ask.to);
                             self.flush_pending_audio_for_seek(pipe, job, generation, &mut audio_end)?;
                             if let Some(q) = &self.audio_queue {
                                 q.flush();
@@ -422,14 +425,16 @@ impl Decoder {
                     if !ended && self.video.is_ended() {
                         step_eos(&mut s.eos, EosEvent::VideoEnded { generation });
                     }
+                    self.sync_loop_head(s.looping, ended, epoch, audio_end);
                     let audio_drained = self.pending_audio.is_empty() || (self.video.is_present() && self.output.is_none());
                     if !ended && audio_drained && self.is_clip_done() {
                         let active_audio_end = self.output.is_some().then_some(audio_end).flatten();
                         if s.looping && self.facts.meta.duration > 0.0 {
                             epoch = next_loop_epoch(epoch, self.facts.meta.duration, active_audio_end);
-                            landing = Landing::at(0.0);
-                            (audio_pts, audio_end, last_video_pts, audio_start) = (None, None, None, 0.0);
-                            audio_skip = AudioSkip::Before(loop_audio_skip(epoch, active_audio_end));
+                            landing = Landing::for_loop();
+                            let (staged_end, skip) = self.take_loop_head(epoch, active_audio_end);
+                            (audio_pts, audio_end, last_video_pts, audio_start, burst) = (None, staged_end, None, 0.0, 0);
+                            audio_skip = AudioSkip::Before(skip);
                             step_eos(&mut s.eos, EosEvent::Reset);
                             drop(s);
                             self.seek_readers(0.0)?;
@@ -440,6 +445,7 @@ impl Decoder {
                             s = pipe.lock();
                             continue;
                         }
+                        self.unstage_loop_head();
                         let inbox_audio_end = self.output.as_ref().and_then(|o| {
                             o.end(generation);
                             audio_end
@@ -480,7 +486,7 @@ impl Decoder {
                     };
                     let picture = !ended && self.video.is_open() && room && texture;
                     if let Some(next) = next_read(sound, picture, landing.landed(), burst) {
-                        stream = next;
+                        (stream, looping) = (next, s.looping);
                         break;
                     }
                     let touched = s.touched.unwrap_or(waiting_since);
@@ -599,8 +605,11 @@ impl Decoder {
                 } else {
                     let pts = epoch + read.time;
                     audio_pts = Some(pts);
-                    self.push_audio_sample(&sample, pts, audio_skip.push_threshold(), &mut audio_end);
+                    self.push_audio_sample(&sample, read.time, pts, audio_skip.push_threshold(), looping, &mut audio_end);
                 }
+            }
+            if !video && self.audio.is_ended() {
+                self.loop_head.on_audio_eos();
             }
             if !video && self.audio.is_ended() && empty_audio_eos(job.kind == Kind::Audio, audio_pts.is_some(), audio_start, self.facts.meta.duration) {
                 return Err("the audio stream ended before producing any samples".into());
@@ -614,6 +623,7 @@ impl Decoder {
                 self.reopen_streams();
                 (audio_pts, audio_end, last_video_pts) = (None, None, None);
                 audio_skip = AudioSkip::Before(last);
+                self.loop_head.on_pass_start(last);
                 self.flush_pending_audio_for_seek(pipe, job, generation, &mut audio_end)?;
                 if let Some(q) = &self.audio_queue {
                     q.flush();

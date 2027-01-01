@@ -193,22 +193,39 @@ impl Decoder {
             && should_prefetch_pending(self.pending_audio.iter().map(|p| (p.drain_until, p.queued_end)))
     }
 
-    /// Pushes a decoded audio sample into the newest staged queue (if any) or the active queue.
+    /// Pushes a decoded audio sample into the newest staged queue (if any) or the active queue,
+    /// recording the opening PCM of a looping shared-reader video clip for seamless loop wraps.
     pub(super) fn push_audio_sample(
         &mut self,
         sample: &IMFSample,
+        rel_pts: f64,
         pts: f64,
         skip_before: f64,
+        looping: bool,
         audio_end: &mut Option<f64>,
     ) {
         if let Some(back) = self.pending_audio.back_mut() {
+            self.loop_head.reset();
             back.push(sample, pts, skip_before);
             return;
         }
-        if self.output.is_some()
-            && let Some(q) = &self.audio_queue
-            && let Some(end) = q.push(sample, pts, skip_before)
-        {
+        let record = self.video.is_present()
+            && self.audio_reader.is_none()
+            && self.loop_head.wants_record(rel_pts, looping, self.facts.sound);
+        let pushed = if record {
+            let Some(pcm) = audio::samples(sample) else { return };
+            self.loop_head.record(rel_pts, &pcm);
+            if self.output.is_some() {
+                self.audio_queue.as_ref().and_then(|q| q.push_pcm(pts, pcm, skip_before))
+            } else {
+                None
+            }
+        } else if self.output.is_some() {
+            self.audio_queue.as_ref().and_then(|q| q.push(sample, pts, skip_before))
+        } else {
+            None
+        };
+        if let Some(end) = pushed {
             *audio_end = Some(audio_end.map_or(end, |prev| prev.max(end)));
             self.audio_queued_end = Some(self.audio_queued_end.map_or(end, |prev| prev.max(end)));
         }
@@ -388,6 +405,7 @@ impl Decoder {
         {
             Some((index, next)) => {
                 self.pending_audio.clear();
+                self.loop_head.reset();
                 self.audio = StreamTrack::from_index(Some(index));
                 self.apply_audio_format(next, want, &want_device, &job.clock, audio_end);
                 Some(id)
@@ -412,6 +430,7 @@ impl Decoder {
         if logging() {
             log!("audio format changed {:?} -> {:?}", self.facts.sound, next);
         }
+        self.loop_head.on_format_change();
         self.output = None;
         self.facts.sound = Some(next);
         self.audio_queue = Some(Queue::new(next));
@@ -439,6 +458,7 @@ impl Decoder {
             mf::deselect_stream(&mut self.reader, index);
         }
         self.pending_audio.clear();
+        self.loop_head.reset();
         self.output = None;
         self.audio_queue = None;
         self.facts.sound = None;
@@ -541,6 +561,7 @@ impl Decoder {
             self.apply_audio_format(next, want, &want_device, &job.clock, audio_end);
             return Ok(());
         }
+        self.loop_head.reset();
         self.restore_active_output_wake(dropped_prewarm, want, &want_device, &job.clock);
         let drain_until = queued_end.unwrap_or(pts);
         let mut pending = PendingAudio::new(next, drain_until, want);
