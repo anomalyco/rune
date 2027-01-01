@@ -303,9 +303,11 @@ pub(super) fn run_build_pass(
             &ctx.scratch.resolved_styles.families, emoji_routed, sys.preferred_emoji,
             ctx.selected_emoji_sans, ctx.selected_emoji_mono,
             || {
-                sys.engine_scratch.shape_analyzed_paragraph_with_recycled(
-                    ctx.text, &default_span, override_spans, engine_boxes, true, sys.fonts, recycled,
-                )
+                crate::fonts::web_fallback::with_platform_scale(ctx.scale, || {
+                    sys.engine_scratch.shape_analyzed_paragraph_with_recycled(
+                        ctx.text, &default_span, override_spans, engine_boxes, true, sys.fonts, recycled,
+                    )
+                })
             },
         );
         if !ctx.spec.font_synthesis.is_all()

@@ -231,6 +231,7 @@ fn platform_face_borrowed_units_handle_hits_and_hash_collisions() {
         rtl: false,
         lang: "en",
         generation: 1,
+        scale_bits: 1.0f32.to_bits(),
     };
     let id_base = units.id_of_borrowed(base);
     assert_eq!(units.id_of_borrowed(base), id_base);
@@ -245,6 +246,7 @@ fn platform_face_borrowed_units_handle_hits_and_hash_collisions() {
         UnitKey { rtl: true, ..base },
         UnitKey { lang: "ja", ..base },
         UnitKey { generation: 2, ..base },
+        UnitKey { scale_bits: 2.0f32.to_bits(), ..base },
     ];
     for (idx, key) in variants.into_iter().enumerate() {
         let id = units.id_of_borrowed(key);
