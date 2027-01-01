@@ -62,7 +62,7 @@ impl Rows<'_> {
                     if clip { row.clip_corners([radius, radius, bottom, bottom]) } else { row }
                 }
             },
-            || renderer.table_row(&t.head, head_maps, &t.align, geom, font, s.table_head_text, pad, "columnheader", true).key("th"),
+            || renderer.table_row(&t.head, head_maps, &t.align, geom, font, s.table_head_text, pad, "columnheader", true).key("th").row_index(1),
         )
     }
 
@@ -199,7 +199,8 @@ impl Renderer<'_> {
                 let keep_trailing = self.streaming && open && last;
                 let row = self
                     .table_row(cells, maps, align, geom, font, s.text, s.table_pad, "cell", keep_trailing)
-                    .key(key);
+                    .key(key)
+                    .row_index(i + 2);
                 let Some(color) = s.table_row_hover else { return row };
                 let row = row.hover(color);
                 match s.hover_motion {

@@ -21,6 +21,8 @@ mod optimal_tests;
 mod plan;
 #[cfg(test)]
 mod plan_tests;
+#[cfg(test)]
+mod row_memo_tests;
 mod rows;
 mod window;
 #[cfg(test)]
@@ -477,7 +479,7 @@ impl Renderer<'_> {
             // Keep the header row mounted at the top of the table frame above `vrows` (outside
             // the virtualized body) so it scrolls with the enclosing document.
             let head = data.head(self, &geom, false);
-            frame = frame.child(head.row_index(1));
+            frame = frame.child(head);
             let bot_r = if t.rows.is_empty() { r } else { body.radius };
             viewport_corners = [r, r, bot_r, bot_r];
             if !t.rows.is_empty() {
@@ -490,7 +492,7 @@ impl Renderer<'_> {
                     rows.reserve_children_pooled(visible_rows + usize::from(omitted_rows > 0));
                     let body_font = self.body_font();
                     for i in 0..visible_rows {
-                        rows = rows.child(data.body_with_font(self, &geom, i, body_font, false).row_index(i + 2));
+                        rows = rows.child(data.body_with_font(self, &geom, i, body_font, false));
                     }
                     if omitted_rows > 0 {
                         rows = rows.child(self.table_truncation_row(omitted_rows, false, 0.0));
@@ -533,7 +535,7 @@ impl Renderer<'_> {
             let extra_rows = if windowed_body { 1 } else { (visible_rows + usize::from(omitted_rows > 0)) * 2 };
             frame.reserve_children_pooled(1 + extra_rows + usize::from(ring.is_none()));
             let head = data.head(self, &geom, outline_clipped);
-            frame = frame.child(head.row_index(1));
+            frame = frame.child(head);
             if windowed_body {
                 frame = frame
                     .child_exit(rune::Transition::none())
@@ -543,7 +545,7 @@ impl Renderer<'_> {
                 for i in 0..visible_rows {
                     frame = frame
                         .child(self.table_rule(Some(i), false))
-                        .child(data.body_with_font(self, &geom, i, body_font, outline_clipped).row_index(i + 2));
+                        .child(data.body_with_font(self, &geom, i, body_font, outline_clipped));
                 }
                 if omitted_rows > 0 {
                     let radius = (s.table_radius - geom.inset).max(0.0);

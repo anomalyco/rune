@@ -207,9 +207,9 @@ impl TablePlan {
             frame = frame.clip_soft(0.0);
         }
         let row = match index {
-            None => data.head(&r, g, outline_clipped).row_index(1),
+            None => data.head(&r, g, outline_clipped),
             Some(i) => {
-                let row = data.body(&r, g, i, outline_clipped).row_index(ordinal + 1);
+                let row = data.body(&r, g, i, outline_clipped);
                 if let Some(card) = &p.style.table_body {
                     let top = if i == 0 { card.radius } else { 0.0 };
                     let bottom = if last { card.radius } else { 0.0 };
