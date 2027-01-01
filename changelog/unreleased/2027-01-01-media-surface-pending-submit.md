@@ -1,0 +1,1 @@
+- Native surfaces: `SurfaceImporter` no longer drops the oldest pending frames past 64 before `submit`, so submissions sampling more than 64 shared frames keep every frame's ownership barriers, fence waits, and completion holds, and `SurfaceImporter::residency` stays deduplicated without allocating past 64 pending frames (#13970).
