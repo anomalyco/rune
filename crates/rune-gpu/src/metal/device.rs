@@ -17,7 +17,7 @@ use super::{Obj, send_sync};
 
 mod create;
 
-pub(super) use create::new;
+pub(super) use create::{new, new_with_queue};
 
 /// One-shot fault-injection flags for unit-testing nullable Metal returns without exhausting memory.
 #[cfg(test)]

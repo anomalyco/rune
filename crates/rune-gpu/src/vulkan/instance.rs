@@ -168,18 +168,19 @@ pub struct VulkanInstanceShared {
     pub api_version: u32,
     pub flags: InstanceFlags,
     pub enabled_extensions: Vec<&'static CStr>,
+    pub(crate) owns_raw: bool,
     pub(crate) wayland_surface_cache: super::surface_cache::WaylandSurfaceCache,
     #[cfg(target_os = "linux")]
-    _direct_drivers: Vec<vk::DynLib>,
-    _keep_alive: Option<Box<dyn core::any::Any + Send + Sync>>,
+    pub(crate) _direct_drivers: Vec<vk::DynLib>,
+    pub(crate) _keep_alive: Option<Box<dyn core::any::Any + Send + Sync>>,
     pub entry: vk::Entry,
 }
 
 impl Drop for VulkanInstanceShared {
     fn drop(&mut self) {
         // SAFETY: all child `VkSurfaceKHR` and `VkDevice` handles hold `Arc<VulkanInstanceShared>`,
-        // so by the time this drops no child objects remain live.
-        unsafe { self.raw.destroy_instance() };
+        // so by the time this drops no child objects remain live; adopted instances stay caller-owned.
+        if self.owns_raw { unsafe { self.raw.destroy_instance() }; }
     }
 }
 
@@ -293,7 +294,7 @@ impl VulkanInstance {
                 raw,
                 api_version,
                 flags,
-                enabled_extensions: extensions,
+                enabled_extensions: extensions, owns_raw: true,
                 wayland_surface_cache: super::surface_cache::WaylandSurfaceCache::new(),
                 #[cfg(target_os = "linux")]
                 _direct_drivers: direct_driver_libs,
@@ -310,9 +311,7 @@ impl VulkanInstance {
     /// Whether this instance was created via `VK_LUNARG_direct_driver_loading` exclusive mode.
     #[must_use]
     pub fn is_direct_driver_instance(&self) -> bool {
-        self.shared
-            .enabled_extensions
-            .contains(&vk::LUNARG_DIRECT_DRIVER_LOADING_NAME)
+        self.shared.enabled_extensions.contains(&vk::LUNARG_DIRECT_DRIVER_LOADING_NAME)
     }
 
     /// Enumerates all Vulkan physical devices exposing a graphics-capable queue family.

@@ -161,6 +161,7 @@ struct TextureInner {
     dimension: TextureDimension,
     format: TextureFormat,
     usage: TextureUsages,
+    owns_raw: bool,
 }
 
 /// Concrete browser `GPUTexture` handle.
@@ -200,10 +201,39 @@ impl WebGpuTexture {
                 dimension: TextureDimension::D2,
                 format: fallback_format,
                 usage: fallback_usage,
+                owns_raw: true,
             }),
         }
     }
 
+    /// Wraps an externally owned browser `GPUTexture` JS object matching `desc` without taking
+    /// teardown ownership (calling [`Self::destroy`] is a no-op). Returns `None` if `value` is not
+    /// a JS object.
+    #[must_use]
+    pub fn from_js_value(
+        value: JsValue,
+        desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>,
+    ) -> Option<Self> {
+        if !value.is_object() {
+            return None;
+        }
+        let raw: GpuTexture = value.unchecked_into();
+        Some(Self {
+            inner: Rc::new(TextureInner {
+                raw,
+                size: desc.size,
+                mip_level_count: desc.mip_level_count.max(1),
+                sample_count: desc.sample_count.max(1),
+                dimension: desc.dimension,
+                format: desc.format,
+                usage: desc.usage,
+                owns_raw: false,
+            }),
+        })
+    }
+
+    /// Borrows the underlying browser `GPUTexture` JS object.
+    #[inline] #[must_use] pub fn as_js_value(&self) -> &JsValue { self.inner.raw.as_ref() }
     #[inline] pub(crate) fn raw(&self) -> &GpuTexture { &self.inner.raw }
 
     #[must_use] pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> WebGpuTextureView {
@@ -254,7 +284,7 @@ impl WebGpuTexture {
         WebGpuTextureView { raw: Rc::new(raw), texture: self.clone(), format: desc.format.unwrap_or(self.inner.format) }
     }
 
-    #[inline] pub fn destroy(&self) { self.inner.raw.destroy(); }
+    #[inline] pub fn destroy(&self) { if self.inner.owns_raw { self.inner.raw.destroy(); } }
     #[inline] #[must_use] pub fn size(&self) -> Extent3d { self.inner.size }
     #[inline] #[must_use] pub fn width(&self) -> u32 { self.inner.size.width }
     #[inline] #[must_use] pub fn height(&self) -> u32 { self.inner.size.height }
@@ -341,6 +371,8 @@ impl fmt::Debug for WebGpuQueue {
 
 impl WebGpuQueue {
     pub(crate) fn new(inner: QueueInner) -> Self { Self { inner: Rc::new(inner) } }
+    /// Borrows the underlying browser `GPUQueue` JS object.
+    #[inline] #[must_use] pub fn as_js_value(&self) -> &JsValue { self.inner.raw.as_ref() }
     #[inline] pub(crate) fn in_flight_submissions(&self) -> u32 { self.inner.in_flight.get() }
     pub(super) fn clear_retained_scratch_pool(&self) { clear_retained_scratch(&self.inner.retained_scratch_pool, &self.inner.retained_pool_closed); clear_write_scratch(&self.inner.write_scratch); clear_map_scratch_pool(); }
 
@@ -651,6 +683,7 @@ impl WebGpuDevice {
                 dimension: desc.dimension,
                 format: desc.format,
                 usage: desc.usage,
+                owns_raw: true,
             }),
         }
     }

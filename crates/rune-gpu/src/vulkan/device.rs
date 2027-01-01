@@ -81,6 +81,8 @@ pub fn supports_dedicated_allocation(
 /// Shared Vulkan logical device state (zero `Arc` cycle with `sync::retained`, P1-4).
 pub struct VulkanDeviceShared {
     pub key: DeviceKey,
+    /// Dropped after `Drop::drop` destroys Rune's child objects and before `instance` drops.
+    pub(crate) _keep_alive: Option<Box<dyn core::any::Any + Send + Sync>>,
     pub instance: Arc<VulkanInstanceShared>,
     pub physical_device: vk::PhysicalDevice,
     pub raw: vk::Device,
@@ -107,13 +109,13 @@ pub struct VulkanDeviceShared {
     pub has_extended_usage: bool,
     pub has_image_format_list: bool,
     pub has_storage_push_constant_16: bool,
-    pub(crate) externally_created: bool,
+    pub(crate) externally_created: bool, pub(crate) owns_raw: bool,
     pub(crate) fdm_support: super::exports::density_map::VulkanFragmentDensityMapSupport,
     pub(crate) indirect_caps: super::indirect::VulkanIndirectCaps,
     pub(crate) pipeline_limits: super::pipeline_check::VulkanPipelineLimits,
 
-    hardware_lost: AtomicBool,
-    error_gen: AtomicU64,
+    pub(crate) hardware_lost: AtomicBool,
+    pub(crate) error_gen: AtomicU64,
     pub(crate) adapter_info: AdapterInfo,
     pub(crate) features: Features,
     pub(crate) limits: Limits,
@@ -180,6 +182,7 @@ impl Drop for VulkanDeviceShared {
         if !self.sync.shutdown(self) {
             // Non-device-loss idle wait failure: conservatively leak the parent `VkInstance` ref
             // and skip destroying child pools/allocations/`VkDevice` while live children may run.
+            core::mem::forget(self._keep_alive.take());
             core::mem::forget(Arc::clone(&self.instance));
             return;
         }
@@ -193,8 +196,8 @@ impl Drop for VulkanDeviceShared {
             unsafe { self.raw.destroy_render_pass(rp) };
         }
         self.allocator.destroy_all(&self.raw);
-        // SAFETY: zero child objects remain live when `VulkanDeviceShared` drops.
-        unsafe { self.raw.destroy_device() };
+        // SAFETY: zero child objects remain live; adopted devices stay caller-owned.
+        if self.owns_raw { unsafe { self.raw.destroy_device() }; }
     }
 }
 
@@ -324,8 +327,7 @@ impl VulkanDevice {
 
         let has_dedicated = supports_dedicated_allocation(&enabled_extensions, inst_ver, dev_ver);
         let use_timeline = has_timeline && raw.has_timeline_semaphore();
-        let has_display_timing =
-            enabled_extensions.contains(&vk::GOOGLE_DISPLAY_TIMING_NAME) && raw.has_display_timing();
+        let has_display_timing = enabled_extensions.contains(&vk::GOOGLE_DISPLAY_TIMING_NAME) && raw.has_display_timing();
         // SAFETY: `raw` is stored alongside `sync` in `VulkanDeviceShared`, and `Drop` runs
         // `sync.shutdown` before `raw.destroy_device()`.
         let sync = match unsafe { VulkanSync::new(&raw, use_timeline) } {
@@ -336,12 +338,7 @@ impl VulkanDevice {
                 return Err(err);
             }
         };
-        let allocator = VulkanAllocator::new(
-            adapter.memory_properties,
-            adapter.physical_properties.non_coherent_atom_size,
-            adapter.physical_properties.max_memory_allocation_count,
-            has_dedicated,
-        );
+        let allocator = VulkanAllocator::new(adapter.memory_properties, adapter.physical_properties.non_coherent_atom_size, adapter.physical_properties.max_memory_allocation_count, has_dedicated);
 
         let features = super::format_features::resolve_device_features(
             desc.required_features,
@@ -376,7 +373,7 @@ impl VulkanDevice {
             has_extended_usage: dev_ver >= vk::API_VERSION_1_1,
             has_image_format_list: dev_ver >= vk::API_VERSION_1_2 || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
             has_storage_push_constant_16: shader_f16_mode.allows_storage() && adapter.shader_f16_support.storage_push_constant_16,
-            externally_created,
+            externally_created, owns_raw: true, _keep_alive: None,
             fdm_support, indirect_caps: adapter.indirect_caps,
             pipeline_limits: adapter.pipeline_limits,
             features,

@@ -1,6 +1,7 @@
 //! Zero-vtable concrete `exports` facade for Rune's direct Vulkan backend, matching
 //! `webgpu::exports` and `noop::exports` 1:1.
 
+mod adopt;
 pub mod command;
 pub(crate) mod density_map;
 pub mod descriptors;
@@ -14,6 +15,7 @@ pub mod surface;
 mod ycbcr;
 
 pub use density_map::{VkFragmentDensityMap, VkFragmentDensityMapDesc};
+pub use adopt::{VkAdoptDeviceDesc, VkAdoptInstanceDesc};
 pub use raw_create::VkCreateInstanceError;
 pub use ycbcr::{VkYcbcrConversionDesc, VkYcbcrSampler};
 pub use external_sync::{
@@ -785,6 +787,8 @@ impl Device {
 const INLINE_BIND_GROUP_ENTRIES: usize = 12;
 const INLINE_PIPELINE_LAYOUTS: usize = 8;
 
+#[cfg(test)]
+mod adopt_tests;
 #[cfg(test)]
 mod density_map_tests;
 #[cfg(test)]

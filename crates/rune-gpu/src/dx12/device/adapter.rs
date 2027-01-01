@@ -131,7 +131,14 @@ pub(crate) fn create_tier2_device(
     name: &str,
 ) -> Result<PrecreatedDevice, Dx12Error> {
     let device = lib.create_device(raw, D3D_FEATURE_LEVEL_11_0)?;
+    let opts = verify_tier2_device(&device, name)?;
+    Ok((device, opts))
+}
 
+fn verify_tier2_device(
+    device: &ID3D12Device,
+    name: &str,
+) -> Result<D3D12_FEATURE_DATA_D3D12_OPTIONS, Dx12Error> {
     let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: `opts` matches `D3D12_FEATURE_D3D12_OPTIONS` in type and size.
     let queried = unsafe {
@@ -148,13 +155,12 @@ pub(crate) fn create_tier2_device(
         D3D12_RESOURCE_BINDING_TIER(0)
     };
     if !supports_d3d12_resource_binding_tier(tier) {
-        drop(device);
         return Err(Dx12Error::UnsupportedResourceBindingTier {
             adapter: name.to_owned(),
             tier: tier.0,
         });
     }
-    Ok((device, opts))
+    Ok(opts)
 }
 
 /// Top-level direct DX12 instance owning the DXGI factory and System32 DLL handles.
@@ -211,6 +217,66 @@ impl Dx12Instance {
             waitable_mode,
             shader_compiler,
         })
+    }
+
+    /// Wraps an externally created `IDXGIFactory4` without enabling the D3D12 debug layer.
+    pub(crate) fn from_raw_factory(
+        factory: IDXGIFactory4,
+        options: &types::Dx12BackendOptions,
+    ) -> Result<Self, Dx12Error> {
+        let lib = D3d12Lib::load()?;
+        let allow_tearing = query_allow_tearing(&factory);
+        Ok(Self {
+            lib,
+            factory,
+            allow_tearing,
+            waitable_mode: options.latency_waitable_object.clone().with_env(),
+            shader_compiler: options.shader_compiler.clone().with_env(),
+        })
+    }
+
+    /// Adopts an externally owned `ID3D12Device` and direct `ID3D12CommandQueue`, verifying queue
+    /// type, device ownership, adapter LUID resolution, and Resource Binding Tier 2+.
+    pub(crate) fn adopt_device_and_queue(
+        &self,
+        raw_device: ID3D12Device,
+        raw_queue: ID3D12CommandQueue,
+        desc: &types::DeviceDescriptor<types::Label<'_>>,
+    ) -> Result<(Dx12Adapter, Dx12Device, Dx12Queue), Dx12Error> {
+        // SAFETY: `raw_queue` is a live `ID3D12CommandQueue`.
+        let q_desc = unsafe { raw_queue.GetDesc() };
+        if q_desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "adopted D3D12 command queue must be DIRECT (got type {})",
+                q_desc.Type.0,
+            )));
+        }
+        let mut q_owner: Option<ID3D12Device> = None;
+        // SAFETY: `raw_queue` is a live `ID3D12CommandQueue`.
+        unsafe { raw_queue.GetDevice(&mut q_owner) }
+            .map_err(|e| Dx12Error::from_win("ID3D12CommandQueue::GetDevice", &e))?;
+        let Some(q_owner) = q_owner else {
+            return Err(Dx12Error::InvalidArgument(
+                "ID3D12CommandQueue::GetDevice returned null".to_owned(),
+            ));
+        };
+        if q_owner.as_raw() != raw_device.as_raw() {
+            return Err(Dx12Error::InvalidArgument(
+                "adopted D3D12 command queue belongs to a different ID3D12Device".to_owned(),
+            ));
+        }
+        // SAFETY: `GetAdapterLuid` is a plain query on a live `ID3D12Device`.
+        let luid = unsafe { raw_device.GetAdapterLuid() };
+        // SAFETY: `self.factory` is a live `IDXGIFactory4`.
+        let adapter_raw: IDXGIAdapter1 = unsafe { self.factory.EnumAdapterByLuid(luid) }
+            .map_err(|e| Dx12Error::from_win("IDXGIFactory4::EnumAdapterByLuid", &e))?;
+        // SAFETY: `adapter_raw` is a live `IDXGIAdapter1`.
+        let adapter_desc = unsafe { adapter_raw.GetDesc1() }
+            .map_err(|e| Dx12Error::from_win("IDXGIAdapter1::GetDesc1", &e))?;
+        let adapter = self.wrap_adapter(adapter_raw, adapter_desc);
+        let opts = verify_tier2_device(&raw_device, &adapter.info.name)?;
+        let (device, queue) = adapter.open_with_raw(raw_device, opts, raw_queue, desc)?;
+        Ok((adapter, device, queue))
     }
 
     pub fn supports_allow_tearing(&self) -> bool {
@@ -493,6 +559,25 @@ impl Dx12Adapter {
         };
         set_debug_name(&raw, desc.label);
 
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: creating the primary direct command queue on `raw`.
+        let queue_raw: ID3D12CommandQueue = unsafe { raw.CreateCommandQueue(&queue_desc) }
+            .map_err(|e| Dx12Error::from_win("CreateCommandQueue", &e))?;
+        self.open_with_raw(raw, opts, queue_raw, desc)
+    }
+
+    fn open_with_raw(
+        &self,
+        raw: ID3D12Device,
+        opts: D3D12_FEATURE_DATA_D3D12_OPTIONS,
+        queue_raw: ID3D12CommandQueue,
+        desc: &types::DeviceDescriptor<types::Label<'_>>,
+    ) -> Result<(Dx12Device, Dx12Queue), Dx12Error> {
         let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
         // SAFETY: `arch` matches `D3D12_FEATURE_ARCHITECTURE`.
         let is_uma = unsafe {
@@ -514,16 +599,6 @@ impl Dx12Adapter {
             driver_ver,
             &self.info.name,
         );
-
-        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
-            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
-            NodeMask: 0,
-        };
-        // SAFETY: creating the primary direct command queue on `raw`.
-        let queue_raw: ID3D12CommandQueue = unsafe { raw.CreateCommandQueue(&queue_desc) }
-            .map_err(|e| Dx12Error::from_win("CreateCommandQueue", &e))?;
 
         let removed = Arc::new(AtomicBool::new(false));
         let limits = device_limits(desc.required_limits.max_non_sampler_bindings);
