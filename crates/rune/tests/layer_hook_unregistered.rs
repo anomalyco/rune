@@ -525,6 +525,110 @@ const REGISTER_CASES: &[(&str, fn())] = &[
     }),
 ];
 
+fn lottie_case_view(a: &std::sync::Arc<rune::LottieAnimation>, _: &mut Cx<std::sync::Arc<rune::LottieAnimation>>) -> El {
+    el().size(40.0, 40.0)
+        .child(rune::lottie_static(a.clone(), 0.0, rune::VectorFit::Contain).size(40.0, 40.0))
+}
+
+fn lottie_headless_runtime(name: &'static str, json: &'static str) -> Runtime<std::sync::Arc<rune::LottieAnimation>> {
+    let anim = std::sync::Arc::new(
+        rune::LottieAnimation::from_json_str(json).expect("valid lottie"),
+    );
+    // Use App::headless_runtime (not Runtime::new, whose standalone constructor eagerly latches
+    // mark_layer_effects()) so the process stays strictly unregistered until paint runs.
+    App::new(AppSpec::new(
+        name,
+        (40.0, 40.0),
+        || unreachable!("overridden by .init"),
+        lottie_case_view,
+    ))
+    .init(move || anim)
+    .headless_runtime((40.0, 40.0), Env::new(true, 1.0))
+}
+
+fn run_lottie_fade_group_case() {
+    let gpu = Gpu::test_headless();
+    let mut renderer = gpu
+        .as_ref()
+        .map(|g| rune::render::Renderer::new(&g.device, OFFSCREEN_FORMAT));
+
+    // Two overlapping white squares inside a single 30%-opacity Lottie layer (no clip_rounded,
+    // no El::opacity, no matte, no prewarm_effects).
+    const JSON: &str = r##"{
+      "w":40,"h":40,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"ks":{"o":{"a":0,"k":30}},"shapes":[
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[14,20]},"s":{"a":0,"k":[20,20]},"r":{"a":0,"k":0}},
+          {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}}
+        ]},
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[26,20]},"s":{"a":0,"k":[20,20]},"r":{"a":0,"k":0}},
+          {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}}
+        ]}
+      ]}]
+    }"##;
+    let mut rt = lottie_headless_runtime("LottieFadeGroup", JSON);
+    assert!(
+        !layer_effects_registered(),
+        "Gpu/Renderer and App::headless_runtime must leave LAYER_EFFECTS_HOOK unregistered before paint"
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        layer_counts(rt.instances()),
+        (1, 1),
+        "translucent multi-shape Lottie layer must emit one balanced Kind::Layer pair"
+    );
+    // Render via prepare_ui (which does not auto-register layer hooks like prepare() does)
+    // before calling layer_effects_registered(), so prepare_ui itself must trigger lazy
+    // isolation-only hook registration from the render_used latch.
+    if let (Some(gpu), Some(renderer)) = (gpu.as_ref(), renderer.as_mut()) {
+        let target = rune::render::Offscreen::new(&gpu.device, 40, 40);
+        let paint = rt.paint_buffers_mut();
+        renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, (40, 40));
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+        target.copy(&mut encoder);
+        renderer.submit(&gpu.queue, encoder);
+        let buf = target.read(&gpu.device);
+        let alpha_at = |x: usize, y: usize| buf[(y * 40 + x) * 4 + 3];
+        let alone = alpha_at(8, 20);
+        let overlap = alpha_at(20, 20);
+        assert!(
+            (69..=84).contains(&alone),
+            "expected ~30% alpha (76) on standalone fading Lottie layer, got {alone}"
+        );
+        assert!(
+            alone.abs_diff(overlap) <= 1,
+            "overlap alpha {overlap} must match single-square alpha {alone}"
+        );
+    }
+    assert!(
+        layer_effects_registered(),
+        "opacity-only shape group must latch layer isolation in a fresh process (#13914)"
+    );
+    assert!(
+        !rune_render_fx::layers::layer_shader_effects_registered(),
+        "opacity-only shape group must not latch shader-backed layer effects"
+    );
+}
+
+fn run_lottie_single_shape_fade_case() {
+    const JSON: &str = r##"{
+      "w":40,"h":40,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"ks":{"o":{"a":0,"k":30}},"shapes":[
+        {"ty":"rc","p":{"a":0,"k":[20,20]},"s":{"a":0,"k":[20,20]},"r":{"a":0,"k":0}},
+        {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let mut rt = lottie_headless_runtime("LottieSingleShapeFade", JSON);
+    rt.frame(0.0);
+    assert_eq!(layer_counts(rt.instances()), (0, 0));
+    assert!(
+        !layer_effects_registered(),
+        "single-shape fading Lottie layer folds opacity into fill and must not latch layer isolation"
+    );
+}
+
 fn run_child_case(case: &str) {
     assert!(
         !layer_effects_registered(),
@@ -549,6 +653,8 @@ fn run_child_case(case: &str) {
         "press_toggle_fade" => run_press_toggle_fade_case(),
         "focus_text_input_in_scroll_click" => run_focus_text_input_in_scroll_click_case(),
         "focus_text_input_in_scroll_animated" => run_focus_text_input_in_scroll_animated_case(),
+        "lottie_fade_group" => run_lottie_fade_group_case(),
+        "lottie_single_shape_fade" => run_lottie_single_shape_fade_case(),
         "erased_menu_separator" => {
             let _ = ErasedMenuItem::separator();
             assert!(
@@ -592,6 +698,8 @@ fn layer_effects_hook_isolation_matrix() {
         "press_toggle_fade",
         "focus_text_input_in_scroll_click",
         "focus_text_input_in_scroll_animated",
+        "lottie_fade_group",
+        "lottie_single_shape_fade",
         "erased_menu_separator",
     ];
     let exe = std::env::current_exe().expect("current test executable path");

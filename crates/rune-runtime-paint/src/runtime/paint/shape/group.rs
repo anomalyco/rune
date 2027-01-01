@@ -179,7 +179,10 @@ pub(super) fn begin_layer(
 
     if blur_px > 0.0 || blend.reads_backdrop() {
         rune_core::render_used::mark_layer_effects();
-    } else if !blend.is_normal() || isolated {
+    } else if eff > 0.0005 || !blend.is_normal() || isolated {
+        // Any surviving Kind::Layer scope carries opacity, clip, and fade (children reset to
+        // opacity 1.0 and NO_CLIP), so isolation hooks must be latched even for normal-blend
+        // opacity-only groups (e.g. fading multi-shape Lottie layers).
         rune_core::render_used::mark_layer_isolation();
     }
 
