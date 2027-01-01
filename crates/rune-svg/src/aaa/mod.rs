@@ -14,6 +14,7 @@
 //! walk (Skia takes it for a path it knows is convex; an icon's stroked outline or multi-part fill
 //! never is).
 
+mod accum;
 mod blit;
 mod clip;
 #[cfg(test)]

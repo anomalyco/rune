@@ -3,6 +3,7 @@
 
 use rune_core::sort::{f32_sort_key, small_sort_unstable_by};
 
+use super::accum::{RowAccum, cov_to_u8, fir_const_u8};
 use crate::geom::{Fill, Format, Origin, Placement};
 /// Cap on distinct Y-crossing events per pixel row to bound pathological self-intersections.
 const MAX_ROW_Y_EVENTS: usize = 64;
@@ -76,6 +77,7 @@ pub(super) struct ScanScratch {
     edge_next: Vec<u32>,
     active: Vec<u32>,
     row_edges: Vec<RowEdge>,
+    new_edges: Vec<RowEdge>,
     slab_ys: Vec<f32>,
     slab_edges: Vec<SlabEdge>,
     row_accum: Vec<f32>,
@@ -89,6 +91,7 @@ impl ScanScratch {
         self.edge_next.clear();
         self.active.clear();
         self.row_edges.clear();
+        self.new_edges.clear();
         self.slab_ys.clear();
         self.slab_edges.clear();
         self.row_accum.clear();
@@ -103,6 +106,7 @@ impl ScanScratch {
             (self.edge_next.capacity(), size_of::<u32>()),
             (self.active.capacity(), size_of::<u32>()),
             (self.row_edges.capacity(), size_of::<RowEdge>()),
+            (self.new_edges.capacity(), size_of::<RowEdge>()),
             (self.slab_ys.capacity(), size_of::<f32>()),
             (self.slab_edges.capacity(), size_of::<SlabEdge>()),
             (self.row_accum.capacity(), size_of::<f32>()),
@@ -139,161 +143,99 @@ pub(super) fn clear_surface(
 }
 
 #[inline]
-fn cov_to_u8(cov: f32, crisp: bool, abs_cov: bool) -> u8 {
-    let a = if abs_cov { cov.abs().min(1.0) } else { cov.clamp(0.0, 1.0) };
-    if crisp { if a >= 0.5 { 255 } else { 0 } } else { (a * 255.0 + 0.5) as u8 }
+fn row_edge_lt(a: &RowEdge, b: &RowEdge) -> bool {
+    let ka = f32_sort_key(a.x_min);
+    let kb = f32_sort_key(b.x_min);
+    ka < kb || (ka == kb && f32_sort_key(a.x_max) < f32_sort_key(b.x_max))
 }
 
 #[inline]
-fn fir_const_u8(cov: f32, crisp: bool) -> u8 {
-    let c = cov.clamp(0.0, 1.0);
-    cov_to_u8((c + 4.0 * c + 6.0 * c + 4.0 * c + c) * (1.0 / 16.0), crisp, false)
+fn slab_edge_lt(a: &SlabEdge, b: &SlabEdge) -> bool {
+    let ka = f32_sort_key(a.x_mid);
+    let kb = f32_sort_key(b.x_mid);
+    ka < kb || (ka == kb && f32_sort_key(a.x_top) < f32_sort_key(b.x_top))
 }
 
-/// Zero-outside-dirty-range row delta accumulator (`buf.len() == grid_w + 1`).
-struct RowAccum<'a> {
-    buf: &'a mut [f32],
-    grid_w: usize,
-    lo: usize,
-    hi: usize,
-}
-
-impl<'a> RowAccum<'a> {
-    #[inline]
-    fn new(buf: &'a mut [f32], grid_w: usize) -> Self {
-        Self { buf, grid_w, lo: usize::MAX, hi: 0 }
+/// Insertion sort for small or nearly-sorted slices, falling back to [`small_sort_unstable_by`]
+/// once shifts exceed `8 * len` so worst-case work stays `O(n log n)` with minimal code size.
+fn nearly_sorted_sort_by<T: Copy>(v: &mut [T], mut lt: impl FnMut(&T, &T) -> bool) {
+    let len = v.len();
+    if len <= 1 {
+        return;
     }
-
-    #[inline]
-    fn add_edge(&mut self, x_top: f32, x_bot: f32, sdy: f32) {
-        let (xa, xb) = if x_top <= x_bot { (x_top, x_bot) } else { (x_bot, x_top) };
-        let grid_w = self.grid_w;
-        let grid_w_f = grid_w as f32;
-        if xb <= 0.0 {
-            self.buf[0] += sdy;
-            self.lo = 0;
-            return;
+    let budget = len.saturating_mul(8);
+    let mut moves = 0usize;
+    for i in 1..len {
+        if !lt(&v[i], &v[i - 1]) {
+            continue;
         }
-        if xa >= grid_w_f {
-            return;
-        }
-        if xa >= 0.0 {
-            let ix = xa.floor() as usize;
-            if ix < grid_w && xb <= (ix + 1) as f32 {
-                let area = sdy * ((ix + 1) as f32 - 0.5 * (xa + xb));
-                self.buf[ix] += area;
-                self.buf[ix + 1] += sdy - area;
-                self.lo = self.lo.min(ix);
-                self.hi = self.hi.max(ix + 1);
-                return;
+        let x = v[i];
+        let mut j = i;
+        loop {
+            v[j] = v[j - 1];
+            j -= 1;
+            if j == 0 || !lt(&x, &v[j - 1]) {
+                break;
             }
         }
-        let inv_dx = 1.0 / (xb - xa);
-        let mut emitted_dy = 0.0f32;
-        let mut cur_x = if xa < 0.0 {
-            let y_left = sdy * ((0.0 - xa) * inv_dx);
-            self.buf[0] += y_left;
-            emitted_dy = y_left;
-            0.0
+        v[j] = x;
+        moves += i - j;
+        if len > 20 && moves > budget {
+            small_sort_unstable_by(v, lt);
+            return;
+        }
+    }
+}
+
+/// Merges sorted `src` into sorted `dst` in place from the back in `O(dst.len() + src.len())`.
+fn merge_sorted_row_edges(dst: &mut Vec<RowEdge>, src: &[RowEdge]) {
+    let mut j = src.len();
+    if j == 0 {
+        return;
+    }
+    let mut i = dst.len();
+    dst.extend_from_slice(src);
+    if i == 0 || !row_edge_lt(&src[0], &dst[i - 1]) {
+        return;
+    }
+    let mut out = i + j;
+    while j > 0 {
+        out -= 1;
+        if i > 0 && row_edge_lt(&src[j - 1], &dst[i - 1]) {
+            i -= 1;
+            dst[out] = dst[i];
         } else {
-            xa
-        };
-        let end_x = xb.min(grid_w_f);
-        let right_clamped = xb > grid_w_f;
-        let start_ix = cur_x.floor() as usize;
-        let mut ix = start_ix;
-        while cur_x < end_x && ix < grid_w {
-            let next_x = ((ix + 1) as f32).min(end_x);
-            let sub_dy = if !right_clamped && next_x == end_x {
-                sdy - emitted_dy
-            } else {
-                let d = sdy * ((next_x - cur_x) * inv_dx);
-                emitted_dy += d;
-                d
-            };
-            let area = sub_dy * ((ix + 1) as f32 - 0.5 * (cur_x + next_x));
-            self.buf[ix] += area;
-            self.buf[ix + 1] += sub_dy - area;
-            cur_x = next_x;
-            ix += 1;
+            j -= 1;
+            dst[out] = src[j];
         }
-        self.lo = self.lo.min(start_ix);
-        self.hi = self.hi.max(ix);
     }
+}
 
-    fn flush_alpha(
-        &mut self,
-        dst: &mut [u8],
-        cursor: &mut usize,
-        cov: &mut f32,
-        crisp: bool,
-        abs_cov: bool,
-    ) {
-        if self.lo > self.hi {
-            return;
-        }
-        let len = dst.len();
-        let lo = self.lo.min(len);
-        let hi = self.hi.saturating_add(1).min(len);
-        debug_assert!(*cursor <= lo);
-        if *cursor < lo {
-            dst[*cursor..lo].fill(cov_to_u8(*cov, crisp, abs_cov));
-        }
-        let mut c = *cov;
-        for (d, slot) in dst[lo..hi].iter_mut().zip(&mut self.buf[lo..hi]) {
-            c += *slot;
-            *slot = 0.0;
-            *d = cov_to_u8(c, crisp, abs_cov);
-        }
-        *cov = c;
-        *cursor = hi;
-        if self.hi >= len {
-            self.buf[self.grid_w] = 0.0;
-        }
-        self.lo = usize::MAX;
-        self.hi = 0;
+#[inline]
+fn push_row_edge(
+    e: ClipEdge,
+    edge_idx: u32,
+    row_f: f32,
+    row1_f: f32,
+    row_top_winding: &mut i32,
+    row_bot_winding: &mut i32,
+    out: &mut Vec<RowEdge>,
+) {
+    let ry0 = e.ay.max(row_f);
+    let ry1 = e.by.min(row1_f);
+    if ry1 <= ry0 {
+        return;
     }
-
-    fn flush_subpixel(
-        &mut self,
-        dst: &mut [u8],
-        row_cov: &mut [f32],
-        cursor: &mut usize,
-        cov: &mut f32,
-        crisp: bool,
-    ) {
-        if self.lo > self.hi {
-            return;
-        }
-        let len = dst.len();
-        let dst_lo = self.lo.saturating_sub(4).min(len);
-        let dst_hi = self.hi.min(len);
-        debug_assert!(*cursor <= dst_lo);
-        if *cursor < dst_lo {
-            dst[*cursor..dst_lo].fill(fir_const_u8(*cov, crisp));
-        }
-        let cov_hi = dst_hi + 4;
-        let mut c = *cov;
-        for (rc, slot) in row_cov[dst_lo..cov_hi].iter_mut().zip(&mut self.buf[dst_lo..cov_hi]) {
-            c += *slot;
-            *slot = 0.0;
-            *rc = c.clamp(0.0, 1.0);
-        }
-        *cov = c;
-        if self.hi >= cov_hi {
-            self.buf[self.grid_w] = 0.0;
-        }
-        let raw = &*row_cov;
-        for (i, d) in dst[dst_lo..dst_hi].iter_mut().enumerate() {
-            let j = dst_lo + i;
-            let v = (raw[j] + 4.0 * raw[j + 1] + 6.0 * raw[j + 2] + 4.0 * raw[j + 3] + raw[j + 4])
-                * (1.0 / 16.0);
-            *d = cov_to_u8(v, crisp, false);
-        }
-        *cursor = dst_hi;
-        self.lo = usize::MAX;
-        self.hi = 0;
+    if e.ay <= row_f {
+        *row_top_winding += i32::from(e.dir);
     }
+    if e.by >= row1_f {
+        *row_bot_winding += i32::from(e.dir);
+    }
+    let xa = e.x_at(ry0);
+    let xb = e.x_at(ry1);
+    let (x_min, x_max) = if xa <= xb { (xa, xb) } else { (xb, xa) };
+    out.push(RowEdge { edge_idx, x_min, x_max });
 }
 
 #[inline]
@@ -335,7 +277,7 @@ fn record_open_y(
 }
 
 fn sort_dedup_slab_ys(slab_ys: &mut Vec<f32>, row1_f: f32) {
-    small_sort_unstable_by(slab_ys, |&a, &b| f32_sort_key(a) < f32_sort_key(b));
+    nearly_sorted_sort_by(slab_ys, |&a, &b| f32_sort_key(a) < f32_sort_key(b));
     let mut unique_len = 0usize;
     for i in 0..slab_ys.len() {
         let y = slab_ys[i];
@@ -464,10 +406,7 @@ fn rasterize_row_group(
         if slab_edges.is_empty() {
             continue;
         }
-        small_sort_unstable_by(slab_edges, |a, b| {
-            (f32_sort_key(a.x_mid), f32_sort_key(a.x_top))
-                < (f32_sort_key(b.x_mid), f32_sort_key(b.x_top))
-        });
+        nearly_sorted_sort_by(slab_edges, slab_edge_lt);
 
         let mut winding = base_winding;
         let mut inside = base_inside;
@@ -614,18 +553,17 @@ pub(super) fn rasterize_segments(
         let row_f = row as f32;
         let row1_f = (row + 1) as f32;
 
-        scan.active.retain(|&idx| scan.edges[idx as usize].by > row_f);
         let mut head = scan.bucket_heads[row];
-        while head != u32::MAX {
-            scan.active.push(head);
-            head = scan.edge_next[head as usize];
-        }
-        if scan.active.is_empty() {
-            dst.fill(0);
-            continue;
-        }
-
         if plan.cell_accumulation && !subpixel {
+            scan.active.retain(|&idx| scan.edges[idx as usize].by > row_f);
+            while head != u32::MAX {
+                scan.active.push(head);
+                head = scan.edge_next[head as usize];
+            }
+            if scan.active.is_empty() {
+                dst.fill(0);
+                continue;
+            }
             for &idx in &scan.active {
                 let e = scan.edges[idx as usize];
                 let ry0 = e.ay.max(row_f);
@@ -643,35 +581,63 @@ pub(super) fn rasterize_segments(
             continue;
         }
 
+        if scan.active.is_empty() && head == u32::MAX {
+            dst.fill(0);
+            continue;
+        }
+
+        // Surviving edges stay nearly sorted from the previous row; sort newly entering edges
+        // separately and merge them in so bursts of new edges (such as round joins) do not force
+        // a full re-sort of the active list.
         scan.row_edges.clear();
         let mut row_top_winding: i32 = 0;
         let mut row_bot_winding: i32 = 0;
         for &idx in &scan.active {
             let e = scan.edges[idx as usize];
-            let ry0 = e.ay.max(row_f);
-            let ry1 = e.by.min(row1_f);
-            if ry1 <= ry0 {
+            if e.by <= row_f {
                 continue;
             }
-            if e.ay <= row_f {
-                row_top_winding += i32::from(e.dir);
-            }
-            if e.by >= row1_f {
-                row_bot_winding += i32::from(e.dir);
-            }
-            let xa = e.x_at(ry0);
-            let xb = e.x_at(ry1);
-            let (x_min, x_max) = if xa <= xb { (xa, xb) } else { (xb, xa) };
-            scan.row_edges.push(RowEdge {
-                edge_idx: idx,
-                x_min,
-                x_max,
-            });
+            push_row_edge(
+                e,
+                idx,
+                row_f,
+                row1_f,
+                &mut row_top_winding,
+                &mut row_bot_winding,
+                &mut scan.row_edges,
+            );
         }
-        small_sort_unstable_by(&mut scan.row_edges, |a, b| {
-            (f32_sort_key(a.x_min), f32_sort_key(a.x_max))
-                < (f32_sort_key(b.x_min), f32_sort_key(b.x_max))
-        });
+        nearly_sorted_sort_by(&mut scan.row_edges, row_edge_lt);
+
+        if head != u32::MAX {
+            scan.new_edges.clear();
+            while head != u32::MAX {
+                let e = scan.edges[head as usize];
+                push_row_edge(
+                    e,
+                    head,
+                    row_f,
+                    row1_f,
+                    &mut row_top_winding,
+                    &mut row_bot_winding,
+                    &mut scan.new_edges,
+                );
+                head = scan.edge_next[head as usize];
+            }
+            if !scan.new_edges.is_empty() {
+                nearly_sorted_sort_by(&mut scan.new_edges, row_edge_lt);
+                merge_sorted_row_edges(&mut scan.row_edges, &scan.new_edges);
+            }
+        }
+
+        scan.active.clear();
+        if scan.row_edges.is_empty() {
+            dst.fill(0);
+            continue;
+        }
+        if row + 1 < h {
+            scan.active.extend(scan.row_edges.iter().map(|re| re.edge_idx));
+        }
 
         // Split the row into x-disjoint groups whose net winding is constant across `[row_f,
         // row1_f]` so interior edge endpoints and crossings only slice their own group, flushing
