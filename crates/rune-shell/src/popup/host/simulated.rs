@@ -2,6 +2,8 @@
 //! tree/pixel inspection methods.
 
 use std::cell::Cell;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
@@ -116,6 +118,7 @@ impl PopupHost {
         self.poll_a11y_receive(now);
         self.flush_dirty_popups(&deferred, now);
         self.sync_a11y();
+        self.sync_drop_targets();
         if !self.has_retryable_frames() {
             self.reset_frame_retry();
         }
@@ -289,6 +292,74 @@ impl PopupHost {
         sim.push_event(BackendEvent::PointerWheel { id, x, y, wheel });
         self.flush_simulated_events();
         true
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    fn push_simulated_file_drop(&mut self, id: PopupId, step: crate::window::FileStep) -> bool {
+        if !self
+            .entries
+            .get(&id)
+            .is_some_and(|e| e.state.is_open() && !e.passive)
+        {
+            return false;
+        }
+        let Some(sim) = self.simulated_mut() else {
+            return false;
+        };
+        sim.push_event(BackendEvent::FileDrop {
+            id,
+            step: Box::new(step),
+        });
+        self.flush_simulated_events();
+        true
+    }
+
+    /// Sends a simulated external file drag enter or move carrying `paths` to popup `id`, at
+    /// popup surface-local logical coordinates `at` (or `None` to fall back to the popup's
+    /// current pointer position), mirroring `Runtime::drag_files`.
+    ///
+    /// Standalone popups step immediately; shared-state popups opened with [`Self::open_shared`]
+    /// deliver the event on the next parent `Runtime::frame` or [`Self::poll_shared`].
+    ///
+    /// Returns `false` if this host is not simulated, `id` is not open, or `id` is passive.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub fn simulate_drag_files(
+        &mut self,
+        id: PopupId,
+        paths: Vec<PathBuf>,
+        at: Option<(f32, f32)>,
+    ) -> bool {
+        self.push_simulated_file_drop(id, crate::window::FileStep::Enter(paths, at))
+    }
+
+    /// Sends a simulated external file drag leave/cancel to popup `id`, mirroring
+    /// `Runtime::drag_files_leave`.
+    ///
+    /// Standalone popups step immediately; shared-state popups opened with [`Self::open_shared`]
+    /// deliver the event on the next parent `Runtime::frame` or [`Self::poll_shared`].
+    ///
+    /// Returns `false` if this host is not simulated, `id` is not open, or `id` is passive.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub fn simulate_drag_files_leave(&mut self, id: PopupId) -> bool {
+        self.push_simulated_file_drop(id, crate::window::FileStep::Leave)
+    }
+
+    /// Sends a simulated external file drop carrying `paths` to popup `id`, at popup
+    /// surface-local logical coordinates `at` (or `None` to fall back to the popup's current
+    /// pointer position), mirroring `Runtime::drop_files`.
+    ///
+    /// Standalone popups step immediately; shared-state popups opened with [`Self::open_shared`]
+    /// deliver the event on the next parent `Runtime::frame` or [`Self::poll_shared`].
+    ///
+    /// Returns `false` if this host is not simulated, `id` is not open, or `id` is passive.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub fn simulate_drop_files(
+        &mut self,
+        id: PopupId,
+        paths: Vec<PathBuf>,
+        at: Option<(f32, f32)>,
+    ) -> bool {
+        self.push_simulated_file_drop(id, crate::window::FileStep::Drop(paths, at))
     }
 
     /// Sends a simulated keyboard-focus change to popup `id` and immediately steps the popup.
