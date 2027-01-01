@@ -1,0 +1,1 @@
+- Fix the `rune bundle --format win-setup` missing-`RNWININSTALL_V1`-marker warning to name `rune_update::win_install::run_if_asked_with_product` and `rune-update`'s `win-install` feature instead of the nonexistent `rune_update::win_install::cli::maybe_run_cli` (#14006).

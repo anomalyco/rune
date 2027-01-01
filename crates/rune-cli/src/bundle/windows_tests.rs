@@ -16,6 +16,7 @@ use crate::bundle::pipeline::{execute_bundle_for_host, receipt_path};
 use rune_update::packaging::bundle_receipt::load_bundle_receipt;
 use rune_update::win_install::overlay::read_overlay_from_bytes;
 
+use crate::bundle::windows::setup::missing_win_install_marker_warning;
 use crate::bundle::windows::{
     MAX_OVERLAY_PAYLOAD_BYTES, MAX_SETUP_ZIP_ENTRIES, MAX_SETUP_ZIP_ENTRY_BYTES,
     MAX_SETUP_ZIP_TOTAL_BYTES, OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC, WIN_INSTALL_MARKER,
@@ -443,7 +444,7 @@ fn win_setup_handles_missing_marker_warning_and_rejects_non_pe_and_trailing_junk
     let cfg_ok = resolve_bundle_config_with_env(
         &BundleArgs {
             target: Some("x86_64-pc-windows-msvc".to_string()),
-            bin_path: Some(bin_ok),
+            bin_path: Some(bin_ok.clone()),
             out_dir: Some(td.path().join("out-ok")),
             formats: vec![BundleFormat::WinSetup],
             ..BundleArgs::default()
@@ -453,7 +454,18 @@ fn win_setup_handles_missing_marker_warning_and_rejects_non_pe_and_trailing_junk
     )
     .unwrap();
     let receipt = execute_bundle_for_host(&cfg_ok, BundleTargetOs::Linux).unwrap();
-    assert!(receipt.artifacts[0].path.is_file());
+    let setup_artifact = &receipt.artifacts[0].path;
+    assert!(setup_artifact.is_file());
+    let warning = missing_win_install_marker_warning(&bin_ok, setup_artifact);
+    let setup_name = setup_artifact.file_name().unwrap().to_str().unwrap();
+    assert!(warning.contains("RNWININSTALL_V1"), "{warning}");
+    assert!(warning.contains("`rune-update`") && warning.contains("`win-install`"), "{warning}");
+    assert!(warning.contains("rune_update::win_install::run_if_asked_with_product"), "{warning}");
+    assert!(warning.contains(setup_name), "{warning}");
+    assert!(!warning.contains("maybe_run_cli"), "{warning}");
+    #[cfg(windows)]
+    let _entry_point_exists =
+        || rune_update::win_install::run_if_asked_with_product(|| None, || None);
 
     // Non-PE binary is rejected cleanly.
     let bad_bin = td.path().join("not-a-pe.exe");
