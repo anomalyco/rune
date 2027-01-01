@@ -345,11 +345,11 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
         layers: &mut Vec<(usize, usize, usize)>,
     ) {
         let n = self.tree.node(i);
-        for &c in &n.vis.cutouts {
+        for (idx, &c) in n.vis.cutouts.iter().enumerate() {
             let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip, Default::default());
             marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
             round_layer(&mut marker, *clip, *rounded, layer_round);
-            marker.radii = [r[0] + c[0] * k, r[1] + c[1] * k, c[2] * k, c[3] * k];
+            marker.radii = crate::runtime::motion::props::resolve_cutout_radii(&self.scene, n.id, idx, c, r, k);
             layers.push((i, self.instances.len(), self.surfaces.len()));
             self.instances.push(marker);
             *clip = NO_CLIP;

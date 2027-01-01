@@ -145,7 +145,8 @@ use super::*;
             if material_opacity >= crate::system_material::WAYLAND_BLUR_MIN_OPACITY {
                 let mut blur_cutouts = Vec::new();
                 if !cutouts.is_empty() && k_px.is_finite() && k_px > 0.0 {
-                    for &c in cutouts {
+                    for (idx, &c) in cutouts.iter().enumerate() {
+                        let c = crate::runtime::motion::props::resolve_cutout(scene, node_id, idx, c);
                         let outer = c[3].max(c[2]) * k_px;
                         let cx = rect[0] + c[0] * k_px;
                         let cy = rect[1] + c[1] * k_px;

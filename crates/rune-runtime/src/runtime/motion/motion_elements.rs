@@ -67,7 +67,7 @@ fn text_hash(text: &str) -> u64 {
 }
 
 fn intent(n: &Node) -> bool {
-    n.live.iter().any(|b| b.enter.is_none() && !b.property.is_color() && !b.property.is_shader_uniform() && !matches!(b.property, crate::live::Property::Blur | crate::live::Property::MotionBlur | crate::live::Property::MotionBlurAffine | crate::live::Property::Trim | crate::live::Property::RangeValue | crate::live::Property::IconProgress | crate::live::Property::ConicAngle | crate::live::Property::DashPhase | crate::live::Property::EffectData(_)))
+    n.live.iter().any(|b| b.enter.is_none() && !b.property.is_color() && !b.property.is_shader_uniform() && !matches!(b.property, crate::live::Property::Blur | crate::live::Property::MotionBlur | crate::live::Property::MotionBlurAffine | crate::live::Property::Trim | crate::live::Property::RangeValue | crate::live::Property::IconProgress | crate::live::Property::ConicAngle | crate::live::Property::DashPhase | crate::live::Property::EffectData(_) | crate::live::Property::CutoutCircle(_)))
 }
 
 impl RuntimeCore {

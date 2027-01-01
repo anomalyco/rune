@@ -394,6 +394,7 @@ impl Node {
                             | crate::live::Property::ConicAngle
                             | crate::live::Property::DashPhase
                             | crate::live::Property::EffectData(_)
+                            | crate::live::Property::CutoutCircle(_)
                             | crate::live::Property::Opacity
                     )
             })
