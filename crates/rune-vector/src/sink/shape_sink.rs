@@ -561,6 +561,7 @@ impl VectorSink for ShapeSink<'_> {
         let needs_styled = style.cap() == LineCap::Square
             || style.join() != LineJoin::Round
             || style.is_dashed()
+            || style.is_overlap_free()
             || butt_round_joint;
         if !needs_styled {
             self.stroke_path(path, width, style.cap(), color, scale_width, world_transform, opacity);
@@ -591,7 +592,8 @@ impl VectorSink for ShapeSink<'_> {
         let mut scaled_style = StrokeStyle::new()
             .with_cap(style.cap())
             .with_join(style.join())
-            .with_miter_limit(style.miter_limit());
+            .with_miter_limit(style.miter_limit())
+            .with_overlap_free(style.is_overlap_free());
         if style.is_dashed() {
             let scaled_dashes: Vec<f32> = style.dash_array().iter().map(|&d| d * scale).collect();
             scaled_style = scaled_style

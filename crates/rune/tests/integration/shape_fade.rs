@@ -338,3 +338,51 @@ fn lottie_parity_13883_mattes_masks_effects_images_and_strokes_render() {
         assert!(near_f > far_f + 100, "{tag}: focal (80,50)={near_f} must be much brighter than (20,50)={far_f}");
     }
 }
+
+#[test]
+fn lottie_curved_round_stroke_expands_while_plain_shape_keeps_segments() {
+    // Plain non-Lottie Shape::stroke (used by ProgressCircle, draw-on, Mermaid, and charts) must
+    // stay on the zero-triangulation KIND_SEGMENT fast path even for curved/short-segment rings.
+    let ring: Vec<[f32; 2]> = (0..16)
+        .map(|i| {
+            let a = std::f32::consts::TAU * (i as f32 / 16.0);
+            [50.0 + 20.0 * a.cos(), 50.0 + 20.0 * a.sin()]
+        })
+        .collect();
+    let plain = Shape::new().stroke_with(ring, true, 3.0, rune::LineCap::Round, Color::WHITE);
+    let mut rt_plain = Runtime::new(
+        plain,
+        |s: &Shape, _: &mut Cx<Shape>| el().size(100.0, 100.0).child(canvas(s.clone()).size(100.0, 100.0)),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt_plain.frame(0.0);
+    assert_eq!(
+        rt_plain.instances.iter().filter(|i| i.params[1] == rune::render::KIND_SEGMENT).count(),
+        16,
+        "plain opaque curved round Shape::stroke must stay on KIND_SEGMENT"
+    );
+
+    // Lottie curved opaque round-cap/round-join stroke opts into overlap-free expansion (#13883 #33).
+    let json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"el","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[40,40]}},
+        {"ty":"st","lc":2,"lj":2,"c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":3}}
+      ]}]
+    }"##;
+    let lottie_shape = rune::LottieAnimation::from_json_str(json).expect("valid lottie").sample_shape(0.0);
+    let mut rt_lottie = Runtime::new(
+        lottie_shape,
+        |s: &Shape, _: &mut Cx<Shape>| el().size(100.0, 100.0).child(canvas(s.clone()).size(100.0, 100.0)),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt_lottie.frame(0.0);
+    assert_eq!(
+        rt_lottie.instances.iter().filter(|i| i.params[1] == rune::render::KIND_SEGMENT).count(),
+        0,
+        "Lottie curved opaque round stroke must expand overlap-free without KIND_SEGMENT joints"
+    );
+    assert!(!rt_lottie.instances.is_empty());
+}

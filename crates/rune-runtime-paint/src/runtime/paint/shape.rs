@@ -155,9 +155,7 @@ impl ShapeCtx {
                     let n = points.len();
                     let count = if *closed { n } else { n - 1 };
                     // Fast path: opaque or single-segment Butt/Round strokes stay on zero-triangulation KIND_SEGMENT.
-                    let curved_round = *cap == LineCap::Round && fill[3] >= 0.9995 && stroke::has_curved_round_joints(points, *closed, k);
-                    if curved_round && images.is_none() { needs_images = true; }
-                    if *cap != LineCap::Square && (fill[3] >= 0.9995 || count == 1) && !(curved_round && images.is_some()) {
+                    if *cap != LineCap::Square && (fill[3] >= 0.9995 || count == 1) {
                         let hw = *width * stroke_k_px * 0.5;
                         unshiftable |= !stroke_seg_local_on_grid(points, k, hw, quantize);
                         push_shape_segments(out, points, *closed, hw, *cap == LineCap::Round, fill, &ctx);
@@ -385,7 +383,7 @@ fn push_cold_op(
             };
             let single_open = !*closed && points.len() == 2;
             let round_solid = style.cap() == LineCap::Round && style.join() == crate::shape::LineJoin::Round;
-            let curved_round = !style.is_dashed() && !single_open && round_solid && fill[3] >= 0.9995 && stroke::has_curved_round_joints(points, *closed, ctx.k);
+            let curved_round = style.is_overlap_free() && !style.is_dashed() && !single_open && round_solid && fill[3] >= 0.9995 && stroke::has_curved_round_joints(points, *closed, ctx.k);
             if curved_round && images.is_none() { *needs_images = true; }
             if !style.is_dashed() && style.cap() != LineCap::Square && (single_open || (fill[3] >= 0.9995 && round_solid && !(curved_round && images.is_some()))) {
                 let hw = if style.is_hairline() { 0.5 } else { eff_width * ctx.stroke_k_px * 0.5 };
