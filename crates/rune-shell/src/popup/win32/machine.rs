@@ -13,7 +13,7 @@
 //!   without issuing a redundant `DestroyWindow`.
 
 use crate::machine::Effects;
-use crate::popup::{PopupAnchorRect, sanitize_scale_factor};
+use crate::popup::{PopupAnchorRect, PopupId, sanitize_scale_factor};
 
 #[doc(hidden)] pub use super::geometry::PhysicalRect;
 
@@ -416,6 +416,98 @@ impl Win32PopupState {
         }
 
         _ => Effects::none(),
+    }
+}
+
+/// Snapshot of a live Win32 popup used to decide which popups follow a parent-window move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct Win32ParentMoveEntry {
+    pub id: PopupId,
+    pub parent_popup: Option<PopupId>,
+    pub reactive: bool,
+}
+
+/// Partition of live Win32 popups after the root parent window moves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct Win32ParentMovePlan {
+    /// Reactive popups (whose ancestor chain is also reactive) in creation order so parents are
+    /// repositioned before their children.
+    pub reposition: Vec<PopupId>,
+    /// Non-reactive popups and descendants of dismissed popups in topmost-first dismissal order.
+    pub dismiss: Vec<PopupId>,
+}
+
+/// Partitions live Win32 popups (supplied in creation order, parents before children) into those
+/// that should be repositioned with a moved parent window and those that should be dismissed.
+#[doc(hidden)] pub fn plan_win32_parent_move(
+    entries_in_creation_order: &[Win32ParentMoveEntry],
+) -> Win32ParentMovePlan {
+    let mut plan = Win32ParentMovePlan::default();
+    for entry in entries_in_creation_order {
+        let parent_kept = entry
+            .parent_popup
+            .is_none_or(|parent_id| plan.reposition.contains(&parent_id));
+        if entry.reactive && parent_kept {
+            plan.reposition.push(entry.id);
+        } else {
+            plan.dismiss.push(entry.id);
+        }
+    }
+    plan.dismiss.reverse();
+    plan
+}
+
+/// Applies a reactive parent-move geometry update to a live (`Opening` or `Open`) Win32 popup.
+///
+/// Pure screen-coordinate translations at the same DPI emit only
+/// [`Win32PopupEffect::MoveResizeNoActivate`] and preserve the current `configure_serial` (so an
+/// in-flight initial frame still reveals without a redundant repaint). When the parent-local
+/// `logical_rect` changes (for example after flipping, sliding, or resizing against a monitor work
+/// area) or `scale_factor` changes (moving across mixed-DPI monitors), `configure_serial` advances
+/// to `next_serial` and [`Win32PopupEffect::EmitConfigured`] is emitted as well.
+#[doc(hidden)] pub fn step_reactive_move(
+    state: &mut Win32PopupState,
+    next_phys: PhysicalRect,
+    next_logical: PopupAnchorRect,
+    next_scale: f32,
+    next_serial: u32,
+) -> Effects<Win32PopupEffect> {
+    match state {
+        Win32PopupState::Opening {
+            physical_rect,
+            logical_rect,
+            scale_factor,
+            configure_serial,
+            ..
+        }
+        | Win32PopupState::Open {
+            physical_rect,
+            logical_rect,
+            scale_factor,
+            configure_serial,
+            ..
+        } => {
+            let sanitized_scale = sanitize_scale_factor(next_scale);
+            let phys_changed = *physical_rect != next_phys;
+            let logical_changed = *logical_rect != next_logical;
+            let scale_changed = (*scale_factor - sanitized_scale).abs() > f32::EPSILON;
+            *physical_rect = next_phys;
+            *logical_rect = next_logical;
+            *scale_factor = sanitized_scale;
+            let mut out = Effects::none();
+            if phys_changed {
+                out.push(Win32PopupEffect::MoveResizeNoActivate { rect: next_phys });
+            }
+            if logical_changed || scale_changed {
+                *configure_serial = next_serial;
+                out.push(Win32PopupEffect::EmitConfigured {
+                    rect: next_logical,
+                    serial: next_serial,
+                });
+            }
+            out
+        }
+        Win32PopupState::Closed | Win32PopupState::Closing { .. } => Effects::none(),
     }
 }
 
