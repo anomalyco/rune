@@ -421,6 +421,31 @@ impl VectorShape {
                 let dashes: Vec<f32> = e.dash_tracks.iter().map(|d| d.sample(t).max(0.0)).collect();
                 style = style.with_dash_array(dashes).with_dash_offset(stroke.dash_offset.sample(t));
             }
+            if style.join() == rune_shape::LineJoin::Miter
+                && scale
+                && let Some(ct) = ext.and_then(|e| e.corner_tangents.as_deref())
+            {
+                let corners = ct.sample_at(t);
+                if crate::scene::ext::needs_exact_miter(path, &corners, style.miter_limit()) {
+                    let mut expanded = Path::new();
+                    for sub in &path.subpaths {
+                        if sub.points.len() < 2 { continue; }
+                        for ring in rune_shape::expand_stroke_contours_with_tangents(&sub.points, sub.closed, width, &style, &corners) {
+                            if ring.len() >= 3 {
+                                expanded.subpaths.push(Subpath { points: ring, closed: true });
+                            }
+                        }
+                    }
+                    if !expanded.subpaths.is_empty() {
+                        let paint = match grad {
+                            Some(g) => crate::sink::ResolvedPaint::Gradient(g.sample(t)),
+                            None => crate::sink::ResolvedPaint::Solid(color),
+                        };
+                        sink.fill_path(&expanded, rune_shape::FillRule::NonZero, true, paint, world, opacity);
+                    }
+                    return;
+                }
+            }
             if let Some(g) = grad {
                 let sampled_g = g.sample(t);
                 sink.stroke_path_gradient(path, width, &style, &sampled_g, scale, world, opacity);

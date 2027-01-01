@@ -316,7 +316,7 @@ impl PaintFastState {
 /// a fallback to full `build()` never mutates the live outline store or consumes texel budget.
 #[inline]
 #[doc(hidden)] pub fn shape_uses_outlines(shape: &crate::Shape) -> bool {
-    shape.ops.iter().any(|op| matches!(op, crate::shape::Op::FillDiagram { .. } | crate::shape::Op::BeginGroup { .. } | crate::shape::Op::BeginLayer { .. } | crate::shape::Op::FillLayer { .. } | crate::shape::Op::EndGroup | crate::shape::Op::Image(..)))
+    shape.ops.iter().any(|op| matches!(op, crate::shape::Op::FillDiagram { .. } | crate::shape::Op::BeginGroup { .. } | crate::shape::Op::BeginLayer { .. } | crate::shape::Op::FillLayer { .. } | crate::shape::Op::EndGroup | crate::shape::Op::PushClipRect(_) | crate::shape::Op::PopClipRect | crate::shape::Op::Image(..)))
         || paint::shape::mask::shape_may_use_mask(shape)
 }
 

@@ -220,6 +220,7 @@ pub(super) fn push_shape_image(
     if !(sx > 0.01 && sy > 0.01) {
         return;
     }
+    rune_core::render_used::mark_image_upload();
     let Some(placed) = images.place(&pixels, [sx.min(pw as f32).max(1.0), sy.min(ph as f32).max(1.0)]) else {
         return;
     };
@@ -253,7 +254,8 @@ pub(super) fn push_shape_image(
     if !row_major.iter().all(|v| v.is_finite()) {
         return;
     }
-    rune_core::render_used::mark_layer_isolation();
+    // Affine layers require LAYER_SHADER_EFFECTS_HOOK, not just layer isolation.
+    rune_core::render_used::mark_layer_effects();
     let mut marker = Instance::begin_layer(
         [0.0, 0.0, tw, th],
         ctx.clip,

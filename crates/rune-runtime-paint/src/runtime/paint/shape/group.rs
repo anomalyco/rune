@@ -358,3 +358,71 @@ pub(super) fn close_all(
         end_group(out, stack, ctx);
     }
 }
+
+pub(super) enum SavedClip {
+    Scissor { clip: [f32; 4], cull_clip: [f32; 4] },
+    TurnedLayer([f32; 4]),
+}
+
+/// Pushes an axis-aligned clip rectangle `[x0, y0, x1, y1]` (shape coordinates) directly onto
+/// `ctx.clip` / `ctx.cull_clip` without opening an offscreen layer or `DstIn` blend pass. Falls
+/// back to an isolated `DstIn` layer only when `ctx.direct_turn` is active.
+#[cold]
+#[inline(never)]
+pub(super) fn push_clip_rect(
+    out: &mut Vec<Instance>,
+    groups: &mut Vec<OpenGroup>,
+    clips: &mut Vec<SavedClip>,
+    ctx: &mut ShapeCtx,
+    edges: [f32; 4],
+) {
+    let [x0, y0, x1, y1] = edges;
+    if ctx.direct_turn.is_some() {
+        let rect = [x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs()];
+        clips.push(SavedClip::TurnedLayer(rect));
+        begin_layer(out, groups, ctx, 1.0, BlendMode::Normal, 0.0, true);
+        return;
+    }
+    clips.push(SavedClip::Scissor { clip: ctx.clip, cull_clip: ctx.cull_clip });
+    let r = if edges.iter().all(|v| v.is_finite()) && x1 > x0 && y1 > y0 {
+        let p0 = ctx.at_upright([x0, y0]);
+        let p1 = ctx.at_upright([x1, y1]);
+        [p0[0].min(p1[0]), p0[1].min(p1[1]), p0[0].max(p1[0]), p0[1].max(p1[1])]
+    } else {
+        [0.0; 4]
+    };
+    let clamp_empty = |c: [f32; 4]| {
+        if c[2] > c[0] && c[3] > c[1] { c } else { [c[0], c[1], c[0], c[1]] }
+    };
+    ctx.clip = clamp_empty(intersect_rect(ctx.clip, r));
+    ctx.cull_clip = clamp_empty(intersect_rect(ctx.cull_clip, r));
+}
+
+/// Pops the most recent [`push_clip_rect`] scope.
+#[cold]
+#[inline(never)]
+pub(super) fn pop_clip_rect(
+    out: &mut Vec<Instance>,
+    groups: &mut Vec<OpenGroup>,
+    clips: &mut Vec<SavedClip>,
+    ctx: &mut ShapeCtx,
+) {
+    let Some(saved) = clips.pop() else {
+        return;
+    };
+    match saved {
+        SavedClip::Scissor { clip, cull_clip } => {
+            ctx.clip = clip;
+            ctx.cull_clip = cull_clip;
+        }
+        SavedClip::TurnedLayer(rect) => {
+            begin_layer(out, groups, ctx, 1.0, BlendMode::DstIn, 0.0, false);
+            if rect[2] > 0.0 && rect[3] > 0.0 {
+                let white = premul(Color::WHITE, 1.0, ctx.srgb);
+                super::push_turned_rect_cold(out, rect, [0.0; 4], white, ctx);
+            }
+            end_group(out, groups, ctx);
+            end_group(out, groups, ctx);
+        }
+    }
+}

@@ -22,7 +22,7 @@ fn fold_single_op_opacity(out: &mut Shape, idx: usize, factor: f32) -> bool {
         | Op::FillCompoundGradient { gradient, .. }
         | Op::FillAreaGradient { gradient, .. }
         | Op::RectGradient { gradient, .. } => Some(*gradient),
-        Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup => return false,
+        Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup | Op::PushClipRect(_) | Op::PopClipRect => return false,
         _ => None,
     };
     if let Some(gid) = grad_idx {
@@ -57,7 +57,9 @@ fn fold_single_op_opacity(out: &mut Shape, idx: usize, factor: f32) -> bool {
         | Op::BeginGroup { .. }
         | Op::BeginLayer { .. }
         | Op::FillLayer { .. }
-        | Op::EndGroup => unreachable!(),
+        | Op::EndGroup
+        | Op::PushClipRect(_)
+        | Op::PopClipRect => unreachable!(),
     }
     true
 }
@@ -341,6 +343,9 @@ impl VectorSink for ShapeSink<'_> {
             && !self.has_active_clip()
             && anti_alias
             && world_transform.is_axis_aligned_positive()
+            && (radii == [0.0; 4]
+                || (world_transform.0[0] - world_transform.0[3]).abs()
+                    <= 1e-4 * world_transform.0[0].max(world_transform.0[3]))
         {
             self.fill_rect(rect, radii, anti_alias, paint, world_transform, raw_opacity);
             return;
@@ -406,7 +411,10 @@ impl VectorSink for ShapeSink<'_> {
             return;
         }
         let clean_radii = radii.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
-        if !self.has_active_clip() && anti_alias && world_transform.is_axis_aligned_positive() {
+        let uniform_or_sharp = clean_radii == [0.0; 4]
+            || (world_transform.0[0] - world_transform.0[3]).abs()
+                <= 1e-4 * world_transform.0[0].max(world_transform.0[3]);
+        if !self.has_active_clip() && anti_alias && world_transform.is_axis_aligned_positive() && uniform_or_sharp {
             let [sx, _, _, sy, tx, ty] = world_transform.0;
             let [x, y, w, h] = rect;
             let world_rect = [x * sx + tx, y * sy + ty, w * sx, h * sy];
@@ -679,6 +687,14 @@ impl VectorSink for ShapeSink<'_> {
 
     fn fill_layer(&mut self, color: Color, blend: rune_core::BlendMode) {
         self.out.ops.push(Op::FillLayer { color, blend });
+    }
+
+    fn push_clip_rect(&mut self, edges: [f32; 4]) {
+        self.out.ops.push(Op::PushClipRect(edges));
+    }
+
+    fn pop_clip_rect(&mut self) {
+        self.out.ops.push(Op::PopClipRect);
     }
 
     fn draw_image(&mut self, bytes: &std::sync::Arc<[u8]>, size: [f32; 2], world_transform: Affine2, opacity: f32) {

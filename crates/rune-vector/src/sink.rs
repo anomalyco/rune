@@ -452,6 +452,14 @@ pub trait VectorSink {
     #[doc(hidden)]
     fn fill_layer(&mut self, _color: Color, _blend: rune_core::BlendMode) {}
 
+    /// Pushes an axis-aligned scissor clip rectangle `[x0, y0, x1, y1]` in world/shape coordinates.
+    #[doc(hidden)]
+    fn push_clip_rect(&mut self, _edges: [f32; 4]) {}
+
+    /// Pops the most recent [`Self::push_clip_rect`].
+    #[doc(hidden)]
+    fn pop_clip_rect(&mut self) {}
+
     /// Draws an embedded encoded raster image mapped from `[0..size[0], 0..size[1]]` by `world_transform`.
     #[doc(hidden)]
     fn draw_image(&mut self, _bytes: &std::sync::Arc<[u8]>, _size: [f32; 2], _world_transform: Affine2, _opacity: f32) {}

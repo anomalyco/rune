@@ -665,7 +665,29 @@ impl super::Shape {
         let (sin, cos) = radians.sin_cos();
         let rot = |p: [f32; 2]| rotate_point(p, pivot, sin, cos);
         let gradients = self.gradients.iter().map(|g| g.rotated(radians, pivot)).collect();
-        let ops = self.ops.iter().map(|op| match op {
+        let mut clip_stack: Vec<[f32; 4]> = Vec::new();
+        let mut ops = Vec::with_capacity(self.ops.len());
+        for op in &self.ops {
+            match op {
+                super::Op::PushClipRect(r) => {
+                    clip_stack.push(*r);
+                    ops.push(super::Op::BeginLayer { opacity: 1.0, blend: rune_core::BlendMode::Normal, blur: 0.0, isolated: true });
+                    continue;
+                }
+                super::Op::PopClipRect => {
+                    if let Some([x0, y0, x1, y1]) = clip_stack.pop() {
+                        ops.push(super::Op::BeginLayer { opacity: 1.0, blend: rune_core::BlendMode::DstIn, blur: 0.0, isolated: false });
+                        if x1 > x0 && y1 > y0 {
+                            ops.push(super::Op::Fill { points: vec![rot([x0, y0]), rot([x1, y0]), rot([x1, y1]), rot([x0, y1])], color: Color::WHITE, anti_alias: true });
+                        }
+                        ops.push(super::Op::EndGroup);
+                        ops.push(super::Op::EndGroup);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            ops.push(match op {
             super::Op::Stroke { points, closed, width, cap, color } => super::Op::Stroke {
                 points: points.iter().copied().map(rot).collect(),
                 closed: *closed,
@@ -755,7 +777,9 @@ impl super::Shape {
                     opacity: img.opacity,
                 }))
             }
-        }).collect();
+            super::Op::PushClipRect(_) | super::Op::PopClipRect => unreachable!(),
+            });
+        }
         super::Shape { ops, gradients, view_box: self.view_box, fixed_arity: self.fixed_arity }
     }
 }

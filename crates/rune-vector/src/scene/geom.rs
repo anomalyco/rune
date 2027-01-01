@@ -137,50 +137,30 @@ pub(crate) fn build_polystar_path(
             cur_ang += angle * dir;
         }
     } else {
-        const POLYSTAR_MAGIC: f32 = 0.478_29;
-        let pts = raw_pts.clamp(3.0, 256.0);
-        let num_pts = (pts * 2.0).ceil() as usize;
-        let angle_per = TAU / pts;
-        let half_angle = angle_per * 0.5;
-        let partial = pts - pts.floor();
+        // Matches lottie-web's `convertStarToPath`: floor fractional point counts and scale
+        // roundness handles by `2π / (4 * points)` (e.g. ~0.314 for a 5-point star).
+        let num = (raw_pts.floor() as isize).clamp(3, 256) as usize;
+        let pts = num as f32;
+        let half_angle = TAU / (pts * 2.0);
+        let round_scale = TAU / (pts * 4.0);
         let or_v = outer_r.max(0.0);
         let ir_v = if inner_r.is_finite() { inner_r.max(0.0) } else { 0.0 };
         let os_v = if outer_round.is_finite() { outer_round } else { 0.0 };
         let is_v = if inner_round.is_finite() { inner_round } else { 0.0 };
         let mut cur_ang = -FRAC_PI_2;
-        if partial > 1e-4 {
-            cur_ang += half_angle * (1.0 - partial) * dir;
-        }
-        let mut long_flag = false;
-        let total = if partial > 1e-4 { (pts.floor() as usize) * 2 + 2 } else { num_pts };
+        let total = num * 2;
         for i in 0..total {
-            let is_outer = if i == 0 { true } else { long_flag };
-            let mut rad = if is_outer { or_v } else { ir_v };
-            let mut round = if is_outer { os_v } else { is_v };
-            let mut d_ang = half_angle;
-            let mut cp_mult = 1.0f32;
-            if partial > 1e-4 {
-                if i == 0 {
-                    rad = ir_v + partial * (or_v - ir_v);
-                    d_ang = angle_per * partial * 0.5;
-                    cp_mult = partial;
-                } else if i + 1 == total {
-                    d_ang = angle_per * partial * 0.5;
-                    cp_mult = partial;
-                }
-            }
-            if !round.is_finite() {
-                round = 0.0;
-            }
+            let is_outer = i % 2 == 0;
+            let rad = if is_outer { or_v } else { ir_v };
+            let round = if is_outer { os_v } else { is_v };
             let (s, c) = cur_ang.sin_cos();
             let (x, y) = (rad * c, rad * s);
-            let cp = rad * round * POLYSTAR_MAGIC * cp_mult;
+            let cp = rad * round * round_scale;
             let (ox, oy) = (-s * cp * dir, c * cp * dir);
             verts.push([x, y]);
             ins.push([-ox, -oy]);
             outs.push([ox, oy]);
-            cur_ang += d_ang * dir;
-            long_flag = !is_outer;
+            cur_ang += half_angle * dir;
         }
     }
 
@@ -362,6 +342,127 @@ pub(crate) fn ellipse_path_scaled(center: [f32; 2], radius: [f32; 2], scale: f32
     p
 }
 
+
+/// One Bézier anchor's `(pos, in_handle_vec, out_handle_vec)` for exact analytical miter-limit
+/// checks on curved `LineJoin::Miter` strokes without inserting near-corner polyline vertices.
+/// `in_vec` points INTO the anchor (along the incoming curve tangent); `out_vec` points OUT of it.
+pub(crate) type AnchorTangent = ([f32; 2], [f32; 2], [f32; 2]);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CornerTangentKey {
+    pub(crate) time: f64,
+    pub(crate) easing: crate::track::TrackEasing,
+    pub(crate) anchors: Vec<AnchorTangent>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CornerTangents {
+    Static(Vec<AnchorTangent>),
+    Animated(Vec<CornerTangentKey>),
+}
+
+impl CornerTangents {
+    pub(crate) fn sample_at(&self, time_secs: f64) -> Vec<AnchorTangent> {
+        match self {
+            Self::Static(v) => v.clone(),
+            Self::Animated(keys) => {
+                let Some(first) = keys.first() else { return Vec::new() };
+                if keys.len() == 1 {
+                    return first.anchors.clone();
+                }
+                let t = if time_secs.is_finite() && time_secs > 0.0 { time_secs } else { 0.0 };
+                if t <= first.time {
+                    return first.anchors.clone();
+                }
+                let last = &keys[keys.len() - 1];
+                if t >= last.time {
+                    return last.anchors.clone();
+                }
+                let mut seg = 0usize;
+                while seg + 1 < keys.len() && keys[seg + 1].time <= t {
+                    seg += 1;
+                }
+                let k0 = &keys[seg];
+                let Some(k1) = keys.get(seg + 1) else { return k0.anchors.clone() };
+                let span = k1.time - k0.time;
+                if span <= 1e-9 || k0.anchors.len() != k1.anchors.len() {
+                    return k0.anchors.clone();
+                }
+                let e = k0.easing.eval(((t - k0.time) / span).clamp(0.0, 1.0), span);
+                let l2 = |a: [f32; 2], b: [f32; 2]| [a[0] + (b[0] - a[0]) * e, a[1] + (b[1] - a[1]) * e];
+                k0.anchors
+                    .iter()
+                    .zip(&k1.anchors)
+                    .map(|(&(p0, i0, o0), &(p1, i1, o1))| (l2(p0, p1), l2(i0, i1), l2(o0, o1)))
+                    .collect()
+            }
+        }
+    }
+}
+
+/// Returns `true` when any sharp curved corner in `corners` disagrees with the flattened chord's
+/// miter-limit decision, or sits within 15% of `miter_limit` (where 1/64 px quantization could flip
+/// the decision).
+pub(crate) fn needs_exact_miter(path: &Path, corners: &[AnchorTangent], miter_limit: f32) -> bool {
+    if corners.is_empty() || !miter_limit.is_finite() {
+        return false;
+    }
+    let ml = f64::from(miter_limit.max(1.0));
+    let ml2 = ml * ml;
+    let unit = |v: [f32; 2]| -> Option<[f64; 2]> {
+        let (x, y) = (f64::from(v[0]), f64::from(v[1]));
+        let l = x.hypot(y);
+        (l.is_finite() && l > 1e-6).then_some([x / l, y / l])
+    };
+    for &(cp, iv, ov) in corners {
+        let (Some(di), Some(do_)) = (unit(iv), unit(ov)) else { continue };
+        let t_dot = di[0] * do_[0] + di[1] * do_[1];
+        if t_dot >= 0.995 {
+            continue;
+        }
+        let t_denom = (1.0 + t_dot).max(0.0);
+        let t_miter = t_denom > 1e-12 && t_denom * ml2 >= 2.0;
+        let t_ratio = if t_denom > 1e-12 { (2.0 / t_denom).sqrt() } else { f64::INFINITY };
+        if (t_ratio - ml).abs() <= 0.15 * ml {
+            return true;
+        }
+        for sub in &path.subpaths {
+            let n = sub.points.len();
+            if n < 3 {
+                continue;
+            }
+            for i in 0..n {
+                if !sub.closed && (i == 0 || i + 1 == n) {
+                    continue;
+                }
+                let p = sub.points[i];
+                let (dx, dy) = (p[0] - cp[0], p[1] - cp[1]);
+                if dx * dx + dy * dy > 1e-4 {
+                    continue;
+                }
+                let prev = sub.points[if i == 0 { n - 1 } else { i - 1 }];
+                let next = sub.points[if i + 1 == n { 0 } else { i + 1 }];
+                let (Some(ci), Some(co)) = (
+                    unit([p[0] - prev[0], p[1] - prev[1]]),
+                    unit([next[0] - p[0], next[1] - p[1]]),
+                ) else {
+                    continue;
+                };
+                let c_denom = (1.0 + ci[0] * co[0] + ci[1] * co[1]).max(0.0);
+                let c_miter = c_denom > 1e-12 && c_denom * ml2 >= 2.0;
+                if c_miter != t_miter {
+                    return true;
+                }
+                let c_ratio = if c_denom > 1e-12 { (2.0 / c_denom).sqrt() } else { f64::INFINITY };
+                if (c_ratio - ml).abs() <= 0.15 * ml {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ShapeExt {
     pub(crate) image: Option<ImageLeaf>,
@@ -373,6 +474,7 @@ pub(crate) struct ShapeExt {
     pub(crate) stroke_gradient: Option<Track<ShapeGradient>>,
     pub(crate) dash_tracks: Vec<Track<f32>>,
     pub(crate) polystar: Option<Box<PolyStarSpec>>,
+    pub(crate) corner_tangents: Option<Box<CornerTangents>>,
 }
 
 impl ShapeExt {

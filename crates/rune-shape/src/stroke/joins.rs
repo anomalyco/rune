@@ -196,6 +196,73 @@ pub(super) fn expand_dot_into(
     }
 }
 
+/// Exact analytical `(pos_local, in_unit_dir, out_unit_dir)` corner tangents active only during
+/// `expand_stroke_contours_with_tangents` (zero overhead on normal strokes).
+type CornerTangent = ([f64; 2], [f64; 2], [f64; 2]);
+
+rune_core::tls::thread_local! {
+    static HAS_CORNER_TANGENTS: Cell<bool> = const { Cell::new(false) };
+    static CORNER_TANGENTS: RefCell<Vec<CornerTangent>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn with_corner_tangents<R>(
+    tangents: &[([f32; 2], [f32; 2], [f32; 2])],
+    anchor: [f64; 2],
+    f: impl FnOnce() -> R,
+) -> R {
+    if tangents.is_empty() {
+        return f();
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HAS_CORNER_TANGENTS.with(|c| c.set(false));
+            CORNER_TANGENTS.with(|c| {
+                if let Ok(mut v) = c.try_borrow_mut() {
+                    *v = Vec::new();
+                }
+            });
+        }
+    }
+    let norm = |v: [f32; 2]| -> Option<[f64; 2]> {
+        let (x, y) = (f64::from(v[0]), f64::from(v[1]));
+        let l = x.hypot(y);
+        (l.is_finite() && l > 1e-12).then_some([x / l, y / l])
+    };
+    let mut list = Vec::with_capacity(tangents.len());
+    for &(p, iv, ov) in tangents {
+        if let (Some(di), Some(do_)) = (norm(iv), norm(ov)) {
+            list.push(([f64::from(p[0]) - anchor[0], f64::from(p[1]) - anchor[1]], di, do_));
+        }
+    }
+    if list.is_empty() {
+        return f();
+    }
+    CORNER_TANGENTS.with(|c| {
+        if let Ok(mut v) = c.try_borrow_mut() {
+            *v = list;
+        }
+    });
+    HAS_CORNER_TANGENTS.with(|c| c.set(true));
+    let _guard = Guard;
+    f()
+}
+
+fn lookup_corner_tangent(p: [f64; 2]) -> Option<([f64; 2], [f64; 2])> {
+    if !HAS_CORNER_TANGENTS.with(Cell::get) {
+        return None;
+    }
+    CORNER_TANGENTS.with(|c| {
+        let v = c.try_borrow().ok()?;
+        v.iter()
+            .find(|(cp, _, _)| {
+                let (dx, dy) = (cp[0] - p[0], cp[1] - p[1]);
+                dx * dx + dy * dy <= 1e-4
+            })
+            .map(|&(_, di, do_)| (di, do_))
+    })
+}
+
 /// Emits an outer corner join sweeping CCW from unit normal `o1` to `o2`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_outer_join(
@@ -209,9 +276,23 @@ pub(super) fn push_outer_join(
     miter_limit: f64,
 ) {
     if join == LineJoin::Miter {
-        let denom = 1.0 + dot;
-        if denom > 1e-12 && denom * miter_limit * miter_limit >= 2.0 && try_push_miter(out, p, o1, o2, denom, hw) {
-            return;
+        if let Some((di, do_)) = lookup_corner_tangent(p) {
+            let t_denom = 1.0 + di[0] * do_[0] + di[1] * do_[1];
+            if t_denom > 1e-12 && t_denom * miter_limit * miter_limit >= 2.0 {
+                let side = if di[0] * do_[1] - di[1] * do_[0] >= 0.0 { 1.0 } else { -1.0 };
+                let n_in = [side * di[1], -side * di[0]];
+                let n_out = [side * do_[1], -side * do_[0]];
+                out.push(offset_pt(p, o1, hw));
+                let _ = try_push_miter(out, p, n_in, n_out, t_denom, hw);
+                out.push(offset_pt(p, o2, hw));
+                return;
+            }
+            // Exact analytical handle angle exceeds miter_limit: fall through to bevel.
+        } else {
+            let denom = 1.0 + dot;
+            if denom > 1e-12 && denom * miter_limit * miter_limit >= 2.0 && try_push_miter(out, p, o1, o2, denom, hw) {
+                return;
+            }
         }
     }
     out.push(offset_pt(p, o1, hw));

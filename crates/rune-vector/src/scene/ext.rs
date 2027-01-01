@@ -641,10 +641,23 @@ pub(super) fn evaluate_group_with_ext<S: VectorSink>(
         }
     }
 
-    let has_clip_rect = ext.clip_rect.is_some();
+    let (aa_clip_edges, layer_clip_rect) = match ext.clip_rect {
+        Some([rx, ry, rw, rh]) => {
+            let [a, b, c, d, _, _] = world.0;
+            let is_aa = (b.abs() <= 1e-5 && c.abs() <= 1e-5) || (a.abs() <= 1e-5 && d.abs() <= 1e-5);
+            if is_aa {
+                let p0 = world.transform_point([rx, ry]);
+                let p1 = world.transform_point([rx + rw, ry + rh]);
+                (Some([p0[0].min(p1[0]), p0[1].min(p1[1]), p0[0].max(p1[0]), p0[1].max(p1[1])]), None)
+            } else {
+                (None, Some([rx, ry, rw, rh]))
+            }
+        }
+        None => (None, None),
+    };
     let has_masks = !ext.masks.is_empty();
     let has_mattes = !ext.mattes.is_empty();
-    let needs_outer = has_clip_rect || has_masks || has_mattes || has_fill_ef || blur_sigma > 0.0;
+    let needs_outer = layer_clip_rect.is_some() || has_masks || has_mattes || has_fill_ef || blur_sigma > 0.0;
 
     let emit_body = |sink: &mut S, xform: Affine2| {
         if let Some(clip) = &group.clip {
@@ -692,9 +705,15 @@ pub(super) fn evaluate_group_with_ext<S: VectorSink>(
     if needs_outer {
         sink.begin_layer(1.0, BlendMode::Normal, blur_sigma, true);
     }
+    if let Some(edges) = aa_clip_edges {
+        sink.push_clip_rect(edges);
+    }
     emit_body(sink, world);
+    if aa_clip_edges.is_some() {
+        sink.pop_clip_rect();
+    }
 
-    if let Some(rect) = ext.clip_rect {
+    if let Some(rect) = layer_clip_rect {
         sink.begin_layer(1.0, BlendMode::DstIn, 0.0, false);
         sink.fill_rect(rect, [0.0; 4], true, ResolvedPaint::Solid(Color::WHITE), world, 1.0);
         sink.end_layer();
@@ -729,8 +748,10 @@ pub(super) fn evaluate_group_with_ext<S: VectorSink>(
 
 #[cfg(feature = "json")]
 pub(crate) use super::geom::{
-    ImageLeaf, PolyStarSpec, TrimTracks, build_polystar_path, round_bezier_corners,
+    AnchorTangent, CornerTangentKey, CornerTangents, ImageLeaf, PolyStarSpec, TrimTracks,
+    build_polystar_path, round_bezier_corners,
 };
 pub(crate) use super::geom::{
-    ShapeExt, ellipse_path_scaled, orient_lottie_rect_points, rounded_rect_points_scaled,
+    ShapeExt, ellipse_path_scaled, needs_exact_miter, orient_lottie_rect_points,
+    rounded_rect_points_scaled,
 };
