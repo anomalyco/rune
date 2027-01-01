@@ -1,0 +1,1 @@
+- Wayland (`rune-wayland`): add `since: u32` to `MessageDesc`, emit it from `tools/gen-wayland-protocols.mjs` for built-in and `--external` protocol bindings (external generated modules need regeneration), and document untyped `new_id` wire expansion on `MessageDesc::signature` (#13951).

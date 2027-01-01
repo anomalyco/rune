@@ -33,10 +33,13 @@ pub enum ArgType {
     Fd,
 }
 
-/// Static description of a single Wayland request or event.
+/// Static description of a single Wayland request or event (defined from interface version `since >= 1`).
 pub struct MessageDesc {
     pub name: &'static str,
+    /// Wire argument kinds; an untyped `new_id` (`child_interface` is `None`, e.g.
+    /// `wl_registry.bind`) has one [`ArgType::NewId`] where the wire has `(string, version, id)`.
     pub signature: &'static [ArgType],
+    pub since: u32,
     pub is_destructor: bool,
     pub child_interface: Option<&'static Interface>,
     pub arg_interfaces: &'static [&'static Interface],

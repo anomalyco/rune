@@ -77,6 +77,11 @@ fn external_descriptors_reference_builtin_interfaces() {
     assert_eq!(mgr.version, 2);
     assert_eq!(mgr.requests.len(), 2);
     assert_eq!(mgr.events.len(), 2);
+    assert_eq!(mgr.requests[0].since, rune_test_manager_v1::REQ_DESTROY_SINCE);
+    assert_eq!(mgr.requests[1].since, rune_test_manager_v1::REQ_GET_ITEM_SINCE);
+    assert_eq!(mgr.events[0].since, rune_test_manager_v1::EVT_CAPABILITIES_SINCE);
+    assert_eq!(mgr.events[1].since, rune_test_manager_v1::EVT_ITEM_ADDED_SINCE);
+    assert_eq!(mgr.events[1].since, 2);
     assert!(mgr.requests[0].is_destructor);
     assert!(!mgr.requests[1].is_destructor);
     assert!(ptr::eq(
@@ -94,6 +99,10 @@ fn external_descriptors_reference_builtin_interfaces() {
     assert_eq!(mgr.events[1].arg_interfaces.len(), 1);
     assert!(ptr::eq(mgr.events[1].arg_interfaces[0], WlSeat::interface()));
 
+    assert_eq!(item.requests[0].since, 1);
+    assert_eq!(item.requests[1].since, 1);
+    assert_eq!(item.events[0].since, 1);
+    assert_eq!(item.events[1].since, 1);
     assert!(item.requests[0].is_destructor);
     assert!(!item.events[0].is_destructor);
     assert!(item.events[1].is_destructor);

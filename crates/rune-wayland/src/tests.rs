@@ -89,13 +89,14 @@ fn all_static_wl_interface_tables_are_consistent() {
         assert_eq!(c.method_count as usize, iface.requests.len());
         assert_eq!(c.event_count as usize, iface.events.len());
 
-        validate_messages(c_name, "request", c.methods, iface.requests);
-        validate_messages(c_name, "event", c.events, iface.events);
+        validate_messages(c_name, iface.version, "request", c.methods, iface.requests);
+        validate_messages(c_name, iface.version, "event", c.events, iface.events);
     }
 }
 
 fn validate_messages(
     iface_name: &str,
+    iface_version: u32,
     kind: &str,
     c_ptr: *const WlMessage,
     descs: &[super::types::MessageDesc],
@@ -117,10 +118,21 @@ fn validate_messages(
         let sig = unsafe { CStr::from_ptr(msg.signature) }.to_str().expect("UTF-8");
         assert_eq!(m_name, desc.name, "{iface_name}.{kind}[{idx}]");
 
-        let mut chars = sig.bytes().peekable();
-        while chars.peek().is_some_and(u8::is_ascii_digit) {
-            chars.next();
-        }
+        let digits_len = sig.bytes().take_while(u8::is_ascii_digit).count();
+        let c_since = if digits_len == 0 {
+            1
+        } else {
+            let v: u32 = sig[..digits_len].parse().expect("valid version prefix");
+            assert!(v > 1, "{iface_name}.{m_name} unexpected leading version {v} in '{sig}'");
+            v
+        };
+        assert!(
+            (1..=iface_version).contains(&desc.since),
+            "{iface_name}.{m_name} since ({}) out of range 1..={iface_version}",
+            desc.since
+        );
+        assert_eq!(desc.since, c_since, "{iface_name}.{m_name} since vs C signature '{sig}'");
+        let mut chars = sig[digits_len..].bytes().peekable();
         let mut wire_slots = 0usize;
         let mut obj_idx = 0usize;
         for arg in desc.signature {
@@ -178,6 +190,7 @@ fn validate_messages(
 fn opcodes_signatures_and_destructors_match_spec() {
     let reg = WlRegistry::interface();
     assert_eq!(reg.requests[0].name, "bind");
+    assert_eq!(reg.requests[0].since, 1);
     // SAFETY: Static C signature for `wl_registry.bind`.
     let bind_sig = unsafe { CStr::from_ptr((*reg.c_ptr.methods).signature) }.to_str().unwrap();
     assert_eq!(bind_sig, "usun");
@@ -185,8 +198,12 @@ fn opcodes_signatures_and_destructors_match_spec() {
 
     let surf = WlSurface::interface();
     assert_eq!(surf.requests[wl_surface::REQ_DESTROY_OPCODE as usize].name, "destroy");
+    assert_eq!(surf.requests[wl_surface::REQ_DESTROY_OPCODE as usize].since, 1);
     assert!(surf.requests[wl_surface::REQ_DESTROY_OPCODE as usize].is_destructor);
     assert!(!surf.requests[wl_surface::REQ_COMMIT_OPCODE as usize].is_destructor);
+    assert_eq!(surf.requests[wl_surface::REQ_SET_BUFFER_TRANSFORM_OPCODE as usize].since, wl_surface::REQ_SET_BUFFER_TRANSFORM_SINCE);
+    assert_eq!(surf.requests[wl_surface::REQ_GET_RELEASE_OPCODE as usize].since, wl_surface::REQ_GET_RELEASE_SINCE);
+    assert_eq!(surf.events[wl_surface::EVT_PREFERRED_BUFFER_SCALE_OPCODE as usize].since, wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE);
 
     let cb = WlCallback::interface();
     assert_eq!(cb.events[wl_callback::EVT_DONE_OPCODE as usize].name, "done");
