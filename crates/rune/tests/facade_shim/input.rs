@@ -104,6 +104,8 @@ pub mod host_events {
     mod tests;
     #[path = "host_events_wheel_tests.rs"]
     mod wheel_tests;
+    #[path = "trackpad_multiplier_tests.rs"]
+    mod trackpad_multiplier_tests;
     #[path = "host_events_ime_tests.rs"]
     mod ime_tests;
     #[path = "gesture_cancel_tests.rs"]

@@ -29,6 +29,7 @@ use super::geom::{ZBand, point_in_rect, sanitize_coord, sanitize_dim, sanitize_s
     #[doc(hidden)] pub wheel_glide: bool,
     #[doc(hidden)] pub wheel_curve: crate::WheelCurve,
     #[doc(hidden)] pub wheel_line: Option<f32>,
+    #[doc(hidden)] pub trackpad_scroll_multiplier: f32,
     #[doc(hidden)] pub trackpad_momentum: Option<bool>,
     #[doc(hidden)] pub in_window_popup_menus: bool,
 }
@@ -46,6 +47,7 @@ impl Default for WebOverlayDefaults {
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::default(),
             wheel_line: None,
+            trackpad_scroll_multiplier: 1.0,
             trackpad_momentum: None,
             in_window_popup_menus: false,
         }
@@ -91,6 +93,7 @@ impl PendingWebOverlay {
             wheel_glide: spec.wheel_glide,
             wheel_curve: spec.wheel_curve,
             wheel_line: spec.wheel_line,
+            trackpad_scroll_multiplier: spec.trackpad_scroll_multiplier,
             trackpad_momentum: spec.trackpad_momentum,
             in_window_popup_menus: spec.in_window_popup_menus,
         };
@@ -194,6 +197,7 @@ struct OverlayRuntimeOverrides {
     wheel_glide: Option<bool>,
     wheel_curve: Option<crate::WheelCurve>,
     wheel_line: Option<Option<f32>>,
+    trackpad_scroll_multiplier: Option<f32>,
     trackpad_momentum: Option<bool>,
     in_window_popup_menus: Option<bool>,
 }
@@ -221,6 +225,9 @@ fn prepare_overlay_core(
     core_cfg.wheel_glide = overrides.wheel_glide.unwrap_or(defaults.wheel_glide);
     core_cfg.wheel_curve = overrides.wheel_curve.unwrap_or(defaults.wheel_curve);
     core_cfg.wheel_line = overrides.wheel_line.unwrap_or(defaults.wheel_line);
+    core_cfg.trackpad_scroll_multiplier = overrides
+        .trackpad_scroll_multiplier
+        .unwrap_or(defaults.trackpad_scroll_multiplier);
     core_cfg.trackpad_momentum = overrides.trackpad_momentum.or(defaults.trackpad_momentum);
     core_cfg.in_window_popup_menus =
         overrides.in_window_popup_menus.unwrap_or(defaults.in_window_popup_menus);

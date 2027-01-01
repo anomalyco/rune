@@ -131,6 +131,7 @@ impl RuntimeCore {
             wheel_glide,
             wheel_curve,
             wheel_line,
+            trackpad_scroll_multiplier,
             trackpad_momentum,
             scroll_physics,
             web_trackpad_bounce,
@@ -180,6 +181,7 @@ impl RuntimeCore {
         self.set_wheel_glide(wheel_glide);
         self.set_wheel_curve(wheel_curve);
         self.set_wheel_line(wheel_line);
+        self.set_trackpad_scroll_multiplier(trackpad_scroll_multiplier);
         if let Some(on) = trackpad_momentum {
             self.set_trackpad_momentum(on);
         }

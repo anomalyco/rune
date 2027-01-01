@@ -33,6 +33,13 @@ use crate::el::Tx;
     rune_el::runtime_pods::app::normalize_wheel_line(points)
 }
 
+/// Normalizes a precise trackpad/touchpad scroll multiplier: positive finite values are kept;
+/// zero, negative, NaN, and infinite values restore the default `1.0`.
+#[inline]
+#[doc(hidden)] pub fn normalize_trackpad_scroll_multiplier(multiplier: f32) -> f32 {
+    rune_el::runtime_pods::app::normalize_trackpad_scroll_multiplier(multiplier)
+}
+
 #[doc(hidden)] pub use crate::runtime::api::{OnFrameLanded, RuntimeConfig};
 // Compatibility re-exports kept for callers outside `runtime` during crate extraction.
 #[allow(unused_imports)]
@@ -319,6 +326,35 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
+    /// Sets a multiplier applied to precise trackpad/touchpad scroll deltas for this app's windows
+    /// (including shared secondary windows), overlays, and popups connected via
+    /// [`Self::popup_host`] (default `1.0`).
+    ///
+    /// Positive finite values scale precise deltas before axis locking, `on_wheel`, pan, and
+    /// velocity tracking, so release coasting scales too. Zero, negative, or non-finite values
+    /// restore `1.0`. Overlays added with [`Self::overlay`] (before or after this call) inherit
+    /// this setting unless overridden with
+    /// [`OverlaySpec::trackpad_scroll_multiplier`](crate::OverlaySpec::trackpad_scroll_multiplier).
+    /// [`Tx::set_trackpad_scroll_multiplier`](crate::Tx::set_trackpad_scroll_multiplier) updates it
+    /// while running. Discrete mouse-wheel notches, page scrolls, touchscreen pans, and pinch zoom
+    /// (both native pinch gestures and Ctrl+wheel `on_magnify`) are unaffected.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Reader", (720.0, 540.0), || (), |_, _| el()))
+    ///     .trackpad_scroll_multiplier(2.0)
+    ///     .run();
+    /// ```
+    #[inline]
+    pub fn trackpad_scroll_multiplier(mut self, multiplier: f32) -> Self {
+        let multiplier = normalize_trackpad_scroll_multiplier(multiplier);
+        self.runtime.trackpad_scroll_multiplier = multiplier;
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        inherit_overlays_trackpad_scroll_multiplier(&mut self.overlays, multiplier);
+        self
+    }
+
     /// Controls whether the swap chain synchronises presents to display scanout on desktop
     /// platforms (macOS, Windows, and Linux/BSD; default `true`). Ignored on iOS, Android, and
     /// the web.
@@ -487,6 +523,17 @@ fn inherit_overlays_wheel_line(
 ) {
     for overlay in overlays {
         overlay.inherit_wheel_line(points);
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(never)]
+fn inherit_overlays_trackpad_scroll_multiplier(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    multiplier: f32,
+) {
+    for overlay in overlays {
+        overlay.inherit_trackpad_scroll_multiplier(multiplier);
     }
 }
 

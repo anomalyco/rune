@@ -115,6 +115,7 @@ impl RuntimeCore {
             self.touch_wheel_event_at(ev, (x, y));
             return;
         }
+        let ev = self.scale_trackpad_wheel(ev);
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }

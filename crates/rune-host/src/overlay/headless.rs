@@ -775,6 +775,7 @@ fn resolve_display(
             wheel_glide: app.runtime.wheel_glide,
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
+            trackpad_scroll_multiplier: app.runtime.trackpad_scroll_multiplier,
             trackpad_momentum: app.runtime.trackpad_momentum,
             in_window_popup_menus: app.runtime.in_window_popup_menus,
         },

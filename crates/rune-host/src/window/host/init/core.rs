@@ -135,6 +135,7 @@ pub(in crate::window::host) fn app_overlay_defaults(
         wheel_glide: defaults.wheel_glide,
         wheel_curve: defaults.wheel_curve,
         wheel_line: defaults.wheel_line,
+        trackpad_scroll_multiplier: defaults.trackpad_scroll_multiplier,
         trackpad_momentum: defaults.trackpad_momentum,
         in_window_popup_menus: defaults.in_window_popup_menus,
     }

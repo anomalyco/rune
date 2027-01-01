@@ -494,8 +494,7 @@ impl PopupHost {
         }
         self.ensure_context_runtime(id);
         let sender = self.ensure_action_queue().sender(id);
-        let dark = self.system_dark;
-        let srgb = self.srgb_blend;
+        let (dark, srgb, mult) = (self.system_dark, self.srgb_blend, self.trackpad_scroll_multiplier);
         let default_scale = self.scale_factor;
         let bleed = self.effective_shadow_insets(id);
         let clipboard = &self.clipboard;
@@ -506,6 +505,7 @@ impl PopupHost {
         let size = entry.surface_size(bleed);
         let slot = entry.content.get_or_insert_with(|| {
             let mut content = PopupContent::new_context(sender, size, scale, dark, srgb);
+            content.core_mut().set_trackpad_scroll_multiplier(mult);
             clipboard.configure(&mut content);
             Box::new(content)
         });
@@ -531,8 +531,7 @@ impl PopupHost {
             return;
         }
         let sender = self.ensure_action_queue().sender(id);
-        let dark = self.system_dark;
-        let srgb = self.srgb_blend;
+        let (dark, srgb, mult) = (self.system_dark, self.srgb_blend, self.trackpad_scroll_multiplier);
         let default_scale = self.scale_factor;
         let bleed = self.effective_shadow_insets(id);
         let clipboard = &self.clipboard;
@@ -540,6 +539,7 @@ impl PopupHost {
             let scale = entry.effective_scale(default_scale);
             let size = entry.surface_size(bleed);
             let mut content = PopupContent::new_context(sender, size, scale, dark, srgb);
+            content.core_mut().set_trackpad_scroll_multiplier(mult);
             clipboard.configure(&mut content);
             entry.content = Some(Box::new(content));
         }
@@ -627,8 +627,7 @@ impl PopupHost {
             let id = handle.id();
             let sender = self.ensure_action_queue().sender(id);
             let state = make_state(sender);
-            let dark = self.system_dark;
-            let srgb = self.srgb_blend;
+            let (dark, srgb, mult) = (self.system_dark, self.srgb_blend, self.trackpad_scroll_multiplier);
             let default_scale = self.scale_factor;
             let bleed = self.effective_shadow_insets(id);
             let clipboard = &self.clipboard;
@@ -637,6 +636,7 @@ impl PopupHost {
                 let size = entry.surface_size(bleed);
                 let mut content =
                     PopupContent::new_stateful(state, view, size, scale, dark, srgb);
+                content.core_mut().set_trackpad_scroll_multiplier(mult);
                 clipboard.configure(&mut content);
                 entry.content = Some(Box::new(content));
                 entry.frame_wait.on_new_work();
