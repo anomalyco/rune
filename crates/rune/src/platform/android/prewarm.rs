@@ -149,6 +149,34 @@ pub(crate) struct AcquiredAndroidSurface<G, S, C> {
     pub(crate) replaced_gpu: bool,
 }
 
+/// Attaches and configures a surface on a caller-supplied (`App::with_gpu`) GPU without touching
+/// the shared prewarm cache or silently falling back to a different device/queue on failure.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn acquire_explicit_android_gpu_and_surface_configured<G, S, C>(
+    gpu: G,
+    is_lost: impl FnOnce(&G) -> bool,
+    create_surface: impl FnOnce(&G) -> Result<S, String>,
+    is_surface_supported: impl FnOnce(&G, &S) -> bool,
+    adapter_label: impl FnOnce(&G) -> (String, rune_gpu::Backend),
+    install_surface_error_policy: impl FnOnce(&G),
+    configure_surface: impl FnOnce(&G, &S) -> Result<C, String>,
+) -> Result<AcquiredAndroidSurface<G, S, C>, String> {
+    if is_lost(&gpu) {
+        return Err("the provided GPU device was lost before the window opened".to_owned());
+    }
+    let surface = create_surface(&gpu)
+        .map_err(|e| format!("the provided GPU instance could not create a window surface: {e}"))?;
+    if !is_surface_supported(&gpu, &surface) {
+        let (name, backend) = adapter_label(&gpu);
+        return Err(format!(
+            "the provided GPU adapter ({name}, {backend:?}) cannot present to this window surface"
+        ));
+    }
+    install_surface_error_policy(&gpu);
+    let configured = configure_surface(&gpu, &surface)?;
+    Ok(AcquiredAndroidSurface { gpu, surface, configured, replaced_gpu: false })
+}
+
 /// Returns the remaining backend probe slice to try after attaching or configuring an Android
 /// `ANativeWindow` fails on `current_backend`.
 ///
@@ -455,10 +483,41 @@ mod android_runtime {
         )
     }
 
-    /// Acquires or creates the process-wide Android `Gpu` (enabling whichever of `features` the
-    /// adapter supports), attaches a surface for `native_window`, and runs `configure_surface`
-    /// inside the backend probe so a Vulkan swapchain configuration failure (such as OOM losing
-    /// the device) tears down Vulkan cleanly and falls back to GLES.
+    /// # Safety
+    /// `native_window` must be a valid `ANativeWindow*` outliving the returned surface.
+    #[allow(unsafe_code)]
+    unsafe fn run_acquire_explicit<C>(
+        gpu: Arc<Gpu>,
+        native_window: *mut c_void,
+        mut configure_surface: impl FnMut(&Gpu, &rune_gpu::Surface<'static>) -> Result<C, String>,
+    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, rune_gpu::Surface<'static>, C>, String> {
+        super::acquire_explicit_android_gpu_and_surface_configured(
+            gpu,
+            |g| g.is_lost(),
+            |g| {
+                // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
+                unsafe { crate::platform::embed::create_android_surface(&g.instance, native_window) }
+            },
+            |g, surface| g.adapter.is_surface_supported(surface),
+            |g| {
+                let info = g.adapter.get_info();
+                (info.name, info.backend)
+            },
+            |g| g.install_surface_error_policy(),
+            |g, surface| {
+                if rune_gpu::needs_runtime_wgsl_compiler(&g.device) {
+                    crate::gpu::register_wgsl_compiler();
+                }
+                configure_surface(g, surface)
+            },
+        )
+    }
+
+    /// Uses `initial_gpu` verbatim when supplied (via `App::with_gpu`), reporting loss or surface
+    /// incompatibility without fallback; otherwise acquires or creates the process-wide Android
+    /// `Gpu` (enabling whichever of `features` the adapter supports), attaches a surface for
+    /// `native_window`, and runs `configure_surface` inside the backend probe so a Vulkan
+    /// swapchain configuration failure tears down Vulkan cleanly and falls back to GLES.
     ///
     /// # Safety
     /// `native_window` must be a valid `ANativeWindow*` outliving the returned surface.
@@ -467,10 +526,15 @@ mod android_runtime {
         native_window: *mut c_void,
         transparent: bool,
         features: rune_gpu::Features,
+        initial_gpu: Option<Arc<Gpu>>,
         configure_surface: impl FnMut(&Gpu, &rune_gpu::Surface<'static>) -> Result<C, String>,
     ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, rune_gpu::Surface<'static>, C>, String> {
         if native_window.is_null() {
             return Err("null ANativeWindow pointer".to_owned());
+        }
+        if let Some(gpu) = initial_gpu {
+            // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
+            return unsafe { run_acquire_explicit(gpu, native_window, configure_surface) };
         }
         SLOT.wait_gpu();
         let cached = take_cached_snapshot();
@@ -479,15 +543,17 @@ mod android_runtime {
         unsafe { run_acquire(cached, cached_ptr, native_window, transparent, features, configure_surface) }
     }
 
-    /// Reattaches a fresh `ANativeWindow*` onto `current_gpu`, recreating the device when it
-    /// lacks adapter-supported `features`, or recovering / falling back to GLES when `current_gpu`
-    /// is lost or refuses swapchain configuration.
+    /// Reattaches a fresh `ANativeWindow*` onto `current_gpu`. When `explicit_gpu` is `true`
+    /// (from `App::with_gpu`), never replaces `current_gpu` and reports loss or incompatibility
+    /// directly; otherwise recreates/recovers when `current_gpu` lacks `features`, is lost, or
+    /// refuses swapchain configuration.
     ///
     /// # Safety
     /// `native_window` must be a valid `ANativeWindow*` outliving the returned surface.
     #[allow(unsafe_code)]
     pub(crate) unsafe fn reattach_gpu_and_surface_configured<C>(
         current_gpu: &Arc<Gpu>,
+        explicit_gpu: bool,
         has_presented: bool,
         native_window: *mut c_void,
         transparent: bool,
@@ -496,6 +562,12 @@ mod android_runtime {
     ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, rune_gpu::Surface<'static>, C>, String> {
         if native_window.is_null() {
             return Err("null ANativeWindow pointer".to_owned());
+        }
+        if explicit_gpu {
+            // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
+            return unsafe {
+                run_acquire_explicit(Arc::clone(current_gpu), native_window, configure_surface)
+            };
         }
         let cached_ptr = Some(Arc::as_ptr(current_gpu) as usize);
         let cached = Some((

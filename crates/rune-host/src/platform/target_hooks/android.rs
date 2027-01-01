@@ -503,6 +503,7 @@ impl<S: 'static> AndroidPageState for TypedAndroidPageState<S> {
     #[doc(hidden)] pub start_visible: bool,
     #[doc(hidden)] pub transparent: bool,
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
+    #[doc(hidden)] pub gpu: Option<crate::render::Gpu>,
     #[cfg(all(
         not(target_arch = "wasm32"),
         any(
@@ -548,6 +549,7 @@ impl ErasedAndroidPage {
         let start_visible = app.open && options.visible;
         let transparent = options.transparent;
         let present_mode = app.present_mode;
+        let gpu = app.gpu.take();
         #[cfg(all(
             not(target_arch = "wasm32"),
             any(
@@ -631,6 +633,7 @@ impl ErasedAndroidPage {
             prewarm_effects_explicit,
             prewarm_shaders,
             handle,
+            gpu,
             shared_defaults: Some(shared_defaults),
             on_created,
             on_window,
@@ -760,6 +763,7 @@ impl ErasedAndroidPage {
             prewarm_effects_explicit,
             prewarm_shaders,
             handle,
+            gpu: None,
             shared_defaults: Some(defaults),
             on_created,
             on_window: None,

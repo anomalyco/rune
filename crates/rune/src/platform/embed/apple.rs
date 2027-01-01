@@ -88,6 +88,7 @@ impl LayerHostCore {
                 false,
                 None,
                 rune_gpu::Features::empty(),
+                None,
             )
         }
         .map_err(String::from)
@@ -104,17 +105,48 @@ impl LayerHostCore {
         transparent: bool,
         frame_latency: Option<u32>,
         features: rune_gpu::Features,
+        initial_gpu: Option<Arc<Gpu>>,
     ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         if layer.is_null() {
             return Err(EmbedError::Surface("null CAMetalLayer pointer".into()));
         }
-        let gpu = shared_gpu(features).map_err(EmbedError::Surface)?;
+        let (gpu, explicit_gpu) = match initial_gpu {
+            Some(gpu) => {
+                if gpu.is_lost() {
+                    return Err(EmbedError::Surface(
+                        "the provided GPU device was lost before the window opened".into(),
+                    ));
+                }
+                (gpu, true)
+            }
+            None => (shared_gpu(features).map_err(EmbedError::Surface)?, false),
+        };
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface on an allowed thread.
         let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&gpu.instance, layer) }
-            .map_err(EmbedError::Surface)?;
-        Self::from_gpu_and_surface(
+            .map_err(|e| {
+                if explicit_gpu {
+                    EmbedError::Surface(format!(
+                        "the provided GPU instance could not create a window surface: {e}"
+                    ))
+                } else {
+                    EmbedError::Surface(e)
+                }
+            })?;
+        if explicit_gpu {
+            if !gpu.adapter.is_surface_supported(&surface) {
+                let info = gpu.adapter.get_info();
+                return Err(EmbedError::Surface(format!(
+                    "the provided GPU adapter ({}, {:?}) cannot present to this window surface",
+                    info.name, info.backend,
+                )));
+            }
+            gpu.install_surface_error_policy();
+        }
+        let (mut core, size, scale, now) = Self::from_gpu_and_surface(
             gpu, surface, layer, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency, features,
-        )
+        )?;
+        core.explicit_gpu = explicit_gpu;
+        Ok((core, size, scale, now))
     }
 
     pub(super) unsafe fn attach_core_animation_layer(
@@ -156,6 +188,9 @@ impl LayerHostCore {
         update_viewport: bool,
         on_release_gpu: &mut dyn FnMut(),
     ) -> Result<(), String> {
+        if self.explicit_gpu {
+            return Err("the provided GPU device was lost".into());
+        }
         let gpu = shared_gpu(self.requested_features)?;
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
         let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&gpu.instance, layer) }?;
@@ -457,6 +492,7 @@ impl<S: 'static> LayerHost<S> {
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
         let color_scheme = app.color_scheme;
+        let initial_gpu = app.gpu.take().map(Arc::new);
         let compositor = app.compositor.take();
         let features = compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features());
         let observability = app.observability.take();
@@ -465,7 +501,7 @@ impl<S: 'static> LayerHost<S> {
         // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
         let (core, size, scale, now) = unsafe {
             LayerHostCore::from_core_animation_layer_with(
-                layer, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency, features,
+                layer, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency, features, initial_gpu,
             )
         }?;
         let (spec, state, _shared, runtime_config) = app.into_parts(None);
@@ -517,6 +553,7 @@ impl<S: 'static> LayerHost<S> {
                 options.is_transparent(),
                 options.requested_frame_latency(),
                 rune_gpu::Features::empty(),
+                None,
             )
         }?;
         Ok(Self::finish_apple_host(
