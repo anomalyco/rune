@@ -193,3 +193,112 @@ fn overlay_surface_input_seeded_entered_alt_releases_then_taps() {
         ]
     );
 }
+
+#[test]
+fn overlay_key_modifier_state_change_schedules_frame_and_releases_hold() {
+    use crate::overlay::frame;
+    use crate::{Cx, El, KeyModifierState, el};
+
+    fn view(_: &bool, _: &mut Cx<bool>) -> El {
+        el().size(200.0, 80.0)
+    }
+    let gate = |overlay: &Overlay<bool>| frame::Gate {
+        prewarm: false,
+        occluded: overlay.presence.occluded(),
+        awaiting_frame: false,
+        dirty: overlay.dirty || overlay.rt.has_input_waiting(),
+        idle: overlay.idle,
+        retry: overlay.backoff.deadline(),
+        missed_this_turn: overlay.turn_frame.missed(),
+        held: overlay.frame_hold.is_holding(),
+    };
+
+    let app = AppSpec::new("caps-lock", (200.0, 80.0), || false, view);
+    let spec = OverlaySpec::new("caps-lock", app.size, view)
+        .options(OverlayOptions { keys: KeyPolicy::Exclusive, ..Default::default() })
+        .poll(|caps, _, tx| {
+            let now = tx.key_modifier_state().caps_lock();
+            std::mem::replace(caps, now) != now
+        });
+    let (mut overlay, _) = Overlay::new(spec, false, &app);
+    overlay.core.presence = Presence::Shown { occluded: false };
+    overlay.rt.set_viewport(app.size, 1.0);
+    overlay.rt.frame(0.0);
+    overlay.idle = true;
+    overlay.dirty = false;
+
+    let caps_off = KeyModifierState::default();
+    let caps_on = caps_off.with_caps_lock(true);
+
+    // Unchanged state (e.g. Shift or Ctrl alone) schedules no frame and keeps an active hold.
+    overlay.core.arm_frame_hold(Some(Duration::from_millis(20)), true, crate::time::now());
+    assert!(overlay.core.frame_hold.is_holding());
+    assert!(!overlay.apply_key_modifier_state(caps_off));
+    assert!(!overlay.dirty);
+    assert!(overlay.core.frame_hold.is_holding());
+    assert_eq!(frame::turn(gate(&overlay), crate::time::now), frame::Turn::Rest);
+
+    // Turning Caps Lock on marks dirty, releases the hold, and lets `poll` read the new value.
+    assert!(overlay.apply_key_modifier_state(caps_on));
+    assert!(overlay.dirty);
+    assert!(!overlay.core.frame_hold.is_holding());
+    assert_eq!(frame::turn(gate(&overlay), crate::time::now), frame::Turn::Draw);
+    overlay.rt.frame(0.0);
+    assert!(overlay.rt.state);
+
+    // Repeating the same state schedules no frame.
+    overlay.dirty = false;
+    assert!(!overlay.apply_key_modifier_state(caps_on));
+    assert!(!overlay.dirty);
+    assert_eq!(frame::turn(gate(&overlay), crate::time::now), frame::Turn::Rest);
+
+    // Turning Caps Lock off (as XKB reports on key release) schedules another frame.
+    assert!(overlay.apply_key_modifier_state(caps_off));
+    assert!(overlay.dirty);
+    assert_eq!(frame::turn(gate(&overlay), crate::time::now), frame::Turn::Draw);
+    overlay.rt.frame(0.0);
+    assert!(!overlay.rt.state);
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[test]
+fn overlay_surface_input_key_modifier_state_schedules_frame_only_on_change() {
+    use crate::platform::layer_shell::Input;
+    use crate::{Cx, El, KeyModifierState, el};
+
+    fn view(_: &bool, _: &mut Cx<bool>) -> El {
+        el().size(200.0, 80.0)
+    }
+    let app = AppSpec::new("caps-lock-surface", (200.0, 80.0), || false, view);
+    let spec = OverlaySpec::new("caps-lock-surface", app.size, view)
+        .options(OverlayOptions { keys: KeyPolicy::Exclusive, ..Default::default() })
+        .poll(|caps, _, tx| {
+            let now = tx.key_modifier_state().caps_lock();
+            std::mem::replace(caps, now) != now
+        });
+    let (mut overlay, _) = Overlay::new(spec, false, &app);
+    overlay.core.presence = Presence::Shown { occluded: false };
+    overlay.rt.set_viewport(app.size, 1.0);
+    overlay.rt.frame(0.0);
+    overlay.idle = true;
+    overlay.dirty = false;
+
+    let caps_off = KeyModifierState::default();
+    let caps_on = caps_off.with_caps_lock(true);
+
+    overlay.core.arm_frame_hold(Some(Duration::from_millis(20)), true, crate::time::now());
+    overlay.surface_input(Input::KeyModifierState(caps_on));
+    assert!(overlay.dirty, "changed Caps Lock must schedule a frame");
+    assert!(!overlay.core.frame_hold.is_holding(), "changed Caps Lock must release frame hold");
+    overlay.rt.frame(0.0);
+    assert!(overlay.rt.state);
+
+    overlay.dirty = false;
+    overlay.surface_input(Input::KeyModifierState(caps_on));
+    assert!(!overlay.dirty, "unchanged modifier state must not schedule a frame");
+
+    overlay.surface_input(Input::KeyModifierState(caps_off));
+    assert!(overlay.dirty, "clearing Caps Lock on release must schedule a frame");
+    overlay.rt.frame(0.0);
+    assert!(!overlay.rt.state);
+}
