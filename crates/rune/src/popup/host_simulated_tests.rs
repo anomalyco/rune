@@ -195,6 +195,77 @@ fn headless_runtime_auto_activates_simulated_popup_host() {
 }
 
 #[test]
+fn simulated_popup_scene_exposes_painted_frame_and_clears_on_dismiss() {
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+        popup: Option<super::super::PopupId>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().fill(Color::BLACK)
+    }
+
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(GREEN)
+            .child(el().absolute(10.0, 12.0).size(40.0, 20.0).fill(BLUE))
+    }
+
+    let app = App::new(AppSpec::new("popup-scene", (400.0, 300.0), State::default, view))
+        .popup_host(|s| &mut s.host);
+    let mut rt = app.headless_runtime((400.0, 300.0), Env::new(false, 2.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, _| {
+        let spec = PopupSpec::new(PopupPlacement::at_point(20.0, 50.0, (200.0, 100.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec, popup_view) {
+            s.popup = Some(h.id());
+        }
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let id = rt.state.popup.expect("shared popup opened");
+
+    let (expected_instances, expected_spatial, expected_clear, expected_srgb) = {
+        let core = rt.state.host.content_core_mut(id).expect("popup core");
+        (
+            core.instances().len(),
+            core.spatial_nodes().to_vec(),
+            core.clear_color(),
+            core.srgb_blend(),
+        )
+    };
+    let scene: crate::PopupScene<'_> = rt.state.host.popup_scene(id).expect("open popup scene");
+    assert!(scene.instances.len() >= 2, "expected root and child instances, got {}", scene.instances.len());
+    assert_eq!(scene.instances.len(), expected_instances);
+    assert_eq!(scene.spatial_nodes, expected_spatial.as_slice());
+    assert_eq!(scene.scale, 2.0);
+    assert_eq!(scene.clear_color, expected_clear);
+    assert_eq!(scene.clear_color, [0.0; 4]);
+    assert_eq!(scene.srgb_blend, expected_srgb);
+
+    // Updating blend mode and scale propagates into subsequent popup_scene reads.
+    let flipped_srgb = !expected_srgb;
+    rt.state.host.set_srgb_blend(flipped_srgb);
+    rt.state.host.set_scale_factor(1.5);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let updated = rt.state.host.popup_scene(id).expect("updated popup scene");
+    assert_eq!(updated.srgb_blend, flipped_srgb);
+    assert_eq!(updated.scale, 1.5);
+
+    // Dismissed popups return None.
+    rt.state.host.dismiss(id, PopupDismissReason::Programmatic);
+    assert!(rt.state.host.popup_scene(id).is_none());
+}
+
+#[test]
 fn simulated_host_supports_explicit_clock_clipboard_and_accessibility_json() {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
