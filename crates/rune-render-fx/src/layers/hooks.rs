@@ -81,7 +81,7 @@ pub(crate) struct LayerEffectsHooks {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub(crate) clear_all: fn(&mut Layers),
     pub(crate) invalidate_layer_format_layers: fn(&mut Renderer),
-    pub(crate) give_back_layers_pre: fn(&mut Renderer, bool, bool, &mut HashMap<u64, u64>),
+    pub(crate) give_back_layers_pre: fn(&mut Renderer, bool, &mut HashMap<u64, u64>),
     pub(crate) give_back_layers_post: fn(&mut Renderer, bool),
     pub(crate) trim_unused_layers_pre: fn(&mut Renderer, &mut HashMap<u64, u64>),
     pub(crate) trim_unused_layers_post: fn(&mut Renderer, u64, bool),

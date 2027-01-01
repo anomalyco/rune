@@ -724,6 +724,7 @@ impl Host {
         self.revoke_stall_present();
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
             w.presented = None;
+            if all { w.damage.reset(); }
         }
         let launcher = self.launcher();
         let (stale, comp_dropped) = if memory_warning {

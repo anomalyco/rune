@@ -478,22 +478,21 @@ fn parked_retained_and_give_back_targets_hold_zero_stale_blur_bind_groups() {
         "retained targets must hold zero stale blur pool bind groups after pool release",
     );
 
-    // 3. `give_back(true)` after a fresh cache render keeps the cache target but drops blur
-    //    scratch and pool bind groups so released scratch textures are never pinned in VRAM.
+    // 3. `give_back(true)` after a fresh cache render evicts the active cache target along with
+    //    its blur scratch and pool bind groups so released scratch textures are never pinned in VRAM.
     let cached_v2 = cached_blurred_tile(bounds, 6.0, color, 42, 2);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_v2, viewport);
     assert_eq!(renderer.layers_fx().blur_pool.allocations(), 2);
     assert!(renderer.layers_fx().has_blur_pool_bindings());
 
     renderer.give_back(true, &mut atlas.resident_caches, &images);
-    assert_eq!(
-        renderer.layers_fx().targets[0].as_ref().and_then(|t| t.cache),
-        Some((42, 2)),
-        "active non-image cache target survives give_back(true)",
+    assert!(
+        renderer.layers_fx().targets.is_empty(),
+        "give_back(true) must evict active cache targets",
     );
     assert!(
-        renderer.layers_fx().targets[0].as_ref().unwrap().blur.is_none(),
-        "give_back(true) must clear blur scratch on surviving newly rendered cache targets",
+        !atlas.resident_caches.contains_key(&42),
+        "give_back(true) must remove evicted cache node from resident_caches",
     );
     assert!(renderer.layers_fx().blur_pool.is_empty());
     assert!(

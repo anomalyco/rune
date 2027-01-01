@@ -14,6 +14,28 @@ impl super::Renderer {
         }
     }
 
+    /// Releases resting GPU pools via `give_back`, prunes evicted `resident_cache_tiles` entries,
+    /// and invalidates retained paint output when an out-of-sight (`all`) rest evicts any resident
+    /// `El::cache` layer so the next visible frame re-emits previously elided primitives.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn give_back_runtime(&mut self, rt: &mut crate::runtime::RuntimeCore, all: bool) -> bool {
+        let caches_before = rt.text.atlas.resident_caches.len();
+        let tiles_before = rt.text.atlas.resident_cache_tiles.len();
+        let released_damage = self.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+        let evicted = {
+            let atlas = &mut rt.text.atlas;
+            let resident = &atlas.resident_caches;
+            atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
+            atlas.resident_caches.len() != caches_before
+                || atlas.resident_cache_tiles.len() != tiles_before
+        };
+        if all && evicted {
+            rt.invalidate_rendered_text();
+        }
+        released_damage
+    }
+
     #[inline(always)]
     pub fn render_runtime_to_offscreen<S: 'static>(
         &mut self,

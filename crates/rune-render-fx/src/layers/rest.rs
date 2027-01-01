@@ -394,26 +394,26 @@ impl LayersRestFxExt for crate::Renderer {
     /// `BlurAtlas`, and shared blur-pool textures (keeping active monolithic/tiled `El::cache`
     /// targets resident and skipping targets with unsubmitted command buffers), emptied image atlas
     /// textures, the retained partial-damage frame texture (keeping blit/clear pipelines cached),
-    /// empty layer slabs, and backdrop copies/blur pyramids. With `all`, also drops image-backed
-    /// caches, every image atlas texture, and glyph/instance scratch; on `wasm32`, `all` evicts
-    /// every active `El::cache` target. Evicted cache nodes leave `resident`.
+    /// empty layer slabs, and backdrop copies/blur pyramids. With `all`, also evicts every active
+    /// `El::cache` target (monolithic and tiled), drops every image atlas texture, and clears
+    /// glyph/instance scratch. Evicted cache nodes leave `resident`.
     fn give_back(
         &mut self,
         all: bool,
         resident: &mut rune_core::HashMap<u64, u64>,
         images: &ImageAtlas,
     ) -> bool {
-        self.give_back_inner(all, cfg!(target_arch = "wasm32") && all, resident, images)
+        self.give_back_inner(all, resident, images)
     }
 
-    /// Test hook exercising the `wasm32` full-eviction `give_back(true)` path on native targets.
+    /// Test hook exercising the full-eviction `give_back(true)` path.
     #[cfg(any(test, feature = "test-hooks"))]
     fn give_back_evicting_active(
         &mut self,
         resident: &mut rune_core::HashMap<u64, u64>,
         images: &ImageAtlas,
     ) -> bool {
-        self.give_back_inner(true, true, resident, images)
+        self.give_back_inner(true, resident, images)
     }
 
     /// Releases `wgpu-hal`'s internal DX12 HLSL/blob `shader_cache` on Windows so compiled
@@ -688,12 +688,11 @@ impl LayersRestPrivFxExt for crate::Renderer {
     fn give_back_inner(
         &mut self,
         all: bool,
-        evict_active_caches: bool,
         resident: &mut rune_core::HashMap<u64, u64>,
         images: &ImageAtlas,
     ) -> bool {
         if let Some(h) = super::hooks::get() {
-            (h.give_back_layers_pre)(self, all, evict_active_caches, resident);
+            (h.give_back_layers_pre)(self, all, resident);
         }
         let released_damage = if all { self.release_damage_retained() } else { self.trim_damage_idle() };
         self.release_gpu_timer();
@@ -793,7 +792,7 @@ impl LayersRestPrivFxExt for crate::Renderer {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 trait LayersRestPrivFxExt {
     fn drop_inactive_backdrops(&mut self);
-    fn give_back_inner(&mut self, p0: bool, p1: bool, p2: &mut rune_core::HashMap<u64, u64>, p3: &ImageAtlas) -> bool;
+    fn give_back_inner(&mut self, p0: bool, p1: &mut rune_core::HashMap<u64, u64>, p2: &ImageAtlas) -> bool;
     fn shader_cache_for_trim(&self) -> Option<crate::pipelines::cache::CacheHandle>;
     fn apply_shader_purge(&mut self, p0: ShaderEffect);
 }

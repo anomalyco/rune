@@ -502,11 +502,7 @@ impl TypedPage {
                     #[cfg(target_os = "android")]
                     if let Some(renderer) = &mut self.renderer {
                         renderer.core.sync_outline_used_rows(core.text.atlas.outlines.rows());
-                        let released_damage = renderer.give_back(
-                            all,
-                            &mut core.text.atlas.resident_caches,
-                            &core.images,
-                        );
+                        let released_damage = renderer.give_back_runtime(core, all);
                         if all {
                             self.damage.reset();
                             if let Some(gpu) = gpu
