@@ -14,20 +14,21 @@
 #![allow(unsafe_code)]
 
 mod endpoint;
+mod queue;
 mod stream;
 
 use self::endpoint::{
     ACTIVE_WAIT_MS, EndpointRecovery, FaultAction, ReopenDecision, STOPPED_WAIT_MS, StreamEpoch,
     StreamFault, should_fade_out_on_stop, should_start_detached,
 };
-#[cfg(test)]
-use self::stream::is_rebind_hresult;
+pub(super) use self::queue::{Clock, Queue};
 pub(super) use self::stream::samples;
 use self::stream::{
-    DeviceMonitor, Stream, WaitResult, create_wake_event, signal_event, wait_audio_or_control,
-    wait_control,
+    DeviceMonitor, Stream, WaitResult, create_wake_event, is_rebind_hresult, signal_event,
+    wait_audio_or_control, wait_control,
 };
-use super::super::playout::{Drift, Feed, Playout, is_audible_rate};
+use super::super::playout::{Drift, Feed, Playout, is_audible_rate, target_write_frames};
+#[cfg(test)]
 use super::machine::Anchor;
 use super::mf::Sound;
 use crate::audio::wasapi::{
@@ -38,141 +39,6 @@ use crate::lock::lock;
 use rune_core::time::Instant;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use crate::win_com::mf::IMFSample;
-
-/// The playback clock the UI sets and the sound leads while playing: none while paused, stalled
-/// or ended.
-#[derive(Default)]
-pub(super) struct Clock {
-    anchor: Mutex<Option<Anchor>>,
-    wake: Mutex<Option<Arc<OwnedEvent>>>,
-}
-
-impl Clock {
-    pub(super) fn set(&self, anchor: Option<Anchor>) {
-        *lock(&self.anchor) = anchor;
-        let wake = lock(&self.wake).clone();
-        if let Some(wake) = wake {
-            signal_event(&wake);
-        }
-    }
-
-    pub(super) fn get(&self) -> Option<Anchor> {
-        *lock(&self.anchor)
-    }
-
-    /// Moves the clock `by` seconds to where the sound plays, unless the UI replaced it since
-    /// `anchor` was read.
-    pub(super) fn nudge(&self, anchor: Anchor, by: f64) {
-        let mut current = lock(&self.anchor);
-        if *current == Some(anchor) {
-            *current = Some(Anchor { pos: anchor.pos + by, ..anchor });
-        }
-    }
-
-    fn set_wake(&self, wake: Arc<OwnedEvent>) {
-        let prev = lock(&self.wake).replace(wake);
-        drop(prev);
-    }
-
-    fn clear_wake(&self, wake: &Arc<OwnedEvent>) {
-        let prev = {
-            let mut slot = lock(&self.wake);
-            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, wake)) {
-                slot.take()
-            } else {
-                None
-            }
-        };
-        drop(prev);
-    }
-}
-
-/// Decoded sound shared between the decoder and whichever WASAPI [`Output`] is open. Kept across
-/// mute and unmute so muting closes the audio device without losing sound already decoded ahead
-/// of the clock.
-pub(super) struct Queue {
-    feed: Arc<Mutex<Feed>>,
-    wake: Arc<Mutex<Option<Arc<OwnedEvent>>>>,
-    sound: Sound,
-}
-
-impl Queue {
-    pub(super) fn new(sound: Sound) -> Self {
-        Self {
-            feed: Arc::new(Mutex::new(Feed::new())),
-            wake: Arc::new(Mutex::new(None)),
-            sound,
-        }
-    }
-
-    /// Queues a decoded float sample at `pts` seconds and returns its unwrapped end time; sound
-    /// ending at or before `skip_before` (a seek's pre-roll, or behind the clock on unmute) is
-    /// dropped.
-    pub(super) fn push(&self, sample: &IMFSample, pts: f64, skip_before: f64) -> Option<f64> {
-        let samples = samples(sample)?;
-        self.push_pcm(pts, samples, skip_before)
-    }
-
-    pub(super) fn push_pcm(&self, pts: f64, samples: Vec<f32>, skip_before: f64) -> Option<f64> {
-        lock(&self.feed).push_pcm(
-            pts,
-            samples,
-            usize::from(self.sound.channels),
-            f64::from(self.sound.rate),
-            skip_before,
-        )
-    }
-
-    /// Forgets queued sound (a seek) and wakes the sound thread immediately to flush WASAPI.
-    pub(super) fn flush(&self) {
-        lock(&self.feed).flush();
-        let wake = lock(&self.wake).clone();
-        if let Some(wake) = wake {
-            signal_event(&wake);
-        }
-    }
-
-    /// Drops queued sound that playback has already passed while muted.
-    pub(super) fn discard_before(&self, pos: f64) {
-        let mut feed = lock(&self.feed);
-        if feed.chunks.is_empty() {
-            return;
-        }
-        feed.discard_before(pos, usize::from(self.sound.channels), f64::from(self.sound.rate));
-    }
-
-    /// Drops pre-queued next-loop sound when looping is disabled before the wrap lands.
-    pub(super) fn discard_staged(&self, prev_end: Option<f64>, first_pts: f64) {
-        lock(&self.feed).discard_staged(prev_end, first_pts, usize::from(self.sound.channels), f64::from(self.sound.rate));
-    }
-
-    pub(super) fn set_gain(&self, gain: f32) {
-        lock(&self.feed).set_gain(gain);
-    }
-
-    /// Enough future sound is queued past the write cursor; the decoder may wait.
-    pub(super) fn full(&self) -> bool {
-        lock(&self.feed).is_full(usize::from(self.sound.channels), f64::from(self.sound.rate))
-    }
-
-    fn set_wake(&self, wake: Arc<OwnedEvent>) {
-        let prev = lock(&self.wake).replace(wake);
-        drop(prev);
-    }
-
-    fn clear_wake(&self, wake: &Arc<OwnedEvent>) {
-        let prev = {
-            let mut slot = lock(&self.wake);
-            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, wake)) {
-                slot.take()
-            } else {
-                None
-            }
-        };
-        drop(prev);
-    }
-}
 
 /// A clip's sound output; dropping it fades out and stops the WASAPI stream and thread while
 /// leaving its [`Queue`] intact for a prompt unmute.
@@ -311,14 +177,21 @@ impl Drop for Output {
 enum FillOutcome {
     Exit,
     Flushed,
-    Filled(Option<f64>),
+    Filled { off: Option<f64>, cursor: Option<f64> },
 }
 
 enum RenderStep {
     Exit,
     Flushed,
     Fault(StreamFault),
-    Committed { off: Option<f64>, write_epoch: u64 },
+    Committed { off: Option<f64>, write_epoch: u64, cursor: Option<f64> },
+}
+
+#[derive(Clone, Copy)]
+enum StopAbort {
+    DeviceOnly,
+    Pause,
+    Flush(u64),
 }
 
 struct WorkerState<'a> {
@@ -334,6 +207,9 @@ struct WorkerState<'a> {
     started: bool,
     written: u64,
     since: Option<Instant>,
+    last_cursor: Option<f64>,
+    last_rate: f64,
+    last_flush_gen: u64,
     drift: Drift,
     playout: Playout,
     scratch: Vec<f32>,
@@ -360,6 +236,8 @@ impl WorkerState<'_> {
         self.started = false;
         self.written = 0;
         self.since = None;
+        self.last_cursor = None;
+        self.last_rate = 1.0;
         if reset_bias {
             self.drift = Drift::default();
         } else {
@@ -369,14 +247,82 @@ impl WorkerState<'_> {
         self.clear_feed_cursor();
     }
 
+    fn stop_stream(&mut self, stream: &mut Stream, ramp_pcm: bool, abort: StopAbort) -> bool {
+        let drain = if ramp_pcm && !stream.broken && stream.frames > 0 {
+            match stream.current_padding() {
+                Ok(padding) => {
+                    let plan = self.playout.stop_fade_plan(padding, self.rate);
+                    plan.drain.then_some((padding, plan.write_frames))
+                }
+                Err(err) => {
+                    if is_rebind_hresult(err) {
+                        stream.broken = true;
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (monitor, clock, feed, stream_id) =
+            (&self.monitor, self.clock, self.feed, self.stream_id);
+        let (playout, channels, rate, speed, last_flush_gen) = (
+            &mut self.playout,
+            self.channels,
+            self.rate,
+            self.last_rate,
+            self.last_flush_gen,
+        );
+        let mut cursor = self.last_cursor;
+        let should_abort = || {
+            if monitor.default_changed() {
+                return true;
+            }
+            match abort {
+                StopAbort::DeviceOnly => false,
+                StopAbort::Pause => clock.get().is_some_and(|a| is_audible_rate(a.rate)),
+                StopAbort::Flush(seen) => {
+                    let g = lock(feed);
+                    g.stream != stream_id || g.flush_gen != seen
+                }
+            }
+        };
+        stream.fade_out_and_stop(
+            drain,
+            rate,
+            &mut self.scratch,
+            &mut self.written,
+            self.wake,
+            |buf| {
+                let guard = lock(feed);
+                // Guard with `flush_gen` so a concurrent seek flush never splices post-seek PCM
+                // onto pre-seek `playout.last_frame`, while still allowing `Output::drop` (mute /
+                // device switch, which bumps `feed.stream` without flushing `feed.chunks`) to fade
+                // out the continuing waveform.
+                let safe_cursor = if guard.flush_gen == last_flush_gen { cursor } else { None };
+                cursor = guard.fill_fade_out(playout, buf, channels, rate, safe_cursor, speed);
+            },
+            should_abort,
+        )
+    }
+
+    fn has_pending_control(&self, seen_flush: u64) -> bool {
+        let feed_changed = {
+            let guard = lock(self.feed);
+            guard.stream != self.stream_id || guard.flush_gen != seen_flush
+        };
+        feed_changed
+            || self.monitor.default_changed()
+            || self.clock.get().is_some_and(|a| is_audible_rate(a.rate))
+    }
+
     fn detach_stream(&mut self, fade_if_healthy: bool, now_pos: Option<f64>) {
         if let Some(mut old) = self.device.take()
             && self.started
         {
             let ramp = fade_if_healthy
                 && should_fade_out_on_stop(old.broken, false, self.recovery.is_degraded());
-            let cancel = self.monitor.default_changed_flag();
-            let _interrupted = old.fade_out_and_stop(ramp, false, self.wake, cancel);
+            let _interrupted = self.stop_stream(&mut old, ramp, StopAbort::DeviceOnly);
         }
         let _ = self.monitor.take_endpoint_available();
         self.monitor.set_disconnected(true);
@@ -421,8 +367,7 @@ impl WorkerState<'_> {
                 self.monitor.default_changed(),
                 self.recovery.is_degraded(),
             );
-            let cancel = self.monitor.default_changed_flag();
-            let _interrupted = s.fade_out_and_stop(ramp, false, self.wake, cancel);
+            let _interrupted = self.stop_stream(&mut s, ramp, StopAbort::DeviceOnly);
         }
     }
 }
@@ -465,6 +410,9 @@ fn run_worker(
         started: false,
         written: 0,
         since: None,
+        last_cursor: None,
+        last_rate: 1.0,
+        last_flush_gen: seen_flush,
         drift: Drift::default(),
         playout: Playout::new(channels, rate),
         scratch: Vec::new(),
@@ -492,13 +440,12 @@ fn run_worker(
         let now = rune_core::time::now();
 
         if flushed {
+            state.last_cursor = None;
             let mut went_broken = false;
-            if let Some(s) = state.device.as_mut()
-                && state.started
-            {
-                let cancel = state.monitor.default_changed_flag();
-                let _interrupted = s.fade_out_and_stop(!s.broken, true, state.wake, cancel);
+            if state.started && let Some(mut s) = state.device.take() {
+                let _interrupted = state.stop_stream(&mut s, true, StopAbort::Flush(seen_flush));
                 went_broken = s.broken;
+                state.device = Some(s);
             }
             state.epoch.on_flush();
             if went_broken {
@@ -524,12 +471,10 @@ fn run_worker(
         let Some(anchor) = anchor else {
             let mut interrupted = false;
             let mut went_broken = false;
-            if let Some(s) = state.device.as_mut()
-                && state.started
-            {
-                let cancel = state.monitor.default_changed_flag();
-                interrupted = s.fade_out_and_stop(!s.broken, true, state.wake, cancel);
+            if state.started && let Some(mut s) = state.device.take() {
+                interrupted = state.stop_stream(&mut s, true, StopAbort::Pause);
                 went_broken = s.broken;
+                state.device = Some(s);
                 state.reset_render_state(false);
             } else {
                 state.drift.reset();
@@ -538,7 +483,7 @@ fn run_worker(
             if went_broken {
                 state.handle_fault(StreamFault::Hresult(AUDCLNT_E_DEVICE_INVALIDATED), now, None);
             }
-            if !interrupted {
+            if !interrupted && !state.has_pending_control(seen_flush) {
                 wait_control(state.wake, STOPPED_WAIT_MS);
             }
             continue;
@@ -635,14 +580,26 @@ fn run_worker(
             state.handle_fault(fault, now, Some(anchor.position(now)));
             continue;
         }
+        let target_free = target_write_frames(state.rate, frames, padding);
+        if target_free == 0 {
+            if waited_timeout {
+                let now = rune_core::time::now();
+                state.handle_fault(
+                    StreamFault::StalledWaitTimeout,
+                    now,
+                    Some(anchor.position(now)),
+                );
+            }
+            continue;
+        }
         let free = if state.started {
             let guard = lock(state.feed);
             if guard.stream != state.stream_id || guard.flush_gen != seen_flush {
                 continue;
             }
-            guard.writable_frames(state.channels, state.rate, anchor.rate, padding, free)
+            guard.writable_frames(state.channels, state.rate, anchor.rate, padding, target_free)
         } else {
-            free
+            target_free
         };
         if free == 0 {
             continue;
@@ -693,7 +650,7 @@ fn run_worker(
                                     state.rate,
                                     want, heard_pos, anchor.rate,
                                 );
-                                FillOutcome::Filled(off)
+                                FillOutcome::Filled { off, cursor: guard.cursor }
                             }
                         };
                         match outcome {
@@ -705,7 +662,7 @@ fn run_worker(
                                 drop(buf_guard);
                                 RenderStep::Flushed
                             }
-                            FillOutcome::Filled(off) => {
+                            FillOutcome::Filled { off, cursor } => {
                                 // SAFETY: `GetBuffer(free)` succeeded for `format`, so non-null
                                 // `data` points to `free * format.block_align` writable bytes
                                 // valid until `buf_guard` releases it, disjoint from initialized
@@ -725,7 +682,9 @@ fn run_worker(
                                     RenderStep::Fault(StreamFault::BufferWriteRejected)
                                 } else {
                                     match buf_guard.release(free, 0) {
-                                        Ok(()) => RenderStep::Committed { off, write_epoch },
+                                        Ok(()) => {
+                                            RenderStep::Committed { off, write_epoch, cursor }
+                                        }
                                         Err(err) => {
                                             RenderStep::Fault(StreamFault::Hresult(err.code()))
                                         }
@@ -746,8 +705,11 @@ fn run_worker(
                 state.handle_fault(fault, now, Some(anchor.position(now)));
                 continue;
             }
-            RenderStep::Committed { off, write_epoch } => {
+            RenderStep::Committed { off, write_epoch, cursor } => {
                 state.written += u64::from(free);
+                state.last_cursor = cursor;
+                state.last_rate = anchor.rate;
+                state.last_flush_gen = seen_flush;
                 (off, write_epoch)
             }
         };

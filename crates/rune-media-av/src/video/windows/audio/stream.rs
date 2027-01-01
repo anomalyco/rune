@@ -1,24 +1,24 @@
 //! Low-level Windows WASAPI render stream, `IMMNotificationClient` default-endpoint monitor,
-//! per-stream `IAudioStreamVolume` de-click fade-out, and Win32 wake event helpers.
+//! PCM de-click fade-out drain, and Win32 wake event helpers.
 
 #![allow(unsafe_code)]
 
 use super::super::super::pcm::decode_f32_samples;
-use super::super::super::playout::heard_wait;
+use super::super::super::playout::{fade_out_deadline, heard_wait};
 use super::super::mf::Sound;
+use super::endpoint::duration_to_wait_ms;
 use crate::win_com::mf::IMFSample;
 use crate::audio::wasapi::{
-    OwnedEvent, SHARED_STREAM_FLAGS, WasapiErrorKind, WasapiSampleFormat, classify_wasapi_hresult,
-    is_wasapi_rebind_hresult, wave_format_ex,
+    OwnedEvent, RenderBufferGuard, SHARED_STREAM_FLAGS, WasapiErrorKind, WasapiSampleFormat,
+    classify_wasapi_hresult, is_wasapi_rebind_hresult, wave_format_ex, write_wasapi_f32_buffer,
 };
 use rune_core::time::Instant;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use crate::win_com::wasapi::{
-    IAudioClient, IAudioClock, IAudioRenderClient, IAudioStreamVolume, IMMDevice,
-    IMMDeviceEnumerator, IMMEndpoint, IMMNotificationClient, NotificationHandler,
-    notification_client,
+    IAudioClient, IAudioClock, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, IMMEndpoint,
+    IMMNotificationClient, NotificationHandler, notification_client,
 };
 use crate::win_com::{ComResult, DxWrapper, HResult, hr_message, pwstr_to_string_and_free, wide_nul};
 use rune_win32::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
@@ -32,15 +32,11 @@ use rune_win32::Win32::System::Threading::{
 };
 use rune_win32::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
-/// The device's buffer: long enough to ride out a busy decoder, short enough to react.
+/// The device's ring buffer capacity: roomy enough to hold steady-state padding plus an immediate
+/// PCM fade-out + silence tail in a single `GetBuffer` write.
 const BUFFER: Duration = Duration::from_millis(100);
-/// Number of raised-cosine steps used to ramp `IAudioStreamVolume` to zero before `Stop()`.
-const FADE_OUT_STEPS: usize = 4;
-/// Delay between per-stream fade-out volume steps.
-const FADE_OUT_STEP: Duration = Duration::from_millis(2);
-/// Brief settle time after setting per-stream volume to zero so one mixer quantum outputs silence
-/// before `IAudioClient::Stop()`.
-const FADE_OUT_SETTLE: Duration = Duration::from_millis(10);
+/// Maximum wait per poll iteration while draining the PCM fade-out + silence tail (ms).
+const DRAIN_POLL_MS: u32 = 10;
 
 /// Outcome of waiting on the WASAPI render event and the worker control wake event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,10 +213,6 @@ impl DeviceMonitor {
         self.default_changed.load(Ordering::Acquire)
     }
 
-    pub(super) fn default_changed_flag(&self) -> &AtomicBool {
-        &self.default_changed
-    }
-
     pub(super) fn take_default_changed(&self) -> bool {
         self.default_changed.swap(false, Ordering::AcqRel)
     }
@@ -310,7 +302,6 @@ impl Drop for DeviceMonitor {
 pub(super) struct Stream {
     pub(super) client: IAudioClient,
     pub(super) render: IAudioRenderClient,
-    volume: Option<(IAudioStreamVolume, Vec<f32>)>,
     pub(super) format: WasapiSampleFormat,
     pub(super) frames: u32,
     latency: Duration,
@@ -388,14 +379,9 @@ impl Stream {
                 .GetService::<IAudioClock>()
                 .ok()
                 .and_then(|c| c.GetFrequency().ok().filter(|f| *f > 0).map(|f| (c, f)));
-            let volume = client.GetService::<IAudioStreamVolume>().ok().and_then(|vol| {
-                let count = vol.GetChannelCount().ok()? as usize;
-                (count > 0).then(|| (vol, vec![1.0_f32; count]))
-            });
             Ok(Self {
                 client,
                 render,
-                volume,
                 format: sample_format,
                 frames,
                 latency,
@@ -412,57 +398,7 @@ impl Stream {
         unsafe { self.client.GetCurrentPadding() }
     }
 
-    /// Smoothly fades this stream's per-stream mixer volume (`IAudioStreamVolume`) to zero before
-    /// `Stop()` + `Reset()`, eliminating hardware pause/stop/seek/mute clicks without affecting
-    /// other streams in the process.
-    ///
-    /// Inter-step waits are cancelable on `cancel_wake` and abort immediately when `cancel_flag`
-    /// is set so shutdown or control edits never block waiting on a disappearing device; returns
-    /// `true` if interrupted.
-    pub(super) fn fade_out_and_stop(
-        &mut self,
-        ramp_volume: bool,
-        restore_volume: bool,
-        cancel_wake: &OwnedEvent,
-        cancel_flag: &AtomicBool,
-    ) -> bool {
-        let mut interrupted = false;
-        if ramp_volume && let Some((vol, levels)) = self.volume.as_mut() {
-            for step in 1..=FADE_OUT_STEPS {
-                if cancel_flag.load(Ordering::Acquire) {
-                    interrupted = true;
-                    break;
-                }
-                let level = if step == FADE_OUT_STEPS {
-                    0.0
-                } else {
-                    let t = step as f32 / FADE_OUT_STEPS as f32;
-                    0.5 * (1.0 + (std::f32::consts::PI * t).cos())
-                };
-                levels.fill(level);
-                // SAFETY: `vol` is owned by this MTA thread and `levels.len()` matches
-                // `GetChannelCount()`.
-                if let Err(err) = unsafe { vol.SetAllVolumes(levels) } {
-                    if is_rebind_hresult(err) {
-                        self.broken = true;
-                    }
-                    break;
-                }
-                if cancel_flag.load(Ordering::Acquire) {
-                    interrupted = true;
-                    break;
-                }
-                let delay = if step < FADE_OUT_STEPS { FADE_OUT_STEP } else { FADE_OUT_SETTLE };
-                let delay_ms = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
-                // SAFETY: `cancel_wake.0` is a live Win32 event handle owned by `OwnedEvent`.
-                if unsafe { WaitForSingleObject(cancel_wake.0, delay_ms) } == WAIT_OBJECT_0
-                    || cancel_flag.load(Ordering::Acquire)
-                {
-                    interrupted = true;
-                    break;
-                }
-            }
-        }
+    fn stop_and_reset(&mut self) {
         // SAFETY: Stops and empties this stream's WASAPI render buffer.
         unsafe {
             if let Err(err) = self.client.Stop()
@@ -476,16 +412,128 @@ impl Stream {
                 self.broken = true;
             }
         }
-        if restore_volume && !self.broken && let Some((vol, levels)) = self.volume.as_mut() {
-            levels.fill(1.0);
-            // SAFETY: Restores full per-stream mixer gain while stopped; the next `Start()` fades
-            // in smoothly per-frame in PCM via `Playout`.
-            if let Err(err) = unsafe { vol.SetAllVolumes(levels) }
-                && is_rebind_hresult(err)
-            {
-                self.broken = true;
+    }
+
+    /// Renders a raised-cosine PCM fade-out (and/or trailing silence) into the running WASAPI
+    /// render buffer, waits until the audio engine drains all queued frames
+    /// (`GetCurrentPadding() == 0`), and then calls `Stop()` + `Reset()`.
+    ///
+    /// Pass `drain = Some((initial_padding, write_frames))` to write `write_frames` (which may be
+    /// `0` when the write head is already silent with a full tail while unplayed audio still sits
+    /// in `initial_padding`) and drain to `GetCurrentPadding() == 0`, or `None` to stop
+    /// immediately.
+    ///
+    /// Waits on both WASAPI's render event and `wake` and aborts immediately whenever
+    /// `should_abort()` returns `true` (for example, resume during pause drain or a disappearing
+    /// endpoint) or the bounded wall-clock deadline elapses; returns `true` if aborted early.
+    pub(super) fn fade_out_and_stop(
+        &mut self,
+        drain: Option<(u32, usize)>,
+        rate: f64,
+        scratch: &mut Vec<f32>,
+        written: &mut u64,
+        wake: &OwnedEvent,
+        mut render_chunk: impl FnMut(&mut [f32]),
+        should_abort: impl Fn() -> bool,
+    ) -> bool {
+        let mut interrupted = false;
+        if let Some((mut padding, mut remaining)) = drain
+            && !self.broken
+            && self.frames > 0
+        {
+            if should_abort() {
+                interrupted = true;
+            } else {
+                let deadline =
+                    rune_core::time::now() + fade_out_deadline(padding, remaining, rate);
+                loop {
+                    if remaining > 0 {
+                        let free = self.frames.saturating_sub(padding) as usize;
+                        let to_write = remaining.min(free);
+                        if to_write > 0 {
+                            let Ok(layout) = self.format.f32_buffer_layout(to_write) else {
+                                break;
+                            };
+                            scratch.resize(layout.samples, 0.0);
+                            render_chunk(&mut scratch[..layout.samples]);
+                            // SAFETY: `self.render` is owned by this thread and `to_write <= free`.
+                            match unsafe { self.render.GetBuffer(to_write as u32) } {
+                                Err(err) => {
+                                    if is_rebind_hresult(err) {
+                                        self.broken = true;
+                                    }
+                                    break;
+                                }
+                                Ok(data) => {
+                                    let buf_guard = RenderBufferGuard::new(&self.render);
+                                    if data.is_null() {
+                                        drop(buf_guard);
+                                        break;
+                                    }
+                                    // SAFETY: `GetBuffer(to_write)` succeeded for `self.format`, so
+                                    // `data` points to `layout.byte_len` writable bytes disjoint
+                                    // from initialized `scratch`.
+                                    if unsafe {
+                                        write_wasapi_f32_buffer(
+                                            data,
+                                            to_write,
+                                            self.format,
+                                            &scratch[..layout.samples],
+                                        )
+                                    }
+                                    .is_err()
+                                    {
+                                        drop(buf_guard);
+                                        break;
+                                    }
+                                    if let Err(err) = buf_guard.release(to_write as u32, 0) {
+                                        if is_rebind_hresult(err) {
+                                            self.broken = true;
+                                        }
+                                        break;
+                                    }
+                                    remaining -= to_write;
+                                    *written += to_write as u64;
+                                    match self.current_padding() {
+                                        Ok(p) => padding = p,
+                                        Err(err) => {
+                                            if is_rebind_hresult(err) {
+                                                self.broken = true;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if remaining == 0 && padding == 0 {
+                        break;
+                    }
+                    let now = rune_core::time::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let wait_ms = duration_to_wait_ms(deadline.saturating_duration_since(now))
+                        .clamp(1, DRAIN_POLL_MS);
+                    let _ = wait_audio_or_control(self.event.0, wake.0, wait_ms);
+                    if should_abort() {
+                        interrupted = true;
+                        break;
+                    }
+                    match self.current_padding() {
+                        Ok(p) => padding = p,
+                        Err(err) => {
+                            if is_rebind_hresult(err) {
+                                self.broken = true;
+                            }
+                            break;
+                        }
+                    }
+                }
             }
         }
+        self.stop_and_reset();
         interrupted
     }
 

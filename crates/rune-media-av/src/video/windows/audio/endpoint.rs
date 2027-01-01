@@ -296,7 +296,7 @@ pub(super) fn backoff_delay(attempt: u32) -> Duration {
     INITIAL_REBIND_BACKOFF.saturating_mul(factor).min(MAX_REBIND_BACKOFF)
 }
 
-fn duration_to_wait_ms(duration: Duration) -> u32 {
+pub(super) fn duration_to_wait_ms(duration: Duration) -> u32 {
     let ms = duration.as_millis();
     if ms == 0 && !duration.is_zero() {
         1
@@ -416,10 +416,10 @@ pub(super) const fn should_start_detached(kind: WasapiErrorKind) -> bool {
     kind.requires_rebind()
 }
 
-/// Returns `true` only when a stopping stream is healthy enough to run a brief per-stream volume
-/// fade-out sleep before `IAudioClient::Stop()`.
+/// Returns `true` only when a stopping stream is healthy enough to render and drain a brief PCM
+/// fade-out before `IAudioClient::Stop()`.
 ///
-/// Broken, disappearing, or degraded endpoints skip the sleep so shutdown never blocks waiting on
+/// Broken, disappearing, or degraded endpoints skip the drain so shutdown never blocks waiting on
 /// a dead audio device.
 pub(super) const fn should_fade_out_on_stop(
     stream_broken: bool,

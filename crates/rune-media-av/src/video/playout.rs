@@ -4,8 +4,12 @@
 //! Kept platform-independent so pause/resume continuity, de-click smoothing, seek/flush eviction,
 //! device-reopen recovery, and drift estimation compile and test on every target.
 
+mod fade;
 mod stretch;
 
+use self::fade::raised_cosine;
+#[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(unused_imports))]
+pub(super) use self::fade::{GainRamp, fade_out_deadline, ramp_frames, target_write_frames};
 use self::stretch::{StretchStep, TimeStretch};
 use crate::audio::scrub::sanitize_sample;
 use std::collections::VecDeque;
@@ -15,7 +19,7 @@ use std::time::Duration;
 pub(super) const AHEAD: f64 = 1.0;
 /// Minimum WASAPI buffer padding (seconds) kept before writing underrun silence past the last
 /// queued chunk, so a brief decoder stall or loop wrap does not lock in premature silence.
-pub(super) const LOW_WATER_SECS: f64 = 0.04;
+pub(super) const LOW_WATER_SECS: f64 = 0.02;
 /// Sound retained behind the currently heard media time so pausing (which holds at the displayed
 /// video frame, up to ~1–2 frames behind the audio clock) or switching output devices mid-clip
 /// can re-queue exact unheard samples without skipping.
@@ -36,8 +40,6 @@ pub(super) const POSITION_SLACK: f64 = 0.5;
 pub(super) const MAX_HEARD_WAIT_SECS: f64 = 3_600.0;
 /// Hard ceiling (seconds) applied when reported device latency exceeds [`MAX_HEARD_WAIT_SECS`].
 pub(super) const MAX_LATENCY_WAIT_SECS: f64 = 86_400.0;
-/// Raised-cosine de-click ramp duration (~8 ms: 384 frames at 48 kHz).
-pub(super) const RAMP_DURATION: Duration = Duration::from_millis(8);
 /// Lowest playback speed multiplier rendered with audible pitch-preserved audio (1/16x).
 pub(super) const MIN_AUDIBLE_RATE: f64 = 0.0625;
 /// Highest playback speed multiplier rendered with audible pitch-preserved audio (4x).
@@ -58,90 +60,6 @@ pub(super) fn sanitize_gain(gain: f32) -> f32 {
     if gain.is_finite() { gain.clamp(0.0, 1.0) } else { 0.0 }
 }
 
-/// Frame count for a smooth de-click ramp at `rate` Hz (~8 ms, at least 1 frame).
-pub(super) fn ramp_frames(rate: f64) -> usize {
-    if !rate.is_finite() || rate <= 0.0 {
-        return 1;
-    }
-    (rate * RAMP_DURATION.as_secs_f64()).round().max(1.0) as usize
-}
-
-/// Smooth raised-cosine weight in `(0.0, 1.0]` for 1-based `step` in `1..=len`.
-fn raised_cosine(step: usize, len: usize) -> f32 {
-    if len == 0 || step >= len {
-        return 1.0;
-    }
-    let t = step as f32 / len as f32;
-    0.5 * (1.0 - (std::f32::consts::PI * t).cos())
-}
-
-/// Per-frame smooth raised-cosine gain ramp eliminating start/resume, device-switch, and
-/// `set_gain` step discontinuities.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct GainRamp {
-    current: f32,
-    start: f32,
-    target: f32,
-    pos: usize,
-    len: usize,
-}
-
-impl GainRamp {
-    pub(super) fn current(&self) -> f32 {
-        self.current
-    }
-
-    pub(super) fn is_active(&self) -> bool {
-        self.pos < self.len
-    }
-
-    /// Resets the ramp to silence (`0.0`) so the next audible write fades in smoothly.
-    pub(super) fn reset_to_zero(&mut self) {
-        self.current = 0.0;
-        self.start = 0.0;
-        self.target = 0.0;
-        self.pos = 0;
-        self.len = 0;
-    }
-
-    /// Arms a smooth raised-cosine transition from `self.current` to `target` over `ramp_len`
-    /// frames. No-op when `target` already matches `self.target`.
-    pub(super) fn set_target(&mut self, target: f32, ramp_len: usize) {
-        let target = sanitize_gain(target);
-        if (target - self.target).abs() <= f32::EPSILON {
-            return;
-        }
-        if (target - self.current).abs() <= f32::EPSILON {
-            self.current = target;
-            self.start = target;
-            self.target = target;
-            self.pos = 0;
-            self.len = 0;
-            return;
-        }
-        self.start = self.current;
-        self.target = target;
-        self.pos = 0;
-        self.len = ramp_len.max(1);
-    }
-
-    /// Advances one frame and returns its smoothed linear gain.
-    pub(super) fn next_frame(&mut self) -> f32 {
-        if self.pos >= self.len {
-            self.current = self.target;
-            return self.current;
-        }
-        self.pos += 1;
-        let w = raised_cosine(self.pos, self.len);
-        self.current = if self.pos >= self.len {
-            self.target
-        } else {
-            self.start + (self.target - self.start) * w
-        };
-        self.current
-    }
-}
-
 /// Per-stream de-click playout state owned by the audio worker thread across buffer writes.
 #[derive(Clone, Debug)]
 pub(super) struct Playout {
@@ -156,6 +74,10 @@ pub(super) struct Playout {
     xfade_len: usize,
     /// Whether the immediately preceding rendered frame was silent (before start or in underrun).
     in_silence: bool,
+    /// Consecutive exact-zero (`0.0`) frames rendered at the tail of this stream's output
+    /// (`u64::MAX` before any non-zero audio has been emitted), used to tell whether WASAPI's
+    /// queued render buffer still holds audible audio or an unfinished fade-out.
+    silent_frames: u64,
     /// Lazily allocated WSOLA time stretcher for non-1x playback speeds (unused at 1x).
     stretch: Option<Box<TimeStretch>>,
 }
@@ -171,6 +93,7 @@ impl Playout {
             xfade_pos: 0,
             xfade_len: 0,
             in_silence: true,
+            silent_frames: u64::MAX,
             stretch: None,
         }
     }
@@ -184,6 +107,7 @@ impl Playout {
         self.xfade_pos = 0;
         self.xfade_len = 0;
         self.in_silence = true;
+        self.silent_frames = u64::MAX;
         self.reset_stretch();
     }
 
@@ -219,15 +143,21 @@ impl Playout {
             return;
         }
         if !self.in_silence {
-            self.xfade_from.copy_from_slice(&self.last_frame);
-            self.xfade_pos = 0;
-            self.xfade_len = self.ramp_len;
             self.in_silence = true;
             self.ramp.reset_to_zero();
+            if self.last_frame.iter().any(|&s| s != 0.0) {
+                self.xfade_from.copy_from_slice(&self.last_frame);
+                self.xfade_pos = 0;
+                self.xfade_len = self.ramp_len;
+            } else {
+                self.xfade_pos = 0;
+                self.xfade_len = 0;
+            }
         }
         if self.xfade_pos >= self.xfade_len {
             dst[..frames * ch].fill(0.0);
             self.last_frame.fill(0.0);
+            self.silent_frames = self.silent_frames.saturating_add(frames as u64);
             return;
         }
         let fade_frames = frames.min(self.xfade_len - self.xfade_pos);
@@ -240,10 +170,16 @@ impl Playout {
                 dst[base + c] = v;
                 self.last_frame[c] = v;
             }
+            if decay == 0.0 {
+                self.silent_frames = self.silent_frames.saturating_add(1);
+            } else {
+                self.silent_frames = 0;
+            }
         }
         if fade_frames < frames {
             dst[fade_frames * ch..frames * ch].fill(0.0);
             self.last_frame.fill(0.0);
+            self.silent_frames = self.silent_frames.saturating_add((frames - fade_frames) as u64);
         }
     }
 
@@ -276,13 +212,18 @@ impl Playout {
             }
             let last_base = (frames - 1) * ch;
             self.last_frame.copy_from_slice(&dst[last_base..last_base + ch]);
+            if gain == 0.0 {
+                self.silent_frames = self.silent_frames.saturating_add(frames as u64);
+            } else {
+                self.silent_frames = 0;
+            }
             return;
         }
 
         for f in 0..frames {
             let gain = self.ramp.next_frame();
             let base = f * ch;
-            if self.xfade_pos < self.xfade_len {
+            let frame_silent = if self.xfade_pos < self.xfade_len {
                 self.xfade_pos += 1;
                 let w = raised_cosine(self.xfade_pos, self.xfade_len);
                 let inv = 1.0 - w;
@@ -292,10 +233,17 @@ impl Playout {
                             + (sanitize_sample(src[base + c]) * gain) * w,
                     );
                 }
+                false
             } else {
                 for c in 0..ch {
                     dst[base + c] = sanitize_sample(src[base + c]) * gain;
                 }
+                gain == 0.0
+            };
+            if frame_silent {
+                self.silent_frames = self.silent_frames.saturating_add(1);
+            } else {
+                self.silent_frames = 0;
             }
         }
         let last_base = (frames - 1) * ch;
@@ -602,9 +550,11 @@ impl Feed {
             playout.arm_discontinuity();
         }
         let cursor = if unity {
-            self.fill_unity(playout, out, channels, rate, cursor, frames)
+            self.fill_unity_with_gain(playout, out, channels, rate, cursor, frames, self.gain)
         } else {
-            self.fill_stretched(playout, out, channels, rate, cursor, frames, speed)
+            self.fill_stretched_with_gain(
+                playout, out, channels, rate, cursor, frames, speed, self.gain,
+            )
         };
         if cursor.is_finite() {
             self.cursor = Some(cursor);
@@ -619,7 +569,7 @@ impl Feed {
         drift
     }
 
-    fn fill_unity(
+    fn fill_unity_with_gain(
         &self,
         playout: &mut Playout,
         out: &mut [f32],
@@ -627,6 +577,7 @@ impl Feed {
         rate: f64,
         mut cursor: f64,
         frames: usize,
+        target_gain: f32,
     ) -> f64 {
         let mut idx = 0usize;
         let mut written = 0usize;
@@ -664,7 +615,7 @@ impl Feed {
                 let n = (chunk_frames - start).min(frames - written);
                 let src = &chunk.samples[start * channels..(start + n) * channels];
                 let dst = &mut out[written * channels..(written + n) * channels];
-                playout.write_audio(dst, src, self.gain);
+                playout.write_audio(dst, src, target_gain);
                 n
             };
             written += n;
@@ -673,7 +624,7 @@ impl Feed {
         cursor
     }
 
-    fn fill_stretched(
+    fn fill_stretched_with_gain(
         &self,
         playout: &mut Playout,
         out: &mut [f32],
@@ -682,6 +633,7 @@ impl Feed {
         mut cursor: f64,
         frames: usize,
         speed: f64,
+        target_gain: f32,
     ) -> f64 {
         let mut stretch = match playout.stretch.take() {
             Some(s) if s.matches(channels, rate) => s,
@@ -694,7 +646,7 @@ impl Feed {
                 StretchStep::Audio(src) => {
                     let n = src.len() / channels;
                     let dst = &mut out[written * channels..(written + n) * channels];
-                    playout.write_audio(dst, src, self.gain);
+                    playout.write_audio(dst, src, target_gain);
                     n
                 }
                 StretchStep::Silence(n) => {

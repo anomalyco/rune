@@ -109,9 +109,21 @@ fn clock_set_and_queue_flush_signal_registered_wake_event_immediately() {
     let wake = create_wake_event().unwrap();
     let clock = Clock::default();
     clock.set_wake(wake.clone());
-    clock.set(Some(Anchor { at: rune_core::time::now(), pos: 1.0, rate: 1.0 }));
+    let anchor = Anchor { at: rune_core::time::now(), pos: 1.0, rate: 1.0 };
+    clock.set(Some(anchor));
     // SAFETY: `wake.0` is a live kernel event handle owned by `wake`.
     assert_eq!(unsafe { WaitForSingleObject(wake.0, 0) }, WAIT_OBJECT_0);
+    // Setting the same anchor again (e.g. duplicate `Clock::set(None)` on layer pause) must not
+    // re-signal `wake`.
+    clock.set(Some(anchor));
+    // SAFETY: `wake.0` is a live kernel event handle owned by `wake`.
+    assert_ne!(unsafe { WaitForSingleObject(wake.0, 0) }, WAIT_OBJECT_0);
+    clock.set(None);
+    // SAFETY: `wake.0` is a live kernel event handle owned by `wake`.
+    assert_eq!(unsafe { WaitForSingleObject(wake.0, 0) }, WAIT_OBJECT_0);
+    clock.set(None);
+    // SAFETY: `wake.0` is a live kernel event handle owned by `wake`.
+    assert_ne!(unsafe { WaitForSingleObject(wake.0, 0) }, WAIT_OBJECT_0);
 
     let queue = Queue::new(SOUND);
     queue.set_wake(wake.clone());

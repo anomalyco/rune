@@ -796,7 +796,7 @@ fn writable_frames_holds_back_silence_above_low_water_until_audio_arrives() {
     let sr = 48_000.0;
     let mut feed = Feed::new();
     let mut playout = Playout::new(1, sr);
-    let low_water = (sr * LOW_WATER_SECS).round() as u32; // 1920 frames (40 ms)
+    let low_water = (sr * LOW_WATER_SECS).round() as u32; // 960 frames (20 ms)
 
     // Before the first write (cursor == None), return full `free`.
     assert_eq!(feed.writable_frames(1, sr, 1.0, 4_320, 480), 480);
@@ -812,7 +812,7 @@ fn writable_frames_holds_back_silence_above_low_water_until_audio_arrives() {
     assert!(feed.fill(&mut playout, &mut tail, 1, sr, 3.005, 2.915).is_some());
     assert!(tail.iter().all(|&s| (s - 0.5).abs() < 1e-5));
 
-    // Queue is now dry at 3.008 s: defer silence while padding stays >= low_water (40 ms).
+    // Queue is now dry at 3.008 s: defer silence while padding stays >= low_water (20 ms).
     assert_eq!(feed.writable_frames(1, sr, 1.0, 3_840, 960), 0);
     assert_eq!(feed.writable_frames(1, sr, 1.0, low_water, 2_880), 0);
     assert_eq!(feed.writable_frames(1, sr, 2.0, 3_840, 960), 0);
