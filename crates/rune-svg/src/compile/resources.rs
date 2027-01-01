@@ -130,7 +130,6 @@ pub(crate) struct PendingPattern {
     pub(crate) content_node: NodeId,
     pub(crate) content_tf: Transform,
     pub(crate) tile_vp: [f32; 2],
-    pub(crate) current_color: [u8; 4],
 }
 
 /// Prepared `<mask>` level metadata scheduled on `CompileEngine`'s explicit worklist.
@@ -293,7 +292,6 @@ pub(crate) fn resolve_paint_nonrecursive(
                         content_node: meta.content_node,
                         content_tf,
                         tile_vp: [rw, rh],
-                        current_color,
                     };
                     Ok((Some(Paint::Pattern(Box::new(plan))), Some(pending)))
                 }

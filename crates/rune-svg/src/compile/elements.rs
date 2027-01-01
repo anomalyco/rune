@@ -607,7 +607,6 @@ impl CompileEngine {
                     ctm: full_tf,
                     clip,
                     vp: marker_vp,
-                    color: style.color,
                     sub_depth,
                 });
             }
@@ -663,6 +662,7 @@ impl CompileEngine {
         doc_idx: usize,
         pat: PendingPattern,
         sub_depth: usize,
+        root_color: [u8; 4],
         budget: &mut CompileBudget,
     ) -> Result<(), SvgError> {
         if !self.guard.enter(doc_idx, pat.pattern_node, budget)? {
@@ -683,20 +683,16 @@ impl CompileEngine {
             cmd_idx,
             is_stroke,
         });
-        if let Some(last_child) = self.docs[doc_idx].doc.node(pat.content_node).last_child {
-            let ctx = ChildCtx {
-                doc_idx,
-                ctm: pat.content_tf,
-                vp: pat.tile_vp,
-                xml_depth: 1,
-                sub_depth,
-            };
-            self.push_children(
-                last_child,
-                ctx,
-                Rc::new(InheritedStyle::root(pat.current_color)),
-                None,
-            );
+        let ctx = ChildCtx {
+            doc_idx,
+            ctm: pat.content_tf,
+            vp: pat.tile_vp,
+            xml_depth: 1,
+            sub_depth,
+        };
+        if let Err(e) = self.push_isolated_children(pat.content_node, ctx, root_color, budget) {
+            self.guard.exit();
+            return Err(e);
         }
         Ok(())
     }
