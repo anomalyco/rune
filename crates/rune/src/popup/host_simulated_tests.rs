@@ -393,3 +393,169 @@ fn headless_runtime_shares_clock_and_clipboard_with_app_popup_host() {
     rt.frame(2.0);
     assert_eq!(rt.state.clicks.last().copied(), Some(2));
 }
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn headless_shared_popup_receives_simulated_drag_leave_and_drop_files() {
+    use std::path::PathBuf;
+
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+        popup: Option<super::super::PopupId>,
+        passive: Option<super::super::PopupId>,
+        hovers: Vec<(&'static str, bool)>,
+        dropped: Vec<(&'static str, Vec<PathBuf>)>,
+    }
+
+    fn zone(name: &'static str) -> El {
+        el().key(name)
+            .w_full()
+            .h_full()
+            .on_drop_hover(move |s: &mut State, over, _: &mut Tx| s.hovers.push((name, over)))
+            .on_drop_files(move |s: &mut State, files: &[PathBuf], _: &mut Tx| {
+                s.dropped.push((name, files.to_vec()));
+            })
+    }
+
+    fn window_view(_: &State, _: &mut Cx<State>) -> El {
+        zone("window")
+    }
+
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full()
+            .h_full()
+            .child(zone("popup-left").absolute(0.0, 0.0).size(100.0, 100.0))
+            .child(zone("popup-right").absolute(100.0, 0.0).size(100.0, 100.0))
+    }
+
+    fn passive_view(_: &State, _: &mut Cx<State>) -> El {
+        zone("passive")
+    }
+
+    let app = App::new(AppSpec::new("popup-sim-drop", (400.0, 300.0), State::default, window_view))
+        .popup_host(|s| &mut s.host);
+    let mut rt = app.headless_runtime((400.0, 300.0), Env::default());
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, _| {
+        let spec = PopupSpec::new(PopupPlacement::at_point(20.0, 50.0, (200.0, 100.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec, popup_view) {
+            s.popup = Some(h.id());
+        }
+        let passive_spec = PopupSpec::new(PopupPlacement::at_point(240.0, 50.0, (100.0, 80.0)))
+            .passive(true);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&passive_spec, passive_view) {
+            s.passive = Some(h.id());
+        }
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let id = rt.state.popup.expect("shared popup opened");
+    let passive_id = rt.state.passive.expect("passive popup opened");
+    let file = PathBuf::from("example.txt");
+
+    // Window drop calls continue targeting the window itself.
+    rt.drag_files(vec![file.clone()], Some((350.0, 250.0)));
+    rt.frame(1.0 / 60.0);
+    rt.drop_files(vec![file.clone()], Some((350.0, 250.0)));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(std::mem::take(&mut rt.state.hovers), vec![("window", true), ("window", false)]);
+    assert_eq!(std::mem::take(&mut rt.state.dropped), vec![("window", vec![file.clone()])]);
+
+    // Simulated popup drag targets popup surface-local coordinates, moves between zones, and leaves.
+    assert!(rt.state.host.simulate_drag_files(id, vec![file.clone()], Some((40.0, 50.0))));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(std::mem::take(&mut rt.state.hovers), vec![("popup-left", true)]);
+    assert!(rt.state.dropped.is_empty());
+
+    assert!(rt.state.host.simulate_drag_files(id, vec![file.clone()], Some((150.0, 50.0))));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        std::mem::take(&mut rt.state.hovers),
+        vec![("popup-left", false), ("popup-right", true)]
+    );
+
+    assert!(rt.state.host.simulate_drag_files_leave(id));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(std::mem::take(&mut rt.state.hovers), vec![("popup-right", false)]);
+    assert!(rt.state.dropped.is_empty());
+
+    // Simulated drag + drop delivers files to the popup zone without hitting the window.
+    assert!(rt.state.host.simulate_drag_files(id, vec![file.clone()], Some((150.0, 50.0))));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.host.simulate_drop_files(id, vec![file.clone()], Some((150.0, 50.0))));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        std::mem::take(&mut rt.state.hovers),
+        vec![("popup-right", true), ("popup-right", false)]
+    );
+    assert_eq!(std::mem::take(&mut rt.state.dropped), vec![("popup-right", vec![file.clone()])]);
+
+    // Passive popups reject simulated file drags/drops and never fire drop handlers.
+    assert!(!rt.state.host.simulate_drag_files(passive_id, vec![file.clone()], Some((20.0, 20.0))));
+    assert!(!rt.state.host.simulate_drag_files_leave(passive_id));
+    assert!(!rt.state.host.simulate_drop_files(passive_id, vec![file.clone()], Some((20.0, 20.0))));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.hovers.is_empty());
+    assert!(rt.state.dropped.is_empty());
+
+    // Dismissed popups return false.
+    rt.state.host.dismiss(id, PopupDismissReason::Programmatic);
+    assert!(!rt.state.host.simulate_drag_files(id, vec![file.clone()], Some((40.0, 50.0))));
+    assert!(!rt.state.host.simulate_drag_files_leave(id));
+    assert!(!rt.state.host.simulate_drop_files(id, vec![file], Some((40.0, 50.0))));
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn simulated_stateful_popup_receives_drag_leave_and_drop_files() {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    struct Local {
+        hovers: Rc<RefCell<Vec<bool>>>,
+        dropped: Rc<RefCell<Vec<PathBuf>>>,
+    }
+
+    fn view(_: &Local, _: &mut Cx<Local>) -> El {
+        el().key("local-zone")
+            .w_full()
+            .h_full()
+            .on_drop_hover(|s: &mut Local, over, _: &mut Tx| s.hovers.borrow_mut().push(over))
+            .on_drop_files(|s: &mut Local, files: &[PathBuf], _: &mut Tx| {
+                s.dropped.borrow_mut().extend(files.iter().cloned());
+            })
+    }
+
+    let mut host = PopupHost::simulated((400.0, 300.0));
+    let hovers = Rc::new(RefCell::new(Vec::new()));
+    let dropped = Rc::new(RefCell::new(Vec::new()));
+    let (h_init, d_init) = (Rc::clone(&hovers), Rc::clone(&dropped));
+    let spec = PopupSpec::new(PopupPlacement::at_point(20.0, 30.0, (160.0, 90.0)));
+    let id = host
+        .open_stateful(&spec, move |_| Local { hovers: h_init, dropped: d_init }, view)
+        .into_handle()
+        .expect("open stateful simulated popup")
+        .id();
+
+    let file_a = PathBuf::from("a.txt");
+    let file_b = PathBuf::from("b.txt");
+    assert!(host.simulate_drag_files(id, vec![file_a.clone()], Some((20.0, 20.0))));
+    assert!(host.simulate_drag_files_leave(id));
+    assert!(host.simulate_drag_files(id, vec![file_a.clone()], None));
+    assert!(host.simulate_drop_files(id, vec![file_a.clone(), file_b.clone()], None));
+
+    assert_eq!(*hovers.borrow(), vec![true, false, true, false]);
+    assert_eq!(*dropped.borrow(), vec![file_a, file_b]);
+
+    // Non-simulated hosts return false.
+    let mut native = PopupHost::new();
+    assert!(!native.simulate_drag_files(id, Vec::new(), None));
+    assert!(!native.simulate_drag_files_leave(id));
+    assert!(!native.simulate_drop_files(id, Vec::new(), None));
+}

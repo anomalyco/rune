@@ -2,6 +2,8 @@
 //! tree/pixel inspection methods.
 
 use std::cell::Cell;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
@@ -9,6 +11,8 @@ use crate::frame::capture::FramePixels;
 use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
 use crate::runtime::{ClickError, ElementInfo, RoleQueryError};
 use crate::time::Instant;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+use crate::window::FileStep;
 use crate::{GesturePhase, KeyEvent, KeyModifierState, Mods, PointerButton};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -119,6 +123,26 @@ impl PopupHost {
         if !self.has_retryable_frames() {
             self.reset_frame_retry();
         }
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    fn push_simulated_file_drop(&mut self, id: PopupId, step: FileStep) -> bool {
+        if !self
+            .entries
+            .get(&id)
+            .is_some_and(|e| e.state.is_open() && !e.passive)
+        {
+            return false;
+        }
+        let Some(sim) = self.simulated_mut() else {
+            return false;
+        };
+        sim.push_event(BackendEvent::FileDrop {
+            id,
+            step: Box::new(step),
+        });
+        self.flush_simulated_events();
+        true
     }
 
     /// Sends a simulated pointer move at popup surface-local logical coordinates `(x, y)` and
@@ -350,6 +374,54 @@ impl PopupHost {
         sim.push_event(BackendEvent::OutsidePointerPress);
         self.flush_simulated_events();
         true
+    }
+
+    /// Sends a simulated external file drag over popup `id` at popup surface-local logical
+    /// coordinates `at` (or `None` to fall back to the popup's last pointer position or root) and
+    /// steps drop hover handlers (`El::on_drop_hover`, `El::on_drop_move`, etc.).
+    ///
+    /// For popups opened with [`Self::open_shared`], the event is queued and dispatched on the next
+    /// [`Self::poll_shared`] or parent `Runtime::frame` turn (via `App::popup_host`).
+    ///
+    /// Returns `false` if this host is not simulated or `id` is not an open non-passive popup.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub fn simulate_drag_files(
+        &mut self,
+        id: PopupId,
+        paths: Vec<PathBuf>,
+        at: Option<(f32, f32)>,
+    ) -> bool {
+        self.push_simulated_file_drop(id, FileStep::Enter(paths, at))
+    }
+
+    /// Sends a simulated external file-drag leave/cancel to popup `id`, clearing active drop hover
+    /// (`El::on_drop_hover(false)`) without dropping.
+    ///
+    /// For popups opened with [`Self::open_shared`], the event is queued and dispatched on the next
+    /// [`Self::poll_shared`] or parent `Runtime::frame` turn (via `App::popup_host`).
+    ///
+    /// Returns `false` if this host is not simulated or `id` is not an open non-passive popup.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub fn simulate_drag_files_leave(&mut self, id: PopupId) -> bool {
+        self.push_simulated_file_drop(id, FileStep::Leave)
+    }
+
+    /// Sends a simulated external file drop on popup `id` at popup surface-local logical
+    /// coordinates `at` (or `None` to fall back to the popup's last pointer position or root) and
+    /// steps drop handlers (`El::on_drop_files`, `El::on_drop_hover(false)`, etc.).
+    ///
+    /// For popups opened with [`Self::open_shared`], the event is queued and dispatched on the next
+    /// [`Self::poll_shared`] or parent `Runtime::frame` turn (via `App::popup_host`).
+    ///
+    /// Returns `false` if this host is not simulated or `id` is not an open non-passive popup.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub fn simulate_drop_files(
+        &mut self,
+        id: PopupId,
+        paths: Vec<PathBuf>,
+        at: Option<(f32, f32)>,
+    ) -> bool {
+        self.push_simulated_file_drop(id, FileStep::Drop(paths, at))
     }
 
     /// Returns the retained element tree from popup `id`'s last rendered frame, or an empty `Vec`

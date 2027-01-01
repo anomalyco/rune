@@ -1,0 +1,1 @@
+- Add desktop-target `PopupHost::simulate_drag_files`, `PopupHost::simulate_drag_files_leave`, and `PopupHost::simulate_drop_files` helpers so headless tests can simulate external file drags and drops on simulated shared and stateful popups (#13987).
