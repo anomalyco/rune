@@ -21,7 +21,7 @@ pub(crate) mod rolling_text;
 #[cfg(feature = "table")]
 pub(crate) mod table;
 
-/// Per-view scroll bar configuration shared by virtualised container viewports (`Table`, `Tree`).
+/// Per-view scroll bar configuration shared by container and shell viewports (`Table`, `Tree`, `TabStrip`, `Sidebar`).
 // `Copy` per-view builder value; boxing would heap-allocate on every view build.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Default)]

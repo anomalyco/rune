@@ -1,0 +1,1 @@
+- Add `Sidebar::scroll_bar(bool)` and `Sidebar::scroll_bar_styled(ScrollBarStyle)` in `rune-kit` / `rune-kit-core` (off by default, reusing `ViewportScrollBar` and `scroll_bar_setters!`) to attach a kit scroll bar to `Sidebar`'s built-in `sidebar-scroll` list (`section`, `child`, and `virtual_rows`) while keeping `Sidebar::body` owned by the caller (#13900).

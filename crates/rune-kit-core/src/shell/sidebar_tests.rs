@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune::render::unpack_fade;
 use rune::runtime::ElementInfo;
-use rune::{Color, Cx, Drag, El, Env, Key, KeyEvent, Mods, Phase, Runtime, Tx, col, el};
+use rune::{Color, Cx, Direction, Drag, El, Env, Key, KeyEvent, Mods, Phase, Runtime, ScrollBars, Tx, col, el};
 
 use super::super::{PaneState, Reorder, SidebarToggle, SplitView};
 use super::{INSET, ROW_HEIGHT, RowStatus, Sidebar, SidebarRow, SidebarSection};
-use crate::{FileNode, FileTree, Kit, Tree, TreeItem, TreeModel};
+use crate::{FileNode, FileTree, Kit, ScrollBarStyle, Tree, TreeItem, TreeModel};
 
 fn sample_files(count: usize) -> TreeModel<FileNode<()>> {
     let entries = (0..count).map(|i| (format!("file_{i:02}.rs"), ()));
@@ -810,4 +810,131 @@ fn collapsible_sidebar_section_header_centers_title_vertically() {
         header.rect,
         title.rect,
     );
+}
+
+#[derive(Clone, Copy)]
+enum SidebarBarCase {
+    DefaultItems,
+    DisabledAfterStyled,
+    CustomBody,
+    KitSections,
+    StyledVirtual(f32),
+    RtlSections,
+}
+
+fn sidebar_bar_view(case: &SidebarBarCase, _: &mut Cx<SidebarBarCase>) -> El {
+    let k = Kit::neutral(true);
+    let make_sections = |k: &Kit| {
+        let rows = (0..35).map(|i| {
+            SidebarRow::new(format!("Item {i:02}"))
+                .trailing(el().key("dot").size(8.0, 8.0).fill(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }))
+                .build(k)
+                .key(format!("item-{i}"))
+        });
+        Sidebar::new()
+            .label("Nav")
+            .header(el().key("sb-hdr").w_full().h(24.0))
+            .section(SidebarSection::new("Recent").key("sec-recent").rows(rows))
+            .footer(el().key("sb-ftr").w_full().h(20.0))
+    };
+    let sb = match *case {
+        SidebarBarCase::DefaultItems => make_sections(&k),
+        SidebarBarCase::DisabledAfterStyled => {
+            make_sections(&k).scroll_bar_styled(ScrollBarStyle::from_kit(&k).width(9.0)).scroll_bar(false)
+        }
+        SidebarBarCase::CustomBody => Sidebar::new().scroll_bar(true).body(el().key("custom-body")),
+        SidebarBarCase::KitSections | SidebarBarCase::RtlSections => make_sections(&k).scroll_bar(true),
+        SidebarBarCase::StyledVirtual(w) => Sidebar::new()
+            .label("History")
+            .virtual_rows(
+                60,
+                |_: &SidebarBarCase, i| Cow::Owned(format!("vrow-{i}")),
+                |_: &SidebarBarCase, i| SidebarRow::new(format!("Row {i:02}")).build(&Kit::neutral(true)).key(format!("vrow-{i}")),
+            )
+            .scroll_bar_styled(ScrollBarStyle::from_kit(&k).width(w)),
+    };
+    let root = col().w_full().h_full().child(sb.build(&k));
+    if matches!(case, SidebarBarCase::RtlSections) { root.dir(Direction::Rtl) } else { root }
+}
+
+#[test]
+fn sidebar_scroll_bar_defaults_off_and_respects_disable_and_custom_body() {
+    for case in [SidebarBarCase::DefaultItems, SidebarBarCase::DisabledAfterStyled, SidebarBarCase::CustomBody] {
+        let mut rt = Runtime::new(case, sidebar_bar_view, (240.0, 220.0), Env::new(true, 1.0));
+        rt.set_system_scroll_bars(ScrollBars::Always);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        assert!(find_el(&els, "scroll-bar").is_none(), "no scroll-bar expected");
+        assert!(find_el(&els, "thumb").is_none(), "no thumb expected");
+        if matches!(case, SidebarBarCase::CustomBody) {
+            assert!(find_el(&els, "sidebar-scroll").is_none());
+            assert!(find_el(&els, "custom-body").is_some());
+        } else {
+            assert!(find_el(&els, "sidebar-scroll").is_some());
+        }
+    }
+}
+
+#[test]
+fn sidebar_scroll_bar_supports_items_virtual_rows_styled_and_rtl() {
+    // 1. Built-in section list with `scroll_bar(true)`: mounts bar on right edge, drags thumb with
+    // zero commits, and preserves `sidebar-scroll`, `sidebar-list` (`role("list")`), and `scroll_fade`.
+    let mut rt = Runtime::new(SidebarBarCase::KitSections, sidebar_bar_view, (240.0, 220.0), Env::new(true, 1.0));
+    rt.set_system_scroll_bars(ScrollBars::Always);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let els = rt.elements();
+    let list = expect_el(&els, "sidebar-list");
+    assert_eq!(list.role, "list");
+    assert_rect_eq(list.inset, [INSET, 0.0, INSET, INSET], "sidebar-list inset");
+    assert!(find_el(&els, "sidebar-scroll").is_some());
+    let red_dot = rt.instances.iter().find(|i| i.fill[0] > 0.9 && i.fill[1] == 0.0 && i.fill[2] == 0.0).expect("row dot");
+    assert!((unpack_fade(red_dot.fade).0[3] - 16.0).abs() < 0.5, "bottom scroll fade preserved");
+    let bar = expect_el(&els, "scroll-bar").clone();
+    let thumb = expect_el(&els, "thumb").clone();
+    assert!(thumb.rect[3] >= 20.0 && bar.opacity > 0.5, "thumb={:?} opacity={}", thumb.rect, bar.opacity);
+    assert!(bar.rect[0] > 200.0, "LTR bar sits on right edge: {:?}", bar.rect);
+
+    rt.check_live_only(false);
+    let commits_before = rt.stats.commits;
+    let x = thumb.rect[0] + thumb.rect[2] * 0.5;
+    let y0 = thumb.rect[1] + thumb.rect[3] * 0.5;
+    rt.pointer_move(x, y0);
+    rt.pointer_down(x, y0);
+    rt.frame(2.0 / 60.0);
+    rt.pointer_move(x, y0 + 50.0);
+    rt.frame(3.0 / 60.0);
+    rt.pointer_up(x, y0 + 50.0);
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.stats.commits, commits_before, "dragging sidebar scroll bar must not commit");
+    let els = rt.elements();
+    let moved_thumb = expect_el(&els, "thumb").rect;
+    assert!(moved_thumb[1] > thumb.rect[1] + 20.0, "thumb moved down: {:?} -> {:?}", thumb.rect, moved_thumb);
+    rt.check_live_only(true);
+
+    // 2. Virtual rows with `scroll_bar_styled`: custom width applies, rows remain virtualised,
+    // and wheel over the bar scrolls the viewport.
+    let mut vrt = Runtime::new(SidebarBarCase::StyledVirtual(9.0), sidebar_bar_view, (240.0, 220.0), Env::new(true, 1.0));
+    vrt.set_system_scroll_bars(ScrollBars::Always);
+    vrt.frame(0.0);
+    vrt.frame(1.0 / 60.0);
+    let vels = vrt.elements();
+    let vthumb = expect_el(&vels, "thumb").clone();
+    let vbar = expect_el(&vels, "scroll-bar").clone();
+    assert!((vthumb.rect[2] - 9.0).abs() < 0.5, "custom thumb width 9pt: {:?}", vthumb.rect);
+    let mounted = vels.iter().filter(|e| e.role == "listitem").count();
+    assert!(mounted > 0 && mounted < 60, "expected virtualised rows, got {mounted}");
+    vrt.wheel(vbar.rect[0] + vbar.rect[2] * 0.5, vbar.rect[1] + 40.0, -120.0);
+    vrt.frame(2.0 / 60.0);
+    let vthumb_after = expect_el(&vrt.elements(), "thumb").rect;
+    assert!(vthumb_after[1] > vthumb.rect[1], "wheel over bar scrolled virtual sidebar: {:?} -> {:?}", vthumb.rect, vthumb_after);
+
+    // 3. RTL places the scroll bar on the left edge.
+    let mut rtl = Runtime::new(SidebarBarCase::RtlSections, sidebar_bar_view, (240.0, 220.0), Env::new(true, 1.0));
+    rtl.set_system_scroll_bars(ScrollBars::Always);
+    rtl.frame(0.0);
+    rtl.frame(1.0 / 60.0);
+    let rbar = expect_el(&rtl.elements(), "scroll-bar").rect;
+    assert!(rbar[0] < 20.0, "RTL bar sits on left edge: {:?}", rbar);
 }
