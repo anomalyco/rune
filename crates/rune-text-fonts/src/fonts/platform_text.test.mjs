@@ -784,3 +784,123 @@ test('rasterize and rasterizeBatch keep subpixel-AA monochrome text as alpha mas
         else delete globalThis.OffscreenCanvas;
     }
 });
+
+test('measureRun suffix flag places LTR kerning on the preceding glyph and keeps RTL/long/1-grapheme defaults', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const SPAN_SUFFIX_FLAG = 0x80000000;
+    const calls = [];
+    // Simulate a kerned font ("Tools", "Too", "T😀o"): T=14.32, o=13.20, l=5.31, s=11.00, 😀=16.00, kern(T,o)=-2.97.
+    const widths = new Map([
+        ['T', 14.32], ['To', 24.55], ['Too', 37.75], ['Tool', 43.06], ['Tools', 54.06],
+        ['ools', 42.71], ['ols', 29.51], ['ls', 16.31], ['s', 11.00], ['oo', 26.40], ['o', 13.20],
+        ['T😀o', 43.52], ['😀o', 29.20],
+        ['ש', 9.0], ['של', 16.5], ['שלו', 21.5], ['שלום', 30.5],
+        [' ', 4.0],
+    ]);
+    const ctx = {
+        canvas: { width: 64, height: 64 },
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        measureText(t) {
+            calls.push(t);
+            return { width: widths.get(t) ?? t.length * 5 };
+        },
+    };
+    const install = () => {
+        _resetCanvasForTests();
+        calls.length = 0;
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+    };
+    const assertNear = (actual, expected, label) => {
+        assert.equal(actual.length, expected.length, label);
+        for (let i = 0; i < expected.length; i++) {
+            assert.ok(Math.abs(actual[i] - expected[i]) < 1e-9, `${label}[${i}]: got ${actual[i]}, want ${expected[i]}`);
+        }
+    };
+    try {
+        // 1. "Tools" with SPAN_SUFFIX_FLAG puts kern(T, o) on T so 'o' starts at 11.35 instead of 14.32.
+        install();
+        const tools = measureRun(
+            '440 24px system-ui, sans-serif',
+            'Tools',
+            false,
+            'en',
+            new Uint32Array([0, 5, (5 | SPAN_SUFFIX_FLAG) >>> 0]),
+            new Uint32Array([1, 2, 3, 4, 5]),
+        );
+        assertNear(tools, [11.35, 24.55, 37.75, 43.06, 54.06], 'Tools suffix');
+        assert.deepEqual(calls, ['Tools', 'ools', 'ols', 'ls', 's']);
+
+        // 2. "Too" with SPAN_SUFFIX_FLAG vs unflagged prefix baseline (same 3 measureText calls).
+        install();
+        const tooSuffix = measureRun(
+            '440 24px system-ui, sans-serif',
+            'Too',
+            false,
+            'en',
+            new Uint32Array([0, 3, (3 | SPAN_SUFFIX_FLAG) >>> 0]),
+            new Uint32Array([1, 2, 3]),
+        );
+        assertNear(tooSuffix, [11.35, 24.55, 37.75], 'Too suffix');
+        assert.deepEqual(calls, ['Too', 'oo', 'o']);
+
+        install();
+        const tooPrefix = measureRun(
+            '440 24px system-ui, sans-serif',
+            'Too',
+            false,
+            'en',
+            new Uint32Array([0, 3, 3]),
+            new Uint32Array([1, 2, 3]),
+        );
+        assertNear(tooPrefix, [14.32, 24.55, 37.75], 'Too prefix');
+        assert.deepEqual(calls, ['T', 'To', 'Too']);
+
+        // 3. RTL keeps prefix measurement even if SPAN_SUFFIX_FLAG is set.
+        install();
+        const rtlOut = measureRun(
+            '400 16px system-ui, sans-serif',
+            'שלום',
+            true,
+            'he',
+            new Uint32Array([0, 4, (4 | SPAN_SUFFIX_FLAG) >>> 0]),
+            new Uint32Array([1, 2, 3, 4]),
+        );
+        assertNear(rtlOut, [9.0, 16.5, 21.5, 30.5], 'RTL prefix');
+        assert.deepEqual(calls, ['ש', 'של', 'שלו', 'שלום']);
+
+        // 4. UTF-16 surrogate pair in a suffix span, plus mixed 1-grapheme and >64 long flagged spans.
+        install();
+        const long65 = 'a'.repeat(65);
+        const mixed = `T😀o ${long65}`;
+        // "T😀o" is 4 UTF-16 units ([0..4], ends [1, 3, 4]), " " is [4..5], long65 is [5..70].
+        const mixedSpans = new Uint32Array([
+            0, 4, (3 | SPAN_SUFFIX_FLAG) >>> 0,
+            4, 5, (1 | SPAN_SUFFIX_FLAG) >>> 0,
+            5, 70, (65 | SPAN_SUFFIX_FLAG) >>> 0,
+        ]);
+        const mixedEnds = new Uint32Array([
+            1, 3, 4,
+            1,
+            ...Array.from({ length: 65 }, (_, i) => i + 1),
+        ]);
+        const mixedOut = measureRun('440 24px system-ui, sans-serif', mixed, false, 'en', mixedSpans, mixedEnds);
+        assert.equal(mixedOut.length, 69);
+        assertNear(mixedOut.slice(0, 4), [14.32, 30.32, 43.52, 4.0], 'T😀o + space');
+        assert.equal(mixedOut[4], 5);
+        assert.equal(mixedOut[68], 325);
+        assert.deepEqual(calls, ['T😀o', '😀o', 'o', ' ', long65, 'a']);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});

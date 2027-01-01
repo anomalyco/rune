@@ -58,10 +58,15 @@ export function measurePrefixes(font, text, rtl, lang, ends) {
 // Above this grapheme count per word, measure prefixes linearly (whole word + unique isolated
 // grapheme slices scaled to the exact whole-word width) to avoid O(n^2) `measureText` work.
 const LONG_WORD_PREFIX_LIMIT = 64;
+// High bit on `spans[s + 2]` (`count`) requesting suffix subtraction (`full - width(suffix)`)
+// for short LTR non-joining spans so pairwise kerning lands on the preceding glyph.
+const SPAN_SUFFIX_FLAG = 0x80000000;
 
-// Batched prefix measurements across all words/spaces of one run in a single JS call.
-// `spans` holds triples `[startUtf16, endUtf16, prefixCount]`; `ends` holds the UTF-16 prefix
-// lengths relative to each span's `startUtf16`.
+// Batched cumulative-width measurements across all words/spaces of one run in a single JS call.
+// `spans` holds triples `[startUtf16, endUtf16, countAndFlags]`; `ends` holds the UTF-16 boundary
+// lengths relative to each span's `startUtf16`. When `SPAN_SUFFIX_FLAG` is set on a short LTR
+// span (`1 < count <= LONG_WORD_PREFIX_LIMIT`), each interior boundary is computed as
+// `width(word) - width(suffix)` so OpenType pair kerning stays on the first glyph of each pair.
 export function measureRun(font, text, rtl, lang, spans, ends) {
     const out = new Float64Array(ends.length);
     const c = setup(font, rtl, lang);
@@ -69,9 +74,22 @@ export function measureRun(font, text, rtl, lang, spans, ends) {
     let outIdx = 0;
     for (let s = 0; s + 2 < spans.length; s += 3) {
         const start = spans[s];
-        const count = Math.min(spans[s + 2], ends.length - outIdx);
+        const rawCount = spans[s + 2];
+        const useSuffix = (rawCount & SPAN_SUFFIX_FLAG) !== 0;
+        const count = Math.min(rawCount & 0x7fffffff, ends.length - outIdx);
         if (count <= 0) continue;
         if (count <= LONG_WORD_PREFIX_LIMIT) {
+            if (useSuffix && !rtl && count > 1) {
+                const spanEnd = start + ends[outIdx + count - 1];
+                const full = c.measureText(text.slice(start, spanEnd)).width;
+                for (let k = 0; k + 1 < count; k++) {
+                    const boundary = start + ends[outIdx + k];
+                    out[outIdx + k] = full - c.measureText(text.slice(boundary, spanEnd)).width;
+                }
+                out[outIdx + count - 1] = full;
+                outIdx += count;
+                continue;
+            }
             for (let k = 0; k < count; k++, outIdx++) {
                 out[outIdx] = c.measureText(text.slice(start, start + ends[outIdx])).width;
             }

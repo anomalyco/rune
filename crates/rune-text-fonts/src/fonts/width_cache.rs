@@ -25,6 +25,9 @@ pub(super) const MAX_WIDTH_CACHE_PREFIXES: usize = 32_768;
 /// Units with more graphemes than this are not inserted so a single giant word cannot churn or
 /// dominate the cache budget.
 pub(super) const MAX_SINGLE_CACHED_PREFIXES: usize = 1024;
+/// High bit on `spans[s + 2]` (`count`) asking `measureRun` to derive short-span interior
+/// boundaries via `width(word) - width(suffix)` so LTR kerning lands on the preceding glyph.
+pub(super) const SPAN_SUFFIX_FLAG: u32 = 1 << 31;
 
 pub(super) struct PlatformText<'a> {
     pub(super) text: &'a str, pub(super) size: f32, pub(super) weight: f32,
@@ -318,7 +321,8 @@ pub(super) enum WidthSource { Cached(usize), Measured(usize) }
 pub(super) enum UnitMode {
     /// Joining/reordering script: measured via prefixes, rasterized once as the whole unit on `carrier`.
     Whole(WidthSource),
-    /// Non-joining non-CJK multi-grapheme word: measured via cumulative prefixes to preserve kerning.
+    /// Non-joining non-CJK multi-grapheme word: cumulative boundaries (suffix subtraction for LTR,
+    /// prefixes for RTL) so pairwise kerning lands on the preceding glyph in visual order.
     Prefix(WidthSource),
     /// Empty, single-grapheme, or non-joining CJK/fullwidth punctuation unit: each grapheme measured
     /// and rasterized independently so contextual narrowing cannot shift isolated glyph advances.
@@ -481,10 +485,10 @@ impl ShapeScratch {
     fn plan_prefixes(
         &mut self,
         run: &PlatformText<'_>,
-        start: usize,
-        word_end: usize,
+        (start, word_end): (usize, usize),
         first: usize,
         inked: usize,
+        use_suffix: bool,
         bucket: Option<&WordBucket>,
         cursor: &mut Utf16Cursor,
     ) -> WidthSource {
@@ -509,7 +513,8 @@ impl ShapeScratch {
             self.prefix_ends.push(utf16);
         }
         let u16_end = cursor.at(run.text, word_end);
-        self.spans.extend_from_slice(&[u16_start, u16_end, inked as u32]);
+        let flag = if use_suffix && inked > 1 && inked < SPAN_SUFFIX_FLAG as usize { SPAN_SUFFIX_FLAG } else { 0 };
+        self.spans.extend_from_slice(&[u16_start, u16_end, (inked as u32) | flag]);
         self.uncached.push((start, word_end, base, inked));
         let src = WidthSource::Measured(base);
         self.run_units.insert(run.text, start, word_end, inked, src);
@@ -585,7 +590,7 @@ pub(super) fn shape_with(
                 let word = &run.text[start..word_end];
                 if !run_ascii && word.chars().any(joins) {
                     UnitMode::Whole(scratch.plan_prefixes(
-                        run, start, word_end, first, inked, bucket, &mut cursor,
+                        run, (start, word_end), first, inked, false, bucket, &mut cursor,
                     ))
                 } else if inked == 1 || (!run_ascii && word.chars().any(isolates_graphemes)) {
                     for i in 0..inked {
@@ -596,7 +601,7 @@ pub(super) fn shape_with(
                     UnitMode::Isolated
                 } else {
                     UnitMode::Prefix(scratch.plan_prefixes(
-                        run, start, word_end, first, inked, bucket, &mut cursor,
+                        run, (start, word_end), first, inked, !run.rtl, bucket, &mut cursor,
                     ))
                 }
             };

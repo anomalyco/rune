@@ -84,12 +84,29 @@ fn shape_run(
             let mut widths = Vec::with_capacity(ends.len());
             let mut idx = 0usize;
             for span in spans.chunks_exact(3) {
-                let (start, count) = (span[0], span[2]);
-                for _ in 0..count {
-                    let seg = utf16_slice(text, start, ends[idx]);
-                    widths.push(width_of(&seg));
-                    recorded.push((seg, count));
-                    idx += 1;
+                let (start, raw_count) = (span[0], span[2]);
+                let use_suffix = (raw_count & SPAN_SUFFIX_FLAG) != 0;
+                let count = raw_count & !SPAN_SUFFIX_FLAG;
+                if use_suffix && !rtl && count > 1 {
+                    let span_end = ends[idx + count as usize - 1];
+                    let full_seg = utf16_slice(text, start, span_end);
+                    let full = width_of(&full_seg);
+                    recorded.push((full_seg, raw_count));
+                    for k in 0..count as usize - 1 {
+                        let boundary = ends[idx + k];
+                        let suf = utf16_slice(text, start + boundary, span_end - boundary);
+                        widths.push(full - width_of(&suf));
+                        recorded.push((suf, raw_count));
+                    }
+                    widths.push(full);
+                    idx += count as usize;
+                } else {
+                    for _ in 0..count {
+                        let seg = utf16_slice(text, start, ends[idx]);
+                        widths.push(width_of(&seg));
+                        recorded.push((seg, raw_count));
+                        idx += 1;
+                    }
                 }
             }
             assert_eq!(idx, ends.len());
@@ -372,24 +389,32 @@ fn no_wrap_long_cjk_run_measures_isolated_without_prefix_limit_drift() {
 }
 
 #[test]
-fn latin_kerning_preserves_prefix_deltas_and_multi_cache() {
-    let (text, unit_starts, graphemes, labels) =
-        build_run_offsets(&[&["A", "V", " "], &["T", "o", " "], &["f", "i"]]);
+fn latin_kerning_places_kern_on_preceding_glyph_and_multi_cache() {
+    let (text, unit_starts, graphemes, labels) = build_run_offsets(&[
+        &["T", "o", "o", "l", "s", " "],
+        &["A", "V", " "],
+        &["f", "i"],
+    ]);
     let mut cache = WidthCache::default();
     let mut units = Units::default();
     let mut scratch = ShapeScratch::default();
+    // Unkerned widths: T=14.32, o=13.20, l=5.31, s=11.00 with kern(T,o)=-2.97;
+    // A=10.0, V=10.0 with kern(A,V)=-1.5; f=5.0, i=4.0 with kern/lig(f,i)=-0.5.
     let width_of = |seg: &str| match seg {
-        "A" => 10.0,
+        "Tools" => 54.06,
+        "ools" => 42.71,
+        "ols" => 29.51,
+        "ls" => 16.31,
+        "s" => 11.00,
         "AV" => 18.5,
-        "T" => 9.0,
-        "To" => 16.5,
-        "f" => 5.0,
-        "fi" => 9.0,
+        "V" => 10.0,
+        "fi" => 8.5,
+        "i" => 4.0,
         " " => 4.0,
         other => panic!("unexpected Latin slice {other:?}"),
     };
 
-    let (glyphs, _, calls) = shape_run(
+    let (glyphs, recorded, calls) = shape_run(
         &text,
         &unit_starts,
         &graphemes,
@@ -401,8 +426,13 @@ fn latin_kerning_preserves_prefix_deltas_and_multi_cache() {
         width_of,
     );
     assert_eq!(calls, 1);
-    let advances: Vec<f32> = glyphs.iter().map(|g| g.advance).collect();
-    assert_eq!(advances, vec![10.0, 8.5, 4.0, 9.0, 7.5, 4.0, 5.0, 4.0]);
+    let expected = [11.35_f32, 13.20, 13.20, 5.31, 11.00, 4.0, 8.5, 10.0, 4.0, 4.5, 4.0];
+    assert_eq!(glyphs.len(), expected.len());
+    for (g, &want) in glyphs.iter().zip(&expected) {
+        assert!((g.advance - want).abs() < 1e-4, "got {}, want {want}", g.advance);
+    }
+    assert!(recorded.iter().filter(|(s, _)| s != " ").all(|&(_, c)| (c & SPAN_SUFFIX_FLAG) != 0));
+    assert!(recorded.iter().filter(|(s, _)| s == " ").all(|&(_, c)| c == 1));
     for (g, label) in glyphs.iter().zip(&labels) {
         if label == " " {
             assert_eq!(g.id, BLANK);
@@ -414,9 +444,8 @@ fn latin_kerning_preserves_prefix_deltas_and_multi_cache() {
 
     let fk = key(&format_canvas_font(16.0, 400, false, "sans-serif"), false, "en");
     let bucket = cache.get_bucket(fk.as_key()).expect("Latin bucket");
-    assert!(matches!(bucket.get("AV"), Some(CachedWidths::Multi(ws)) if &**ws == [10.0, 18.5]));
-    assert!(matches!(bucket.get("To"), Some(CachedWidths::Multi(ws)) if &**ws == [9.0, 16.5]));
-    assert!(matches!(bucket.get("fi"), Some(CachedWidths::Multi(ws)) if &**ws == [5.0, 9.0]));
+    assert!(matches!(bucket.get("AV"), Some(CachedWidths::Multi(ws)) if **ws == [8.5, 18.5]));
+    assert!(matches!(bucket.get("fi"), Some(CachedWidths::Multi(ws)) if **ws == [4.5, 8.5]));
     assert_eq!(bucket.get(" "), Some(&CachedWidths::Single(4.0)));
 
     let (warm, _, warm_calls) = shape_run(
@@ -432,6 +461,15 @@ fn latin_kerning_preserves_prefix_deltas_and_multi_cache() {
     );
     assert_eq!(warm_calls, 0);
     assert_eq!(warm, glyphs);
+
+    // RTL non-joining (Hebrew) keeps prefix measurement (no `SPAN_SUFFIX_FLAG`).
+    let (he_text, he_units, he_graphemes, _) = build_run_offsets(&[&["ש", "ל", "ו", "ם"]]);
+    let (he_glyphs, he_rec, _) = shape_run(
+        &he_text, &he_units, &he_graphemes, true, "he", &mut cache, &mut units, &mut scratch,
+        |s| match s { "ש" => 9.0, "של" => 16.5, "שלו" => 21.5, "שלום" => 30.5, other => panic!("{other:?}") },
+    );
+    assert!(he_rec.iter().all(|&(_, c)| c == 4));
+    assert_eq!(he_glyphs.iter().map(|g| g.advance).collect::<Vec<_>>(), vec![9.0, 7.5, 5.0, 9.0]);
 }
 
 #[test]
@@ -534,7 +572,7 @@ fn multi_scalar_grapheme_clusters_measure_and_intern_whole_cluster() {
         }
     }
 
-    // Pure Latin inside curly quotes stays on the prefix-kerning path.
+    // Pure Latin inside curly quotes stays on the LTR suffix-kerning path.
     let (en_text, en_units, en_graphemes, _) = build_run_offsets(&[&["“", "A", "”"]]);
     let mut cache = WidthCache::default();
     let mut units = Units::default();
@@ -549,14 +587,14 @@ fn multi_scalar_grapheme_clusters_measure_and_intern_whole_cluster() {
         &mut units,
         &mut scratch,
         |seg| match seg {
-            "“" => 6.0,
-            "“A" => 14.5,
             "“A”" => 19.5,
+            "A”" => 15.0,
+            "”" => 6.0,
             other => panic!("unexpected slice {other:?}"),
         },
     );
-    assert!(en_rec.iter().all(|&(_, count)| count == 3));
-    assert_eq!(en_glyphs.iter().map(|g| g.advance).collect::<Vec<_>>(), vec![6.0, 8.5, 5.0]);
+    assert!(en_rec.iter().all(|&(_, count)| count == (3 | SPAN_SUFFIX_FLAG)));
+    assert_eq!(en_glyphs.iter().map(|g| g.advance).collect::<Vec<_>>(), vec![4.5, 9.0, 6.0]);
 }
 
 #[test]
@@ -879,16 +917,16 @@ fn ascii_fast_path_and_monotonic_cursor_handle_edges() {
         |s| s.len() as f64 * 7.0,
     );
     let sub_segs: Vec<&str> = sub_rec.iter().map(|(s, _)| s.as_str()).collect();
-    assert_eq!(sub_segs, vec!["d", "de", "def", "g", "gh"]);
+    assert_eq!(sub_segs, vec!["def", "ef", "f", "gh", "h"]);
     assert_eq!(sub_glyphs.len(), 5);
 
     let (dup_glyphs, dup_rec, _) = shape_run(
         "AV To", &[0, 2, 2], &[0, 1, 2, 3, 4], false, "en", &mut cache, &mut units, &mut scratch,
-        |s| match s { "A" => 10.0, "AV" => 8.0, " " => 4.0, " T" => 12.0, " To" => 19.0, other => panic!("{other:?}") },
+        |s| match s { "AV" => 8.0, "V" => 10.0, " To" => 19.0, "To" => 15.0, "o" => 8.0, other => panic!("{other:?}") },
     );
     let dup_segs: Vec<&str> = dup_rec.iter().map(|(s, _)| s.as_str()).collect();
-    assert_eq!(dup_segs, vec!["A", "AV", " ", " T", " To"]);
-    assert_eq!(dup_glyphs.iter().map(|g| g.advance).collect::<Vec<_>>(), vec![10.0, -2.0, 4.0, 8.0, 7.0]);
+    assert_eq!(dup_segs, vec!["AV", "V", " To", "To", "o"]);
+    assert_eq!(dup_glyphs.iter().map(|g| g.advance).collect::<Vec<_>>(), vec![-2.0, 10.0, 4.0, 7.0, 8.0]);
 
     // Warm `shape_with` call hits the cache without reallocating `font_buf` or `FontKey`.
     scratch.font_buf.reserve(SCRATCH_CAP);
