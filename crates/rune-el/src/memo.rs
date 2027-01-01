@@ -76,6 +76,8 @@ mod keep;
 #[doc(hidden)] pub mod key;
 #[doc(hidden)] pub mod reads;
 mod region;
+#[cfg(all(test, debug_assertions))]
+mod region_tests;
 pub mod retained;
 #[doc(hidden)] pub mod retention;
 #[cfg(test)]
