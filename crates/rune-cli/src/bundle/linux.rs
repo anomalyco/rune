@@ -19,10 +19,12 @@ use crate::bundle::config::{
     resolve_relative, validate_single_line_text,
 };
 pub use crate::bundle::linux_config::{
-    FileLinuxConfig, LinuxBundleConfig, StagedLinuxIcon, read_png_dimensions, resolve_linux_icons,
-    validate_deb_relation,
+    FileLinuxConfig, LinuxBundleConfig, StagedLinuxIcon, parse_linux_file_spec,
+    read_png_dimensions, resolve_linux_icons, validate_deb_relation, validate_linux_files,
 };
-use crate::bundle::linux_config::{select_appdir_icon, validate_deb_relations};
+use crate::bundle::linux_config::{
+    select_appdir_icon, validate_deb_relations, validate_linux_file_dst,
+};
 use crate::bundle::macos::icon_composer_stem;
 use crate::bundle::pipeline::run_command_spec;
 use crate::bundle::windows::DEFAULT_MSIX_ICON_PNG;
@@ -403,7 +405,140 @@ fn icon_fhs_rel_path(cfg: &ResolvedBundleConfig) -> Option<String> {
     }
 }
 
-/// Assembles `<out_dir>/<stem>-linux-<arch>/` with FHS layout (`usr/bin`, `.desktop`, icons, resources).
+/// Returns a warning when building an AppImage with `[bundle.linux].files` configured, since
+/// an AppImage cannot install system files onto the host filesystem.
+pub fn appimage_linux_files_warning(cfg: &ResolvedBundleConfig) -> Option<String> {
+    if cfg.linux.files.is_empty() || !cfg.formats.contains(&BundleFormat::AppImage) {
+        return None;
+    }
+    let count = cfg.linux.files.len();
+    let noun = if count == 1 { "entry" } else { "entries" };
+    let preview: Vec<&str> = cfg
+        .linux
+        .files
+        .iter()
+        .take(3)
+        .map(|entry| entry.dst.as_str())
+        .collect();
+    let suffix = if count > 3 {
+        format!(", ... (+{} more)", count - 3)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "`[bundle.linux].files` has {count} {noun} ({}{suffix}); \
+         AppImage cannot install system files onto the host (they are only packed inside the AppImage)",
+        preview.join(", ")
+    ))
+}
+
+fn check_ancestor_file_conflicts(linux_dir: &Path, dst_rel: &str) -> Result<(), CliError> {
+    let mut prefix = linux_dir.to_path_buf();
+    let mut rel_prefix = String::new();
+    let mut it = dst_rel.split('/');
+    let mut prev = it.next();
+    for next in it {
+        if let Some(seg) = prev {
+            prefix.push(seg);
+            if !rel_prefix.is_empty() {
+                rel_prefix.push('/');
+            }
+            rel_prefix.push_str(seg);
+            if let Ok(meta) = fs::symlink_metadata(&prefix)
+                && !meta.is_dir()
+            {
+                return Err(usage_fmt(format_args!(
+                    "`linux.files` destination `{dst_rel}` conflicts with an existing bundled file at `{rel_prefix}`"
+                )));
+            }
+        }
+        prev = Some(next);
+    }
+    Ok(())
+}
+
+fn validate_linux_dir_tree(src: &Path, dst_rel: &str, linux_dir: &Path) -> Result<(), CliError> {
+    let dst_path = linux_dir.join(dst_rel);
+    if let Ok(existing) = fs::symlink_metadata(&dst_path)
+        && !existing.is_dir()
+    {
+        return Err(usage_fmt(format_args!(
+            "`linux.files` destination `{dst_rel}` conflicts with an existing bundled file"
+        )));
+    }
+    let mut stack = vec![(src.to_path_buf(), dst_rel.to_string(), 0usize)];
+    while let Some((cur_src, cur_rel, depth)) = stack.pop() {
+        let mut children = Vec::new();
+        for entry in fs::read_dir(&cur_src).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to read directory {}: {err}",
+                cur_src.display()
+            ))
+        })? {
+            let entry = entry
+                .map_err(|err| error_fmt(format_args!("failed to read dir entry: {err}")))?;
+            children.push(entry.path());
+        }
+        rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
+        for child in children.into_iter().rev() {
+            let child_meta = crate::fs_safe::non_reparse_metadata(&child)?;
+            let name = child
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| {
+                    usage_fmt(format_args!(
+                        "invalid `linux.files` child path under `{cur_rel}`: filename must be valid UTF-8"
+                    ))
+                })?;
+            if name.contains('\\') {
+                return Err(usage_fmt(format_args!(
+                    "invalid `linux.files` child path `{cur_rel}/{name}`: component must not contain `\\`"
+                )));
+            }
+            let child_rel = format!("{cur_rel}/{name}");
+            let child_rel = validate_linux_file_dst(&child_rel)?;
+            let target = linux_dir.join(&child_rel);
+            if child_meta.is_dir() {
+                if depth >= crate::fs_safe::MAX_WALK_DEPTH {
+                    return Err(error_fmt(format_args!(
+                        "directory nesting exceeds maximum depth {} at {}",
+                        crate::fs_safe::MAX_WALK_DEPTH,
+                        child.display()
+                    )));
+                }
+                if let Ok(existing) = fs::symlink_metadata(&target)
+                    && !existing.is_dir()
+                {
+                    return Err(usage_fmt(format_args!(
+                        "`linux.files` destination `{child_rel}` conflicts with an existing bundled file"
+                    )));
+                }
+                stack.push((child, child_rel, depth + 1));
+            } else if fs::symlink_metadata(&target).is_ok() {
+                return Err(usage_fmt(format_args!(
+                    "`linux.files` destination `{child_rel}` conflicts with an existing bundled path"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stage_linux_file(src: &Path, dst_rel: &str, linux_dir: &Path) -> Result<(), CliError> {
+    let meta = crate::fs_safe::non_reparse_metadata(src)?;
+    check_ancestor_file_conflicts(linux_dir, dst_rel)?;
+    let dst_path = linux_dir.join(dst_rel);
+    if meta.is_dir() {
+        validate_linux_dir_tree(src, dst_rel, linux_dir)?;
+    } else if fs::symlink_metadata(&dst_path).is_ok() {
+        return Err(usage_fmt(format_args!(
+            "`linux.files` destination `{dst_rel}` conflicts with an existing bundled path"
+        )));
+    }
+    copy_path_recursive(src, &dst_path)
+}
+
+/// Assembles `<out_dir>/<stem>-linux-<arch>/` with FHS layout (`usr/bin`, `.desktop`, icons, resources, extra Linux files).
 pub fn assemble_linux_dir(cfg: &ResolvedBundleConfig, binary: &Path) -> Result<PathBuf, CliError> {
     let dir = planned_output_path(cfg, BundleFormat::LinuxDir);
     if dir.exists() {
@@ -441,6 +576,10 @@ pub fn assemble_linux_dir(cfg: &ResolvedBundleConfig, binary: &Path) -> Result<P
     for res in &cfg.resources {
         copy_path_recursive(&res.src, &res_root.join(&res.dst))?;
     }
+    let file_dsts = validate_linux_files(&cfg.linux.files)?;
+    for (entry, dst_rel) in cfg.linux.files.iter().zip(file_dsts.iter()) {
+        stage_linux_file(&entry.src, dst_rel, &dir)?;
+    }
     Ok(dir)
 }
 
@@ -468,6 +607,18 @@ pub fn build_linux_deb(cfg: &ResolvedBundleConfig, linux_dir: &Path) -> Result<P
 
     let control = render_deb_control(cfg, installed_kib)?;
     let mut control_entries = vec![ArchiveEntry::file("control", control.into_bytes())];
+    let mut conffiles = String::new();
+    for entry in &data_entries {
+        if entry.path.starts_with("etc/") {
+            validate_single_line_text("conffiles", &entry.path)?;
+            conffiles.push('/');
+            conffiles.push_str(&entry.path);
+            conffiles.push('\n');
+        }
+    }
+    if !conffiles.is_empty() {
+        control_entries.push(ArchiveEntry::file("conffiles", conffiles.into_bytes()));
+    }
     if !cfg.schemes.is_empty() || !cfg.file_types.is_empty() {
         let hook = render_deb_desktop_hook().as_bytes().to_vec();
         control_entries.push(ArchiveEntry::executable("postinst", hook.clone()));
@@ -564,6 +715,9 @@ pub fn package_linux_with_options(
             return Err(CliError::new(
                 "building `.AppImage` packages requires a Linux host with `appimagetool`",
             ));
+        }
+        if let Some(warning) = appimage_linux_files_warning(cfg) {
+            eprintln!("warning: {warning}");
         }
         validate_appimage_options(opts)?;
         if let Some(runtime) = &opts.runtime_file

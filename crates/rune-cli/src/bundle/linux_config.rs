@@ -11,7 +11,9 @@ use rune_toml::Value;
 use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
 use crate::bundle::archive::normalize_archive_path;
-use crate::bundle::config::{expect_string_array, invalid_field, validate_single_line_text};
+use crate::bundle::config::{
+    ResourceEntry, expect_string_array, invalid_field, resolve_relative, validate_single_line_text,
+};
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const MAX_ICON_DIMENSION: u32 = 65_535;
@@ -22,6 +24,8 @@ const MAX_ICON_DIMENSION: u32 = 65_535;
 pub struct FileLinuxConfig {
     /// Relative-path-validated PNG/SVG icons to install into `usr/share/icons/hicolor/`.
     pub icons: Option<Vec<PathBuf>>,
+    /// Extra Linux files or directories staged at explicit relative FHS destinations (`src:dst`).
+    pub files: Option<Vec<ResourceEntry>>,
     /// Debian binary package `Depends` relationship entries.
     pub deb_depends: Option<Vec<String>>,
     /// Debian binary package `Recommends` relationship entries.
@@ -33,6 +37,8 @@ pub struct FileLinuxConfig {
 pub struct LinuxBundleConfig {
     /// PNG/SVG icons installed into `usr/share/icons/hicolor/<W>x<H>/apps/` or `scalable/apps/`.
     pub icons: Vec<PathBuf>,
+    /// Extra Linux files or directories staged at explicit relative FHS destinations (`src:dst`).
+    pub files: Vec<ResourceEntry>,
     /// Validated Debian binary package `Depends` entries.
     pub deb_depends: Vec<String>,
     /// Validated Debian binary package `Recommends` entries.
@@ -66,6 +72,14 @@ impl FileLinuxConfig {
                             icons.push(base_dir.join(rel));
                         }
                         cfg.icons = Some(icons);
+                    }
+                    "files" => {
+                        let raw = expect_string_array(val, "linux.files", path)?;
+                        let mut files = Vec::with_capacity(raw.len());
+                        for entry in &raw {
+                            files.push(parse_linux_file_spec(entry, base_dir)?);
+                        }
+                        cfg.files = Some(files);
                     }
                     other => {
                         return Err(invalid_field(
@@ -108,6 +122,9 @@ impl FileLinuxConfig {
         if other.icons.is_some() {
             self.icons = other.icons;
         }
+        if other.files.is_some() {
+            self.files = other.files;
+        }
         if other.deb_depends.is_some() {
             self.deb_depends = other.deb_depends;
         }
@@ -118,16 +135,72 @@ impl FileLinuxConfig {
 
     /// Resolves and validates the merged Linux bundle configuration.
     pub fn resolve(self) -> Result<LinuxBundleConfig, CliError> {
+        let files = self.files.unwrap_or_default();
+        validate_linux_files(&files)?;
         let deb_depends =
             validate_deb_relations("deb.depends", &self.deb_depends.unwrap_or_default())?;
         let deb_recommends =
             validate_deb_relations("deb.recommends", &self.deb_recommends.unwrap_or_default())?;
         Ok(LinuxBundleConfig {
             icons: self.icons.unwrap_or_default(),
+            files,
             deb_depends,
             deb_recommends,
         })
     }
+}
+
+/// Parses one `[bundle.linux].files` entry (`<src>:<dst>`), requiring an explicit relative FHS
+/// destination validated against path traversal, leading separators, and Windows drive prefixes.
+pub fn parse_linux_file_spec(raw: &str, base_dir: &Path) -> Result<ResourceEntry, CliError> {
+    validate_single_line_text("linux.files", raw)?;
+    let bytes = raw.as_bytes();
+    let start = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        2
+    } else {
+        0
+    };
+    let Some(off) = raw[start..].rfind(':') else {
+        return Err(usage_fmt(format_args!(
+            "invalid `linux.files` entry '{raw}': expected `<src>:<dst>` with an explicit relative destination path"
+        )));
+    };
+    let src_raw = &raw[..start + off];
+    let dst_raw = &raw[start + off + 1..];
+    if src_raw.trim().is_empty() {
+        return Err(usage_fmt(format_args!(
+            "invalid `linux.files` entry '{raw}': source path is empty"
+        )));
+    }
+    let dst = validate_linux_file_dst(dst_raw)?;
+    let src = resolve_relative(base_dir, Path::new(src_raw));
+    Ok(ResourceEntry { src, dst })
+}
+
+pub(crate) fn validate_linux_file_dst(raw: &str) -> Result<String, CliError> {
+    validate_single_line_text("linux.files", raw)?;
+    normalize_archive_path(raw).map_err(|err| {
+        usage_fmt(format_args!(
+            "invalid `linux.files` destination '{raw}': {}",
+            err.message
+        ))
+    })
+}
+
+/// Validates every `[bundle.linux].files` destination path and rejects duplicate targets.
+pub fn validate_linux_files(files: &[ResourceEntry]) -> Result<Vec<String>, CliError> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(files.len());
+    for entry in files {
+        let dst = validate_linux_file_dst(&entry.dst)?;
+        if !seen.insert(dst.clone()) {
+            return Err(usage_fmt(format_args!(
+                "duplicate Linux file target `{dst}` in `linux.files`"
+            )));
+        }
+        normalized.push(dst);
+    }
+    Ok(normalized)
 }
 
 fn validate_linux_icon_rel_path(raw: &str) -> Result<String, CliError> {

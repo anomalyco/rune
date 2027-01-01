@@ -79,7 +79,8 @@ Environment (credentials are never read from TOML):
 Configuration:
   Defaults can be placed in `Cargo.toml` under `[package.metadata.rune.bundle]` or in
   `rune.toml` under `[bundle]`. Precedence: defaults < Cargo.toml < rune.toml < env < CLI.
-  Linux subtables: `[bundle.linux]` (`icons = [...]` PNG/SVG paths for hicolor) and
+  Linux subtables: `[bundle.linux]` (`icons = [...]` PNG/SVG paths for hicolor,
+  `files = [\"<src>:<dst>\", ...]` extra files at explicit relative FHS paths) and
   `[bundle.deb]` (`depends = [...]`, `recommends = [...]`).
 ";
 

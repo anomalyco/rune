@@ -291,8 +291,12 @@ fn build_dry_run_receipt(
             (method.is_some(), false)
         }
         BundleTargetOs::Linux => {
+            linux::validate_linux_files(&cfg.linux.files)?;
             if cfg.formats.contains(&BundleFormat::AppImage) {
                 linux::validate_appimage_options(appimage_opts)?;
+                if let Some(warning) = linux::appimage_linux_files_warning(cfg) {
+                    eprintln!("warning: {warning}");
+                }
                 appimage_runtime = appimage_opts.runtime_file.clone().map(|path| {
                     AppImageRuntimeReceipt {
                         path,
