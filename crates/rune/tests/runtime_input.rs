@@ -268,6 +268,8 @@ pub mod runtime {
                 use super::*;
                 #[allow(unused_imports)]
                 pub use rune_runtime::runtime::input::focus::sync::*;
+                #[path = "input/focus/gain_on_edit_focus_tests.rs"]
+                mod gain_on_edit_focus_tests;
                 #[path = "input/focus/reused_region_focus_tests.rs"]
                 mod reused_region_focus_tests;
                 #[path = "input/focus/settle_focus_tests.rs"]

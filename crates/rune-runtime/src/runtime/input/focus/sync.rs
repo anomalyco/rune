@@ -245,7 +245,10 @@ impl RuntimeCore {
         if virtual_picked.is_some() { self.kbd.pending_virtual_focus = None; }
         let drop_return = (restore.is_none() && restore_suppressed) || (asked.is_none() && return_suppressed);
         let keep_focus = !blurred && !drop_return;
-        let live_focused_slot = if keep_focus && !new_inputs.is_empty() && self.kbd.focus.path().is_some() { self.focused_input_live_slot(app) } else { None };
+        let live_focused_slot = if keep_focus && !new_inputs.is_empty() && self.kbd.focus.path().is_some() {
+            let old_view = (!revalidating).then(|| self.tree.old_tree_view(&old_scratch, undo));
+            self.focused_input_live_slot(app, old_view.as_ref(), summary_ready)
+        } else { None };
         let (has_newly_requested, keep_pending_step, next_with_select) = {
             let old_view = self.tree.old_tree_view(&old_scratch, undo);
             let old_geom = self.tree.prev_geom(&self.commit.layout);
