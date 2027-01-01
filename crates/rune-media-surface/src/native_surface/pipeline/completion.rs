@@ -1,4 +1,6 @@
 mod read_worker;
+#[cfg(test)]
+mod wait_tests;
 
 #[allow(unused_imports)]
 pub(crate) use read_worker::*;
@@ -209,14 +211,53 @@ pub(crate) struct CompletionWorker {
     worker_tid: Option<ThreadId>,
 }
 
+/// How long a blocking Vulkan completion wait blocks before re-checking whether shutdown was
+/// requested; only hit if the GPU hangs. Matches Vulkan's internal drain timeout.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+const VULKAN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[inline]
+fn completion_poll_type(blocking_wait: bool, resolves_submitted: bool) -> rune_gpu::PollType {
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    if blocking_wait && resolves_submitted {
+        return rune_gpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(VULKAN_WAIT_TIMEOUT),
+        };
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", test)))]
+    let _ = (blocking_wait, resolves_submitted);
+    rune_gpu::PollType::Poll
+}
+
+fn supports_blocking_completion_wait(device: &rune_gpu::Device) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // Rune's Vulkan backend copies the timeline semaphore or pins fences under `sync.state`
+        // and releases all locks before `vkWaitSemaphores` / `vkWaitForFences`, so blocking here
+        // never contends with `queue.submit` or `queue.present`. Skip on `NoopDevice` under
+        // `test-gpu-noop` (where `try_raw_vk_device()` is `None` and `PollType::Wait` always
+        // reports `WaitSucceeded` instead of `QueueEmpty`).
+        device.try_raw_vk_device().is_some()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = device;
+        false
+    }
+}
+
 impl CompletionWorker {
-    /// Polls `device` after each wakeup, and submits the resolves a surface configure kept
-    /// back (`Parked`) once it may: while one is still parked the device counts as busy, so the
-    /// worker comes back for it instead of going idle.
+    /// Polls (or on Vulkan, blocks until the latest submission completes on) `device` after each
+    /// wakeup, and submits the resolves a surface configure kept back (`Parked`) once it may:
+    /// while one is still parked the device counts as busy and polls non-blockingly, so the
+    /// worker comes back for it instead of going idle or blocking past the configure.
     pub(crate) fn spawn(device: rune_gpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
+        let blocking_wait = supports_blocking_completion_wait(&device);
         Self::spawn_with(move || {
             let submitted = resolves.submit();
-            let status = rune_gpu::health::poll(&device, rune_gpu::PollType::Poll)?;
+            let poll_type = completion_poll_type(blocking_wait, submitted);
+            let status = rune_gpu::health::poll(&device, poll_type)?;
             Ok(if submitted {
                 status
             } else {
@@ -624,10 +665,14 @@ fn run_loop(
     shared: &Shared,
     poll: &mut impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>,
 ) {
-    // Nonblocking poll releases wgpu's snatch lock before sleeping. A fence wait here
-    // would keep that read lock and serialize queue.present's write lock behind GPU work.
+    // On Vulkan (`PollType::Wait`), `wait_for_serial_fence_only` releases all sync locks before
+    // `vkWaitSemaphores` / `vkWaitForFences`, so waiting does not contend with `queue.submit` or
+    // `queue.present`: `WaitSucceeded` immediately waits on newer submissions without sleeping,
+    // and `PollError::Timeout` (hit only on a GPU hang) re-checks `stop_requested` before waiting
+    // again. Non-Vulkan backends and parked resolves waiting out a surface configure use
+    // non-blocking `PollType::Poll` with 1 -> 4 -> 8 ms condvar backoff.
     // Wakeups are coalesced; the final frame still completes after the window goes idle.
-    // A lost device's work never finishes: the worker stops rather than poll it forever.
+    // A lost device's work never finishes: the worker stops rather than poll or wait forever.
     let mut backoff = BackoffState::default();
     loop {
         {
@@ -674,7 +719,23 @@ fn run_loop(
                         Signal::Idle | Signal::Pending | Signal::Stopped => unreachable!(),
                     }
                 }
-                Ok(_) => {
+                Ok(rune_gpu::PollStatus::WaitSucceeded)
+                | Err(rune_gpu::health::PollFailed::Wait(rune_gpu::PollError::Timeout)) => {
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.stop_requested || state.signal == Signal::Stopped {
+                        return;
+                    }
+                    match state.signal {
+                        Signal::Polling { rewake: true } => {
+                            state.signal = Signal::Polling { rewake: false };
+                        }
+                        Signal::Polling { rewake: false } => {}
+                        Signal::Idle | Signal::Pending | Signal::Stopped => unreachable!(),
+                    }
+                    drop(state);
+                    let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
+                }
+                Ok(rune_gpu::PollStatus::Poll) => {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     if state.stop_requested || state.signal == Signal::Stopped {
                         return;
