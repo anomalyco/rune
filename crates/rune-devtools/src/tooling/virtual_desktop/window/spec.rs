@@ -107,6 +107,7 @@
         let dark = own.theme.as_deref() != Some("light");
         let key = source.key().to_owned();
         rune_host::app::headless_run::note_headless_runtime();
+        rune_host::app::headless_run::set_headless_popup_viewport(Some((size.0, size.1, scale)));
         let mut built = source.build(
             HostedBuildRequest {
                 scene: own.scene.as_deref(),

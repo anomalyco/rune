@@ -86,6 +86,7 @@
             };
             let key = source.key().to_owned();
             rune_host::app::headless_run::note_headless_runtime();
+            rune_host::app::headless_run::set_headless_popup_viewport(Some((size.0, size.1, scale)));
             let mut built = source.build(
                 HostedBuildRequest {
                     scene: own.scene.as_deref(),
@@ -115,6 +116,7 @@
             {
                 size = window;
                 built.app.rt_mut().set_viewport(size, scale);
+                rune_host::app::headless_run::set_headless_popup_viewport(Some((size.0, size.1, scale)));
             }
             let transparent = built.options.transparent;
             let on_top = built.options.always_on_top;
@@ -308,6 +310,7 @@
         }
         let key = source.key().to_owned();
         rune_host::app::headless_run::note_headless_runtime();
+        rune_host::app::headless_run::set_headless_popup_viewport(Some((plan.widths[0], plan.height, plan.scale)));
         let mut built = source.build(
             HostedBuildRequest {
                 scene: args.scene.as_deref(),
@@ -393,6 +396,7 @@
             rune_host::app::headless_run::note_headless_runtime();
             let size = args.size.unwrap_or_else(|| source.spec_size());
             let scale = args.scale.unwrap_or(2.0);
+            rune_host::app::headless_run::set_headless_popup_viewport(Some((size.0, size.1, scale)));
             let dark = args.theme.as_deref() != Some("light");
             let (wake, sleep) = std::sync::mpsc::sync_channel(1);
             let mut built = source.build(

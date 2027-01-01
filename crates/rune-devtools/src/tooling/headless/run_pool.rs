@@ -143,6 +143,7 @@ fn run_headless_pool_dyn(
     let mut last_t = 0.0;
     let result = (|| -> Result<(), StartError> {
         let size = pool.capture.map_or(fallback_size, |i| pool.windows[i].size);
+        rune_host::app::headless_run::set_headless_popup_viewport(Some((size.0, size.1, scale)));
         if size != fallback_size {
             publish_run(&args, &script, &timeline, scale, size);
         }
@@ -460,9 +461,11 @@ fn run_headless_pool_dyn(
                     )
                         .map_err(StartError::Headless)?;
                     bound_capture = Some(cap);
+                    rune_host::app::headless_run::set_headless_popup_viewport(Some((state.size.0, state.size.1, scale)));
                 } else if pool.windows[cap].size != state.size {
                     resize_capture_target(&mut state, &mut sink, &pool.windows[cap], scale)
                         .map_err(StartError::Headless)?;
+                    rune_host::app::headless_run::set_headless_popup_viewport(Some((state.size.0, state.size.1, scale)));
                 }
             }
 

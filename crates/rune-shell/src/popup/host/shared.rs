@@ -394,6 +394,7 @@ impl PopupHost {
         parent_clipboard: Option<&crate::clipboard::MemoryClipboard>,
         parent_trackpad_scroll_multiplier: f32,
     ) {
+        self.adopt_headless_viewport_if_unbound();
         if self.is_simulated() {
             self.clock.sync_parent_clock(parent_clock);
         }
