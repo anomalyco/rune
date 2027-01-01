@@ -251,9 +251,18 @@ fn vulkan_adapter_probe_errors_stay_distinct_from_permanent_absence() {
     // Confirmed absence: missing loader, incompatible driver, or zero adapters -> NotFound.
     assert!(VulkanError::Loader("missing libvulkan".into()).is_permanent_absence());
     assert!(VulkanError::from_vk("vkCreateInstance", vk::Result::ERROR_INCOMPATIBLE_DRIVER).is_permanent_absence());
-    assert!(matches!(classify_vulkan_request_adapter::<u32>(Ok(None)), Err(RequestAdapterError::NotFound { .. })));
     assert!(matches!(
-        classify_vulkan_request_adapter::<u32>(Err(VulkanError::Loader("none".into()))),
+        classify_vulkan_request_adapter::<u32>(Ok(None), false),
+        Err(RequestAdapterError::NotFound { no_adapter_backends, no_fallback_backends, .. })
+            if no_adapter_backends == crate::Backends::VULKAN && no_fallback_backends.is_empty()
+    ));
+    assert!(matches!(
+        classify_vulkan_request_adapter::<u32>(Ok(None), true),
+        Err(RequestAdapterError::NotFound { no_adapter_backends, no_fallback_backends, .. })
+            if no_adapter_backends.is_empty() && no_fallback_backends == crate::Backends::VULKAN
+    ));
+    assert!(matches!(
+        classify_vulkan_request_adapter::<u32>(Err(VulkanError::Loader("none".into())), false),
         Err(RequestAdapterError::NotFound { .. })
     ));
 
@@ -269,11 +278,29 @@ fn vulkan_adapter_probe_errors_stay_distinct_from_permanent_absence() {
         let err = VulkanError::from_vk("vkEnumeratePhysicalDevices", code);
         assert!(!err.is_permanent_absence(), "expected transient for {code:?}");
         assert!(matches!(
-            classify_vulkan_request_adapter::<u32>(Err(err)),
+            classify_vulkan_request_adapter::<u32>(Err(err), false),
             Err(RequestAdapterError::ProbeFailed { backend: Backend::Vulkan, .. })
         ), "expected ProbeFailed for {code:?}");
     }
-    assert_eq!(classify_vulkan_request_adapter(Ok(Some(42u32))), Ok(42));
+    assert_eq!(classify_vulkan_request_adapter(Ok(Some(42u32)), false), Ok(42));
+}
+
+#[test]
+fn select_adapter_honors_force_fallback_and_power_preference() {
+    let mixed = [
+        ("dgpu", DeviceType::DiscreteGpu),
+        ("igpu", DeviceType::IntegratedGpu),
+        ("cpu0", DeviceType::Cpu),
+        ("cpu1", DeviceType::Cpu),
+    ];
+    assert_eq!(select_adapter(mixed, PowerPreference::LowPower, true, |a| a.1).map(|a| a.0), Some("cpu0"));
+    assert_eq!(select_adapter(mixed, PowerPreference::HighPerformance, true, |a| a.1).map(|a| a.0), Some("cpu0"));
+    assert_eq!(select_adapter(mixed, PowerPreference::LowPower, false, |a| a.1).map(|a| a.0), Some("igpu"));
+    assert_eq!(select_adapter(mixed, PowerPreference::None, false, |a| a.1).map(|a| a.0), Some("igpu"));
+    assert_eq!(select_adapter(mixed, PowerPreference::HighPerformance, false, |a| a.1).map(|a| a.0), Some("dgpu"));
+
+    let hw_only = [("dgpu", DeviceType::DiscreteGpu), ("igpu", DeviceType::IntegratedGpu)];
+    assert_eq!(select_adapter(hw_only, PowerPreference::LowPower, true, |a| a.1), None);
 }
 
 #[test]

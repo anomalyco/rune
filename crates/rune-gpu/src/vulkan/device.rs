@@ -233,18 +233,7 @@ impl VulkanDevice {
         // SAFETY: `adapter.physical_device` is valid on `adapter.instance.raw`.
         let sup_v10 = unsafe { adapter.instance.raw.get_physical_device_features(adapter.physical_device) };
         super::pipeline_check::check_requested_raster_features(desc.required_features, &sup_v10)?;
-        let enabled_v10 = vk::PhysicalDeviceFeatures {
-            dual_src_blend: sup_v10.dual_src_blend,
-            independent_blend: sup_v10.independent_blend,
-            sampler_anisotropy: sup_v10.sampler_anisotropy,
-            image_cube_array: sup_v10.image_cube_array,
-            depth_clamp: sup_v10.depth_clamp,
-            fill_mode_non_solid: sup_v10.fill_mode_non_solid,
-            fragment_stores_and_atomics: sup_v10.fragment_stores_and_atomics,
-            vertex_pipeline_stores_and_atomics: sup_v10.vertex_pipeline_stores_and_atomics,
-            multi_draw_indirect: sup_v10.multi_draw_indirect, shader_sampled_image_array_dynamic_indexing: sup_v10.shader_sampled_image_array_dynamic_indexing, shader_clip_distance: sup_v10.shader_clip_distance,
-            ..Default::default()
-        };
+        let enabled_v10 = super::format_features::build_enabled_v10_features(&sup_v10);
 
         let can_f2 = adapter.instance.raw.has_props2();
         let can_ycbcr = dev_ver >= vk::API_VERSION_1_1 || enabled_extensions.contains(&vk::KHR_SAMPLER_YCBCR_CONVERSION_NAME);

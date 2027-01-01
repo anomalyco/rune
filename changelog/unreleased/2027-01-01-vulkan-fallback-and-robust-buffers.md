@@ -1,0 +1,1 @@
+- **Vulkan**: honor `RequestAdapterOptions::force_fallback_adapter` when picking a Vulkan adapter so repeated device-loss recovery can select a software adapter (such as lavapipe) instead of returning a hardware GPU, and enable `robustBufferAccess` when supported by the physical device.

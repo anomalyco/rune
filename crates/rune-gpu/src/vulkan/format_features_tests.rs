@@ -1,7 +1,7 @@
 use super::VulkanError;
 use super::format_features::{
     DRM_FORMAT_MOD_INVALID, NORM16_FORMATS, UNSUPPORTED_SAMPLE_COUNT_ERR,
-    can_query_dmabuf_modifiers, format_unsupported_sample_count_error,
+    build_enabled_v10_features, can_query_dmabuf_modifiers, format_unsupported_sample_count_error,
     framebuffer_sample_counts_for_format, has_importable_dmabuf_modifier,
     has_importable_sampled_planar_modifier, resolve_device_features,
     sample_counts_to_format_flags, supports_16bit_norm_with, texture_format_features_with,
@@ -245,6 +245,21 @@ fn request_device_rejects_unsupported_required_feature_when_adapter_present() {
         err.to_string().contains("EXPERIMENTAL_MESH_SHADER"),
         "error should name the missing feature, got: {err}",
     );
+}
+
+#[test]
+fn build_enabled_v10_features_enables_robust_buffer_access_when_supported() {
+    let supported = vk::PhysicalDeviceFeatures {
+        robust_buffer_access: vk::TRUE,
+        full_draw_index_uint32: vk::TRUE,
+        ..Default::default()
+    };
+    let enabled = build_enabled_v10_features(&supported);
+    assert_eq!(enabled.robust_buffer_access, vk::TRUE);
+    assert_eq!(enabled.full_draw_index_uint32, vk::FALSE);
+
+    let unsupported = build_enabled_v10_features(&vk::PhysicalDeviceFeatures::default());
+    assert_eq!(unsupported.robust_buffer_access, vk::FALSE);
 }
 
 #[test]

@@ -172,16 +172,17 @@ impl Instance {
                     backend: Backend::Vulkan,
                     message: err.to_string(),
                 },
-                None => not_found_error(Backends::empty(), Backends::empty()),
+                None => not_found_error(Backends::empty(), Backends::empty(), Backends::empty()),
             }));
         };
+        let fallback = options.force_fallback_adapter;
         let res = match options.compatible_surface {
             Some(s) => s
-                .with_raw(|raw| inst.request_adapter(options.power_preference, Some(raw)))
+                .with_raw(|raw| inst.request_adapter_with_fallback(options.power_preference, fallback, Some(raw)))
                 .unwrap_or(Ok(None)),
-            None => inst.request_adapter(options.power_preference, None),
+            None => inst.request_adapter_with_fallback(options.power_preference, fallback, None),
         };
-        ready(classify_vulkan_request_adapter(res).map(Adapter))
+        ready(classify_vulkan_request_adapter(res, fallback).map(Adapter))
     }
 
     pub fn create_surface<'window>(
@@ -249,12 +250,14 @@ impl Instance {
 
 pub(crate) fn classify_vulkan_request_adapter<A>(
     res: Result<Option<A>, VulkanError>,
+    force_fallback: bool,
 ) -> Result<A, RequestAdapterError> {
     match res {
         Ok(Some(adapter)) => Ok(adapter),
-        Ok(None) => Err(not_found_error(Backends::VULKAN, Backends::VULKAN)),
+        Ok(None) if force_fallback => Err(not_found_error(Backends::VULKAN, Backends::empty(), Backends::VULKAN)),
+        Ok(None) => Err(not_found_error(Backends::VULKAN, Backends::VULKAN, Backends::empty())),
         Err(err) if err.is_permanent_absence() => {
-            Err(not_found_error(Backends::empty(), Backends::empty()))
+            Err(not_found_error(Backends::empty(), Backends::empty(), Backends::empty()))
         }
         Err(err) => Err(RequestAdapterError::ProbeFailed {
             backend: Backend::Vulkan,
@@ -263,12 +266,12 @@ pub(crate) fn classify_vulkan_request_adapter<A>(
     }
 }
 
-fn not_found_error(active: Backends, no_adapter: Backends) -> RequestAdapterError {
+fn not_found_error(active: Backends, no_adapter: Backends, no_fallback: Backends) -> RequestAdapterError {
     RequestAdapterError::NotFound {
         active_backends: active,
         requested_backends: Backends::VULKAN,
         supported_backends: Backends::VULKAN,
-        no_fallback_backends: Backends::empty(),
+        no_fallback_backends: no_fallback,
         no_adapter_backends: no_adapter,
         incompatible_surface_backends: Backends::empty(),
     }
