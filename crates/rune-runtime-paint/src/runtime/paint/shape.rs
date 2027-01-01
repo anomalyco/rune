@@ -59,6 +59,7 @@ use super::*;
     #[doc(hidden)] pub clip_culled: bool,
     /// A solid fill needed `ImageAtlas` for an AA sliver mask while `images` was `None`.
     #[doc(hidden)] pub needs_images: bool,
+    #[doc(hidden)] pub deferred_mask: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -260,7 +261,7 @@ impl ShapeCtx {
     }
     while !clips.is_empty() { group::pop_clip_rect(out, &mut groups, &mut clips, &mut ctx); }
     group::close_all(out, &mut groups, &mut ctx);
-    ShapeEmitFlags { unquantized_tri: unquantized, unshiftable, clip_culled, needs_images }
+    ShapeEmitFlags { unquantized_tri: unquantized, unshiftable, clip_culled, needs_images, deferred_mask: false }
 }
 
 /// Emits a zero-extent placeholder slot keeping `clip: [0.0; 4]` so `Instance::pixel_bounds` stays

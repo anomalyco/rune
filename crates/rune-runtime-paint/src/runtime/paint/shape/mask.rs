@@ -23,7 +23,9 @@ use crate::runtime::paint::pixel_snap;
 use crate::shape::{FillRule, Op, Shape};
 
 mod sliver;
+use sliver::MaskMode;
 pub(super) use sliver::has_aa_sliver_triangle;
+pub(in crate::runtime::paint) use sliver::with_sliver_scope;
 
 use super::ShapeCtx;
 
@@ -93,6 +95,7 @@ struct PathMaskCache {
     cov_scratch: Vec<u8>,
     path_scratch: PathBuf,
     builder: PathBuilder,
+    slivers: sliver::SliverTracker,
 }
 
 impl Default for PathMaskCache {
@@ -104,6 +107,7 @@ impl Default for PathMaskCache {
             cov_scratch: Vec::new(),
             path_scratch: PathBuf::new(),
             builder: PathBuilder::new(),
+            slivers: sliver::SliverTracker::default(),
         }
     }
 }
@@ -128,6 +132,7 @@ impl PathMaskCache {
         }
         self.path_scratch = PathBuf::new();
         self.builder = PathBuilder::new();
+        self.slivers.trim();
     }
 
     fn clear(&mut self) {
@@ -136,9 +141,11 @@ impl PathMaskCache {
         self.cov_scratch = Vec::new();
         self.path_scratch = PathBuf::new();
         self.builder = PathBuilder::new();
+        self.slivers.clear();
     }
 
     fn prune_older_than(&mut self, max_age: u64) {
+        self.slivers.prune(self.frame, max_age);
         if self.entries.is_empty() {
             return;
         }
@@ -376,7 +383,7 @@ fn transform_pt_f64(p: [f32; 2], offset: [f32; 2], ctx: &ShapeCtx) -> Option<[f6
 }
 
 #[inline]
-fn mix64(mut h: u64, v: u64) -> u64 {
+pub(super) fn mix64(mut h: u64, v: u64) -> u64 {
     h ^= v;
     h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^ (h >> 30)
@@ -404,7 +411,7 @@ pub(super) fn try_push_sliver_mask(
 ) -> bool {
     if !anti_alias || !(has_aa_sliver_triangle(verts, tris, ctx.k) || sliver::has_small_fill_subpixel_tri(verts, tris, ctx.k)) { return false; }
     if images.is_none() { *needs_images = true; return false; }
-    try_push_fill_mask_inner(out, contours, [0.0; 2], rule, true, fill, ctx, images, true, &mut None)
+    try_push_fill_mask_inner(out, contours, [0.0; 2], rule, true, fill, ctx, images, MaskMode::Sliver, &mut None)
 }
 
 pub(super) struct CapturedMask { pub(super) pixels: Pixels, pub(super) ox: f64, pub(super) oy: f64, pub(super) mw: u32, pub(super) mh: u32 }
@@ -412,7 +419,7 @@ pub(super) struct CapturedMask { pub(super) pixels: Pixels, pub(super) ox: f64, 
 #[inline]
 pub(super) fn try_push_fill_mask_forced_capture(out: &mut Vec<Instance>, contours: &[Vec<[f32; 2]>], rule: FillRule, fill: [f32; 4], ctx: &ShapeCtx, images: Option<&mut ImageAtlas>) -> (bool, Option<CapturedMask>) {
     let mut cap = None;
-    let ok = try_push_fill_mask_inner(out, contours, [0.0; 2], rule, true, fill, ctx, images, true, &mut cap);
+    let ok = try_push_fill_mask_inner(out, contours, [0.0; 2], rule, true, fill, ctx, images, MaskMode::Forced, &mut cap);
     (ok, cap)
 }
 
@@ -432,7 +439,7 @@ pub(super) fn try_push_fill_mask(
     ctx: &ShapeCtx,
     images: Option<&mut ImageAtlas>,
 ) -> bool {
-    try_push_fill_mask_inner(out, contours, offset, rule, anti_alias, fill, ctx, images, false, &mut None)
+    try_push_fill_mask_inner(out, contours, offset, rule, anti_alias, fill, ctx, images, MaskMode::Auto, &mut None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -445,7 +452,7 @@ fn try_push_fill_mask_inner(
     fill: [f32; 4],
     ctx: &ShapeCtx,
     images: Option<&mut ImageAtlas>,
-    force: bool,
+    mode: MaskMode,
     capture: &mut Option<CapturedMask>,
 ) -> bool {
     let Some(images) = images else {
@@ -487,7 +494,7 @@ fn try_push_fill_mask_inner(
             py1 = py1.max(dy);
         }
     }
-    let qualifies = force
+    let qualifies = mode != MaskMode::Auto
         || has_huge
         || total_verts >= MASK_FALLBACK_MIN_VERTS
         || active_contours >= MASK_FALLBACK_MIN_CONTOURS
@@ -508,6 +515,7 @@ fn try_push_fill_mask_inner(
         [px0, py0, px1, py1],
         active_contours,
         total_verts,
+        mode,
         capture,
     )
 }
@@ -527,6 +535,7 @@ fn push_fill_mask_cold(
     path_bounds: [f64; 4],
     active_contours: usize,
     total_verts: usize,
+    mode: MaskMode,
     capture: &mut Option<CapturedMask>,
 ) -> bool {
     const MAX_CLIP_COORD: f64 = 1.0e7;
@@ -635,11 +644,17 @@ fn push_fill_mask_cold(
         h1,
         h2,
     };
+    let sliver_slot = (mode == MaskMode::Sliver).then(|| sliver::next_slot(images.atlas_id())).flatten();
     let pixels = PATH_MASK_CACHE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
             let cache = &mut *guard;
             if let Some(hit) = cache.get(&key) {
+                if let Some((id, _)) = sliver_slot { cache.slivers.record(id, key.h1, key.h2, cache.frame, false); }
                 return Some(hit);
+            }
+            if let Some((id, scaling)) = sliver_slot && !cache.slivers.allow_rasterize(id, key.h1, key.h2, cache.frame, scaling) {
+                sliver::mark_deferred();
+                return None;
             }
             let built = rasterize_mask(
                 contours,

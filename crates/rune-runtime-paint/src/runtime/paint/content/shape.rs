@@ -359,7 +359,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 r, r_exact, origin_pt, shape_size, direct_turn, rigid, rigid_shift, snaps, sc,
                 stroke_sc: b.stroke_sc, o, draw, clip, cull_clip, fade,
                 cover_is_none: cover.is_none(), scale_motion, still_exact, moving_to_one,
-                gliding, pos_gliding, trim: self.scene_get(node_id, P_TRIM),
+                gliding, pos_gliding, trim: self.scene_get(node_id, P_TRIM), node_id: node_id.0,
             };
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
@@ -373,6 +373,8 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                     if self.paint.cache_pixels.active {
                         self.paint.cache_pixels.unready = true;
                     }
+                } else if flags.deferred_mask {
+                    self.paint.node_image = paint_keep::NodeImage::Unkeepable;
                 }
                 if self.paint.spatial.has_open()
                     && self.instances[shape_start as usize..].iter().any(|q| q.kind() == Some(crate::render::Kind::Layer))

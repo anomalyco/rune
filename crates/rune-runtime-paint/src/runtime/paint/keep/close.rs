@@ -30,6 +30,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                     unshiftable: node_unshiftable_shape,
                     clip_culled: node_clip_culled_shape,
                     needs_images: false,
+                    deferred_mask: false,
                 },
                 open_start.pages as usize,
                 inst_start,

@@ -148,3 +148,224 @@ pub(super) fn anchored_mask_box(
     }
     Some((px0 - 1.0, py0 - 1.0, aw as u32, ah as u32))
 }
+
+/// Mask-routing policy passed into `try_push_fill_mask_inner`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MaskMode {
+    /// Large, many-contour, self-intersecting, or huge-coordinate fallback.
+    Auto,
+    /// Forced mask (for example expanded stroke AA or planar-triangulation bypass).
+    Forced,
+    /// Optional sub-pixel sliver or small-fill AA mask; already triangulated, so it falls back to
+    /// triangles while the outline changes from frame to frame.
+    Sliver,
+}
+
+/// Active shape-node scope while `emit_shape_instances` paints one leaf with an `ImageAtlas`.
+#[derive(Clone, Copy)]
+struct SliverScope {
+    node_id: u64,
+    ordinal: u32,
+    scaling: bool,
+    deferred: bool,
+    active: bool,
+}
+
+impl SliverScope {
+    const EMPTY: Self = Self { node_id: 0, ordinal: 0, scaling: false, deferred: false, active: false };
+}
+
+rune_core::tls::thread_local! {
+    static SLIVER_SCOPE: std::cell::Cell<SliverScope> = const { std::cell::Cell::new(SliverScope::EMPTY) };
+}
+
+struct ScopeGuard(SliverScope);
+
+impl Drop for ScopeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        SLIVER_SCOPE.with(|c| c.set(self.0));
+    }
+}
+
+/// Runs `f` with a per-node sliver-mask churn scope, returning `(result, deferred_any)`.
+#[inline]
+pub(in crate::runtime::paint) fn with_sliver_scope<R>(
+    node_id: u64,
+    scaling: bool,
+    f: impl FnOnce() -> R,
+) -> (R, bool) {
+    let prev = SLIVER_SCOPE.with(|c| {
+        let p = c.get();
+        c.set(SliverScope { node_id, ordinal: 0, scaling, deferred: false, active: true });
+        p
+    });
+    let _guard = ScopeGuard(prev);
+    let out = f();
+    let deferred = SLIVER_SCOPE.with(|c| c.get().deferred);
+    (out, deferred)
+}
+
+/// Allocates the next `(slot_id, scaling)` within the active node scope for `atlas_id`.
+#[inline]
+pub(super) fn next_slot(atlas_id: u64) -> Option<(u64, bool)> {
+    if atlas_id == 0 {
+        return None;
+    }
+    SLIVER_SCOPE.with(|c| {
+        let mut s = c.get();
+        if !s.active {
+            return None;
+        }
+        let ord = s.ordinal;
+        s.ordinal = ord.wrapping_add(1);
+        c.set(s);
+        let id = super::mix64(super::mix64(atlas_id, s.node_id), u64::from(ord));
+        Some((id, s.scaling))
+    })
+}
+
+/// Marks the active node scope as having deferred at least one sliver mask to triangles.
+#[inline]
+pub(super) fn mark_deferred() {
+    SLIVER_SCOPE.with(|c| {
+        let mut s = c.get();
+        if s.active {
+            s.deferred = true;
+            c.set(s);
+        }
+    });
+}
+
+const MAX_SLIVER_SLOTS: usize = 128;
+/// Paint frames without seeing a sliver slot before its churn history expires.
+const SLIVER_SLOT_STALE_FRAMES: u64 = 8;
+
+#[derive(Clone, Copy)]
+struct SliverSlot {
+    id: u64,
+    h1: u64,
+    h2: u64,
+    last_frame: u64,
+    deferred: bool,
+}
+
+/// Bounded per-thread tracker of the most recent outline hash seen for each `(atlas, node, fill)`
+/// sliver-mask slot. Kept as a flat `Vec` to avoid instantiating an extra `HashMap` in wasm builds.
+#[derive(Default)]
+pub(super) struct SliverTracker {
+    slots: Vec<SliverSlot>,
+}
+
+impl SliverTracker {
+    pub(super) fn record(&mut self, id: u64, h1: u64, h2: u64, frame: u64, deferred: bool) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
+            *slot = SliverSlot { id, h1, h2, last_frame: frame, deferred };
+        } else {
+            self.insert_new(SliverSlot { id, h1, h2, last_frame: frame, deferred });
+        }
+    }
+
+    /// Returns `true` when a cache-missing sliver fill should rasterize an AAA coverage mask now,
+    /// or `false` when its outline is actively changing (or scaling) and should draw as triangles.
+    pub(super) fn allow_rasterize(
+        &mut self,
+        id: u64,
+        h1: u64,
+        h2: u64,
+        frame: u64,
+        scaling: bool,
+    ) -> bool {
+        if scaling {
+            self.record(id, h1, h2, frame, true);
+            return false;
+        }
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
+            let same_outline = slot.h1 == h1 && slot.h2 == h2;
+            let allow = if slot.last_frame == frame {
+                // Same-frame retry (e.g. spatial spill): keep the earlier decision.
+                same_outline && !slot.deferred
+            } else if same_outline {
+                // Same outline painted on an earlier frame: settled, promote to AAA mask.
+                true
+            } else {
+                // Outline changed since a recent frame: stay on triangles until it holds still.
+                frame.saturating_sub(slot.last_frame) > SLIVER_SLOT_STALE_FRAMES
+            };
+            *slot = SliverSlot { id, h1, h2, last_frame: frame, deferred: !allow };
+            return allow;
+        }
+        // First paint of a slot rasterizes immediately so static shapes and single-frame renders
+        // keep crisp AAA edges without waiting for a second frame.
+        self.insert_new(SliverSlot { id, h1, h2, last_frame: frame, deferred: false });
+        true
+    }
+
+    fn insert_new(&mut self, entry: SliverSlot) {
+        if self.slots.len() < MAX_SLIVER_SLOTS {
+            self.slots.push(entry);
+        } else if let Some(oldest) = self.slots.iter_mut().min_by_key(|s| s.last_frame) {
+            *oldest = entry;
+        }
+    }
+
+    pub(super) fn prune(&mut self, frame: u64, max_age: u64) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let cutoff = frame.saturating_sub(max_age.min(SLIVER_SLOT_STALE_FRAMES));
+        self.slots.retain(|s| s.last_frame >= cutoff);
+    }
+
+    pub(super) fn trim(&mut self) {
+        if self.slots.is_empty() && self.slots.capacity() > 0 {
+            self.slots = Vec::new();
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.slots = Vec::new();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracker_defers_changing_outline_and_promotes_when_still() {
+        let mut t = SliverTracker::default();
+        // First paint rasterizes immediately.
+        assert!(t.allow_rasterize(1, 10, 20, 1, false));
+        // Changing outline on subsequent frames stays on triangles.
+        assert!(!t.allow_rasterize(1, 11, 21, 2, false));
+        // Same-frame retry preserves the deferred decision.
+        assert!(!t.allow_rasterize(1, 11, 21, 2, false));
+        // Skipping a frame (no sliver on frame 3) still detects churn within the stale window.
+        assert!(!t.allow_rasterize(1, 12, 22, 4, false));
+        // Repeating the same outline on a later frame promotes back to AAA mask.
+        assert!(t.allow_rasterize(1, 12, 22, 5, false));
+        // After cache hits, a new outline immediately defers.
+        t.record(1, 12, 22, 10, false);
+        assert!(!t.allow_rasterize(1, 13, 23, 11, false));
+        // Past the stale window, a fresh outline rasterizes immediately again.
+        assert!(t.allow_rasterize(1, 14, 24, 11 + SLIVER_SLOT_STALE_FRAMES + 1, false));
+    }
+
+    #[test]
+    fn tracker_defers_while_scaling_and_bounds_capacity() {
+        let mut t = SliverTracker::default();
+        assert!(!t.allow_rasterize(7, 1, 2, 1, true));
+        assert!(t.allow_rasterize(7, 1, 2, 2, false));
+
+        for i in 0..(MAX_SLIVER_SLOTS as u64 + 32) {
+            let _ = t.allow_rasterize(100 + i, i, i, 10 + i, false);
+        }
+        assert_eq!(t.slots.len(), MAX_SLIVER_SLOTS);
+        let latest = 10 + MAX_SLIVER_SLOTS as u64 + 32;
+        t.prune(latest + SLIVER_SLOT_STALE_FRAMES + 1, 16);
+        assert!(t.slots.is_empty());
+        t.trim();
+        assert_eq!(t.slots.capacity(), 0);
+    }
+}
