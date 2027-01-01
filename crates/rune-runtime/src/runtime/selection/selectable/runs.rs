@@ -163,9 +163,25 @@ fn extend_run(
         sel_rects.push(idx);
         return;
     };
-    let covered = out[at + 1..]
-        .iter()
-        .any(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill != fill && i.fill[3] > 0.0);
+    let mut covered = false;
+    for i in out[at + 1..].iter().rev() {
+        match i.kind() {
+            // Never merge across a layer boundary: isolated layers (such as clipped table cells
+            // inside a rounded body at fractional scales) hoist their own clip, opacity, or
+            // transform onto the marker and reset inner `clip`, so extending an earlier rect
+            // would hide this highlight behind the other layer's clip or escape this one.
+            Some(crate::render::Kind::Layer | crate::render::Kind::LayerEnd) => {
+                let idx = out.len();
+                out.push(rect_inst(rect, fill, radius, clip, fade));
+                sel_rects.push(idx);
+                return;
+            }
+            Some(crate::render::Kind::Rect) if i.fill != fill && i.fill[3] > 0.0 => {
+                covered = true;
+            }
+            _ => {}
+        }
+    }
     let prev_rect = out[at].rect;
     let (top, bottom) = (
         prev_rect[1].min(rect[1]),
