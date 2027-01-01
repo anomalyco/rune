@@ -362,6 +362,7 @@ fn diff_handlers_rare(
         keymap,
         control_click_presses,
         on_drag_start,
+        on_drag_action,
         on_drag_end,
         drop,
         app_drag,
@@ -615,6 +616,7 @@ fn diff_handlers_rare(
         && a.selection_menu.is_some() == selection_menu.is_some()
         && a.keymap.is_some() == keymap.is_some()
         && a.on_drag_start.is_some() == on_drag_start.is_some()
+        && a.on_drag_action.is_some() == on_drag_action.is_some()
         && a.on_drag_end.is_some() == on_drag_end.is_some()
         && a.drop.is_some() == drop.is_some()
         && a.on_at_bottom.is_some() == on_at_bottom.is_some()

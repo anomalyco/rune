@@ -354,7 +354,7 @@ pub use el::{
     AlignContent, Anchor, AnyPressHandler, AppHideRequest, AsHostedNativeView, AutoComplete, Autocapitalize, Autofill, BackGestureHandler,
     BackdropBlur, BlurStyle, BoolHandler,
     ButtonHandler, CaretShape, CaretStyle, ColorFilter, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
-    DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
+    DotCycleDot, Drag, DragActionHandler, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
     DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
     DropFilesHandler, DropInfo, DropOffer, DropReadError, DropReadRequest, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
     EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, FocusGroupAxis,

@@ -18,6 +18,9 @@ fn buffer_scale_only_applies_when_integer_scale_divides_both_dimensions() {
 fn placement_uses_offset_on_v5_and_attach_on_v4() {
     assert_eq!(attach_placement((-12, -10), 4), AttachPlacement::AttachOffset { dx: -12, dy: -10 });
     assert_eq!(attach_placement((-12, -10), 5), AttachPlacement::SurfaceOffset { dx: -12, dy: -10 });
+    assert_eq!(super::icon::offset_delta((-12, -10), (-20, -6)), (-8, 4));
+    assert_eq!(super::icon::offset_delta((-12, -10), (-12, -10)), (0, 0));
+    assert_eq!(super::icon::offset_delta((i32::MAX, i32::MIN), (-5, 5)), (i32::MIN, i32::MAX));
 }
 
 #[test]

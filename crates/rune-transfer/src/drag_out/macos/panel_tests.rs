@@ -116,6 +116,11 @@ fn make_ivars(
         phase: Cell::new(SessionPhase::Active),
         cancelled: Arc::new(AtomicBool::new(false)),
         monitor: RefCell::default(),
+        session: RefCell::default(),
+        origin_view: Cell::new(0),
+        bounds: Cell::new([0.0; 4]),
+        press: Cell::new((0.0, 0.0)),
+        backing: Cell::new(None),
     }
 }
 

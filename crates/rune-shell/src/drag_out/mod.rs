@@ -68,10 +68,34 @@ pub use rune_transfer::drag_out::{
     wake: Arc<dyn Fn() + Send + Sync>,
     done: Box<dyn FnOnce(DragOutcome)>,
 ) {
+    begin_with_action(window, start, snapshot, wake, None, done);
+}
+
+/// Like [`begin`], also forwarding target-chosen action changes to `on_action` where supported.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg_attr(
+    not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
+    )),
+    allow(unused_variables)
+)]
+#[cfg_attr(target_os = "macos", allow(unsafe_code))]
+#[doc(hidden)] pub fn begin_with_action(
+    window: &winit::window::Window,
+    start: DragOutStart,
+    snapshot: Option<DragImage>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    on_action: Option<rune_transfer::drag_out::OnDragAction>,
+    done: Box<dyn FnOnce(DragOutcome)>,
+) {
     #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     let _ = &wake;
     #[cfg(target_os = "macos")]
     {
+        // Public `NSDraggingSource` does not report the destination's chosen operation mid-drag.
+        let _ = on_action;
         let picture = picture(&start.item, snapshot);
         rune_transfer::drag_out::macos::begin_in(
             || crate::platform::macos::content_view(window),
@@ -87,13 +111,14 @@ pub use rune_transfer::drag_out::{
             return done(DragOutcome::Cancelled);
         };
         let picture = picture(&start.item, snapshot);
-        rune_transfer::drag_out::windows::begin(
+        rune_transfer::drag_out::windows::begin_with_action(
             hwnd as usize,
             window.scale_factor() as f32,
             start,
             picture,
             crate::platform::win32::drop_target::mute,
             |run| window.post_win32_deferred_action(run),
+            on_action,
             done,
         );
     }
@@ -107,7 +132,9 @@ pub use rune_transfer::drag_out::{
         let picture = picture(&start.item, snapshot);
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if crate::platform::x11::window_ids(window).is_some() {
-            crate::platform::x11::drag_source::begin_drag(window, start, picture, wake, done);
+            crate::platform::x11::drag_source::begin_drag_with_action(
+                window, start, picture, wake, on_action, done,
+            );
             return;
         }
         let scale = window.scale_factor() as f32;
@@ -124,12 +151,15 @@ pub use rune_transfer::drag_out::{
                 has_viewporter,
             )
         });
-        crate::platform::wayland::drop::begin_drag(
+        let icon_meta = (start.bounds, start.press, start.item.backing());
+        crate::platform::wayland::drop::begin_drag_with_action(
             window,
             start.item.drops_within_app(),
             offers,
             actions_mask,
             icon,
+            icon_meta,
+            on_action,
             done,
         );
     }
@@ -139,4 +169,37 @@ pub use rune_transfer::drag_out::{
         all(unix, not(target_os = "ios"), not(target_os = "android"))
     )))]
     done(DragOutcome::Cancelled);
+}
+
+/// Replaces the picture of the active OS drag session started by `window`, where the platform's
+/// public API supports it (Wayland, X11, macOS). No-op on Windows and when no session is active.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_os = "macos", allow(unsafe_code))]
+#[doc(hidden)] pub fn set_image(window: &winit::window::Window, image: &DragImage) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = rune_transfer::drag_out::macos::set_drag_image(
+            || crate::platform::macos::content_view(window),
+            image,
+        );
+    }
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    {
+        #[cfg(feature = "x11")]
+        if crate::platform::x11::window_ids(window).is_some() {
+            let _ = crate::platform::x11::drag_source::set_drag_image(window, image);
+            return;
+        }
+        let _ = crate::platform::wayland::drop::set_drag_image(window, image);
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
+    )))]
+    let _ = (window, image);
 }

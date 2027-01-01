@@ -3,7 +3,8 @@
 use std::rc::Rc;
 
 use super::{
-    Drag, DragEndHandler, DragHandler, IntoPressHandler, PointerEvent, PointerHandler, PointerPress,
+    Drag, DragActionHandler, DragEndHandler, DragHandler, IntoPressHandler, PointerEvent,
+    PointerHandler, PointerPress,
     SwipeEdge, TxHandler, zst_cache::CachedHandler,
 };
 use crate::el::{DragOutFn, El, PointerFn, PressFn, RoleTag, Tx};
@@ -489,6 +490,29 @@ impl El {
     #[inline]
     pub fn on_drag_start<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.on_drag_start_handler(TxHandler::new(f))
+    }
+    /// Called when the drop target's chosen [`DragOperation`](crate::DragOperation) changes during
+    /// an active [`El::drag_out`] session, or with `None` when no action is currently selected
+    /// (for example, the target refuses the drop or the pointer leaves it).
+    ///
+    /// Platform support:
+    /// - **Wayland** (`wl_data_source.action`, v3+): reports `Copy`, `Move`, `Ask`, and `None`
+    ///   (Wayland's `dnd_action` has no `Link` bit).
+    /// - **X11** (XDND `XdndStatus`, target leave, and status timeout): reports `Copy`, `Move`,
+    ///   `Link`, `Ask`, and `None`.
+    /// - **Windows** (`IDropSource::GiveFeedback`): reports `Copy`, `Move`, `Link`, and `None`
+    ///   when the target's `DROPEFFECT` changes during `DoDragDrop`, delivered on the next pumped
+    ///   frame.
+    /// - **macOS**: not fired mid-drag; public `NSDraggingSource` does not report the destination's
+    ///   chosen operation until `draggingSession:endedAtPoint:operation:`, which drives
+    ///   [`El::on_drag_end`].
+    /// - **iOS / Android / Web**: not fired.
+    #[inline]
+    pub fn on_drag_action<S: 'static>(
+        self,
+        f: impl Fn(&mut S, Option<crate::DragOperation>, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_drag_action_handler(DragActionHandler::new(f))
     }
     /// Called once when a [`El::drag_out`] drag ends, with what the drop did.
     #[inline]

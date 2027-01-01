@@ -186,6 +186,12 @@ impl GestureOwners {
     #[doc(hidden)] pub drag_out_request: Option<crate::drag_out::DragOutStart>,
     /// How OS drags ended, filled by the host's session callbacks between frames.
     #[doc(hidden)] pub drag_ends: crate::drag_out::DragEnds,
+    /// Target-chosen OS drag action changes, filled by the host's session callbacks between frames.
+    #[doc(hidden)] pub drag_actions: crate::drag_out::DragActions,
+    /// Pending `Tx::set_drag_image` replacement for the active OS drag-out session.
+    #[doc(hidden)] pub drag_image_request: Option<crate::DragImage>,
+    /// Source element bounds (window points) of the most recently started active OS drag-out.
+    #[doc(hidden)] pub active_drag_bounds: Option<[f32; 4]>,
     /// Drag-outs whose `on_drag_start` ran and whose `on_drag_end` hasn't yet.
     #[doc(hidden)] pub drags_open: usize,
     /// Currently held `PointerButton::Other(n)` ids (empty unless an extra button is held).
@@ -268,6 +274,9 @@ impl PointerState {
             buttons_down: 0,
             drag_out_request: None,
             drag_ends: Default::default(),
+            drag_actions: Default::default(),
+            drag_image_request: None,
+            active_drag_bounds: None,
             drags_open: 0,
             other_buttons_down: Vec::new(),
             pointer_lock: super::pointer_lock::PointerLock::new(),

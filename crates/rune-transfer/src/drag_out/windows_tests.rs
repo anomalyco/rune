@@ -118,6 +118,46 @@ fn query_continue_drag_records_escape_and_release_separately() {
 }
 
 #[test]
+fn give_feedback_reports_deduplicated_action_changes_and_catches_panics() {
+    use std::rc::Rc;
+    let end = Arc::new(AtomicU8::new(SourceEnd::None as u8));
+    let seen: Rc<RefCell<Vec<Option<DragOperation>>>> = Rc::default();
+    let sink = Rc::clone(&seen);
+    let source = DropSourceCom::create_with_action(
+        Arc::clone(&end),
+        Some(Box::new(move |op| sink.borrow_mut().push(op))),
+    );
+    // SAFETY: calling our own in-process `IDropSource` implementation on the creating thread.
+    unsafe {
+        // Initial None matches default, so no spurious callback.
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_NONE), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_MOVE), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_MOVE), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_COPY), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_LINK), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_NONE), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+    }
+    assert_eq!(
+        *seen.borrow(),
+        [
+            Some(DragOperation::Move),
+            Some(DragOperation::Copy),
+            Some(DragOperation::Link),
+            None,
+        ]
+    );
+
+    let panicking = DropSourceCom::create_with_action(
+        end,
+        Some(Box::new(|_| panic!("boom"))),
+    );
+    // SAFETY: calling our own in-process `IDropSource` implementation; panic is caught.
+    unsafe {
+        assert_eq!((panicking.vtbl().GiveFeedback)(panicking.as_raw(), DROPEFFECT_COPY), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+    }
+}
+
+#[test]
 fn drop_source_com_identity_refcount_and_clsid_match_contract() {
     assert_eq!(
         CLSID_DRAG_DROP_HELPER,

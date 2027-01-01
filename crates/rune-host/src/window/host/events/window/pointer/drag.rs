@@ -172,13 +172,33 @@ impl Host {
         {
             self.sync_wayland_drop();
         }
-        let Some(start) = self.app.rt_mut().take_drag_out() else { return };
-        if let Some(l) = self.win.as_mut() {
-            let scale = l.window.scale_factor() as f32;
-            begin_host_drag_out(self.gpu.as_mut(), l, self.app.rt_mut(), &self.native_handle, scale, start);
-        } else {
-            self.app.rt().drag_end_sink().borrow_mut().push((start.path, rune_transfer::drag_out::DragOutcome::Cancelled));
+        if let Some(start) = self.app.rt_mut().take_drag_out() {
+            if let Some(l) = self.win.as_mut() {
+                let scale = l.window.scale_factor() as f32;
+                begin_host_drag_out(self.gpu.as_mut(), l, self.app.rt_mut(), &self.native_handle, scale, start);
+            } else {
+                self.app.rt().drag_end_sink().borrow_mut().push((start.path, rune_transfer::drag_out::DragOutcome::Cancelled));
+            }
         }
+        self.apply_pending_drag_image();
+    }
+
+    /// Applies any queued [`Tx::set_drag_image`](crate::Tx::set_drag_image) update to the active
+    /// OS drag-out session started by this window.
+    #[doc(hidden)] pub fn apply_pending_drag_image(&mut self) {
+        let Some((image, bounds)) = self.app.rt_mut().take_drag_image_request() else { return };
+        let Some(l) = self.win.as_ref() else { return };
+        let scale = l.window.scale_factor() as f32;
+        let Some(resolved) = crate::render::offscreen::resolve_drag_image(
+            &image,
+            self.app.rt_mut(),
+            bounds,
+            scale,
+            self.gpu.as_mut().map(|(g, r)| (&**g, r)),
+        ) else {
+            return;
+        };
+        crate::overlay::runtime_hooks::shell_presenters::drag_out_set_image(&l.window, &resolved);
     }
 
     #[doc(hidden)] pub fn host_finish_covered_app_drag_release(

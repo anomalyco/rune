@@ -96,6 +96,7 @@ impl RuntimeCore {
             Action::Files(_) => ("on_drop_files", 3, None),
             Action::DragStart(p) => ("on_drag_start", 2, Some(p)),
             Action::Drag(p, ..) | Action::DragRepeat(p, ..) => ("on_drag", 2, Some(p)),
+            Action::DragAction(p, _) => ("on_drag_action", 2, Some(p)),
             Action::DragEnd(p, _) => ("on_drag_end", 2, Some(p)),
             Action::LongPress(p, ..) => ("on_long_press", 3, Some(p)),
             Action::LongPressDrag(p, _) => ("on_long_press_drag", 2, Some(p)),

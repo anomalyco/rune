@@ -33,7 +33,7 @@ impl RuntimeCore {
                 | Action::LinkSecondary(_, _, _, true, _) | Action::SecondaryPress(..)
                 | Action::PrimaryRepost(_) | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragRepeat(..)
                 | Action::EdgeDrag(..) | Action::LongPress(_, _, false) | Action::LongPressDrag(..)
-                | Action::DragStart(_) | Action::DragEnd(..) | Action::Wheel(_)
+                | Action::DragStart(_) | Action::DragAction(..) | Action::DragEnd(..) | Action::Wheel(_)
                 | Action::WheelRepost(_) | Action::Gesture(..) | Action::Touch(_)
                 | Action::GestureArena(_) | Action::Focus(..) | Action::FieldMenu(..)
                 | Action::HandleDrag(..) | Action::TextDrag(_) | Action::Blur | Action::HostBlur(_)
@@ -460,8 +460,20 @@ impl RuntimeCore {
                 f(app.states(), one);
                 true
             }
+            Action::DragAction(path, action) => {
+                log_event!(self, "drag-action {action:?} {path}");
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_action.clone()) else {
+                    return false;
+                };
+                f(app.states(), action, one);
+                true
+            }
             Action::DragEnd(path, outcome) => {
                 log_event!(self, "drag-end {outcome:?} {path}");
+                if self.pointer.drags_open == 0 {
+                    self.pointer.active_drag_bounds = None;
+                    self.pointer.drag_image_request = None;
+                }
                 let moved_text = self.run_text_drag_os_end(app, &path, outcome, one);
                 let fallback = self.pointer.app_drag.take_handoff_drag_end(&path);
                 let Some(f) = self

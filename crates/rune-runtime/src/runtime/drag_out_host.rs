@@ -8,17 +8,50 @@ impl RuntimeCore {
     /// The drag to start, its rects and press in window points (the view's times its zoom).
     #[doc(hidden)] pub fn take_drag_out(&mut self) -> Option<crate::drag_out::DragOutStart> {
         let k = self.host.zoom();
-        self.pointer.drag_out_request.take().map(|s| crate::drag_out::DragOutStart {
-            rect: s.rect.map(|v| v * k),
-            bounds: s.bounds.map(|v| v * k),
-            press: (s.press.0 * k, s.press.1 * k),
-            ..s
+        self.pointer.drag_out_request.take().map(|s| {
+            let bounds = s.bounds.map(|v| v * k);
+            self.pointer.active_drag_bounds = Some(bounds);
+            crate::drag_out::DragOutStart {
+                rect: s.rect.map(|v| v * k),
+                bounds,
+                press: (s.press.0 * k, s.press.1 * k),
+                ..s
+            }
         })
     }
 
     /// Where the host reports how a drag-out ended; delivered to `on_drag_end` next frame.
     #[doc(hidden)] pub fn drag_end_sink(&self) -> crate::drag_out::DragEnds { self.pointer.drag_ends.clone() }
-    #[doc(hidden)] pub fn drag_ends_pending(&self) -> bool { !self.pointer.drag_ends.borrow().is_empty() || self.has_app_drag_pending() }
+    /// Where the host reports target-chosen drag action changes; delivered to `on_drag_action`.
+    #[doc(hidden)] pub fn drag_action_sink(&self) -> crate::drag_out::DragActions { self.pointer.drag_actions.clone() }
+    #[doc(hidden)] pub fn drag_ends_pending(&self) -> bool {
+        !self.pointer.drag_ends.borrow().is_empty()
+            || !self.pointer.drag_actions.borrow().is_empty()
+            || self.has_app_drag_pending()
+    }
+
+    /// Takes a queued `Tx::set_drag_image` replacement along with the active session's source
+    /// element bounds in window points. Returns `None` when no update is queued or no OS drag
+    /// session is active.
+    #[doc(hidden)] pub fn take_drag_image_request(&mut self) -> Option<(crate::DragImage, [f32; 4])> {
+        let image = self.pointer.drag_image_request.take()?;
+        if self.pointer.drags_open == 0 && self.pointer.active_drag_bounds.is_none() {
+            return None;
+        }
+        Some((image, self.pointer.active_drag_bounds.unwrap_or([0.0; 4])))
+    }
+
+    /// Moves any queued `drag_actions` from the host sink into `self.frame.queue` so they run
+    /// after any queued `DragStart` and before `order_drag_ends` appends `DragEnd`.
+    #[doc(hidden)] pub fn enqueue_drag_actions(&mut self) {
+        if self.pointer.drag_actions.borrow().is_empty() {
+            return;
+        }
+        let actions: Vec<_> = self.pointer.drag_actions.borrow_mut().drain(..).collect();
+        for (path, op) in actions {
+            self.frame.queue.push(Action::DragAction(path.into(), op));
+        }
+    }
 
     /// Whether this host can start OS drags. Without, `drag_out` elements act as if they had
     /// none.

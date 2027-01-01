@@ -51,6 +51,7 @@ fn classify_action(action: &Action) -> (PointerHandled, bool, Option<&str>) {
         | Action::Drag(p, ..)
         | Action::DragRepeat(p, ..)
         | Action::DragStart(p)
+        | Action::DragAction(p, _)
         | Action::DragEnd(p, _)
         | Action::LongPress(p, _, false)
         | Action::LongPressDrag(p, _)

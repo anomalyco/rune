@@ -11,29 +11,31 @@ use std::cell::RefCell;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use rune_core::color::Color;
 use rune_core::fx::FxHashMap;
 use rune_x11::{
-    self as x11, Event as XEvent, ReplyError,
-    xproto::{ChangeWindowAttributesAux, EventMask, MotionNotifyEvent, PropMode, Property},
+    Event as XEvent, ReplyError,
+    xproto::{MotionNotifyEvent, Property},
 };
 
-use super::icon::window::DragIconWindow;
+mod effects;
+use effects::execute_effects;
+use super::icon::{PreparedX11Icon, window::DragIconWindow};
 use super::machine::{self, DragId, Effect, Event};
-use super::protocol::{
-    decode_finished, decode_status, encode_drop, encode_enter, encode_leave, encode_position,
-    x11_offers_from_item,
-};
+use super::protocol::{decode_finished, decode_status, x11_offers_from_item};
 use super::windows::is_own_window;
 use super::stream::{StreamManager, handle_selection_request};
 use super::x11_ops::{
     Disconnected, DragDriver, PollWait, SessionSetup, StepControl, check_conn, classify_poll,
-    cleanup_setup, find_xdnd_target, is_conn_dead, mods_from_mask, run_drag_loop, send_client_msg,
-    send_selection_notify, setup_session,
+    cleanup_setup, find_xdnd_target, is_conn_dead, mods_from_mask, run_drag_loop, setup_session,
 };
-use rune_transfer::drag_out::{DragImage, DragOutStart, DragOutcome};
+use rune_transfer::drag_out::{
+    DragImage, DragOperation, DragOutStart, DragOutcome, OnDragAction, report_action,
+};
 use crate::platform::wayland::pipe::timeout_ms;
 use crate::platform::wayland::pipe::unix::{
     DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded,
@@ -46,9 +48,16 @@ const CANCEL_NONE: u8 = 0;
 const CANCEL_WINDOW_CLOSED: u8 = 1;
 const CANCEL_SHUTDOWN: u8 = 2;
 
+type SharedAction = Rc<dyn Fn(Option<DragOperation>)>;
+
 struct ActiveWorker {
     drag_id: DragId,
     origin_window: u32,
+    bounds: [f32; 4],
+    press: (f32, f32),
+    backing: Option<Color>,
+    pending_icon: Arc<Mutex<Option<PreparedX11Icon>>>,
+    wake_worker: Option<Arc<StopSignal>>,
     stop: Arc<StopSignal>,
     cancel_reason: Arc<AtomicU8>,
     done_flag: DoneFlag,
@@ -69,6 +78,8 @@ struct UiDragState {
     next_id: DragId,
     active: Option<ActiveWorker>,
     pending_done: FxHashMap<DragId, Done>,
+    pending_action: FxHashMap<DragId, SharedAction>,
+    actions: Arc<Mutex<Vec<(DragId, Option<DragOperation>)>>>,
     completed: Arc<Mutex<Vec<(DragId, DragOutcome)>>>,
 }
 
@@ -78,6 +89,8 @@ impl Default for UiDragState {
             next_id: 1,
             active: None,
             pending_done: FxHashMap::default(),
+            pending_action: FxHashMap::default(),
+            actions: Arc::new(Mutex::new(Vec::new())),
             completed: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -95,9 +108,16 @@ fn report_done(done: Done, outcome: DragOutcome) {
 
 /// Drains any completed X11 drag-out outcomes on the UI thread and runs their `on_drag_end` hooks.
 #[doc(hidden)] pub fn pump() {
+    let mut ready_actions: Vec<(SharedAction, Option<DragOperation>)> = Vec::new();
     let mut ready: Vec<(Done, DragOutcome)> = Vec::new();
     UI_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
+        let actions = std::mem::take(&mut *st.actions.lock().unwrap_or_else(|e| e.into_inner()));
+        for (id, op) in actions {
+            if let Some(cb) = st.pending_action.get(&id) {
+                ready_actions.push((Rc::clone(cb), op));
+            }
+        }
         let outcomes: Vec<(DragId, DragOutcome)> = {
             let mut q = st.completed.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *q)
@@ -109,14 +129,39 @@ fn report_done(done: Done, outcome: DragOutcome) {
             {
                 let _ = join_bounded(thread, &worker.done_flag, THREAD_JOIN_BOUND);
             }
+            st.pending_action.remove(&id);
             if let Some(done) = st.pending_done.remove(&id) {
                 ready.push((done, outcome));
             }
         }
     });
+    for (cb, op) in ready_actions {
+        report_action(cb.as_ref(), op);
+    }
     for (done, outcome) in ready {
         report_done(done, outcome);
     }
+}
+
+/// Replaces the floating drag-icon window's picture for the active X11 session owned by `window`.
+#[doc(hidden)] pub fn set_drag_image(window: &winit::window::Window, image: &DragImage) -> bool {
+    if image.is_deferred() { return false; }
+    let Some((origin_window, _)) = crate::platform::x11::window_ids(window) else { return false };
+    let target = UI_STATE.try_with(|cell| {
+        let st = cell.borrow();
+        let w = st.active.as_ref().filter(|w| w.origin_window == origin_window)?;
+        Some((w.bounds, w.press, w.backing, Arc::clone(&w.pending_icon), w.wake_worker.clone()))
+    }).ok().flatten();
+    let Some((bounds, press, backing, slot, wake_worker)) = target else { return false };
+    let composited = backing.and_then(|bg| image.over(bg));
+    let pic = composited.as_ref().unwrap_or(image);
+    let scale = window.scale_factor() as f32;
+    let Some(prepared) = super::icon::prepare_x11_icon(pic, bounds, press, scale) else {
+        return false;
+    };
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(prepared);
+    if let Some(sig) = wake_worker { sig.signal(); }
+    true
 }
 
 pub(super) fn cancel_for_window(xid: u32) {
@@ -128,7 +173,9 @@ pub(super) fn cancel_for_window(xid: u32) {
         {
             let id = worker.drag_id;
             worker.stop_and_join(CANCEL_WINDOW_CLOSED);
+            st.actions.lock().unwrap_or_else(|e| e.into_inner()).retain(|(cid, _)| *cid != id);
             st.completed.lock().unwrap_or_else(|e| e.into_inner()).retain(|(cid, _)| *cid != id);
+            st.pending_action.remove(&id);
             cancelled = st.pending_done.remove(&id);
         }
     }).ok();
@@ -145,7 +192,9 @@ pub(super) fn cancel_for_window(xid: u32) {
         if let Some(mut worker) = st.active.take() {
             worker.stop_and_join(CANCEL_SHUTDOWN);
         }
+        st.actions.lock().unwrap_or_else(|e| e.into_inner()).clear();
         st.completed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        st.pending_action.clear();
         cancelled.extend(st.pending_done.drain().map(|(_, d)| d));
     }).ok();
     for done in cancelled {
@@ -165,13 +214,27 @@ pub(super) fn cancel_for_window(xid: u32) {
     wake: Wake,
     done: Done,
 ) {
+    begin_drag_with_action(window, start, picture, wake, None, done);
+}
+
+/// Like [`begin_drag`], also reporting target-chosen XDND action changes to `on_action`.
+#[doc(hidden)] pub fn begin_drag_with_action(
+    window: &winit::window::Window,
+    start: DragOutStart,
+    picture: Option<DragImage>,
+    wake: Wake,
+    on_action: Option<OnDragAction>,
+    done: Done,
+) {
     // Tear down any prior drag cleanly before starting a new one.
     let mut replaced: Vec<Done> = Vec::new();
     UI_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         if let Some(mut old) = st.active.take() {
             old.stop_and_join(CANCEL_SHUTDOWN);
+            st.actions.lock().unwrap_or_else(|e| e.into_inner()).retain(|(cid, _)| *cid != old.drag_id);
             st.completed.lock().unwrap_or_else(|e| e.into_inner()).retain(|(cid, _)| *cid != old.drag_id);
+            st.pending_action.remove(&old.drag_id);
             if let Some(old_done) = st.pending_done.remove(&old.drag_id) {
                 replaced.push(old_done);
             }
@@ -221,18 +284,26 @@ pub(super) fn cancel_for_window(xid: u32) {
         return;
     };
 
-    let (drag_id, completed) = UI_STATE.with(|cell| {
+    let (bounds, press, backing) = (start.bounds, start.press, start.item.backing());
+    let (drag_id, actions, completed) = UI_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         let id = st.next_id;
         st.next_id = st.next_id.wrapping_add(1).max(1);
         st.pending_done.insert(id, done);
-        (id, st.completed.clone())
+        if let Some(cb) = on_action {
+            st.pending_action.insert(id, Rc::from(cb));
+        }
+        (id, st.actions.clone(), st.completed.clone())
     });
 
     let cancel_reason = Arc::new(AtomicU8::new(CANCEL_NONE));
+    let pending_icon: Arc<Mutex<Option<PreparedX11Icon>>> = Arc::new(Mutex::new(None));
+    let wake_worker = StopSignal::new().map(Arc::new);
     let (done_tx, done_rx) = DoneFlag::new();
     let worker_stop = stop.clone();
     let worker_cancel = cancel_reason.clone();
+    let worker_icon = Arc::clone(&pending_icon);
+    let worker_wake = wake_worker.clone();
 
     let spawned = std::thread::Builder::new().name("rune-x11-drag".into()).spawn(move || {
         let _signal = SignalOnDrop(done_tx);
@@ -245,6 +316,9 @@ pub(super) fn cancel_for_window(xid: u32) {
             setup,
             worker_stop,
             worker_cancel,
+            worker_wake,
+            worker_icon,
+            actions,
             completed,
             wake,
         );
@@ -256,6 +330,11 @@ pub(super) fn cancel_for_window(xid: u32) {
                 cell.borrow_mut().active = Some(ActiveWorker {
                     drag_id,
                     origin_window,
+                    bounds,
+                    press,
+                    backing,
+                    pending_icon,
+                    wake_worker,
                     stop,
                     cancel_reason,
                     done_flag: done_rx,
@@ -264,7 +343,11 @@ pub(super) fn cancel_for_window(xid: u32) {
             });
         }
         Err(_) => {
-            let lost_done = UI_STATE.with(|cell| cell.borrow_mut().pending_done.remove(&drag_id));
+            let lost_done = UI_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.pending_action.remove(&drag_id);
+                st.pending_done.remove(&drag_id)
+            });
             if let Some(d) = lost_done {
                 report_done(d, DragOutcome::Cancelled);
             }
@@ -288,17 +371,28 @@ struct Worker {
     streams: StreamManager,
     origin_window: u32,
     cancel_reason: Arc<AtomicU8>,
+    last_pointer: (i16, i16),
+    pending_icon: Arc<Mutex<Option<PreparedX11Icon>>>,
+    actions: Arc<Mutex<Vec<(DragId, Option<DragOperation>)>>>,
+    wake: Wake,
 }
 
 impl Worker {
     fn apply_effects(&mut self, fx: Vec<Effect>) -> StepControl {
+        let mut emitted = Vec::new();
         let alive = execute_effects(
             &mut self.setup,
             fx,
             &mut self.deadline,
             &mut self.outcome,
             &mut self.needs_flush,
+            &mut self.last_pointer,
+            &mut emitted,
         );
+        if !emitted.is_empty() {
+            self.actions.lock().unwrap_or_else(|e| e.into_inner()).extend(emitted);
+            (self.wake)();
+        }
         if matches!(
             &self.state,
             machine::State::Dragging(s) if s.hover.as_ref().is_none_or(|h| !h.waiting_status)
@@ -396,6 +490,16 @@ impl DragDriver for Worker {
             let fx = machine::step(&mut self.state, &self.setup.atoms, ev);
             return self.apply_effects(fx);
         }
+        if self.is_dragging()
+            && let Some(new_icon) = self.pending_icon.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && let Some(icon_win) = self.setup.icon_window.as_mut()
+        {
+            let (rx, ry) = self.last_pointer;
+            if !check_conn(icon_win.update(&self.setup.conn, &new_icon, rx, ry)) {
+                return StepControl::Disconnected;
+            }
+            self.needs_flush = true;
+        }
         let mut stream_fx = self.streams.pump();
         if !stream_fx.is_empty() {
             if self.state.dropped_target_version().is_some() {
@@ -483,6 +587,9 @@ fn run_worker(
     setup: SessionSetup,
     stop: Arc<StopSignal>,
     cancel_reason: Arc<AtomicU8>,
+    stream_wake: Option<Arc<StopSignal>>,
+    pending_icon: Arc<Mutex<Option<PreparedX11Icon>>>,
+    actions: Arc<Mutex<Vec<(DragId, Option<DragOperation>)>>>,
     completed: Arc<Mutex<Vec<(DragId, DragOutcome)>>>,
     wake: Wake,
 ) {
@@ -490,7 +597,7 @@ fn run_worker(
         .map(|paths| winit::platform::x11::X11PromisedDragGuard::register(setup.source_window, paths));
     let conn_fd = setup.conn.as_raw_fd();
     let stop_fd = stop.poll_fd();
-    let stream_wake = StopSignal::new().map(Arc::new);
+    let last_pointer = (setup.initial_pointer.0, setup.initial_pointer.1);
     let wake_sig = stream_wake.clone();
     let streams = StreamManager::new(Arc::new(move || {
         if let Some(sig) = &wake_sig {
@@ -511,6 +618,10 @@ fn run_worker(
         streams,
         origin_window,
         cancel_reason,
+        last_pointer,
+        pending_icon,
+        actions,
+        wake: Arc::clone(&wake),
     };
 
     let start_effects = machine::step(
@@ -664,109 +775,4 @@ fn handle_xevent(
         }
         _ => Ok(Vec::new()),
     }
-}
-
-fn execute_effects(
-    setup: &mut SessionSetup,
-    effects: Vec<Effect>,
-    deadline: &mut Option<Instant>,
-    outcome: &mut Option<DragOutcome>,
-    needs_flush: &mut bool,
-) -> bool {
-    let conn = &setup.conn;
-    let atoms = &setup.atoms;
-    let mut alive = true;
-    for effect in effects {
-        match effect {
-            Effect::ScheduleTimeout(dur) => *deadline = Some(crate::time::now() + dur),
-            Effect::Complete { outcome: out, .. } => {
-                *deadline = None;
-                *outcome = Some(out);
-            }
-            _ if !alive => {}
-            Effect::SendEnter { target, source_window, type_atoms } => {
-                let data = encode_enter(source_window, target.version, &type_atoms);
-                alive &= send_client_msg(conn, target.window, target.proxy, atoms.enter, data);
-            }
-            Effect::SendPosition { target, source_window, root_x, root_y, timestamp, action } => {
-                let data = encode_position(source_window, root_x, root_y, timestamp, action.to_atom(atoms));
-                alive &= send_client_msg(conn, target.window, target.proxy, atoms.position, data);
-            }
-            Effect::SendLeave { target, source_window } => {
-                alive &= send_client_msg(conn, target.window, target.proxy, atoms.leave, encode_leave(source_window));
-            }
-            Effect::SendDrop { target, source_window, timestamp } => {
-                alive &= send_client_msg(conn, target.window, target.proxy, atoms.drop, encode_drop(source_window, timestamp));
-            }
-            Effect::MoveDragIcon { root_x, root_y } => {
-                if let Some(icon) = &setup.icon_window {
-                    alive &= check_conn(icon.move_to(conn, root_x, root_y));
-                    if alive {
-                        *needs_flush = true;
-                    }
-                }
-            }
-            Effect::UngrabAndHideIcon => {
-                alive &= check_conn(conn.ungrab_pointer(x11::CURRENT_TIME));
-                if alive {
-                    alive &= check_conn(conn.ungrab_keyboard(x11::CURRENT_TIME));
-                }
-                if alive {
-                    alive &= check_conn(conn.unmap_window(setup.source_window));
-                }
-                if let Some(icon) = setup.icon_window.take()
-                    && alive
-                {
-                    icon.destroy(conn);
-                }
-            }
-            Effect::ReplySelectionDirect {
-                requestor, selection, target_atom, property, time, format, data_type, bytes,
-            } => {
-                let write_res = if format == 32 {
-                    let words: Vec<u32> =
-                        bytes.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes).collect();
-                    conn.change_property32(PropMode::REPLACE, requestor, property, data_type, &words)
-                } else {
-                    conn.change_property8(PropMode::REPLACE, requestor, property, data_type, &bytes)
-                };
-                let write_ok = write_res.is_ok();
-                if !check_conn(write_res) {
-                    alive = false;
-                    continue;
-                }
-                let prop = if write_ok { property } else { x11::NONE };
-                alive &= send_selection_notify(conn, requestor, selection, target_atom, prop, time);
-            }
-            Effect::StartSelectionIncr {
-                requestor, selection, target_atom, property, time, total_len,
-            } => {
-                let attr = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY);
-                if !check_conn(conn.change_window_attributes(requestor, &attr)) {
-                    alive = false;
-                    continue;
-                }
-                let write_res =
-                    conn.change_property32(PropMode::REPLACE, requestor, property, atoms.incr, &[total_len]);
-                let write_ok = write_res.is_ok();
-                if !check_conn(write_res) {
-                    alive = false;
-                    continue;
-                }
-                let prop = if write_ok { property } else { x11::NONE };
-                alive &= send_selection_notify(conn, requestor, selection, target_atom, prop, time);
-            }
-            Effect::WriteIncrChunk { requestor, property, target_atom, bytes } => {
-                alive &= check_conn(conn.change_property8(PropMode::REPLACE, requestor, property, target_atom, &bytes));
-            }
-            Effect::RefuseSelection { requestor, selection, target_atom, time } => {
-                alive &= send_selection_notify(conn, requestor, selection, target_atom, x11::NONE, time);
-            }
-            Effect::Flush => {
-                alive &= check_conn(conn.flush());
-                *needs_flush = false;
-            }
-        }
-    }
-    alive
 }

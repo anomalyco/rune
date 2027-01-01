@@ -1,7 +1,8 @@
 use super::escape::EscapeMonitor;
 use super::{Muted, unmute};
 use crate::drag_out::{DragItem, DragOperation, DragOutcome};
-use rune_objc::app_kit::{NSDragOperation, NSDraggingContext, NSWindow};
+use rune_core::color::Color;
+use rune_objc::app_kit::{NSDragOperation, NSDraggingContext, NSDraggingSession, NSWindow};
 use rune_objc::runtime::objc_getProtocol;
 use rune_objc::{
     AnyObject, BOOL, Class, Imp, NSPoint, Retained, Sel, class, ivar_ptr_mut, msg_send,
@@ -110,6 +111,16 @@ pub(super) struct Ivars {
     pub(super) cancelled: Arc<AtomicBool>,
     /// Local `KeyDown` monitor installed while this drag session is live.
     pub(super) monitor: RefCell<EscapeMonitor>,
+    /// Live `NSDraggingSession` retained while active so `set_drag_image` can update its items.
+    pub(super) session: RefCell<Option<Retained<NSDraggingSession>>>,
+    /// Address of the originating `NSView` so updates only affect the owning window's session.
+    pub(super) origin_view: Cell<usize>,
+    /// Originating element bounds in window points (for `DragImage::frame` on updates).
+    pub(super) bounds: Cell<[f32; 4]>,
+    /// Originating press location in window points (for `DragImage::frame` on updates).
+    pub(super) press: Cell<(f32, f32)>,
+    /// Optional opaque backing colour from `DragItem::opaque`.
+    pub(super) backing: Cell<Option<Color>>,
 }
 
 /// Runs the end callback, which must not unwind into AppKit.
@@ -124,6 +135,7 @@ impl Ivars {
         let monitor = std::mem::take(&mut *self.monitor.borrow_mut());
         let muted = std::mem::take(&mut *self.muted.borrow_mut());
         let passthrough = self.passthrough.borrow_mut().take();
+        let _session = self.session.borrow_mut().take();
         let done = self.done.borrow_mut().take();
         drop(monitor);
         unmute(muted);
@@ -169,6 +181,7 @@ impl Drop for Ivars {
         self.phase.set(phase);
         drop(std::mem::take(self.monitor.get_mut()));
         unmute(std::mem::take(self.muted.get_mut()));
+        drop(self.session.get_mut().take());
         if let Some(passthrough) = self.passthrough.get_mut().take() {
             passthrough.restore();
         }

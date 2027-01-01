@@ -761,6 +761,7 @@ impl RuntimeCore {
                 c.rt.pointer.cancelled_gesture_owners = None;
                 if !c.rt.frame.queue.is_empty() && !c.rt.files_held() {
                     *c.frame_had_input |= c.rt.frame.queue.has_input();
+                    c.rt.enqueue_drag_actions();
                     let ended: Vec<_> = c.rt.pointer.drag_ends.borrow_mut().drain(..).collect();
                     let q = order_drag_ends(
                         c.rt.take_action_queue(),

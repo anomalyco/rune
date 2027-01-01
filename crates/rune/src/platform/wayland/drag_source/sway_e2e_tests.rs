@@ -579,6 +579,8 @@ fn headless_sway_second_wl_pointer_serial_and_end_to_end_custom_mime_drag() {
         offers,
         DND_ACTION_COPY | DND_ACTION_MOVE,
         prepared_icon,
+        ([0.0, 0.0, 100.0, 50.0], (50.0, 25.0), None),
+        None,
         Box::new(move |o| outcomes_cb.lock().unwrap().push(o)),
         &src_qh,
         &src_state.wakers,

@@ -34,7 +34,8 @@ pub use into_press::IntoPressHandler;
 #[doc(hidden)] pub use keymap::ActionFn;
 pub use keymap::ActionHandler;
 pub use observers::{
-    AnyPressHandler, ButtonHandler, DragEndHandler, GestureArenaHandler, RotateHandler,
+    AnyPressHandler, ButtonHandler, DragActionHandler, DragEndHandler, GestureArenaHandler,
+    RotateHandler,
     ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler,
     SpellcheckLanguagesHandler, TouchHandler, VisibleRowsDetailHandler, VisibleRowsHandler,
 };
@@ -403,6 +404,7 @@ pub type PointerMotionFn = Rc<dyn Fn(crate::states::States<'_>, [f32; 2], &mut T
     Rc<dyn Fn(crate::states::States<'_>, crate::PointerButton, PointerEvent, &mut Tx)>;
 #[doc(hidden)] pub type DragFn = Rc<dyn Fn(crate::states::States<'_>, &mut Drag, &mut Tx)>;
 pub type DragOutFn = Rc<dyn Fn(crate::states::StatesRef<'_>) -> Option<crate::DragItem>>;
+#[doc(hidden)] pub type DragActionFn = Rc<dyn Fn(crate::states::States<'_>, Option<crate::DragOperation>, &mut Tx)>;
 #[doc(hidden)] pub type DragEndFn = Rc<dyn Fn(crate::states::States<'_>, crate::DragOutcome, &mut Tx)>;
 
 impl El {

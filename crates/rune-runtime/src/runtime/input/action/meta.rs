@@ -42,6 +42,7 @@ use super::*;
         Action::SecondaryPress(..) => "on_secondary_press",
         Action::Drag(..) | Action::DragRepeat(..) => "on_drag",
         Action::DragStart(_) => "on_drag_start",
+        Action::DragAction(..) => "on_drag_action",
         Action::DragEnd(..) => "on_drag_end",
         Action::LongPress(..) => "on_long_press",
         Action::LongPressDrag(..) => "on_long_press_drag",
@@ -104,6 +105,7 @@ use super::*;
         | Action::Drag(path, ..)
         | Action::DragRepeat(path, ..)
         | Action::DragStart(path)
+        | Action::DragAction(path, _)
         | Action::DragEnd(path, _)
         | Action::LongPress(path, ..)
         | Action::LongPressDrag(path, _)
@@ -214,6 +216,7 @@ use super::*;
         | Action::Drag(..)
         | Action::DragRepeat(..)
         | Action::DragStart(_)
+        | Action::DragAction(..)
         | Action::DragEnd(..)
         | Action::LongPress(..)
         | Action::LongPressDrag(..)

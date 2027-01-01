@@ -10,7 +10,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::el::{
-    AnyPressFn, AtBottomFn, DragEndFn, El, FarFromBottomBasis, KeyHandler, LanguagesFn,
+    AnyPressFn, AtBottomFn, DragActionFn, DragEndFn, El, FarFromBottomBasis, KeyHandler,
+    LanguagesFn,
     LayoutHandler, PointerEvent, ScrollSnapFn, SelectionChangeFn, Tx, VisibleRows,
     VisibleRowsDetailFn, VisibleRowsFn,
 };
@@ -18,7 +19,8 @@ use crate::input::canvas_input::{
     ButtonFn, GestureArenaFn, GestureArenaSetupFn, GestureArenaSpec, RotateFn, SmartMagnifyFn, TouchFn,
 };
 use crate::{
-    ArenaOutput, DragOutcome, GestureArena, PointerButton, RotateEvent, SelectionChange, TouchEvent,
+    ArenaOutput, DragOperation, DragOutcome, GestureArena, PointerButton, RotateEvent,
+    SelectionChange, TouchEvent,
 };
 
 use super::handles::define_erased_cached_handler;
@@ -84,6 +86,12 @@ define_erased_cached_handler! {
     ///
     /// Fits [`El::on_button_handler`].
     "a" ButtonHandler(ButtonFn): fn(button: PointerButton, tx: &mut Tx) -> bool;
+
+    /// Opaque, cheaply cloneable single-`Rc` handler with signature
+    /// `(&mut S, Option<DragOperation>, &mut Tx)`.
+    ///
+    /// Fits [`El::on_drag_action_handler`].
+    "a" DragActionHandler(DragActionFn): fn(action: Option<DragOperation>, tx: &mut Tx);
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
     /// `(&mut S, DragOutcome, &mut Tx)`.
@@ -173,6 +181,10 @@ impl El {
         /// Composable [`El::on_touch_handler`]: zero-allocation move when empty; otherwise runs the
         /// previous handler first, short-circuiting on `true` (retracting declined flags).
         [@iso chain_boxed(gestures, chain_touch_fn)] chain_on_touch_handler(handler: TouchHandler) => touch;
+
+        /// [`El::on_drag_action`] accepting a pre-erased [`DragActionHandler`] without an extra
+        /// `Rc` allocation.
+        [handlers] on_drag_action_handler(handler: DragActionHandler) => on_drag_action;
 
         /// [`El::on_drag_end`] accepting a pre-erased [`DragEndHandler`] without an extra `Rc`
         /// allocation.

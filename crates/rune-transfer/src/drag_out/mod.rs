@@ -654,6 +654,18 @@ pub struct DragOutStart {
 }
 
 pub type DragEnds = std::rc::Rc<std::cell::RefCell<Vec<(String, DragOutcome)>>>;
+pub type DragActions = std::rc::Rc<std::cell::RefCell<Vec<(String, Option<DragOperation>)>>>;
+#[doc(hidden)]
+pub type OnDragAction = Box<dyn Fn(Option<DragOperation>)>;
+
+/// Invokes a drag-action callback, catching any panic so an unwinding callback cannot cross an
+/// OS/FFI boundary or corrupt a platform drag loop.
+#[doc(hidden)]
+pub fn report_action(cb: &dyn Fn(Option<DragOperation>), action: Option<DragOperation>) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(action))).is_err() {
+        eprintln!("rune: drag action callback panicked");
+    }
+}
 
 /// The item's own image, else the snapshot, over the item's backing colour if it has one.
 #[cfg(not(target_arch = "wasm32"))]

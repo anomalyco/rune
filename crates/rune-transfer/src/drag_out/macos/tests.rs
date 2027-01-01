@@ -100,6 +100,11 @@ fn ivars(log: &Rc<RefCell<Vec<DragOutcome>>>) -> Ivars {
         phase: Cell::new(SessionPhase::Active),
         cancelled: Arc::new(AtomicBool::new(false)),
         monitor: RefCell::default(),
+        session: RefCell::default(),
+        origin_view: Cell::new(0),
+        bounds: Cell::new([0.0; 4]),
+        press: Cell::new((0.0, 0.0)),
+        backing: Cell::new(None),
     }
 }
 
@@ -913,4 +918,26 @@ fn promise_provider_handles_mixed_file_and_folder_promises() {
     assert_eq!(std::fs::read(folder_dest.join("inside.txt")).unwrap(), b"nested");
 
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn screen_frame_for_location_flips_hotspot_and_stacks_extra_items() {
+    // 120x24 image with hotspot (12, 8) at press (50, 40) -> top-left frame [38, 32, 120, 24].
+    // In bottom-left screen coords at loc (300, 500): x = 300 - 12 = 288, y = 500 - 16 = 484.
+    assert_eq!(
+        super::screen_frame_for_location((300.0, 500.0), [38.0, 32.0, 120.0, 24.0], (50.0, 40.0), 0),
+        [288.0, 484.0, 120.0, 24.0],
+    );
+    // Second item trails 3 pt down-right (+3 x, -3 y); capped at 4 steps (12 pt).
+    assert_eq!(
+        super::screen_frame_for_location((300.0, 500.0), [38.0, 32.0, 120.0, 24.0], (50.0, 40.0), 1),
+        [291.0, 481.0, 120.0, 24.0],
+    );
+    assert_eq!(
+        super::screen_frame_for_location((300.0, 500.0), [38.0, 32.0, 120.0, 24.0], (50.0, 40.0), 9),
+        [300.0, 472.0, 120.0, 24.0],
+    );
+    // Without an active session/view, set_drag_image is a clean no-op.
+    let img = crate::drag_out::DragImage::rgba(2, 2, &[255; 16]).unwrap();
+    assert!(!super::set_drag_image(|| None, &img));
 }

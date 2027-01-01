@@ -27,7 +27,8 @@ use rune_core::fx::{FxBuildHasher, FxHashMap};
 
 use crate::edit::TextEdit;
 use crate::el::{
-    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, DragEndFn, DragFn,
+    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, DragActionFn, DragEndFn,
+    DragFn,
     DragOutFn, EditFn, FieldMenuBuildFn, FieldMenuPickFn, HoverOffsetHandlerFn, InputCopyFn,
     InputKeyFn, InputPasteFn, InputPressFn, LanguagesFn, LayoutTxFn, LinkHandlerFn,
     LinkHoverHandlerFn, LinkSecondaryHandlerFn, MagicTapFn, PillPressFn, PointerEvent, PointerFn,
@@ -308,7 +309,7 @@ define_cached_handlers! {
     PressFn, LayoutTxFn, EditFn, InputKeyFn, WindowFocusFn, DragFn, PointerFn, WheelFn, StepFn,
     SetValueFn, MagnifyFn, A11yActionFn, MagicTapFn, BackGestureFn, PointerMotionFn,
     PhysicalInputFn, VisibleRowsFn, VisibleRowsDetailFn, AtBottomFn, ScrollSnapFn,
-    SelectionChangeFn, RotateFn, SmartMagnifyFn, ButtonFn, DragEndFn, AnyPressFn, LanguagesFn,
+    SelectionChangeFn, RotateFn, SmartMagnifyFn, ButtonFn, DragActionFn, DragEndFn, AnyPressFn, LanguagesFn,
     TouchFn, GestureArenaFn, GestureArenaSetupFn, InputPasteFn, InputCopyFn, InputPressFn,
     LinkHandlerFn, LinkSecondaryHandlerFn, LinkHoverHandlerFn, HoverOffsetHandlerFn, PillPressFn,
     FieldMenuBuildFn, FieldMenuPickFn, DragOutFn, AnimCompleteFn, SelectionMenuBuildFn,

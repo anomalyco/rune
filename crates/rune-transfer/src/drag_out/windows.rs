@@ -56,7 +56,10 @@ use super::ole_com::{
     CLSID_DRAG_DROP_HELPER, IDragSourceHelper, IDragSourceHelper2, IDropSource, IDropSourceVtbl,
     create_shell_data_object, ffi_guard_hr,
 };
-use super::{DragImage, DragItem, DragOperation, DragOutStart, DragOutcome, path_text};
+use super::{
+    DragImage, DragItem, DragOperation, DragOutStart, DragOutcome, OnDragAction, path_text,
+    report_action,
+};
 
 type Done = Box<dyn FnOnce(DragOutcome)>;
 
@@ -66,6 +69,7 @@ struct Pending {
     id: usize,
     start: DragOutStart,
     picture: Option<DragImage>,
+    on_action: Option<OnDragAction>,
     done: Done,
     scale: f32,
     set_drop_target_muted: fn(bool),
@@ -118,10 +122,25 @@ pub fn begin(
     post_deferred: impl FnOnce(Box<dyn FnOnce(bool)>) -> bool,
     done: Done,
 ) {
+    begin_with_action(hwnd, scale, start, picture, set_drop_target_muted, post_deferred, None, done);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn begin_with_action(
+    hwnd: usize,
+    scale: f32,
+    start: DragOutStart,
+    picture: Option<DragImage>,
+    set_drop_target_muted: fn(bool),
+    post_deferred: impl FnOnce(Box<dyn FnOnce(bool)>) -> bool,
+    on_action: Option<OnDragAction>,
+    done: Done,
+) {
     // Refuse re-entrant drag loops while `DoDragDrop` is already on the stack.
     if DRAGGING.with(Cell::get) { return done(DragOutcome::Cancelled); }
     let id = NEXT_DRAG.fetch_add(1, Ordering::Relaxed);
-    let pending = Pending { hwnd, id, start, picture, done, scale, set_drop_target_muted };
+    let pending = Pending { hwnd, id, start, picture, on_action, done, scale, set_drop_target_muted };
     // One drag at a time: replace and cancel any earlier pending session.
     if let Some(old) = PENDING.with(|p| p.borrow_mut().replace(pending)) {
         (old.done)(DragOutcome::Cancelled);
@@ -154,7 +173,7 @@ pub fn begin(
 
 /// Runs the pending session to its end and reports how it ended.
 fn run(hwnd: usize, id: usize) {
-    let Some(p) = PENDING.with(|p| {
+    let Some(mut p) = PENDING.with(|p| {
         let mut slot = p.borrow_mut();
         slot.as_ref().is_some_and(|cur| cur.hwnd == hwnd && cur.id == id).then(|| slot.take()).flatten()
     }) else { return };
@@ -163,7 +182,7 @@ fn run(hwnd: usize, id: usize) {
         return;
     }
     let _guard = DragGuard;
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session(&p)))
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session(&mut p)))
         .ok()
         .flatten()
         .unwrap_or(DragOutcome::Cancelled);
@@ -172,7 +191,7 @@ fn run(hwnd: usize, id: usize) {
     }
 }
 
-fn session(p: &Pending) -> Option<DragOutcome> {
+fn session(p: &mut Pending) -> Option<DragOutcome> {
     let item = &p.start.item;
     // SAFETY: `_ole` ensures the UI thread is an OLE STA apartment before any COM/OLE call and
     // drops last (after `source`, `data`, and `helper`) so `OleUninitialize` runs after every
@@ -218,7 +237,7 @@ fn session(p: &Pending) -> Option<DragOutcome> {
         let within_app = item.drops_within_app();
         if !within_app { (p.set_drop_target_muted)(true); }
         let end = Arc::new(AtomicU8::new(SourceEnd::None as u8));
-        let source = DropSourceCom::create(Arc::clone(&end));
+        let source = DropSourceCom::create_with_action(Arc::clone(&end), p.on_action.take());
         let mut effect = DROPEFFECT_NONE;
         let result = HResult(DoDragDrop(data.as_raw(), source.as_raw(), effects(item), &mut effect));
         if !within_app { (p.set_drop_target_muted)(false); }
@@ -619,12 +638,21 @@ fn clean_win_paths(paths: &[std::path::PathBuf]) -> Vec<String> {
         .collect()
 }
 
+fn effect_to_operation(effect: DROPEFFECT) -> Option<DragOperation> {
+    if effect & DROPEFFECT_COPY != 0 { Some(DragOperation::Copy) }
+    else if effect & DROPEFFECT_MOVE != 0 { Some(DragOperation::Move) }
+    else if effect & DROPEFFECT_LINK != 0 { Some(DragOperation::Link) }
+    else { None }
+}
+
 /// Ends the drag when the left button comes up, cancels it on Escape; the system's cursors.
 #[repr(C)]
 struct DropSourceCom {
     vtbl: *const IDropSourceVtbl,
     refs: AtomicU32,
     end: Arc<AtomicU8>,
+    last_action: Cell<Option<DragOperation>>,
+    on_action: Option<OnDragAction>,
 }
 
 const _: () = {
@@ -650,11 +678,21 @@ impl DropSourceCom {
         GiveFeedback: Self::give_feedback,
     };
 
+    #[cfg(test)]
     fn create(end: Arc<AtomicU8>) -> ComPtr<IDropSource> {
+        Self::create_with_action(end, None)
+    }
+
+    fn create_with_action(
+        end: Arc<AtomicU8>,
+        on_action: Option<OnDragAction>,
+    ) -> ComPtr<IDropSource> {
         let raw = Box::into_raw(Box::new(Self {
             vtbl: &Self::VTBL,
             refs: AtomicU32::new(1),
             end,
+            last_action: Cell::new(None),
+            on_action,
         }))
         .cast::<c_void>();
         // SAFETY: `raw` is a non-null `DropSourceCom` with `IDropSourceVtbl` at offset 0 and refcount 1.
@@ -684,11 +722,21 @@ impl DropSourceCom {
         })
     }
 
-    unsafe extern "system" fn give_feedback(this: *mut c_void, _effect: DROPEFFECT) -> HResult {
+    unsafe extern "system" fn give_feedback(this: *mut c_void, effect: DROPEFFECT) -> HResult {
         if this.is_null() {
             return HResult::E_POINTER;
         }
-        HResult(DRAGDROP_S_USEDEFAULTCURSORS)
+        ffi_guard_hr(HResult(DRAGDROP_S_USEDEFAULTCURSORS), || {
+            // SAFETY: `this` is slot 0 of a live `DropSourceCom` called on the OLE STA UI thread.
+            let base = unsafe { &*base_from_slot::<Self, 0>(this) };
+            let next = effect_to_operation(effect);
+            if base.last_action.replace(next) != next
+                && let Some(cb) = &base.on_action
+            {
+                report_action(cb.as_ref(), next);
+            }
+            HResult(DRAGDROP_S_USEDEFAULTCURSORS)
+        })
     }
 }
 

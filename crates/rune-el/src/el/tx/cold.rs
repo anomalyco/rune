@@ -388,6 +388,8 @@ tx_cold_fields! {
             handoff_drag_out: Option<crate::DragItem>,
             /// `Tx::start_drag_out`: promote a held primary `on_drag` press to an OS `drag_out` session.
             start_drag_out: Option<crate::DragItem>,
+            /// `Tx::set_drag_image`: replace the picture of the active OS `drag_out` session.
+            set_drag_image: Option<crate::DragImage>,
         }
 
         custom {
