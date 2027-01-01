@@ -1,0 +1,1 @@
+- Add `PopupHost::simulate_drag_files`, `PopupHost::simulate_drag_files_leave`, and `PopupHost::simulate_drop_files` (on desktop targets) so headless tests can drive file drag-and-drop onto simulated popups, including shared-state popups opened with `PopupHost::open_shared` (#13987).
