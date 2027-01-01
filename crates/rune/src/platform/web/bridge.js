@@ -5637,6 +5637,7 @@ function syncScrollContent(el, sc, listTag = null) {
             const prev = wrap;
             wrap = document.createElement(wantTag);
             if (!listTag) wrap.setAttribute('role', 'none');
+            wrap._scrollSemantic = Boolean(listTag);
             wrap.setAttribute('data-rune-scroll-content', '');
             const listCss = listTag === 'ul' ? 'margin:0;padding:0;border:0;list-style:none;'
                 : listTag === 'ol' ? 'margin:0;padding:0;border:0;' : '';
@@ -5731,6 +5732,16 @@ function removeA11yNode(el) {
 
 function contentParent(el) {
     return el._scrollContent ?? el;
+}
+
+// Returns the element that carries semantic attributes (role, aria-label, id) for a mirror node:
+// scrollable `<ul>`/`<ol>` place semantics on `_scrollContent` inside a `role="none"` clip box,
+// whereas other scroll containers keep semantics on the outer element and wrap children in a
+// presentational `role="none"` `_scrollContent` div.
+function semanticMirrorEl(el) {
+    if (!el) return null;
+    const wrap = el._scrollContent;
+    return wrap && wrap._scrollSemantic ? wrap : el;
 }
 
 function a11yItemKey(tag, item) {
@@ -6003,7 +6014,7 @@ function applyA11yItem(h, el, item, tag, origin) {
     }
     const listTag = isScrollList(item) ? item.g : null;
     syncScrollContent(el, item.k === 'group' ? item.sc : null, listTag);
-    const semEl = listTag ? el._scrollContent : el;
+    const semEl = semanticMirrorEl(el);
     const semTag = listTag || tag;
     if (item.i) { semEl.id = item.i; delete semEl._autoFocusId; } else if (semEl._autoFocusId && h.focusMirrorEl === semEl) { semEl.id = semEl._autoFocusId; } else { delete semEl._autoFocusId; semEl.removeAttribute('id'); }
     if (listTag && el.getAttribute('id') !== null) el.removeAttribute('id');
@@ -6635,7 +6646,7 @@ function resolveMirrorFocusTarget(h, f, fieldOwns) {
     }
     const raw = h.a11yByPath.get(f.p);
     if (!raw || raw._a11yAction) return null;
-    const target = raw._scrollContent || raw;
+    const target = semanticMirrorEl(raw);
     return isVisibleInA11yMirror(h, target) ? target : null;
 }
 
@@ -6675,10 +6686,9 @@ function patchMirrorFocusRect(h, el, rect) {
 function resyncMirrorFocus(h) {
     if (!h.focusActive || !h.focusLastJson || !h.focusLastPath || h.focusOwner !== h.canvas) return;
     const current = h.focusMirrorEl;
-    const mapped = h.a11yByPath.get(h.focusLastPath);
+    const mapped = semanticMirrorEl(h.a11yByPath.get(h.focusLastPath));
     if (current) {
-        const stillSame = mapped === current || mapped?._scrollContent === current;
-        if (!stillSame || !isVisibleInA11yMirror(h, current)) {
+        if (mapped !== current || !isVisibleInA11yMirror(h, current)) {
             focusA11y(h, h.focusLastJson);
         } else if (current.id && h.canvas.getAttribute('aria-activedescendant') !== current.id) {
             h.canvas.setAttribute('aria-activedescendant', current.id);

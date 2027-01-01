@@ -19127,3 +19127,140 @@ test('NativeView data-rune-forwards-keys forwards unhandled non-composing keydow
         bridge.destroy(h);
     }
 });
+
+test('focusA11y targets outer semantic node for non-list scroll containers and _scrollContent for scrollable ul/ol (#13938)', () => {
+    const { h, canvas } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'div', p: '#0/dialog', r: [40, 20, 420, 320], o: 'dialog', t: 'Settings', mo: true, sc: [0, 24] },
+            { k: 'text', p: '#0/dialog/body', a: 0, r: [40, 20, 400, 20], t: 'Body' },
+            { k: 'group', g: 'section', p: '#0/details', r: [0, 360, 420, 180], o: 'region', t: 'Details', i: 'details-pane', sc: [0, 12] },
+            { k: 'group', g: 'ul', p: '#0/list', r: [0, 560, 240, 120], sc: [0, 16], t: 'Sections' },
+            { k: 'group', g: 'li', p: '#0/list/i0', a: 3, r: [0, 560, 240, 24] },
+            { k: 'group', g: 'ol', p: '#0/steps', r: [260, 560, 240, 120], sc: [0, 10], st: 2, t: 'Steps' },
+            { k: 'group', g: 'li', p: '#0/steps/i0', a: 5, r: [260, 560, 240, 24] },
+        ]));
+
+        // 1. Scrolling dialog: aria-activedescendant must point at the outer role="dialog" div,
+        // not its presentational role="none" _scrollContent wrapper.
+        const dialogOuter = h.a11yNodes.get('div:#0/dialog');
+        const dialogWrap = dialogOuter._scrollContent;
+        assert.ok(dialogWrap);
+        assert.equal(dialogWrap.getAttribute('role'), 'none');
+
+        bridge.focusA11y(h, JSON.stringify({
+            id: '10',
+            o: 'dialog',
+            t: 'Settings',
+            mo: true,
+            p: '#0/dialog',
+            r: [40, 20, 420, 320],
+        }));
+
+        const dialogActiveId = canvas.getAttribute('aria-activedescendant');
+        assert.ok(dialogActiveId);
+        assert.equal(dialogOuter.id, dialogActiveId);
+        assert.equal(dialogOuter.getAttribute('role'), 'dialog');
+        assert.equal(dialogOuter.getAttribute('aria-label'), 'Settings');
+        assert.equal(dialogWrap.getAttribute('id'), null);
+        assert.equal(h.focusMirrorEl, dialogOuter);
+
+        // Updating scroll offset keeps aria-activedescendant on the same outer dialog node.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'div', p: '#0/dialog', r: [40, 20, 420, 320], o: 'dialog', t: 'Settings', mo: true, sc: [0, 64] }],
+        }));
+        assert.equal(canvas.getAttribute('aria-activedescendant'), dialogActiveId);
+        assert.equal(dialogOuter.id, dialogActiveId);
+        assert.equal(h.focusMirrorEl, dialogOuter);
+
+        // Toggling scroll off and back on keeps focus on the outer dialog node without churn.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'div', p: '#0/dialog', r: [40, 20, 420, 320], o: 'dialog', t: 'Settings', mo: true }],
+        }));
+        assert.equal(dialogOuter._scrollContent, null);
+        assert.equal(canvas.getAttribute('aria-activedescendant'), dialogActiveId);
+        assert.equal(h.focusMirrorEl, dialogOuter);
+
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'div', p: '#0/dialog', r: [40, 20, 420, 320], o: 'dialog', t: 'Settings', mo: true, sc: [0, 18] }],
+        }));
+        assert.ok(dialogOuter._scrollContent);
+        assert.equal(canvas.getAttribute('aria-activedescendant'), dialogActiveId);
+        assert.equal(h.focusMirrorEl, dialogOuter);
+        assert.equal(dialogOuter._scrollContent.getAttribute('id'), null);
+
+        // 2. Scrolling non-div semantic container with an explicit id reuses that id on the outer element.
+        const detailsOuter = h.a11yNodes.get('section:#0/details');
+        bridge.focusA11y(h, JSON.stringify({
+            id: '11',
+            o: 'region',
+            t: 'Details',
+            p: '#0/details',
+            r: [0, 360, 420, 180],
+        }));
+        assert.equal(canvas.getAttribute('aria-activedescendant'), 'details-pane');
+        assert.equal(h.focusMirrorEl, detailsOuter);
+        assert.equal(detailsOuter._scrollContent.getAttribute('id'), null);
+
+        // 3. Scrolling ul/ol still point aria-activedescendant at the semantic _scrollContent list.
+        const listOuter = h.a11yNodes.get('ul:#0/list');
+        const listInner = listOuter._scrollContent;
+        assert.equal(listOuter.getAttribute('role'), 'none');
+        assert.equal(listInner.tagName, 'UL');
+
+        bridge.focusA11y(h, JSON.stringify({
+            id: '12',
+            o: 'list',
+            t: 'Sections',
+            p: '#0/list',
+            r: [0, 560, 240, 120],
+        }));
+        const listActiveId = canvas.getAttribute('aria-activedescendant');
+        assert.ok(listActiveId);
+        assert.equal(listInner.id, listActiveId);
+        assert.equal(listInner.getAttribute('aria-label'), 'Sections');
+        assert.equal(listOuter.getAttribute('id'), null);
+        assert.equal(h.focusMirrorEl, listInner);
+
+        // Toggling list scroll off and back on resyncs aria-activedescendant across div>ul <-> ul.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'ul', p: '#0/list', r: [0, 560, 240, 120], t: 'Sections' }],
+        }));
+        const plainUl = h.a11yNodes.get('ul:#0/list');
+        assert.equal(plainUl.tagName, 'UL');
+        assert.equal(h.focusMirrorEl, plainUl);
+        assert.equal(canvas.getAttribute('aria-activedescendant'), plainUl.id);
+
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'ul', p: '#0/list', r: [0, 560, 240, 120], sc: [0, 8], t: 'Sections' }],
+        }));
+        const resyncedOuter = h.a11yNodes.get('ul:#0/list');
+        assert.equal(resyncedOuter.tagName, 'DIV');
+        assert.equal(resyncedOuter._scrollContent.tagName, 'UL');
+        assert.equal(h.focusMirrorEl, resyncedOuter._scrollContent);
+        assert.equal(canvas.getAttribute('aria-activedescendant'), resyncedOuter._scrollContent.id);
+
+        // 4. Scrolling ol likewise targets its semantic <ol> _scrollContent.
+        const stepsOuter = h.a11yNodes.get('ol:#0/steps');
+        const stepsInner = stepsOuter._scrollContent;
+        bridge.focusA11y(h, JSON.stringify({
+            id: '13',
+            o: 'list',
+            t: 'Steps',
+            p: '#0/steps',
+            r: [260, 560, 240, 120],
+        }));
+        assert.equal(h.focusMirrorEl, stepsInner);
+        assert.equal(canvas.getAttribute('aria-activedescendant'), stepsInner.id);
+        assert.equal(stepsInner.tagName, 'OL');
+        assert.equal(stepsInner.getAttribute('start'), '2');
+        assert.equal(stepsOuter.getAttribute('id'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
