@@ -10,7 +10,7 @@ use std::time::Duration;
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub(crate) type OnRead = Box<dyn FnOnce(Result<(), String>) + Send>;
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 enum QueueState<T> {
     /// Worker is running and accepts queued items.
     Running {
@@ -25,7 +25,7 @@ enum QueueState<T> {
     Stopped,
 }
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 struct ReadShared<T> {
     state: Mutex<QueueState<T>>,
     condvar: Condvar,
@@ -33,7 +33,7 @@ struct ReadShared<T> {
 
 /// Marks a [`ReadWorker`] `Stopped` on every thread exit path (normal stop, lost device, or
 /// panic unwind) after its closure, device, and any queued items have been dropped.
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 struct ReadExitGuard<T>(Arc<ReadShared<T>>);
 
 impl<T> Drop for ReadExitGuard<T> {
@@ -89,14 +89,14 @@ impl<T> ReadStopProbe<T> {
 
 /// Background thread that processes queued GPU waits in FIFO order and stops and joins cleanly
 /// before its `rune_gpu::Device` is torn down.
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) struct ReadWorker<T: Send + 'static> {
     shared: Arc<ReadShared<T>>,
     thread: Option<JoinHandle<()>>,
     worker_tid: Option<ThreadId>,
 }
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl<T: Send + 'static> ReadWorker<T> {
     pub(crate) fn spawn(
         name: &str,
@@ -164,7 +164,7 @@ impl<T: Send + 'static> ReadWorker<T> {
     /// If the worker is already `Stopping` or `Stopped`, spawns a fresh worker via `respawn`,
     /// queues `item` onto it, and fences the retiring worker on drop. Returns `Err(item)` only if
     /// `respawn` fails or the fresh worker rejects `item`.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn send_or_respawn(
         &mut self,
         item: T,
@@ -202,7 +202,7 @@ impl<T: Send + 'static> ReadWorker<T> {
     /// marks an active worker to exit once its queue drains and detaches its `JoinHandle` so the
     /// OS/glibc can reap the thread and stack once it exits (returning `false`).
     /// `Self::stop` still fences on `QueueState::Stopped` via `worker_tid` before device teardown.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn retire_when_idle(&mut self) -> bool {
         let stop_now = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -288,7 +288,7 @@ impl<T: Send + 'static> Drop for ReadWorker<T> {
     }
 }
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl ReadWorker<(rune_gpu::SubmissionIndex, OnRead)> {
     /// Spawns a worker named `name` that waits on `device` for each queued submission (up to
     /// `timeout`) and calls its `OnRead` callback, exiting if the device is lost.
@@ -321,7 +321,7 @@ impl ReadWorker<(rune_gpu::SubmissionIndex, OnRead)> {
     }
 }
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn run_queue<T>(shared: &ReadShared<T>, run: &mut impl FnMut(T) -> ControlFlow<()>) {
     loop {
         let item = {

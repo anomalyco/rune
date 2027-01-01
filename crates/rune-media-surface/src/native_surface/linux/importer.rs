@@ -13,10 +13,8 @@ use crate::native_surface::dmabuf_format::{
 };
 use crate::native_surface::fence;
 use crate::native_surface::pipeline;
-use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 /// How many imported buffers an importer keeps per path, and how many of their bytes: a producer
 /// cycles a few buffers per stream.
@@ -25,8 +23,6 @@ const OPENED_BYTES: u64 = 512 << 20;
 /// Owned copy targets kept per active surface for copy-fallback formats: enough to avoid stalling
 /// against in-flight swapchain frames while capping VRAM well below `KEPT_BINDS`.
 const COPY_SLOTS: usize = 3;
-/// How long the importer waits for its copy to finish before it gives the frame up.
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct DirectOpened {
@@ -62,8 +58,8 @@ struct PendingCopy {
 }
 
 pub(crate) struct Importer {
-    reads: ReadWorker<(rune_gpu::SubmissionIndex, OnRead)>,
     device: rune_gpu::Device,
+    needs_poll: bool,
     queue_family_index: u32,
     external_queue_family: ExternalQueueFamily,
     has_external_semaphore_fd: bool,
@@ -87,7 +83,6 @@ impl Drop for Importer {
         self.pending_sources.clear();
         self.pending_batch.clear();
         acquire::destroy_semaphores(&self.device, std::mem::take(&mut self.pending_wait_sems));
-        self.stop();
     }
 }
 
@@ -104,11 +99,9 @@ impl Importer {
             ExternalQueueFamily::from_extension_support(device.has_queue_family_foreign());
         let has_external_semaphore_fd = device.has_external_semaphore_fd();
         let modifiers = vulkan::query_device_modifiers(device);
-        let reads = ReadWorker::spawn_device("rune-dmabuf-read", device.clone(), READ_TIMEOUT)
-            .map_err(|e| format!("start the dmabuf read thread: {e}"))?;
         Ok(Self {
-            reads,
             device: device.clone(),
+            needs_poll: false,
             queue_family_index,
             external_queue_family,
             has_external_semaphore_fd,
@@ -129,25 +122,22 @@ impl Importer {
 
     #[allow(dead_code)]
     pub(crate) fn is_idle(&self) -> bool {
-        self.reads.is_idle()
+        !self.needs_poll
             && self.pending_copy.is_none()
             && self.pending_batch.is_empty()
             && self.pending_wait_sems.is_empty()
     }
 
     pub(crate) fn retire_when_idle(&mut self) -> bool {
-        if self.pending_copy.is_none()
+        !self.needs_poll
+            && self.pending_copy.is_none()
             && self.pending_batch.is_empty()
             && self.pending_wait_sems.is_empty()
-        {
-            self.reads.retire_when_idle()
-        } else {
-            false
-        }
     }
 
-    pub(crate) fn stop(&mut self) {
-        self.reads.stop();
+    /// Returns and clears whether a submitted copy needs completion polling.
+    pub(crate) fn take_needs_poll(&mut self) -> bool {
+        std::mem::take(&mut self.needs_poll)
     }
 
     pub(crate) fn flush_batch(&mut self, queue: &rune_gpu::Queue) {
@@ -169,7 +159,6 @@ impl Importer {
             self.queue_family_index,
             &self.unique_images,
         );
-        let copy = encoder.finish();
         let release_cb = vulkan::encode_barrier_cb(
             &self.device,
             TransferPhase::Release,
@@ -178,9 +167,6 @@ impl Importer {
             self.queue_family_index,
             &self.unique_images,
         );
-        acquire::stage_wait_semaphores(queue, &wait_sems);
-        let submission = queue.submit([acquire_cb, Some(copy), release_cb].into_iter().flatten());
-        self.pending_sources.clear();
         let mut callbacks = Vec::with_capacity(self.pending_batch.len());
         for item in self.pending_batch.drain(..) {
             crate::native_surface::lock::lock(&item.state.copies)
@@ -189,14 +175,15 @@ impl Importer {
                 callbacks.push(f);
             }
         }
-        acquire::finish_wait_semaphores(
-            &mut self.reads,
-            &self.device,
-            READ_TIMEOUT,
-            submission,
-            wait_sems,
-            callbacks,
-        );
+        acquire::stage_wait_semaphores(queue, &wait_sems);
+        let attached =
+            acquire::attach_copy_completion(&encoder, &self.device, wait_sems, callbacks);
+        let copy = encoder.finish();
+        queue.submit([acquire_cb, Some(copy), release_cb].into_iter().flatten());
+        self.pending_sources.clear();
+        if attached {
+            self.needs_poll = true;
+        }
     }
 
     pub(super) fn import(

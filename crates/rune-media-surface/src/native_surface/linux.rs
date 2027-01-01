@@ -386,8 +386,12 @@ impl Dmabuf {
     /// inspect [`FrameTiming::completed_at`] (a completed draw alone does not make a
     /// direct-sampled buffer safe to overwrite while it remains retained).
     ///
-    /// Import or copy-wait failures deliver `f(Err(reason))` once (unless another device already
-    /// owns a live direct-sampled import). Frames dropped without ever being submitted for
+    /// Copy-fallback callbacks are held on the GPU submission until the copy finishes or the
+    /// device is lost; they never time out or fire early when the importer is dropped while GPU
+    /// work is still in flight. Import failures and copy submissions rejected before GPU execution
+    /// deliver `f(Err(reason))` once (unless another device already owns a live direct-sampled
+    /// import). Whenever `f` runs (whether `Ok(())` or `Err(reason)`), the GPU will no longer read
+    /// the buffer and it is safe to reuse. Frames dropped without ever being submitted for
     /// sampling or copy drop `f` without running it (replacing or clearing a frame on the surface
     /// does not guarantee it is never read, because the importer retains pending imports
     /// independently of the surface). Wrap the frame in [`GpuFrame`] and attach
