@@ -1,0 +1,1 @@
+- Add `PopupHost::set_clock`, `PopupHost::popup_accessibility_json` (under `json`), and public `PopupHost::use_memory_clipboard` (previously gated behind `test-hooks`) for deterministic headless popup tests, and automatically sync a simulated `App::popup_host`'s clock and in-memory clipboard from its parent `Runtime` unless explicitly overridden (#13918).

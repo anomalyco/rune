@@ -360,6 +360,18 @@ impl PopupHost {
         any_mutated
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sync_parent_headless_env(
+        &mut self,
+        parent_clock: f64,
+        parent_clipboard: Option<&crate::clipboard::MemoryClipboard>,
+    ) {
+        if self.is_simulated() {
+            self.clock.sync_parent_clock(parent_clock);
+        }
+        self.sync_parent_memory_clipboard(parent_clipboard);
+    }
+
     pub(super) fn shared_popup_a11y_focused(&self, id: PopupId, os_focused: bool) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {

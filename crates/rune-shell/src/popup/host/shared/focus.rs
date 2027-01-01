@@ -567,6 +567,10 @@ fn handle_sync<S: 'static>(
     req: SharedPopupSyncReq,
     tx: &mut Tx,
 ) -> SharedPopupOutcome {
+    get_host(state).sync_parent_headless_env(
+        req.parent_clock,
+        req.parent_memory_clipboard.as_ref(),
+    );
     if get_host(state).shared.is_none() {
         let _ = get_host(state).schedule_retry_wake(tx);
         return SharedPopupOutcome::default();

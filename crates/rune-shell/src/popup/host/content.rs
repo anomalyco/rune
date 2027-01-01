@@ -430,9 +430,11 @@ impl PopupContent {
         self.clipboard.connect(wake);
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn use_memory_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        #[cfg(any(not(target_arch = "wasm32"), test, feature = "test-hooks"))]
         self.clipboard.use_memory(clipboard);
+        #[cfg(all(target_arch = "wasm32", not(any(test, feature = "test-hooks"))))]
+        self.inner.core_mut().use_clipboard(clipboard);
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

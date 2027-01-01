@@ -193,3 +193,203 @@ fn headless_runtime_auto_activates_simulated_popup_host() {
     assert_eq!((frame.width, frame.height), (200, 100));
     assert!(frame.rgba[1] > 150 && frame.rgba[0] < 30 && frame.rgba[3] == 255);
 }
+
+#[test]
+fn simulated_host_supports_explicit_clock_clipboard_and_accessibility_json() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    struct State {
+        clicks: Rc<RefCell<Vec<u32>>>,
+        read: Rc<RefCell<Option<String>>>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full()
+            .h_full()
+            .child(
+                el().key("click")
+                    .role("button")
+                    .label("Click me")
+                    .size(80.0, 30.0)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.clicks.borrow_mut().push(tx.press_clicks());
+                    }),
+            )
+            .child(
+                el().key("copy")
+                    .role("button")
+                    .label("Copy")
+                    .absolute(0.0, 36.0)
+                    .size(80.0, 30.0)
+                    .on_press(|_: &mut State, tx: &mut Tx| tx.copy("from-popup")),
+            )
+            .child(
+                el().key("read")
+                    .role("button")
+                    .label("Read")
+                    .absolute(0.0, 72.0)
+                    .size(80.0, 30.0)
+                    .on_press(|_: &mut State, tx: &mut Tx| {
+                        tx.read_clipboard(|s: &mut State, c, _| {
+                            *s.read.borrow_mut() = Some(c.text().to_string());
+                        });
+                    }),
+            )
+    }
+
+    let mut host = PopupHost::simulated((400.0, 300.0));
+    let clock = Rc::new(Cell::new(crate::time::now()));
+    host.set_clock(Rc::clone(&clock));
+    let clipboard = crate::clipboard::memory();
+    host.use_memory_clipboard(&clipboard);
+
+    let clicks: Rc<RefCell<Vec<u32>>> = Rc::default();
+    let read: Rc<RefCell<Option<String>>> = Rc::default();
+    let (c, r) = (Rc::clone(&clicks), Rc::clone(&read));
+    let spec = PopupSpec::new(PopupPlacement::at_point(20.0, 20.0, (180.0, 120.0)));
+    let handle = host
+        .open_stateful(&spec, move |_| State { clicks: c, read: r }, view)
+        .into_handle()
+        .expect("open stateful simulated popup");
+    let id = handle.id();
+    let _ = host.poll_events();
+
+    // Pinned clock controls multi-click timing.
+    host.simulate_click_key(id, "click").expect("click 1");
+    clock.set(clock.get() + Duration::from_secs(2));
+    host.simulate_click_key(id, "click").expect("click 2");
+    clock.set(clock.get() + Duration::from_millis(100));
+    host.simulate_click_key(id, "click").expect("click 3");
+    assert_eq!(*clicks.borrow(), vec![1, 1, 2]);
+
+    // Shared in-memory clipboard handles both copy and read.
+    host.simulate_click_key(id, "copy").expect("copy");
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("from-popup"));
+    clipboard.set_text("from-test");
+    host.simulate_click_key(id, "read").expect("read");
+    let _ = host.poll_events();
+    assert_eq!(read.borrow().as_deref(), Some("from-test"));
+
+    // Accessibility JSON exposes the popup's own elements and returns None once dismissed.
+    let tree = host.popup_accessibility_json(id).expect("open popup a11y json");
+    let json = tree.to_string();
+    assert!(json.contains("Click me"), "expected popup button in a11y json: {json}");
+    host.dismiss(id, PopupDismissReason::Programmatic);
+    assert!(host.popup_accessibility_json(id).is_none());
+}
+
+#[test]
+fn headless_runtime_shares_clock_and_clipboard_with_app_popup_host() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+        popup: Option<super::super::PopupId>,
+        clicks: Vec<u32>,
+        read: Option<String>,
+    }
+
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full()
+            .h_full()
+            .child(
+                el().key("click-popup")
+                    .role("button")
+                    .label("click-popup")
+                    .size(80.0, 30.0)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.clicks.push(tx.press_clicks())),
+            )
+            .child(
+                el().key("copy-popup")
+                    .role("button")
+                    .label("copy-popup")
+                    .absolute(0.0, 40.0)
+                    .size(80.0, 30.0)
+                    .on_press(|_: &mut State, tx: &mut Tx| tx.copy("copy-popup")),
+            )
+            .child(
+                el().key("read-popup")
+                    .role("button")
+                    .label("read-popup")
+                    .absolute(0.0, 80.0)
+                    .size(80.0, 30.0)
+                    .on_press(|_: &mut State, tx: &mut Tx| {
+                        tx.read_clipboard(|s: &mut State, c, _| {
+                            s.read = Some(c.text().to_string());
+                        });
+                    }),
+            )
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full()
+    }
+
+    let app = App::new(AppSpec::new("popup-headless-env", (400.0, 300.0), State::default, view))
+        .popup_host(|s| &mut s.host);
+    let mut rt = app.headless_runtime((400.0, 300.0), Env::default());
+    let clipboard = crate::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, _| {
+        let spec = PopupSpec::new(PopupPlacement::at_point(150.0, 50.0, (200.0, 120.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec, popup_view) {
+            s.popup = Some(h.id());
+        }
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let id = rt.state.popup.expect("shared popup opened");
+
+    // Two clicks separated by rt.frame(2.0) inherit the headless runtime's clock.
+    for _ in 0..2 {
+        rt.state.host.simulate_click_key(id, "click-popup").expect("click-popup");
+        rt.frame(2.0);
+    }
+    assert_eq!(std::mem::take(&mut rt.state.clicks), vec![1, 1]);
+
+    // Copy and read in the shared popup automatically use rt.use_clipboard's store.
+    rt.state.host.simulate_click_key(id, "copy-popup").expect("copy-popup");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("copy-popup"));
+
+    clipboard.set_text("from the test");
+    rt.state.host.simulate_click_key(id, "read-popup").expect("read-popup");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.read.take().as_deref(), Some("from the test"));
+
+    // Popup accessibility tree is readable directly from PopupHost.
+    let a11y = rt.state.host.popup_accessibility_json(id).expect("shared popup a11y json");
+    assert!(a11y.to_string().contains("click-popup"));
+
+    // Explicit host overrides are preserved across subsequent parent-runtime syncs.
+    let custom_clock = Rc::new(Cell::new(crate::time::now()));
+    let custom_clipboard = crate::clipboard::memory();
+    rt.state.host.set_clock(Rc::clone(&custom_clock));
+    rt.state.host.use_memory_clipboard(&custom_clipboard);
+    rt.state.host.simulate_click_key(id, "copy-popup").expect("copy to custom");
+    rt.frame(2.0);
+    assert_eq!(custom_clipboard.text().as_deref().map(String::as_str), Some("copy-popup"));
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("from the test"));
+
+    // With custom_clock frozen across rt.frame(2.0), a second click stays a double click.
+    rt.state.host.simulate_click_key(id, "click-popup").expect("pinned click 1");
+    rt.frame(2.0);
+    custom_clock.set(custom_clock.get() + Duration::from_millis(50));
+    rt.state.host.simulate_click_key(id, "click-popup").expect("pinned click 2");
+    rt.frame(2.0);
+    assert_eq!(rt.state.clicks.last().copied(), Some(2));
+}

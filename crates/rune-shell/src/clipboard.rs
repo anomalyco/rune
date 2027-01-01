@@ -362,7 +362,7 @@ pub fn keep_alive() -> Option<Duration> {
     /// Monotonic web clipboard write generation for superseding pending async image encodes.
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub latest_write: std::rc::Rc<std::cell::Cell<u64>>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(not(target_arch = "wasm32"), test, feature = "test-hooks"))]
     #[doc(hidden)] pub memory: Option<MemoryClipboard>,
 }
 
@@ -373,7 +373,6 @@ impl Default for Client {
             Self {
                 inner: std::cell::OnceCell::new(),
                 wake: None,
-                #[cfg(any(test, feature = "test-hooks"))]
                 memory: None,
             }
         }
@@ -431,7 +430,7 @@ impl Client {
 
     /// Routes this client's flushes and reads to `clipboard` instead of the OS worker, without
     /// attaching it to the runtime (so `latch_requests` leaves requests queued until `flush_core`).
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(not(target_arch = "wasm32"), test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn use_memory(&mut self, clipboard: &MemoryClipboard) {
         register_clipboard();
         self.memory = Some(clipboard.clone());
@@ -491,7 +490,6 @@ impl Client {
         if rt.has_memory_clipboard() {
             return flush_memory_impl(rt);
         }
-        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(m) = &self.memory {
             return flush_to_memory(rt, m);
         }
