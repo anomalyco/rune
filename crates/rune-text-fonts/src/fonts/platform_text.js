@@ -79,9 +79,14 @@ export function measurePrefixes(font, text, rtl, lang, ends, scale = 1) {
 // grapheme slices scaled to the exact whole-word width) to avoid O(n^2) `measureText` work.
 const LONG_WORD_PREFIX_LIMIT = 64;
 
-// Batched prefix measurements across all words/spaces of one run in a single JS call, in device px.
-// `spans` holds triples `[startUtf16, endUtf16, prefixCount]`; `ends` holds the UTF-16 prefix
-// lengths relative to each span's `startUtf16`.
+// Left-to-right Latin (plus printable ASCII, combining diacritics, and common typographic
+// punctuation) where pair kerning between glyph `i - 1` and glyph `i` belongs on glyph `i - 1`'s
+// advance rather than shrinking glyph `i`.
+const LTR_LATIN_RE = /^[\u0020-\u007E\u00A0-\u024F\u0300-\u036F\u1E00-\u1EFF\u2010-\u2027]+$/;
+
+// Batched boundary measurements across all words/spaces of one run in a single JS call, in device
+// px. `spans` holds triples `[startUtf16, endUtf16, prefixCount]`; `ends` holds the UTF-16
+// boundary offsets relative to each span's `startUtf16`.
 export function measureRun(font, text, rtl, lang, spans, ends, scale = 1) {
     const out = new Float64Array(ends.length);
     const pxScale = normalizeScale(scale);
@@ -93,6 +98,24 @@ export function measureRun(font, text, rtl, lang, spans, ends, scale = 1) {
         const count = Math.min(spans[s + 2], ends.length - outIdx);
         if (count <= 0) continue;
         if (count <= LONG_WORD_PREFIX_LIMIT) {
+            if (!rtl && count > 1) {
+                const wordLen = ends[outIdx + count - 1];
+                const word = text.slice(start, start + wordLen);
+                if (LTR_LATIN_RE.test(word)) {
+                    // Use `width(word) - width(suffix)` so pair kerning (e.g. "To", "Tu", "AV")
+                    // adjusts the left glyph's advance instead of pulling the following glyph into
+                    // the right glyph, in the same `count` `measureText` calls.
+                    const full = c.measureText(word).width;
+                    for (let k = 0; k < count - 1; k++) {
+                        const end = ends[outIdx + k];
+                        const pos = end >= wordLen ? full : full - c.measureText(word.slice(end)).width;
+                        out[outIdx + k] = pos * pxScale;
+                    }
+                    out[outIdx + count - 1] = full * pxScale;
+                    outIdx += count;
+                    continue;
+                }
+            }
             for (let k = 0; k < count; k++, outIdx++) {
                 out[outIdx] = c.measureText(text.slice(start, start + ends[outIdx])).width * pxScale;
             }
