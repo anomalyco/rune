@@ -131,9 +131,19 @@ impl RuntimeCore {
         let Some(i) = self.live_named(None, key) else {
             return self.find_link(key).or_else(|| self.find_highlight(key)).ok_or_else(|| no_element_err(key));
         };
-        let Some(r) = self.paint.drawn.get(i).copied().map(|d| self.offset_xywh_for_presented(i, d)) else { return Err(no_element_err(key)) };
+        match self.node_shown_point(i) {
+            None => Err(no_element_err(key)),
+            Some(Ok(pt)) => Ok(pt),
+            Some(Err((r, within))) => Err(not_shown_err(key, r, within)),
+        }
+    }
+
+    /// Visible centre of node `i` in view points, `None` when it has no drawn box yet, or
+    /// `Some(Err((rect, within)))` when clipped completely outside its ancestors and viewport.
+    #[doc(hidden)] pub fn node_shown_point(&self, i: usize) -> Option<Result<(f32, f32), ([f32; 4], [f32; 4])>> {
+        let r = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied()?);
         if self.paint.inh_scratch.get(i).is_some_and(|h| self.paint.inh_mod_of(h).turn != 0) {
-            return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
+            return Some(Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)));
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
         let clip = self.presented_clip_for(i, self.tree.node(i).parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / self.env.scale), false);
@@ -143,10 +153,9 @@ impl RuntimeCore {
         let across = shown[2] > shown[0] || (r[2] == 0.0 && shown[2] >= shown[0]);
         let down = shown[3] > shown[1] || (r[3] == 0.0 && shown[3] >= shown[1]);
         if across && down {
-            return Ok(((shown[0] + shown[2]) * 0.5, (shown[1] + shown[3]) * 0.5));
+            return Some(Ok(((shown[0] + shown[2]) * 0.5, (shown[1] + shown[3]) * 0.5)));
         }
-        let within = intersect(clip, window);
-        Err(not_shown_err(key, r, within))
+        Some(Err((r, intersect(clip, window))))
     }
 
     /// Visible click point in view points for [`Runtime::try_click`]: the centre of the part of

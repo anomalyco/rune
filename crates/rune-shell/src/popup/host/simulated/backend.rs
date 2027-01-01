@@ -39,6 +39,7 @@ struct SimPopup {
     parent_popup: Option<PopupId>,
     root_rect: PopupAnchorRect,
     shadow_insets: f32,
+    passive: bool,
 }
 
 fn sanitize_bounds(bounds: PopupAnchorRect) -> PopupAnchorRect {
@@ -146,6 +147,56 @@ impl SimulatedBackend {
         self.events.push_back(event);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ingest_headless_inputs(&mut self) {
+        use rune_host::app::headless_run::{HeadlessPopupInput, take_headless_popup_inputs};
+        for input in take_headless_popup_inputs(self.host_id) {
+            match input {
+                HeadlessPopupInput::PointerMove { popup_id, x, y } => {
+                    let id = PopupId::from_raw(popup_id);
+                    if self.popups.contains_key(&id) {
+                        self.events.push_back(BackendEvent::PointerMotion { id, x, y });
+                    }
+                }
+                HeadlessPopupInput::PointerLeave { popup_id } => {
+                    let id = PopupId::from_raw(popup_id);
+                    if self.popups.contains_key(&id) {
+                        self.events.push_back(BackendEvent::PointerLeave { id });
+                    }
+                }
+                HeadlessPopupInput::PointerButton { popup_id, x, y, button, pressed } => {
+                    let id = PopupId::from_raw(popup_id);
+                    if self.popups.contains_key(&id) {
+                        let serial = if pressed {
+                            self.alloc_input_serial(PopupInputKind::Pointer)
+                        } else {
+                            self.last_input_serial.1
+                        };
+                        self.events.push_back(BackendEvent::PointerButton {
+                            id,
+                            seat: SIM_SEAT,
+                            serial,
+                            button,
+                            pressed,
+                            x,
+                            y,
+                        });
+                    }
+                }
+                HeadlessPopupInput::PointerWheel { popup_id, x, y, wheel } => {
+                    let id = PopupId::from_raw(popup_id);
+                    if self.popups.contains_key(&id) {
+                        self.events.push_back(BackendEvent::PointerWheel { id, x, y, wheel });
+                    }
+                }
+                HeadlessPopupInput::OutsidePointerPress => {
+                    let _ = self.alloc_input_serial(PopupInputKind::Pointer);
+                    self.events.push_back(BackendEvent::OutsidePointerPress);
+                }
+            }
+        }
+    }
+
     fn publish_snapshot(
         &mut self,
         id: PopupId,
@@ -163,25 +214,37 @@ impl SimulatedBackend {
             local_rect.width(),
             local_rect.height(),
         );
-        let shadow_insets = match self.popups.get_mut(&id) {
+        let (shadow_insets, passive) = match self.popups.get_mut(&id) {
             Some(entry) => {
                 entry.root_rect = root_rect;
-                entry.shadow_insets
+                (entry.shadow_insets, entry.passive)
             }
             None => return,
         };
         #[cfg(target_arch = "wasm32")]
-        let _ = (scale_factor, rt, shadow_insets);
+        let _ = (scale_factor, rt, shadow_insets, passive);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if !rune_host::app::headless_run::headless_popup_capture_enabled() {
+            let bridge = rune_host::app::headless_run::headless_popup_bridge_active();
+            let capture = rune_host::app::headless_run::headless_popup_capture_enabled();
+            if !bridge && !capture {
                 return;
             }
             let Some(rt) = rt else {
                 return;
             };
             let surface_rect = expand_surface_rect(root_rect, shadow_insets);
-            if let Ok(frame) = paint_popup_core_rgba8(rt, surface_rect, scale_factor) {
+            if bridge {
+                rune_host::app::headless_run::publish_headless_popup_surface(
+                    self.host_id,
+                    id.raw(),
+                    root_rect.to_array(),
+                    surface_rect.to_array(),
+                    passive,
+                    rt,
+                );
+            }
+            if capture && let Ok(frame) = paint_popup_core_rgba8(rt, surface_rect, scale_factor) {
                 rune_host::app::headless_run::upsert_headless_popup_snapshot(
                     rune_host::app::headless_run::HeadlessPopupSnapshot {
                         host_id: self.host_id,
@@ -245,6 +308,7 @@ impl PopupBackend for SimulatedBackend {
                 parent_popup: req.parent_popup,
                 root_rect,
                 shadow_insets: sanitize_shadow_insets(req.shadow_insets),
+                passive: req.passive,
             },
         );
         let serial = self.alloc_configure_serial();
@@ -340,6 +404,8 @@ impl PopupBackend for SimulatedBackend {
     }
 
     fn drain_events(&mut self) -> Vec<BackendEvent> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ingest_headless_inputs();
         self.events.drain(..).collect()
     }
 

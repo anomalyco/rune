@@ -756,6 +756,7 @@ impl WindowPool {
         z,
         active: None,
         pointer_captured: None,
+        popup_pointer: Default::default(),
         capture: None,
         target_key: None,
         scale,

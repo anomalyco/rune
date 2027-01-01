@@ -36,7 +36,31 @@ fn outline_json(o: &crate::el::Outline) -> Value {
     })
 }
 
-#[doc(hidden)] pub fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> Value {
+/// Serializes a simulated popup's retained elements translated into root parent-window logical
+/// points for headless `--tree` output.
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[doc(hidden)] pub fn popup_elements_json(
+    rt: &crate::runtime::RuntimeCore,
+    origin: (f32, f32),
+    zoom: f32,
+) -> Vec<Value> {
+    elements_json_core(rt, origin, zoom)
+}
+
+fn elements_json_core(
+    rt: &crate::runtime::RuntimeCore,
+    (ox, oy): (f32, f32),
+    zoom: f32,
+) -> Vec<Value> {
+    let identity = ox == 0.0 && oy == 0.0 && zoom == 1.0;
+    let map_rect = |r: [f32; 4]| {
+        if identity {
+            r
+        } else {
+            [ox + r[0] * zoom, oy + r[1] * zoom, r[2] * zoom, r[3] * zoom]
+        }
+    };
+    let map_y = |y: f32| if identity { y } else { oy + y * zoom };
     #[cfg(feature = "media")]
     let videos = rt.videos();
     let shadows = rt.presented_shadows_by_path();
@@ -46,15 +70,14 @@ fn outline_json(o: &crate::el::Outline) -> Value {
     // The pointer's shape (`Runtime::cursor`) and the element it is read from.
     let cursor = rt.cursor().css_name();
     let cursor_path = rt.cursor_path();
-    let els: Vec<Value> = rt
-        .elements()
+    rt.elements()
         .iter()
         .map(|e| {
             let secure = rt.element_is_secure(&e.path);
             let mut v = json!({
                 "path": &e.path,
                 "role": e.role,
-                "rect": e.rect.map(r2),
+                "rect": map_rect(e.rect).map(r2),
                 "opacity": (e.opacity * 1000.0).round() / 1000.0,
                 "layerOpacity": r3(e.layer_opacity),
                 "scale": (e.scale * 10000.0).round() / 10000.0,
@@ -138,16 +161,16 @@ fn outline_json(o: &crate::el::Outline) -> Value {
                 v["textSize"] = sz.map(r2).to_vec().into();
             }
             if let Some(&b) = baselines.get(&e.path) && !secure {
-                v["baseline"] = r2(e.rect[1] + b * e.scale).into();
+                v["baseline"] = r2(map_y(e.rect[1] + b * e.scale)).into();
             }
             if let Some(&ib) = ink_bounds.get(&e.path) && !secure {
                 let k = e.scale;
-                v["inkBounds"] = [
+                v["inkBounds"] = map_rect([
                     e.rect[0] + ib[0] * k,
                     e.rect[1] + ib[1] * k,
                     ib[2] * k,
                     ib[3] * k,
-                ]
+                ])
                 .map(r2)
                 .to_vec()
                 .into();
@@ -162,7 +185,7 @@ fn outline_json(o: &crate::el::Outline) -> Value {
                 v["clips"] = true.into();
             }
             if e.rect.iter().zip(e.target.iter()).any(|(a, b)| (a - b).abs() > 0.01) {
-                v["target"] = e.target.map(r2).to_vec().into();
+                v["target"] = map_rect(e.target).map(r2).to_vec().into();
             }
             if e.moving {
                 v["moving"] = true.into();
@@ -192,7 +215,7 @@ fn outline_json(o: &crate::el::Outline) -> Value {
                 v["shadows"] = sh.iter().map(shadow_json).collect::<Vec<_>>().into();
             }
             if let Some(c) = e.caret && !secure {
-                v["caret"] = c.map(r2).to_vec().into();
+                v["caret"] = map_rect(c).map(r2).to_vec().into();
             }
             if let Some(r) = e.edit_range && !secure {
                 v["selection"] = r.to_vec().into();
@@ -208,7 +231,12 @@ fn outline_json(o: &crate::el::Outline) -> Value {
             }
             v
         })
-        .collect();
+        .collect()
+}
+
+#[doc(hidden)] pub fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> Value {
+    let cursor = rt.cursor().css_name();
+    let els = elements_json_core(rt, (0.0, 0.0), 1.0);
     let mut warnings: Vec<String> = rt.key_warnings().map(<[String]>::to_vec).unwrap_or_default();
     warnings.extend(rt.overflow_warnings().into_iter().map(|w| w.message));
     let mut tree = json!({
@@ -243,6 +271,25 @@ fn outline_json(o: &crate::el::Outline) -> Value {
         tree["text_scale"] = ((f64::from(rt.system_text_scale()) * 10000.0).round() / 10000.0).into();
     }
     if let Some(menu) = rt.popup_json() { tree["popupMenu"] = menu; }
+    #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+    {
+        let popups = rune_host::app::headless_run::headless_popup_trees();
+        if !popups.is_empty() {
+            tree["popups"] = popups
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "id": p.popup_id,
+                        "host": p.host_id,
+                        "rect": p.root_rect.map(r2),
+                        "passive": p.passive,
+                        "elements": p.elements,
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into();
+        }
+    }
     if let Some(dialog) = rt.file_dialog_json() { tree["fileDialog"] = dialog; }
     if let Some(share) = rt.share_json() { tree["share"] = share; }
     if let Some(up) = rt.user_presence_json() { tree["userPresence"] = up; }

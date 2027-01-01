@@ -46,6 +46,7 @@ impl WindowPool {
             z,
             active,
             pointer_captured: None,
+            popup_pointer: popup::PopupPointerState::default(),
             capture,
             target_key,
             scale,
