@@ -682,3 +682,187 @@ fn popup_host_inherits_and_syncs_trackpad_scroll_multiplier() {
         1.0
     );
 }
+
+#[test]
+fn simulated_shared_popup_a11y_audit_matches_window_and_honors_options() {
+    use crate::{A11yAuditOptions, A11yAuditRule, col};
+
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+        popup: Option<super::super::PopupId>,
+    }
+
+    fn audited_tree(place: &str) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .fill(Color::WHITE)
+            .child(
+                el().key(format!("{place} unnamed"))
+                    .role("button")
+                    .w(30.0)
+                    .h(30.0)
+                    .on_press(|_: &mut State, _: &mut Tx| {}),
+            )
+            .child(el().key(format!("{place} image")).role("image").w(30.0).h(30.0))
+            .child(
+                el().key(format!("{place} label"))
+                    .role("button")
+                    .label("Close")
+                    .w(60.0)
+                    .h(30.0)
+                    .on_press(|_: &mut State, _: &mut Tx| {})
+                    .child(text("Save").color(Color::BLACK)),
+            )
+            .child(
+                text("Muted")
+                    .key(format!("{place} low-contrast"))
+                    .color(Color::srgb(0xE0E0E0)),
+            )
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        audited_tree("window")
+    }
+
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        audited_tree("popup")
+    }
+
+    fn settle(rt: &mut crate::Runtime<State>) {
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    let app = App::new(AppSpec::new("popup-a11y-audit", (400.0, 300.0), State::default, view))
+        .popup_host(|s| &mut s.host);
+    let mut rt = app.headless_runtime((400.0, 300.0), Env::default());
+    rt.state
+        .host
+        .bind_simulated(PopupAnchorRect::new(0.0, 0.0, 400.0, 300.0));
+    settle(&mut rt);
+
+    rt.update(|s, _| {
+        let spec = PopupSpec::new(PopupPlacement::at_point(150.0, 50.0, (200.0, 140.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec, popup_view) {
+            s.popup = Some(h.id());
+        }
+    });
+    settle(&mut rt);
+    let id = rt.state.popup.expect("shared popup opened");
+
+    let window_issues = rt.a11y_audit();
+    let popup_issues = rt
+        .state
+        .host
+        .popup_a11y_audit(id)
+        .expect("open shared popup audit");
+
+    let summary = |issues: &[crate::A11yIssue]| -> Vec<(Option<String>, A11yAuditRule)> {
+        issues.iter().map(|i| (i.key.clone(), i.rule)).collect()
+    };
+    assert_eq!(
+        summary(&window_issues),
+        vec![
+            (Some("window unnamed".into()), A11yAuditRule::UnnamedControl),
+            (Some("window image".into()), A11yAuditRule::UnnamedImage),
+            (Some("window label".into()), A11yAuditRule::LabelInNameMismatch),
+        ]
+    );
+    assert_eq!(
+        summary(&popup_issues),
+        vec![
+            (Some("popup unnamed".into()), A11yAuditRule::UnnamedControl),
+            (Some("popup image".into()), A11yAuditRule::UnnamedImage),
+            (Some("popup label".into()), A11yAuditRule::LabelInNameMismatch),
+        ]
+    );
+    let mismatch = popup_issues
+        .iter()
+        .find(|i| i.rule == A11yAuditRule::LabelInNameMismatch)
+        .expect("label-in-name-mismatch issue");
+    assert!(
+        mismatch.detail.contains("Close") && mismatch.detail.contains("Save"),
+        "expected visible text and label in detail, got: {}",
+        mismatch.detail
+    );
+
+    // Explicit options filter keys, disable rules, and enable opt-in contrast checks.
+    let opts = A11yAuditOptions::new()
+        .allow_key("popup unnamed")
+        .disable(A11yAuditRule::UnnamedImage)
+        .with_contrast(true);
+    let filtered = rt
+        .state
+        .host
+        .popup_a11y_audit_with(id, &opts)
+        .expect("open shared popup audit_with");
+    assert_eq!(
+        summary(&filtered),
+        vec![
+            (Some("popup label".into()), A11yAuditRule::LabelInNameMismatch),
+            (Some("popup low-contrast".into()), A11yAuditRule::LowTextContrast),
+        ]
+    );
+
+    // Dismissing the popup makes both audit calls return None instead of silently empty.
+    rt.state.host.dismiss(id, PopupDismissReason::Programmatic);
+    assert!(rt.state.host.popup_a11y_audit(id).is_none());
+    assert!(rt.state.host.popup_a11y_audit_with(id, &opts).is_none());
+}
+
+#[test]
+fn simulated_standalone_popup_a11y_audit_handles_contentless_clean_and_stateful_popups() {
+    use crate::{A11yAuditOptions, A11yAuditRule};
+
+    fn clean_view(_: &(), _: &mut Cx<()>) -> El {
+        el().w_full().h_full().child(
+            el().key("ok")
+                .role("button")
+                .label("Save")
+                .size(60.0, 30.0)
+                .on_press(|_: &mut (), _: &mut Tx| {})
+                .child(text("Save")),
+        )
+    }
+
+    let mut host = PopupHost::simulated((400.0, 300.0));
+    let spec = PopupSpec::new(PopupPlacement::at_point(20.0, 20.0, (160.0, 80.0)))
+        .dismiss_on_outside_click(false);
+
+    // A bare popup has no retained content before its first frame, then audits as empty once
+    // polled, and returns None again once dismissed.
+    let bare = host.open(&spec).into_handle().expect("bare popup opened");
+    assert!(host.popup_a11y_audit(bare.id()).is_none());
+    assert!(host.popup_a11y_audit_with(bare.id(), &A11yAuditOptions::new()).is_none());
+    let _ = host.poll_events();
+    assert_eq!(host.popup_a11y_audit(bare.id()), Some(Vec::new()));
+    host.dismiss(bare.id(), PopupDismissReason::Programmatic);
+    assert!(host.popup_a11y_audit(bare.id()).is_none());
+
+    // A clean stateful popup returns Some(vec![]).
+    let clean = host
+        .open_stateful(&spec, |_| (), clean_view)
+        .into_handle()
+        .expect("clean popup opened");
+    let _ = host.poll_events();
+    assert_eq!(host.popup_a11y_audit(clean.id()), Some(Vec::new()));
+
+    // A popup opened with open_with reports issues on its retained tree.
+    let bad = host
+        .open_with(&spec, |_, _| {
+            el().w_full()
+                .h_full()
+                .child(el().key("anon-img").role("image").size(30.0, 30.0))
+        })
+        .into_handle()
+        .expect("bad popup opened");
+    let _ = host.poll_events();
+    let issues = host.popup_a11y_audit(bad.id()).expect("bad popup audit");
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].key.as_deref(), Some("anon-img"));
+    assert_eq!(issues[0].rule, A11yAuditRule::UnnamedImage);
+}

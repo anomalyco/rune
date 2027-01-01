@@ -12,7 +12,9 @@ use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
 use crate::render::{Instance, SpatialNode};
 use crate::runtime::{ClickError, ElementInfo, RoleQueryError};
 use crate::time::Instant;
-use crate::{GesturePhase, KeyEvent, KeyModifierState, Mods, PointerButton};
+use crate::{
+    A11yAuditOptions, A11yIssue, GesturePhase, KeyEvent, KeyModifierState, Mods, PointerButton,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::placement::sanitize_scale_factor;
@@ -518,6 +520,38 @@ impl PopupHost {
             .filter(|e| e.state.is_open())
             .and_then(|e| e.content.as_deref())
             .map(|c| c.core().accessibility_json())
+    }
+
+    /// Audits open popup `id`'s current frame accessibility tree using the default WCAG 2.2 AA
+    /// structural rules (matching `Runtime::a11y_audit`), or returns `None` when `id` is not open
+    /// or has no retained content yet.
+    ///
+    /// Reads the popup's retained semantic tree directly without contacting any OS accessibility
+    /// service.
+    pub fn popup_a11y_audit(&self, id: PopupId) -> Option<Vec<A11yIssue>> {
+        self.entries
+            .get(&id)
+            .filter(|e| e.state.is_open())
+            .and_then(|e| e.content.as_deref())
+            .map(|c| c.core().a11y_audit())
+    }
+
+    /// Audits open popup `id`'s current frame accessibility tree with explicit
+    /// [`A11yAuditOptions`] (matching `Runtime::a11y_audit_with`), or returns `None` when `id` is
+    /// not open or has no retained content yet.
+    ///
+    /// Reads the popup's retained semantic tree directly without contacting any OS accessibility
+    /// service.
+    pub fn popup_a11y_audit_with(
+        &self,
+        id: PopupId,
+        options: &A11yAuditOptions,
+    ) -> Option<Vec<A11yIssue>> {
+        self.entries
+            .get(&id)
+            .filter(|e| e.state.is_open())
+            .and_then(|e| e.content.as_deref())
+            .map(|c| c.core().a11y_audit_with(options))
     }
 
     /// Renders open popup `id`'s retained tree on the CPU into straight sRGB RGBA8

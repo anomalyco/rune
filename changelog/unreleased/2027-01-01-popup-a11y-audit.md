@@ -1,0 +1,1 @@
+- Add `PopupHost::popup_a11y_audit` and `PopupHost::popup_a11y_audit_with` alongside `popup_accessibility_json` so headless tests can run the WCAG 2.2 AA accessibility audit on open popups (including `open_shared`), returning `None` when the popup is not open or has no retained content yet (#14019).
