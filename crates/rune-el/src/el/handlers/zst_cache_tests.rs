@@ -337,7 +337,8 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
 
     use super::{
         A11yActionHandler, ActionHandler, AnyPressHandler, BackGestureHandler, BoolHandler,
-        ButtonHandler, DragEndHandler, DragHandler, EditLens, FieldMenuBuildHandler,
+        ButtonHandler, DragActionHandler, DragEndHandler, DragHandler, EditLens,
+        FieldMenuBuildHandler,
         FieldMenuPickHandler,
         GestureArenaHandler, HoverOffsetHandler, InputCopyHandler, InputPasteHandler,
         InputPressHandler, KeyHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler,
@@ -354,7 +355,8 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     use crate::states::{StateAccess, StateRef, StatesRef};
     use crate::tok::TextStyle;
     use crate::{
-        ArenaOutput, BackGestureEvent, ClipboardContent, DragItem, DragOutcome, FieldMenuContext,
+        ArenaOutput, BackGestureEvent, ClipboardContent, DragItem, DragOperation, DragOutcome,
+        FieldMenuContext,
         GestureArena, Key, KeyEvent, MagnifyEvent, PhysicalInput, PointerButton, PopupMenu,
         RotateEvent, SelectionChange, SelectionMenuContext, TouchEvent, WheelEvent, a11y,
     };
@@ -385,6 +387,7 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     fn s_rot(_: &mut App, _: RotateEvent, _: &mut Tx) -> bool { false }
     fn s_smart(_: &mut App, _: f32, _: f32, _: &mut Tx) -> bool { false }
     fn s_btn(_: &mut App, _: PointerButton, _: &mut Tx) -> bool { false }
+    fn s_drag_action(_: &mut App, _: Option<DragOperation>, _: &mut Tx) {}
     fn s_drag_end(_: &mut App, _: DragOutcome, _: &mut Tx) {}
     fn s_any_press(_: &mut App, _: PointerButton, _: PointerEvent, _: &mut Tx) {}
     fn s_langs(_: &mut App, _: Vec<String>, _: &mut Tx) {}
@@ -438,7 +441,7 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     fn g_allow(_: (f32, f32), _: bool) -> bool { true }
 
     clear_caches();
-    assert_eq!(all_slot_stats().len(), 46);
+    assert_eq!(all_slot_stats().len(), 47);
     assert!(all_slot_stats().iter().all(|&s| s == (0, 0)));
 
     // Populate the remaining 8 handles from handles.rs
@@ -494,6 +497,11 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     assert!(RotateHandler::new(s_rot).ptr_eq(&RotateHandler::new(s_rot)));
     assert!(SmartMagnifyHandler::new(s_smart).ptr_eq(&SmartMagnifyHandler::new(s_smart)));
     assert!(ButtonHandler::new(s_btn).ptr_eq(&ButtonHandler::new(s_btn)));
+    let da_h = DragActionHandler::new(s_drag_action);
+    assert!(da_h.ptr_eq(&DragActionHandler::new(s_drag_action)));
+    let (da1, da2) = (el().on_drag_action(s_drag_action), el().on_drag_action(s_drag_action));
+    assert!(Rc::ptr_eq(da1.handlers.on_drag_action.as_ref().unwrap(), da2.handlers.on_drag_action.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(da1.handlers.on_drag_action.as_ref().unwrap(), &da_h.0));
     assert!(DragEndHandler::new(s_drag_end).ptr_eq(&DragEndHandler::new(s_drag_end)));
     assert!(AnyPressHandler::new(s_any_press).ptr_eq(&AnyPressHandler::new(s_any_press)));
     assert!(SpellcheckLanguagesHandler::new(s_langs).ptr_eq(&SpellcheckLanguagesHandler::new(s_langs)));
@@ -781,11 +789,13 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     let cap_action = |d: usize| ActionHandler::new(move |s: &mut App, _| { s.hits += d; true });
     let cap_step = |d: usize| StepHandler::new(move |s: &mut App, _, _| s.hits += d);
     let cap_anim = |d: usize| el().on_anim_complete(move |s: &mut App, _, _, _| s.hits += d);
+    let cap_drag_action = |d: usize| el().on_drag_action(move |s: &mut App, _, _| s.hits += d);
     let cap_gaw = |ok: bool| el().on_gesture_arena_handler_when(move |_, _| ok, g_setup, GestureArenaHandler::new(s_arena));
     assert!(!Rc::ptr_eq(cap_hover(1).handlers.on_hover.as_ref().unwrap(), cap_hover(1).handlers.on_hover.as_ref().unwrap()));
     assert!(!cap_action(1).ptr_eq(&cap_action(1)));
     assert!(!cap_step(1).ptr_eq(&cap_step(1)));
     assert!(!Rc::ptr_eq(cap_anim(1).handlers.on_anim_complete.as_ref().unwrap(), cap_anim(1).handlers.on_anim_complete.as_ref().unwrap()));
+    assert!(!Rc::ptr_eq(cap_drag_action(1).handlers.on_drag_action.as_ref().unwrap(), cap_drag_action(1).handlers.on_drag_action.as_ref().unwrap()));
     assert!(!Rc::ptr_eq(&cap_gaw(true).handlers.gestures.as_ref().unwrap().gesture_arena.as_ref().unwrap().setup, &cap_gaw(true).handlers.gestures.as_ref().unwrap().gesture_arena.as_ref().unwrap().setup));
 
     // Drop ZSTs bypass caches and drop immediately
@@ -809,11 +819,11 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     }
     assert_eq!(ZST_DROPS.with(Cell::get), 12);
 
-    // Populate the remaining original slots so rest() is verified against all 46/46 caches
+    // Populate the remaining original slots so rest() is verified against all 47/47 caches
     fn a_edit(_: StateAccess<'_>) -> Option<&mut TextEdit> { None }
     let _ = (make_drawn_layout_tx(), EditLens::from_erased_opt(a_edit));
 
-    // rest() drains all 46 handler types (including shared overflow capacity) back to (0, 0)
+    // rest() drains all 47 handler types (including shared overflow capacity) back to (0, 0)
     assert!(all_slot_stats().iter().all(|&(len, _)| len > 0));
     run_thread_rest_hooks();
     assert!(all_slot_stats().iter().all(|&s| s == (0, 0)));
