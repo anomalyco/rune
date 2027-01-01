@@ -799,7 +799,7 @@ pub use popup::{
     PopupAnchorRect, PopupConstraintAdjustment, PopupContext, PopupDismissReason, PopupEffect,
     PopupEffects, PopupEvent, PopupFallbackReason, PopupGrabPolicy, PopupGravity, PopupHandle,
     PopupHost, PopupId, PopupInputKind, PopupNotification, PopupOutcome, PopupParent,
-    PopupPlacement, PopupSerial, PopupSpec, PopupState, PriorCommitOrigin, PriorReposition,
+    PopupPlacement, PopupScene, PopupSerial, PopupSpec, PopupState, PriorCommitOrigin, PriorReposition,
     RepositionPhase, ResolvedPopupPlacement,
 };
 #[cfg(feature = "full-runtime")]

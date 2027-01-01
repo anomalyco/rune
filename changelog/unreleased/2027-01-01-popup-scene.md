@@ -1,0 +1,1 @@
+- Add `PopupHost::popup_scene` and `PopupScene` (re-exported at the crate root and `rune::popup`) so headless tests can read an open popup's last painted `instances`, `spatial_nodes`, `scale`, `clear_color`, and `srgb_blend`, mirroring `Runtime` (#13986).

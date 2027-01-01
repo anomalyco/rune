@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 
 use crate::frame::capture::FramePixels;
 use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
+use crate::render::{Instance, SpatialNode};
 use crate::runtime::{ClickError, ElementInfo, RoleQueryError};
 use crate::time::Instant;
 use crate::{GesturePhase, KeyEvent, KeyModifierState, Mods, PointerButton};
@@ -21,6 +22,26 @@ use super::{NEXT_HOST_ID, PopupHost, expand_surface_rect};
 mod backend;
 #[doc(hidden)] pub use backend::SimulatedBackend;
 use backend::{SIM_SEAT, paint_popup_core_rgba8};
+
+/// Read-only view of an open popup's last painted frame, returned by [`PopupHost::popup_scene`].
+///
+/// Mirrors the window-level paint readbacks on `Runtime` (`instances`, `spatial_nodes()`,
+/// `env.scale`, `clear_color()`, and `srgb_blend()`).
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct PopupScene<'a> {
+    /// Laid-out primitive instances emitted for the popup's last painted frame.
+    pub instances: &'a [Instance],
+    /// Flattened per-frame spatial node table referenced by [`Self::instances`] (`&[]` when
+    /// inactive or disabled).
+    pub spatial_nodes: &'a [SpatialNode],
+    /// Device-pixel scale factor the popup's last frame was laid out and painted at.
+    pub scale: f32,
+    /// Clear colour for the popup's last painted frame (`Runtime::clear_color`).
+    pub clear_color: [f32; 4],
+    /// Whether the popup's last painted frame blends in sRGB space (`Runtime::srgb_blend`).
+    pub srgb_blend: bool,
+}
 
 impl PopupHost {
     #[cfg(not(target_arch = "wasm32"))]
@@ -360,6 +381,25 @@ impl PopupHost {
             .filter(|e| e.state.is_open())
             .and_then(|e| e.content.as_deref())
             .map_or_else(Vec::new, |c| c.core().elements())
+    }
+
+    /// Returns a read-only view of popup `id`'s last painted frame (instances, spatial nodes,
+    /// scale, clear colour, and blend mode), or `None` when `id` is not open or has no retained
+    /// content yet.
+    pub fn popup_scene(&self, id: PopupId) -> Option<PopupScene<'_>> {
+        let core = self
+            .entries
+            .get(&id)
+            .filter(|e| e.state.is_open())
+            .and_then(|e| e.content.as_deref())?
+            .core();
+        Some(PopupScene {
+            instances: core.instances(),
+            spatial_nodes: core.spatial_nodes(),
+            scale: core.env.scale,
+            clear_color: core.clear_color(),
+            srgb_blend: core.srgb_blend(),
+        })
     }
 
     /// Returns the centre of the element matching `key` inside popup `id` (in popup view points),

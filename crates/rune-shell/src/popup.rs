@@ -85,6 +85,7 @@
 
 pub use actions::{MAX_ACTIONS_PER_HOST, PopupAction, PopupActionSender, PopupContext};
 pub use host::PopupHost;
+pub use host::simulated::PopupScene;
 #[cfg(any(
     target_os = "windows",
     all(unix, not(target_os = "ios"), not(target_os = "android"))
