@@ -629,6 +629,79 @@ fn run_lottie_single_shape_fade_case() {
     );
 }
 
+struct DefaultTransitionApp {
+    shown: bool,
+    transition: rune::Transition,
+}
+
+fn default_transition_view(
+    state: &DefaultTransitionApp,
+    cx: &mut Cx<DefaultTransitionApp>,
+) -> El {
+    cx.default_transition(state.transition);
+    let card = el()
+        .key("card")
+        .size(100.0, 100.0)
+        .child(el().key("left").size(50.0, 100.0).fill(Color::WHITE))
+        .child(el().key("right").size(50.0, 100.0).fill(Color::BLACK));
+    el().size(200.0, 200.0).children(state.shown.then_some(card))
+}
+
+fn run_default_transition_case(
+    name: &'static str,
+    transition: rune::Transition,
+    expect_isolation: bool,
+    expect_shader: bool,
+    exercise_exit: bool,
+) {
+    let gpu = if exercise_exit { Gpu::test_headless() } else { None };
+    let mut renderer = gpu.as_ref().map(|g| Renderer::new(&g.device, OFFSCREEN_FORMAT));
+    let mut rt = App::new(AppSpec::new(
+        name,
+        (200.0, 200.0),
+        || unreachable!("overridden by .init"),
+        default_transition_view,
+    ))
+    .init(move || DefaultTransitionApp { shown: true, transition })
+    .headless_runtime((200.0, 200.0), Env::new(true, 1.0));
+    assert!(
+        !layer_effects_registered() && !rune_render_fx::layers::layer_shader_effects_registered(),
+        "{name}: hooks must stay unregistered before the first view build"
+    );
+
+    rt.frame(0.0);
+    if exercise_exit {
+        // Call prepare_ui before inspecting hook registration so prepare_ui itself exercises
+        // lazy hook registration from the render_used latch without panicking (#13924).
+        prepare_ui_if_gpu(gpu.as_ref(), renderer.as_mut(), &mut rt, (200, 200));
+        rt.update(|s, tx| {
+            tx.animated();
+            s.shown = false;
+        });
+        let mut saw_exit_layer = false;
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+            let (opens, closes) = layer_counts(rt.instances());
+            prepare_ui_if_gpu(gpu.as_ref(), renderer.as_mut(), &mut rt, (200, 200));
+            if opens > 0 && opens == closes {
+                saw_exit_layer = true;
+            }
+        }
+        assert!(saw_exit_layer, "{name}: exiting two-child card must emit balanced Kind::Layer");
+    }
+
+    assert_eq!(
+        layer_effects_registered(),
+        expect_isolation,
+        "{name}: unexpected LAYER_EFFECTS_HOOK registration state"
+    );
+    assert_eq!(
+        rune_render_fx::layers::layer_shader_effects_registered(),
+        expect_shader,
+        "{name}: unexpected LAYER_SHADER_EFFECTS_HOOK registration state"
+    );
+}
+
 fn run_child_case(case: &str) {
     assert!(
         !layer_effects_registered(),
@@ -655,6 +728,34 @@ fn run_child_case(case: &str) {
         "focus_text_input_in_scroll_animated" => run_focus_text_input_in_scroll_animated_case(),
         "lottie_fade_group" => run_lottie_fade_group_case(),
         "lottie_single_shape_fade" => run_lottie_single_shape_fade_case(),
+        "default_transition_scale_exit" => run_default_transition_case(
+            "DefaultTransitionScaleExit",
+            rune::Transition::scale(0.8).combined(rune::Transition::opacity()),
+            true,
+            true,
+            true,
+        ),
+        "default_transition_blur_exit" => run_default_transition_case(
+            "DefaultTransitionBlurExit",
+            rune::Transition::blur(2.0),
+            true,
+            true,
+            true,
+        ),
+        "default_transition_opacity" => run_default_transition_case(
+            "DefaultTransitionOpacity",
+            rune::Transition::opacity(),
+            true,
+            false,
+            false,
+        ),
+        "default_transition_none" => run_default_transition_case(
+            "DefaultTransitionNone",
+            rune::Transition::none(),
+            false,
+            false,
+            false,
+        ),
         "erased_menu_separator" => {
             let _ = ErasedMenuItem::separator();
             assert!(
@@ -700,6 +801,10 @@ fn layer_effects_hook_isolation_matrix() {
         "focus_text_input_in_scroll_animated",
         "lottie_fade_group",
         "lottie_single_shape_fade",
+        "default_transition_scale_exit",
+        "default_transition_blur_exit",
+        "default_transition_opacity",
+        "default_transition_none",
         "erased_menu_separator",
     ];
     let exe = std::env::current_exe().expect("current test executable path");

@@ -102,6 +102,7 @@ impl<S> Cx<S> {
     /// `Transition::opacity()` so a `Transition::none()` default does not silently disable them.
     #[inline(always)]
     pub fn default_transition(&mut self, transition: rune_motion::Transition) {
+        crate::el::used::mark_transition(&transition);
         self.core.defaults.default_transition = Some(transition);
     }
 
