@@ -1,0 +1,1 @@
+- Popups: headless `App::run` / `App::try_run` runs (including `--script`, `--snap`, `--tree`, and `--desktop`) now publish the active window viewport before building erased window specs, and unbound `PopupHost` instances wired via `App::popup_host` or `SharedWindowSpec::popup_host` adopt the simulated backend instead of returning `FallbackInWindow(ParentNotAvailable)` (#14030).

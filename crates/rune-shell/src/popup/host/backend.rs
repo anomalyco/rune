@@ -490,6 +490,16 @@ impl HostBackend {
         { Self::Unsupported(UnsupportedBackend) }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) const fn is_native(&self) -> bool {
+        match self {
+            Self::Simulated(_) => false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            Self::Mock(_) => false,
+            _ => true,
+        }
+    }
+
     #[doc(hidden)] pub fn as_ref(&self) -> &dyn PopupBackend {
         match self {
             #[cfg(target_os = "macos")]

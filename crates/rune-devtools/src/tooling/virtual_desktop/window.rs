@@ -383,7 +383,9 @@ impl Window {
         let shared_defaults = SharedWindowDefaults::from_app(&app);
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
+        let init_size = own.size.unwrap_or(app.spec.size);
         rune_host::app::headless_run::note_headless_runtime();
+        rune_host::app::headless_run::set_headless_popup_viewport(Some((init_size.0, init_size.1, scale)));
         let (spec, state, shared, mut runtime) = app
             .try_into_parts(own.scene.as_deref())
             .map_err(crate::tooling::StartError::Headless)?;

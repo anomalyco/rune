@@ -47,6 +47,20 @@ pub struct PopupScene<'a> {
 }
 
 impl PopupHost {
+    /// Adopts the current thread's headless simulated viewport when this host is still an unbound
+    /// native host (for example one constructed before `App::run` / `App::try_run` and passed via
+    /// `App::with_state`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn adopt_headless_viewport_if_unbound(&mut self) {
+        if self.parent.is_some() || self.has_live_popups() || !self.backend.is_native() {
+            return;
+        }
+        if let Some((w, h, scale)) = rune_host::app::headless_run::headless_popup_viewport() {
+            self.bind_simulated(PopupAnchorRect::new(0.0, 0.0, w, h));
+            self.scale_factor = sanitize_scale_factor(scale);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn from_simulated_viewport(host_id: u64, size: (f32, f32), scale: f32) -> Self {
         let bounds = PopupAnchorRect::new(0.0, 0.0, size.0, size.1);

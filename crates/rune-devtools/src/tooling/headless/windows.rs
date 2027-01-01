@@ -172,6 +172,7 @@ impl HostedWindow {
         if selected && own.playground.is_some() && let Some(stage) = own.stage && let Some(window) = crate::playground::window_size_for_stage(&rt, stage) {
             size = window;
             rt.set_viewport(size, scale);
+            rune_host::app::headless_run::set_headless_popup_viewport(Some((size.0, size.1, scale)));
         }
         let shared_core = shared.core.clone();
         let shortcuts_core = shared.shortcuts.core_arc();

@@ -470,3 +470,207 @@ fn snap_composites_open_simulated_popup() {
     assert!(!rune_host::app::headless_run::has_headless_popup_snapshots());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(feature = "desktop-shell")]
+#[test]
+fn try_run_script_snap_opens_default_popup_host() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::popup::{PopupHost, PopupOutcome, PopupPlacement, PopupSpec};
+
+    const BG: Color = Color { r: 0.1, g: 0.15, b: 0.4, a: 1.0 };
+    const POPUP_GREEN: Color = Color { r: 0.0, g: 0.85, b: 0.2, a: 1.0 };
+
+    struct State {
+        host: PopupHost,
+        opened_initial: Arc<AtomicBool>,
+        handler_host_simulated: Arc<AtomicBool>,
+    }
+
+    fn menu(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().fill(POPUP_GREEN)
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().fill(BG).child(
+            el().key("open")
+                .absolute(10.0, 10.0)
+                .size(80.0, 24.0)
+                .fill(Color::BLACK)
+                .on_press(|s: &mut State| {
+                    let fresh = PopupHost::new();
+                    s.handler_host_simulated.store(fresh.is_simulated(), Ordering::SeqCst);
+                    let spec = PopupSpec::new(PopupPlacement::at_point(20.0, 50.0, (120.0, 60.0)))
+                        .dismiss_on_outside_click(false);
+                    if let PopupOutcome::Native(_) = s.host.open_shared(&spec, menu) {
+                        s.opened_initial.store(true, Ordering::SeqCst);
+                    }
+                }),
+        )
+    }
+
+    let dir = tmp_dir("try-run-popup-snap");
+    let script = dir.join("script.json");
+    let snap = dir.join("out.png");
+    std::fs::write(
+        &script,
+        r#"{"events":[{"t":0.1,"type":"tap","key":"open"},{"t":0.4,"type":"mark","name":"open"}]}"#,
+    )
+    .unwrap();
+
+    let opened_initial = Arc::new(AtomicBool::new(false));
+    let handler_host_simulated = Arc::new(AtomicBool::new(false));
+    let o_init = Arc::clone(&opened_initial);
+    let h_sim = Arc::clone(&handler_host_simulated);
+
+    let prev_vp = rune_host::app::headless_run::headless_popup_viewport();
+    let app = App::new(AppSpec::new(
+        "try-run-popup",
+        (240.0, 160.0),
+        || State {
+            host: PopupHost::new(),
+            opened_initial: Arc::new(AtomicBool::new(false)),
+            handler_host_simulated: Arc::new(AtomicBool::new(false)),
+        },
+        view,
+    ))
+    .init(move || State {
+        host: PopupHost::new(),
+        opened_initial: o_init,
+        handler_host_simulated: h_sim,
+    })
+    .popup_host(|s: &mut State| &mut s.host)
+    .args(
+        [
+            "--scale",
+            "1",
+            "--script",
+            script.to_str().unwrap(),
+            "--snap",
+            snap.to_str().unwrap(),
+            "--at",
+            "mark:open",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    app.try_run().expect("headless try_run should succeed");
+
+    assert!(opened_initial.load(Ordering::SeqCst), "initial PopupHost::new() should open a simulated popup");
+    assert!(handler_host_simulated.load(Ordering::SeqCst), "handler-created PopupHost::new() should be simulated");
+    let img = crate::tooling::test_png::open(&snap).unwrap();
+    assert_eq!(img.dimensions(), (240, 160));
+    let outside = img.get_pixel(220, 10).0;
+    assert!(outside[2] > outside[1] && outside[3] == 255, "background pixel outside popup: {outside:?}");
+    let inside = img.get_pixel(80, 80).0;
+    assert!(inside[1] > 170 && inside[0] < 30 && inside[3] == 255, "popup pixel should be green: {inside:?}");
+    assert!(!rune_host::app::headless_run::has_headless_popup_snapshots());
+    assert_eq!(rune_host::app::headless_run::headless_popup_viewport(), prev_vp);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "desktop-shell")]
+#[test]
+fn try_run_with_state_and_shared_window_popup_host_adopts_simulated() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::SharedWindowSpec;
+    use crate::popup::{PopupHost, PopupOutcome, PopupPlacement, PopupSpec};
+
+    struct State {
+        primary_host: PopupHost,
+        secondary_host: PopupHost,
+        primary_opened: Arc<AtomicBool>,
+        secondary_opened: Arc<AtomicBool>,
+    }
+
+    fn menu(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().fill(Color::BLACK)
+    }
+
+    fn primary_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().child(
+            el().key("open-primary")
+                .absolute(10.0, 10.0)
+                .size(60.0, 20.0)
+                .on_press(|s: &mut State| {
+                    let spec = PopupSpec::new(PopupPlacement::at_point(10.0, 40.0, (80.0, 40.0)))
+                        .dismiss_on_outside_click(false);
+                    if let PopupOutcome::Native(_) = s.primary_host.open_shared(&spec, menu) {
+                        s.primary_opened.store(true, Ordering::SeqCst);
+                    }
+                }),
+        )
+    }
+
+    fn secondary_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().child(
+            el().key("open-secondary")
+                .absolute(10.0, 10.0)
+                .size(60.0, 20.0)
+                .on_press(|s: &mut State| {
+                    let spec = PopupSpec::new(PopupPlacement::at_point(10.0, 40.0, (80.0, 40.0)))
+                        .dismiss_on_outside_click(false);
+                    if let PopupOutcome::Native(_) = s.secondary_host.open_shared(&spec, menu) {
+                        s.secondary_opened.store(true, Ordering::SeqCst);
+                    }
+                }),
+        )
+    }
+
+    let dir = tmp_dir("try-run-popup-shared");
+    let script = dir.join("script.json");
+    let tree = dir.join("tree.json");
+    std::fs::write(
+        &script,
+        r#"{"events":[{"t":0.1,"type":"tap","key":"open-primary"},{"t":0.2,"window":"side"},{"t":0.3,"type":"tap","key":"open-secondary"},{"t":0.5,"type":"mark","name":"done"}]}"#,
+    )
+    .unwrap();
+
+    let primary_opened = Arc::new(AtomicBool::new(false));
+    let secondary_opened = Arc::new(AtomicBool::new(false));
+    // Constructed before `try_run()`, while no headless popup viewport is active.
+    let initial = State {
+        primary_host: PopupHost::new(),
+        secondary_host: PopupHost::new(),
+        primary_opened: Arc::clone(&primary_opened),
+        secondary_opened: Arc::clone(&secondary_opened),
+    };
+
+    let mut app = App::new(AppSpec::new(
+        "try-run-popup-shared",
+        (240.0, 160.0),
+        || State {
+            primary_host: PopupHost::new(),
+            secondary_host: PopupHost::new(),
+            primary_opened: Arc::new(AtomicBool::new(false)),
+            secondary_opened: Arc::new(AtomicBool::new(false)),
+        },
+        primary_view,
+    ))
+    .with_state(initial)
+    .popup_host(|s: &mut State| &mut s.primary_host)
+    .args(
+        [
+            "--scale",
+            "1",
+            "--script",
+            script.to_str().unwrap(),
+            "--tree",
+            tree.to_str().unwrap(),
+            "--at",
+            "mark:done",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    let _side = app.shared_window(
+        SharedWindowSpec::new("side", "Side", (200.0, 140.0), secondary_view)
+            .popup_host(|s: &mut State| &mut s.secondary_host),
+    );
+    app.try_run().expect("headless multi-window try_run should succeed");
+
+    assert!(primary_opened.load(Ordering::SeqCst), "pre-built primary PopupHost should adopt simulated backend");
+    assert!(secondary_opened.load(Ordering::SeqCst), "pre-built shared-window PopupHost should adopt simulated backend");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

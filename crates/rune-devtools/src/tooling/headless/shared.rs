@@ -32,6 +32,9 @@ impl super::windows::HostedWindow {
                 .map(|(w, h)| (w as f32 / scale, h as f32 / scale))
                 .unwrap_or(spec_size)
         };
+        if selected {
+            rune_host::app::headless_run::set_headless_popup_viewport(Some((size.0, size.1, scale)));
+        }
         let built = source.build(
             crate::window::tooling_hooks::HostedBuildRequest {
                 scene: None,
