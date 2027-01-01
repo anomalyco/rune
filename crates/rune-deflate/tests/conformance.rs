@@ -97,14 +97,14 @@ fn known_answer_checksums_and_incremental() {
     assert_eq!(adler32(b"123456789"), 0x091E_01DE);
     assert_eq!(adler32(b"Hello, world!"), 0x205E_048A);
 
-    // Exercise slicing-by-8 and Adler-32 NMAX=5552 boundaries.
+    // Exercise slicing-by-16 (with 8-byte tail) and Adler-32 NMAX=5552 boundaries.
     let data = prng_bytes(20_000, 0x1234);
     let full_crc = crc32(&data);
     let full_adler = adler32(&data);
 
     let mut ch = Crc32::new();
     let mut ah = Adler32::new();
-    for step in [1usize, 3, 7, 8, 9, 15, 16, 17, 1024, 5552, 5553] {
+    for step in [1usize, 3, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 1024, 5552, 5553] {
         ch.reset();
         ah.reset();
         for chunk in data.chunks(step) {
@@ -142,6 +142,61 @@ fn known_answer_checksums_and_incremental() {
         b = (b + a) % 65_521;
     }
     assert_eq!(adler32(&ff), ((b << 16) | a) as u32);
+}
+
+fn bitwise_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[test]
+fn crc32_matches_bitwise_reference_across_lengths_offsets_and_splits() {
+    let buf = prng_bytes(160 + 17, 0x5eed_cafe);
+    for offset in 0..17 {
+        for len in 0..160 {
+            let slice = &buf[offset..offset + len];
+            let expected = bitwise_crc32(slice);
+            assert_eq!(crc32(slice), expected, "offset={offset} len={len}");
+        }
+    }
+
+    // Exercise every split point across the 16-byte loop, 8-byte tail, and byte-by-byte tail.
+    let sample = &buf[3..3 + 79];
+    let full = bitwise_crc32(sample);
+    for split in 0..=sample.len() {
+        let (left, right) = sample.split_at(split);
+        let mut h = Crc32::new();
+        h.update(left);
+        h.update(right);
+        assert_eq!(h.finalize(), full, "split update at {split}");
+
+        let c_left = crc32(left);
+        let c_right = crc32(right);
+        assert_eq!(
+            crc32_combine(c_left, c_right, right.len() as u64),
+            full,
+            "crc32_combine at {split}"
+        );
+    }
+
+    // Constant 0x00 and 0xff inputs across 16-byte, 8-byte, and scalar tail paths.
+    for fill in [0x00u8, 0xffu8] {
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 24, 25, 31, 32, 33, 63, 64, 65] {
+            let input = vec![fill; len];
+            assert_eq!(
+                crc32(&input),
+                bitwise_crc32(&input),
+                "fill={fill:#04x} len={len}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -1,10 +1,10 @@
-//! IEEE 802.3 CRC-32 (`0xEDB8_8320`) using a compile-time slicing-by-8 lookup table (8 KiB).
+//! IEEE 802.3 CRC-32 (`0xEDB8_8320`) using a compile-time slicing-by-16 lookup table (16 KiB).
 
 const POLY: u32 = 0xEDB8_8320;
 
-// Single shared 8 KiB slicing-by-8 table so inlined/cross-CGU callers do not duplicate it.
-static CRC_TABLES: [[u32; 256]; 8] = {
-    let mut tables = [[0u32; 256]; 8];
+// Single shared 16 KiB slicing-by-16 table so inlined/cross-CGU callers do not duplicate it.
+static CRC_TABLES: [[u32; 256]; 16] = {
+    let mut tables = [[0u32; 256]; 16];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -17,7 +17,7 @@ static CRC_TABLES: [[u32; 256]; 8] = {
         i += 1;
     }
     let mut t = 1usize;
-    while t < 8 {
+    while t < 16 {
         let mut i = 0usize;
         while i < 256 {
             let prev = tables[t - 1][i];
@@ -64,19 +64,28 @@ impl Crc32 {
     /// Feeds `bytes` into the running CRC-32 checksum.
     pub fn update(&mut self, bytes: &[u8]) {
         let mut crc = self.state;
-        let chunks = bytes.chunks_exact(8);
-        let remainder = chunks.remainder();
+        let (chunks, mut remainder) = bytes.as_chunks::<16>();
         for chunk in chunks {
-            let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            crc = CRC_TABLES[7][(lo & 0xff) as usize]
-                ^ CRC_TABLES[6][((lo >> 8) & 0xff) as usize]
-                ^ CRC_TABLES[5][((lo >> 16) & 0xff) as usize]
-                ^ CRC_TABLES[4][(lo >> 24) as usize]
-                ^ CRC_TABLES[3][(hi & 0xff) as usize]
-                ^ CRC_TABLES[2][((hi >> 8) & 0xff) as usize]
-                ^ CRC_TABLES[1][((hi >> 16) & 0xff) as usize]
-                ^ CRC_TABLES[0][(hi >> 24) as usize];
+            let lo =
+                (crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])).to_le_bytes();
+            let a = (CRC_TABLES[15][usize::from(lo[0])] ^ CRC_TABLES[14][usize::from(lo[1])])
+                ^ (CRC_TABLES[13][usize::from(lo[2])] ^ CRC_TABLES[12][usize::from(lo[3])]);
+            let b = (CRC_TABLES[11][usize::from(chunk[4])] ^ CRC_TABLES[10][usize::from(chunk[5])])
+                ^ (CRC_TABLES[9][usize::from(chunk[6])] ^ CRC_TABLES[8][usize::from(chunk[7])]);
+            let c = (CRC_TABLES[7][usize::from(chunk[8])] ^ CRC_TABLES[6][usize::from(chunk[9])])
+                ^ (CRC_TABLES[5][usize::from(chunk[10])] ^ CRC_TABLES[4][usize::from(chunk[11])]);
+            let d = (CRC_TABLES[3][usize::from(chunk[12])] ^ CRC_TABLES[2][usize::from(chunk[13])])
+                ^ (CRC_TABLES[1][usize::from(chunk[14])] ^ CRC_TABLES[0][usize::from(chunk[15])]);
+            crc = a ^ (b ^ (c ^ d));
+        }
+        if let Some((head, tail)) = remainder.split_first_chunk::<8>() {
+            let lo = (crc ^ u32::from_le_bytes([head[0], head[1], head[2], head[3]])).to_le_bytes();
+            let a = (CRC_TABLES[7][usize::from(lo[0])] ^ CRC_TABLES[6][usize::from(lo[1])])
+                ^ (CRC_TABLES[5][usize::from(lo[2])] ^ CRC_TABLES[4][usize::from(lo[3])]);
+            let b = (CRC_TABLES[3][usize::from(head[4])] ^ CRC_TABLES[2][usize::from(head[5])])
+                ^ (CRC_TABLES[1][usize::from(head[6])] ^ CRC_TABLES[0][usize::from(head[7])]);
+            crc = a ^ b;
+            remainder = tail;
         }
         for &b in remainder {
             crc = (crc >> 8) ^ CRC_TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize];
