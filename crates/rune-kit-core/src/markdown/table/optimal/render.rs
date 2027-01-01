@@ -81,6 +81,74 @@ fn composite_over_opaque(src: Color, dst: Color) -> Color {
     }
 }
 
+/// Whether `s` has opaque surface fills that allow [`super::super::TableShrink::Optimal`] to pin
+/// the first column.
+#[inline]
+pub(in crate::markdown::table) fn has_sticky_fills(s: &MarkdownStyle) -> bool {
+    sticky_fills(s).is_some()
+}
+
+/// Appends non-interactive outline overlays after the horizontal scroll viewport so an opaque
+/// sticky first column cannot paint over the frame's inset ring or the body card's outer and inset
+/// shadows.
+///
+/// Kept mounted whenever [`has_sticky_fills`] holds (not only while overflowing) so crossing the
+/// overflow threshold during streaming or resize never retreats and double-blends the shadows.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::markdown::table) fn append_outline_overlays(
+    mut decor: El,
+    s: &MarkdownStyle,
+    ring: Option<Color>,
+    inset: f32,
+    has_rows: bool,
+    growing: bool,
+    live_cols: bool,
+    outer_live: bool,
+) -> El {
+    if let Some(c) = ring.filter(|c| c.a > 0.0) {
+        let overlay = rune::el()
+            .key("frame-ring")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(s.table_radius)
+            .box_shadow(super::super::frame_ring(c))
+            .occludes(false)
+            .inert()
+            .a11y_hidden();
+        let overlay = if growing {
+            overlay.growth_card(0.0, 38.0)
+        } else if !live_cols {
+            overlay.instant_changes()
+        } else {
+            overlay
+        };
+        decor = decor.child(super::super::outer_motion(overlay, outer_live));
+    }
+    if has_rows
+        && let Some(body) = &s.table_body
+        && body.shadows.iter().any(|sh| sh.color.a > 0.0)
+    {
+        let overlay = rune::el()
+            .key("tb-ring")
+            .pin(Some(inset), Some(0.0), Some(inset), None)
+            .span_y_of("tbc")
+            .radius(body.radius)
+            .shadow_outside()
+            .occludes(false)
+            .inert()
+            .a11y_hidden();
+        let overlay = body.shadows.iter().fold(overlay, |e, sh| e.box_shadow(*sh));
+        let overlay = if growing {
+            overlay.growth_card(inset, 0.0)
+        } else if !live_cols {
+            overlay.instant_changes()
+        } else {
+            overlay
+        };
+        decor = decor.child(super::super::outer_motion(overlay, live_cols));
+    }
+    decor
+}
+
 /// Resolves opaque `(header_fill, body_fill)` for a sticky first column, or `None` when the
 /// table surface is translucent/unfilled (e.g. hairline tables).
 pub(super) fn sticky_fills(s: &MarkdownStyle) -> Option<(Color, Color)> {

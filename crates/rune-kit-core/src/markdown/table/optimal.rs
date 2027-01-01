@@ -12,6 +12,8 @@ pub(super) mod latch;
 mod nowrap;
 mod pass;
 pub(super) mod profile;
+#[cfg(test)]
+mod outline_tests;
 mod render;
 #[cfg(test)]
 mod resize_tests;
@@ -23,7 +25,8 @@ use latch::{Effect, Event, Regime};
 use pass::{BleedPricing, PassResult};
 use profile::{ProfileCfg, fast_scroll_widths};
 pub(super) use render::{
-    apply_cell_box, apply_cell_text, apply_scroll_fade, cell_pads, compute_pads, end_first_nudge,
+    append_outline_overlays, apply_cell_box, apply_cell_text, apply_scroll_fade, cell_pads,
+    compute_pads, end_first_nudge, has_sticky_fills,
 };
 use render::{bump_for_open_tail, geom_digest, sticky_fills};
 use solve::{SolveWeights, check_prev_hysteresis, equalize_siblings, fill_slack};
