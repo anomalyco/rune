@@ -43,7 +43,8 @@ pub(super) struct SharedFocusState {
     pub(super) blur_parent: bool,
     pub(super) parent_has_focus: bool,
     pub(super) parent_window_focused: bool,
-    pub(super) pending_from_parent: Option<UnresolvedFocus>,
+    /// Unresolved `Tx::focus*` awaiting an unmapped popup (`None` = parent, `Some` = popup).
+    pub(super) pending_focus: Option<(Option<PopupId>, UnresolvedFocus)>,
     pub(super) pending_to_parent: Option<UnresolvedFocus>,
     pub(super) pending_scrolls_from_parent: Vec<UnresolvedScroll>,
     pub(super) pending_scrolls_to_parent: Vec<UnresolvedScroll>,
@@ -272,7 +273,7 @@ fn claim_popup_focus<S: 'static>(
             shared.focus.owner = SharedFocusOwner::Popup(id);
             shared.focus.blur_parent = true;
             shared.focus.parent_has_focus = false;
-            shared.focus.pending_from_parent = None;
+            shared.focus.pending_focus = None;
             shared.focus.parent_window_focused
                 && h.entries.get(&id).is_some_and(|e| {
                     !e.state.holds_keyboard_focus()
@@ -386,8 +387,16 @@ pub(super) fn observe_popup_focus<S: 'static>(
     if let Some(req) = unresolved {
         let (matched, m) = try_focus_in_popups(state, get_host, &req, Some(id), now);
         mutated |= m;
-        if !matched && let Some(shared) = get_host(state).shared.as_deref_mut() {
-            shared.focus.pending_to_parent = Some(req);
+        if !matched {
+            let h = get_host(state);
+            let wait = has_unmapped_shared_popup(h);
+            if let Some(shared) = h.shared.as_deref_mut() {
+                if wait {
+                    (shared.focus.pending_focus, shared.focus.pending_to_parent) = (Some((Some(id), req)), None);
+                } else {
+                    (shared.focus.pending_focus, shared.focus.pending_to_parent) = (None, Some(req));
+                }
+            }
         }
     }
     if !unresolved_scrolls.is_empty() {
@@ -589,7 +598,7 @@ fn handle_sync<S: 'static>(
     if req.parent_claimed_focus && !grab_just_opened {
         let m = run_guarded(state, get_host, |s| {
             if let Some(shared) = get_host(s).shared.as_deref_mut() {
-                shared.focus.pending_from_parent = None;
+                shared.focus.pending_focus = None;
                 if matches!(shared.focus.owner, SharedFocusOwner::Popup(_)) {
                     shared.focus.owner = SharedFocusOwner::Parent;
                 }
@@ -608,7 +617,7 @@ fn handle_sync<S: 'static>(
 
     if let Some(shared) = get_host(state).shared.as_deref_mut() {
         if let Some(unresolved) = req.parent_unresolved_focus {
-            shared.focus.pending_from_parent = Some(unresolved);
+            shared.focus.pending_focus = Some((None, unresolved));
         }
         for scroll in req.parent_unresolved_scrolls {
             push_bounded_scroll(&mut shared.focus.pending_scrolls_from_parent, scroll);
@@ -626,19 +635,20 @@ fn handle_sync<S: 'static>(
         let pending = get_host(s)
             .shared
             .as_deref_mut()
-            .and_then(|sh| sh.focus.pending_from_parent.take());
-        if let Some(focus_req) = pending {
-            let (matched, fm) = try_focus_in_popups(s, get_host, &focus_req, None, now);
+            .and_then(|sh| sh.focus.pending_focus.take());
+        if let Some((source, focus_req)) = pending {
+            let (matched, fm) = try_focus_in_popups(s, get_host, &focus_req, source, now);
             m |= fm;
             let h = get_host(s);
-            if matched {
-                if let Some(sh) = h.shared.as_deref_mut() {
-                    sh.focus.resolved_parent_focus = true;
+            let wait = !matched && has_unmapped_shared_popup(h);
+            if let Some(sh) = h.shared.as_deref_mut() {
+                if matched {
+                    sh.focus.resolved_parent_focus |= source.is_none();
+                } else if wait {
+                    sh.focus.pending_focus = Some((source, focus_req));
+                } else if source.is_some() {
+                    sh.focus.pending_to_parent = Some(focus_req);
                 }
-            } else if has_unmapped_shared_popup(h)
-                && let Some(sh) = h.shared.as_deref_mut()
-            {
-                sh.focus.pending_from_parent = Some(focus_req);
             }
         }
         let pending_scrolls = get_host(s)
@@ -751,7 +761,7 @@ fn handle_blur_all<S: 'static>(
             shared.focus.owner = SharedFocusOwner::Parent;
             shared.focus.parent_has_focus = true;
             shared.focus.blur_parent = false;
-            shared.focus.pending_from_parent = None;
+            shared.focus.pending_focus = None;
         }
         let (mut m, reclaimed) = blur_other_shared_popups(s, get_host, None, now);
         if let Some(reclaimer) = reclaimed {

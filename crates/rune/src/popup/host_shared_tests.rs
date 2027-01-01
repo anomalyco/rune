@@ -884,5 +884,9 @@ mod focus_step_and_scroll {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "host_shared_focus_tests.rs"]
+mod focus_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "host_shared_modal_tests.rs"]
 mod modal_tests;

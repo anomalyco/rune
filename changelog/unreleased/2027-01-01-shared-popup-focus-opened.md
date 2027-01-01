@@ -1,0 +1,1 @@
+- Popups: `Tx::focus` (and scoped `Tx::focus_*` requests) called from a shared-state popup's handler (`PopupHost::open_shared`) now waits for a shared popup opened by the same handler to map before resolving, matching window handlers, and falls back to the parent window if the new popup does not contain the target (#13960).
