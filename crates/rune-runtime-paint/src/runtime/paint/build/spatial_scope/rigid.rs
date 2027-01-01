@@ -24,7 +24,7 @@ use rune_runtime::runtime::paint::spatial::{
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use rune_runtime::runtime::paint::spatial::{
     MAX_PROMOTED_RIGID, PresentedVisualBits, SpatialEntry, SpatialKind, SpatialTree,
-    has_nonzero_fade,
+    has_nonzero_fade, rigid::has_spilled_rigid_ancestor,
 };
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use rune_runtime::runtime::paint::state::pixel_snap as snap;
@@ -326,6 +326,7 @@ pub(super) fn try_open_spatial_rigid_translate(
     if rt.paint.spatial.is_spilled(id) { rt.paint.spatial.rigid.evict(id); return false; }
     let prev_pk = promoted.then(|| rt.paint.spatial.rigid.prev_scopes.iter().position(|ps| ps.node_id == id)).flatten();
     let is_offset_scope = has_own_off || prev_pk.is_some_and(|pk| rt.paint.spatial.rigid.prev_scopes[pk].offset_owned);
+    if !is_offset_scope && has_spilled_rigid_ancestor(&rt.tree, &rt.paint.spatial.spilled_nodes, i) { if promoted { rt.paint.spatial.rigid.evict(id); } return false; }
     let clip_px = pinh_clips.1;
     if rt.paint.spatial.is_owner_of_top(i) || rt.paint.spatial.current_is_leaf()
         || rt.paint.spatial.active_rigid_sid().is_some() || !rt.paint.spatial.can_push()
@@ -638,6 +639,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
         if rs.scale.to_bits() != s.to_bits() || tree.get_node(rs.node_idx).is_none_or(|rn| rn.id != rs.node_id)
             || !promoted.iter().any(|p| p.id == rs.node_id && p.ttl > 0)
             || spilled_nodes.iter().any(|sp| sp.id == rs.node_id && sp.ttl > 0)
+            || (!rs.offset_owned && has_spilled_rigid_ancestor(tree, spilled_nodes, rs.node_idx))
         { continue; }
         let Some(op) = origins.get_rigid(crate::runtime::motion::scene_access::SceneReadCtx::from_geom(tree, geom, &rt.scene), rs.node_idx, rs.node_id, None, true) else { continue; };
         let (onw, onh) = geom.size(tree.node(rs.node_idx));

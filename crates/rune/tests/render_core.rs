@@ -116,6 +116,9 @@ pub mod render {
     #[path = "spatial_rigid_translate_tests.rs"]
     mod spatial_rigid_translate_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
+    #[path = "spatial_rigid_spill_tests.rs"]
+    mod spatial_rigid_spill_tests;
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_stall_hit_tests.rs"]
     mod spatial_stall_hit_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]

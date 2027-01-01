@@ -245,6 +245,7 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)] pub struct SpilledScope {
     #[doc(hidden)] pub id: NodeId, #[doc(hidden)] pub ttl: u16, #[doc(hidden)] pub backoff: u16,
+    #[doc(hidden)] pub rigid_subtree: bool,
     #[cfg(debug_assertions)] #[doc(hidden)] pub warn: spill_warn::SpillWarnState,
 }
 
@@ -504,14 +505,15 @@ impl SpatialTree {
     /// Records scrollport `id` as spilled (doubling its cooldown on immediate re-spill after a
     /// re-probe). Returns `true` when `id` newly enters an active spill cooldown.
     #[inline] #[doc(hidden)] pub fn record_spilled(&mut self, id: NodeId) -> bool {
+        let rigid_subtree = self.rigid.scopes.iter().any(|rs| rs.node_id == id);
         self.rigid.evict(id);
         if let Some(s) = self.spilled_nodes.iter_mut().find(|s| s.id == id) {
-            if s.ttl > 0 { return false; }
+            if s.ttl > 0 { s.rigid_subtree |= rigid_subtree; return false; }
             s.backoff = s.backoff.saturating_mul(2).clamp(SPILL_INITIAL_TTL, SPILL_MAX_TTL);
-            s.ttl = s.backoff; #[cfg(debug_assertions)] { s.warn.cause = None; }
+            s.ttl = s.backoff; s.rigid_subtree = rigid_subtree; #[cfg(debug_assertions)] { s.warn.cause = None; }
             return true;
         }
-        self.spilled_nodes.push(SpilledScope { id, ttl: SPILL_INITIAL_TTL, backoff: SPILL_INITIAL_TTL, #[cfg(debug_assertions)] warn: Default::default() });
+        self.spilled_nodes.push(SpilledScope { id, ttl: SPILL_INITIAL_TTL, backoff: SPILL_INITIAL_TTL, rigid_subtree, #[cfg(debug_assertions)] warn: Default::default() });
         true
     }
 
