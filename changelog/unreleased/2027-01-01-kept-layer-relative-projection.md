@@ -1,0 +1,1 @@
+- Renderer (`rune-render-fx`): refresh an isolated offscreen layer's projection uniform to its current `rect` when `sync_kept_layer_reuse` re-renders it on a kept-layer frame, fixing translated glyph- or image-bearing layers (such as the four corner cells of a rounded Markdown table body at fractional scale) turning blank or shifted after an unrelated atlas update (#13902).

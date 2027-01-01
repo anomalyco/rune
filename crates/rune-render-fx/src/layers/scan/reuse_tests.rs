@@ -794,3 +794,163 @@ fn spatial_id_layer_reuses_unchanged_and_invalidates_on_slot_chain_or_shrink() {
     renderer.prepare(&device, &queue, &mut atlas, &tagged_marker, size);
     assert!(renderer.layers_fx().targets[0].as_ref().unwrap().rendered_sig.is_none());
 }
+
+/// Regression test for #13902: a flat glyph-bearing isolated layer (such as a Markdown table
+/// body's corner cell with a fractional `clip_soft(0.0)` edge inside a `clip_rounded` body at
+/// 1.8x scale) reused via `RELATIVE_BIT` after an integer-pixel translation skips `paint_layers`'s
+/// projection write. A later `layers_kept` re-render triggered by an unrelated
+/// `atlas_content_gen` bump must upload the new `rect` projection instead of re-rendering against
+/// the old confirmed origin and baking a blank offscreen texture.
+#[test]
+fn translated_relative_glyph_layer_refreshes_projection_on_kept_atlas_bump() {
+    crate::install_fx_bootstrap();
+    crate::layers::register_layer_effects();
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    let size = (192u32, 192u32);
+    let readback = device.adapter_info().backend != rune_gpu::Backend::Noop;
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let target = Offscreen::with_format(&device, size.0, size.1, OFFSCREEN_FORMAT);
+    let mut atlas = rune_text::Atlas::new();
+
+    // Fractional clip edge forces `Disposition::Render { cache: None }` (not an integer scissor),
+    // while `fade[3] != 0` mirrors a rounded ancestor clip carried on the cell's glyphs.
+    let corner_cell = |x: f32, y: f32, with_prefix: bool| {
+        let mut out = Vec::new();
+        if with_prefix {
+            out.push(Instance::begin_layer(
+                [120.0, 10.0, 60.0, 32.0],
+                [120.0, 10.4, 180.0, 41.4],
+                LayerSpec::default(),
+            ));
+            let mut pr = rect_inst([124.0, 14.0, 40.0, 20.0], [0.1, 0.7, 0.3, 1.0]);
+            pr.params[3] = 1.0;
+            out.push(pr);
+            out.push(Instance::end_layer());
+        }
+        let body_clip = [x, y, x + 100.0, y + 80.0];
+        let mut swatch = rect_inst([x + 6.0, y + 6.0, 48.0, 20.0], [0.9, 0.02, 0.05, 1.0]);
+        swatch.params[3] = 1.0;
+        swatch.clip = body_clip;
+        let mut glyph = glyph_inst([x + 10.0, y + 8.0, 16.0, 16.0]);
+        glyph.clip = body_clip;
+        glyph.fade[3] = crate::pack_clip_radii(body_clip, [5.4; 4]);
+        out.push(Instance::begin_layer(
+            [x, y, 60.0, 32.0],
+            [x, y + 0.4, x + 60.0, y + 31.4],
+            LayerSpec::default(),
+        ));
+        out.push(swatch);
+        out.push(glyph);
+        out.push(Instance::end_layer());
+        out
+    };
+
+    let draw_once = |r: &Renderer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        if readback {
+            target.copy(&mut enc);
+        }
+        let _ = r.submit(&queue, enc);
+        if readback {
+            Some(target.read(&device))
+        } else {
+            rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
+            None
+        }
+    };
+    let pixel_at = |px: &[u8], x: u32, y: u32| {
+        let off = ((y * size.0 + x) * 4) as usize;
+        [px[off], px[off + 1], px[off + 2], px[off + 3]]
+    };
+
+    // Frame 1: encode and confirm at y = 10.
+    let s1 = corner_cell(10.0, 10.0, false);
+    renderer.next_instances(1, None, &s1);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &s1, size);
+    let r1 = renderer.layers_fx().planner.dispositions[0].rect();
+    {
+        let t = renderer.layers_fx().targets[0].as_ref().unwrap();
+        let sig = t.rendered_sig.expect("flat glyph layer records render sig");
+        assert!(sig.is_relative(), "integer-origin flat glyph layer must use RELATIVE_BIT");
+        assert_ne!(sig.atlas_gen, 0, "glyph layer must track atlas_content_gen");
+        assert_eq!(renderer.layers_fx().slabs.projection_value(t.slab_slot.index()), Some(r1));
+    }
+    if let Some(px1) = draw_once(&renderer) {
+        let p = pixel_at(&px1, 40, 20);
+        assert!(p[0] > 150 && p[1] < 100, "frame 1 swatch must render at y=10, got {p:?}");
+    }
+
+    // Frame 2: translate by an integer +80 px (disjoint from r1); target reuses via RELATIVE_BIT.
+    let s2 = corner_cell(10.0, 90.0, false);
+    renderer.next_instances(2, None, &s2);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &s2, size);
+    let prepares2 = renderer.layers_fx().prepares;
+    let r2 = renderer.layers_fx().planner.dispositions[0].rect();
+    assert_ne!(r1, r2);
+    assert!(
+        renderer.layers_fx().targets[0].as_ref().unwrap().skip_render,
+        "integer-translated glyph layer must reuse its offscreen target",
+    );
+    let px2 = draw_once(&renderer);
+    if let Some(ref px) = px2 {
+        let p = pixel_at(px, 40, 100);
+        assert!(p[0] > 150 && p[1] < 100, "frame 2 swatch must composite at y=90, got {p:?}");
+        assert_eq!(pixel_at(px, 40, 20), [0, 0, 0, 255], "old y=10 spot must be clear");
+    }
+
+    // Frame 3: identical scene (kept-layer fast path) after an unrelated glyph atlas bump.
+    renderer.layers.bump_atlas_content_gen();
+    renderer.next_instances(3, None, &s2);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &s2, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares2, "must take layers_kept fast path");
+    {
+        let fx = renderer.layers_fx();
+        let t = fx.targets[0].as_ref().unwrap();
+        assert!(!t.skip_render, "atlas bump must invalidate glyph layer");
+        assert_eq!(
+            fx.slabs.projection_value(t.slab_slot.index()),
+            Some(r2),
+            "sync_kept_layer_reuse must update projection from stale {r1:?} to {r2:?}",
+        );
+    }
+    let px3 = draw_once(&renderer);
+    if let (Some(p2), Some(p3)) = (&px2, &px3) {
+        assert_eq!(p3, p2, "frame 3 kept-layer re-render must stay visible at y=90");
+    }
+
+    // Frame 4: stationary again; reuse recovers with the valid re-rendered target.
+    renderer.next_instances(4, None, &s2);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &s2, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares2);
+    assert!(renderer.layers_fx().targets[0].as_ref().unwrap().skip_render);
+    if let (Some(p2), Some(p4)) = (&px2, &draw_once(&renderer)) {
+        assert_eq!(p4, p2, "frame 4 reused target must match frame 2");
+    }
+
+    // Frame 5-6: also cover Pass 2 donor swap (prefix layer inserted while cell shifts to y=140)
+    // followed by a kept-layer atlas bump.
+    let s5 = corner_cell(10.0, 140.0, true);
+    renderer.next_instances(5, None, &s5);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &s5, size);
+    let prepares5 = renderer.layers_fx().prepares;
+    let r5 = renderer.layers_fx().planner.dispositions[1].rect();
+    assert!(renderer.layers_fx().targets[1].as_ref().unwrap().skip_render, "donor swap must reuse");
+    let px5 = draw_once(&renderer);
+    renderer.layers.bump_atlas_content_gen();
+    renderer.next_instances(6, None, &s5);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &s5, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares5);
+    {
+        let fx = renderer.layers_fx();
+        let t = fx.targets[1].as_ref().unwrap();
+        assert!(!t.skip_render);
+        assert_eq!(fx.slabs.projection_value(t.slab_slot.index()), Some(r5));
+    }
+    if let (Some(p5), Some(p6)) = (&px5, &draw_once(&renderer)) {
+        assert_eq!(p6, p5, "frame 6 donor-swapped kept-layer re-render must stay visible at y=140");
+    }
+}

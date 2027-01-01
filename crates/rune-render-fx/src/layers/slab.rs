@@ -465,4 +465,12 @@ impl LayerSlabs {
         let st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         st.next.saturating_sub(st.free.len() as u32)
     }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn projection_value(&self, slot: u32) -> Option<[f32; 4]> {
+        match &self.storage {
+            SlabStorage::Empty => None,
+            SlabStorage::Allocated(alloc) => alloc.proj_values.get(slot as usize).copied(),
+        }
+    }
 }
