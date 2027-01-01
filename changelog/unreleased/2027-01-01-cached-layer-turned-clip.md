@@ -1,0 +1,1 @@
+- Rendering: `.cache()`d elements under a rotated ancestor now rasterize their rotated and nested child layers across the full cached bounds instead of culling them against the outer clip or viewport, so children hidden on the first draw appear when the clip opens (#14033).

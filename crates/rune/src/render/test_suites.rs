@@ -239,6 +239,8 @@ mod layers_suite {
         use rune_render_fx::layers::*;
         #[path = "scan_tests.rs"]
         mod tests;
+        #[path = "scan_cache_tests.rs"]
+        mod cache_tests;
     }
 
     #[path = "layers"]
