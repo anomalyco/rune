@@ -10,12 +10,34 @@ use super::PopupHost;
 #[cfg(any(test, feature = "test-hooks"))]
 use super::PopupId;
 
+/// Source of an optional in-memory clipboard attached to a [`PopupHost`].
+#[derive(Default)]
+enum MemoryClipboardSource {
+    #[default]
+    None,
+    /// Inherited automatically from a parent runtime connected via `App::popup_host`.
+    #[cfg(not(target_arch = "wasm32"))]
+    Parent(crate::clipboard::MemoryClipboard),
+    /// Installed explicitly via [`PopupHost::use_memory_clipboard`]; never overwritten by a parent.
+    Explicit(crate::clipboard::MemoryClipboard),
+}
+
+impl MemoryClipboardSource {
+    fn as_ref(&self) -> Option<&crate::clipboard::MemoryClipboard> {
+        match self {
+            Self::None => None,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Parent(cb) => Some(cb),
+            Self::Explicit(cb) => Some(cb),
+        }
+    }
+}
+
 /// Host-level clipboard configuration copied onto each newly created [`PopupContent`].
 #[derive(Default)]
 pub(super) struct HostClipboard {
     wake: Option<Waker>,
-    #[cfg(any(test, feature = "test-hooks"))]
-    memory: Option<crate::clipboard::MemoryClipboard>,
+    memory: MemoryClipboardSource,
 }
 
 impl HostClipboard {
@@ -59,8 +81,7 @@ impl HostClipboard {
         if let Some(wake) = &self.wake {
             content.connect_clipboard(wake.clone());
         }
-        #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(memory) = &self.memory {
+        if let Some(memory) = self.memory.as_ref() {
             content.use_memory_clipboard(memory);
         }
     }
@@ -96,14 +117,35 @@ impl PopupHost {
         }
     }
 
-    /// Routes every existing and future popup's clipboard client to `clipboard` without attaching
-    /// it to the runtime directly, so requests remain queued until `PopupHost` flushes them.
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)] pub fn use_memory_clipboard(
+    /// Routes every existing and future popup's clipboard reads and writes to `clipboard`
+    /// (`clipboard::memory()`) instead of the OS clipboard.
+    ///
+    /// Overrides any in-memory clipboard inherited from a parent runtime via `App::popup_host`.
+    /// On native targets, requests remain queued on each popup's clipboard client until
+    /// `PopupHost` flushes them.
+    pub fn use_memory_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        self.clipboard.memory = MemoryClipboardSource::Explicit(clipboard.clone());
+        self.apply_memory_clipboard(clipboard);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sync_parent_memory_clipboard(
         &mut self,
-        clipboard: &crate::clipboard::MemoryClipboard,
+        clipboard: Option<&crate::clipboard::MemoryClipboard>,
     ) {
-        self.clipboard.memory = Some(clipboard.clone());
+        let Some(clipboard) = clipboard else {
+            return;
+        };
+        match &self.clipboard.memory {
+            MemoryClipboardSource::Explicit(_) => return,
+            MemoryClipboardSource::Parent(prev) if prev.same_store(clipboard) => return,
+            MemoryClipboardSource::None | MemoryClipboardSource::Parent(_) => {}
+        }
+        self.clipboard.memory = MemoryClipboardSource::Parent(clipboard.clone());
+        self.apply_memory_clipboard(clipboard);
+    }
+
+    fn apply_memory_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
         for entry in self.entries.values_mut() {
             if let Some(content) = entry.content.as_deref_mut() {
                 content.use_memory_clipboard(clipboard);

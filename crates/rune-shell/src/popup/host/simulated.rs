@@ -1,17 +1,21 @@
 //! Display-free simulated [`PopupHost`] constructors, synthetic input helpers, and retained
 //! tree/pixel inspection methods.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use crate::frame::capture::FramePixels;
 use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
 use crate::runtime::{ClickError, ElementInfo, RoleQueryError};
+use crate::time::Instant;
 use crate::{GesturePhase, KeyEvent, KeyModifierState, Mods, PointerButton};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::placement::sanitize_scale_factor;
 use super::super::types::{PopupAnchorRect, PopupDismissReason, PopupId, PopupInputKind};
 use super::backend::{BackendEvent, BackendKeyEvent, HostBackend};
+use super::motion::PopupClock;
 use super::{NEXT_HOST_ID, PopupHost, expand_surface_rect};
 
 mod backend;
@@ -55,6 +59,16 @@ impl PopupHost {
         self.backend.as_mut().shutdown();
         let host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
         self.backend = HostBackend::Simulated(Box::new(SimulatedBackend::new(host_id, bounds)));
+    }
+
+    /// Pins this host's monotonic clock to `clock` for deterministic headless tests.
+    ///
+    /// Overrides both the system clock and any parent-runtime clock inherited through
+    /// `App::popup_host`. Advance the [`Cell`] between simulated events and
+    /// [`Self::poll_events`] / [`Self::poll_shared`] calls to drive popup animations, timers, and
+    /// multi-click intervals deterministically.
+    pub fn set_clock(&mut self, clock: Rc<Cell<Instant>>) {
+        self.clock = PopupClock::Pinned(clock);
     }
 
     /// True when this host is currently backed by the display-free simulated backend.
@@ -378,6 +392,21 @@ impl PopupHost {
             });
         };
         content.core().find_by_role(role, name)
+    }
+
+    /// Returns popup `id`'s current accessibility tree as nested JSON (matching
+    /// `Runtime::accessibility_json`), or `None` when `id` is not open or has no retained content
+    /// yet.
+    ///
+    /// Reads the popup's retained semantic tree directly without contacting any OS accessibility
+    /// service.
+    #[cfg(any(feature = "json", target_arch = "wasm32", test, feature = "test-hooks"))]
+    pub fn popup_accessibility_json(&self, id: PopupId) -> Option<rune_json::Value> {
+        self.entries
+            .get(&id)
+            .filter(|e| e.state.is_open())
+            .and_then(|e| e.content.as_deref())
+            .map(|c| c.core().accessibility_json())
     }
 
     /// Renders open popup `id`'s retained tree on the CPU into straight sRGB RGBA8

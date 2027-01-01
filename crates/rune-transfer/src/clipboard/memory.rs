@@ -72,6 +72,12 @@ pub fn memory() -> MemoryClipboard {
     })))
 }
 impl MemoryClipboard {
+    /// Returns `true` when both handles point to the same underlying in-memory clipboard store.
+    #[doc(hidden)]
+    #[inline]
+    pub fn same_store(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub fn text(&self) -> Option<Zeroizing<String>> {
         self.content()
             .filter(ClipboardContent::has_plain)

@@ -1,10 +1,8 @@
 //! Monotonic popup motion clock and explicit per-popup animation / timed-wake pacing state
 //! machine for [`super::PopupHost`].
 
-#[cfg(any(test, feature = "test-hooks"))]
-#[allow(unused_imports)] use std::cell::Cell;
-#[cfg(any(test, feature = "test-hooks"))]
-#[allow(unused_imports)] use std::rc::Rc;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::time::{Instant, now as system_now};
@@ -18,8 +16,15 @@ use crate::time::{Instant, now as system_now};
 #[doc(hidden)] pub enum PopupClock {
     #[default]
     System,
-    #[cfg(any(test, feature = "test-hooks"))]
+    /// Caller-pinned monotonic clock installed via [`PopupHost::set_clock`](super::PopupHost::set_clock).
     Pinned(Rc<Cell<Instant>>),
+    /// Monotonic clock anchored to a connected headless parent runtime's logical clock.
+    #[cfg(not(target_arch = "wasm32"))]
+    Parent {
+        origin: Instant,
+        base_secs: f64,
+        now: Instant,
+    },
 }
 
 impl PopupClock {
@@ -27,8 +32,38 @@ impl PopupClock {
     #[doc(hidden)] pub fn now(&self) -> Instant {
         match self {
             Self::System => system_now(),
-            #[cfg(any(test, feature = "test-hooks"))]
             Self::Pinned(cell) => cell.get(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Parent { now, .. } => *now,
+        }
+    }
+
+    /// Advances a simulated host's clock to match a connected parent runtime's logical clock
+    /// without overriding an explicit [`Self::Pinned`] clock or ever stepping backwards.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sync_parent_clock(&mut self, parent_secs: f64) {
+        if !parent_secs.is_finite() {
+            return;
+        }
+        match self {
+            Self::System => {
+                let origin = system_now();
+                *self = Self::Parent {
+                    origin,
+                    base_secs: parent_secs,
+                    now: origin,
+                };
+            }
+            Self::Parent { origin, base_secs, now } => {
+                let delta = (parent_secs - *base_secs).max(0.0);
+                if let Ok(dur) = Duration::try_from_secs_f64(delta)
+                    && let Some(next) = origin.checked_add(dur)
+                    && next > *now
+                {
+                    *now = next;
+                }
+            }
+            Self::Pinned(_) => {}
         }
     }
 }

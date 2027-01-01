@@ -108,6 +108,8 @@ mod imp {
     #[doc(hidden)]
     pub struct SharedPopupSyncReq {
         pub parent_commit_gen: u64,
+        pub parent_clock: f64,
+        pub parent_memory_clipboard: Option<crate::clipboard::MemoryClipboard>,
         pub parent_claimed_focus: bool,
         pub parent_has_focus: bool,
         pub parent_window_focused: bool,
@@ -418,6 +420,8 @@ mod imp {
             };
             let req = SharedPopupSyncReq {
                 parent_commit_gen: self.commit.commit_gen(),
+                parent_clock: self.clock,
+                parent_memory_clipboard: self.memory_clipboard().cloned(),
                 parent_claimed_focus,
                 parent_has_focus,
                 parent_window_focused: self.host.window_focused != Some(false),
