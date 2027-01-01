@@ -36,7 +36,11 @@ pub enum ArgType {
 /// Static description of a single Wayland request or event.
 pub struct MessageDesc {
     pub name: &'static str,
+    /// Wire argument kinds; an untyped `new_id` (`child_interface: None`, as in
+    /// `wl_registry.bind`) is one [`ArgType::NewId`] for the wire's `(string, uint, new_id)`.
     pub signature: &'static [ArgType],
+    /// First interface version that includes this message (`>= 1`).
+    pub since: u32,
     pub is_destructor: bool,
     pub child_interface: Option<&'static Interface>,
     pub arg_interfaces: &'static [&'static Interface],
@@ -788,11 +792,7 @@ pub fn sender_proxy<I: Proxy>(
     sender_id: ObjectId,
     sender_data: Option<Arc<dyn ObjectData>>,
 ) -> I {
-    I::from_inner(ProxyInner::new(
-        sender_id,
-        conn.backend_ref().downgrade(),
-        sender_data,
-    ))
+    I::from_inner(ProxyInner::new(sender_id, conn.backend_ref().downgrade(), sender_data))
 }
 
 #[cfg(test)]
