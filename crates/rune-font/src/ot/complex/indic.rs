@@ -138,6 +138,11 @@ const fn is_cons(c: IndicCategory) -> bool {
 }
 
 #[inline]
+const fn is_base_cons(c: IndicCategory) -> bool {
+    is_cons(c) || matches!(c, IndicCategory::Vowel | IndicCategory::DottedCircle)
+}
+
+#[inline]
 const fn is_matra(c: IndicCategory) -> bool {
     matches!(c, IndicCategory::MatraPre | IndicCategory::MatraPost | IndicCategory::MatraAbove | IndicCategory::MatraBelow)
 }
@@ -274,13 +279,17 @@ fn scan_syllable(glyphs: &[GlyphInfo], start: usize, script: IndicScript) -> usi
     let limit = glyphs.len().min(start.saturating_add(MAX_SYLLABLE_LEN));
     let mut i = start;
     let first = effective_cat(glyphs[i], script);
-    if is_cons(first) {
+    if is_base_cons(first) {
         i += 1;
         if i < limit && effective_cat(glyphs[i], script) == IndicCategory::Nukta {
             i += 1;
         }
-        while i < limit && effective_cat(glyphs[i], script) == IndicCategory::Halant {
-            i += 1;
+        while i < limit {
+            let h = if is_joiner(effective_cat(glyphs[i], script)) { i + 1 } else { i };
+            if h >= limit || effective_cat(glyphs[h], script) != IndicCategory::Halant {
+                break;
+            }
+            i = h + 1;
             if i < limit && is_joiner(effective_cat(glyphs[i], script)) {
                 i += 1;
             }
@@ -292,11 +301,6 @@ fn scan_syllable(glyphs: &[GlyphInfo], start: usize, script: IndicScript) -> usi
             } else {
                 break;
             }
-        }
-    } else if matches!(first, IndicCategory::Vowel | IndicCategory::DottedCircle) {
-        i += 1;
-        if i < limit && effective_cat(glyphs[i], script) == IndicCategory::Nukta {
-            i += 1;
         }
     } else {
         return start + 1;
@@ -388,6 +392,17 @@ fn initial_reorder_syllable(
     while p < len {
         if cat_of(syl[p]) == IndicCategory::Halant {
             if p + 1 < len && is_cons(cat_of(syl[p + 1])) {
+                let sub = subjoined_pos(syl, p + 1, script);
+                if sub != 0 {
+                    if p > base + 1 && is_joiner(cat_of(syl[p - 1])) {
+                        syl[p - 1].indic_pos = sub;
+                    }
+                    syl[p].indic_pos = sub;
+                    syl[p + 1].indic_pos = sub;
+                    if p + 2 < len && cat_of(syl[p + 2]) == IndicCategory::Nukta {
+                        syl[p + 2].indic_pos = sub;
+                    }
+                }
                 syl[p].mask |= post_mask;
                 syl[p + 1].mask |= post_mask;
                 if !is_v2 {
@@ -404,8 +419,25 @@ fn initial_reorder_syllable(
     }
 
     // Defer pre-base matra cluster merging to `final_reorder_syllable` (matching HarfBuzz) so
-    // matras moving back past preceding dead consonants leave their clusters unmerged.
-    let _ = sort_by_indic_pos(syl, scratch)?;
+    // matras moving back past preceding dead consonants leave their clusters unmerged. Merge
+    // post-base inversions (e.g. a below-base matra sorting ahead of a `POS_POST_C` consonant)
+    // so LTR clusters stay monotonic.
+    if sort_by_indic_pos(syl, scratch)?
+        && let Some(b) = syl.iter().position(|g| g.indic_pos == POS_BASE_C)
+    {
+        let mut max_c = syl[b].cluster;
+        let mut merge_end = 0usize;
+        for (k, g) in syl.iter().enumerate().skip(b + 1) {
+            if g.cluster < max_c {
+                merge_end = k + 1;
+            } else {
+                max_c = g.cluster;
+            }
+        }
+        if merge_end > b + 1 {
+            merge_cluster_range(syl, b, merge_end);
+        }
+    }
     Ok(())
 }
 
@@ -447,13 +479,13 @@ fn find_base(syl: &[GlyphInfo], start: usize, base_pos: BasePos, script: IndicSc
         return None;
     }
     if base_pos == BasePos::First {
-        return (start..syl.len()).find(|&i| is_cons(cat_of(syl[i])));
+        return (start..syl.len()).find(|&i| is_base_cons(cat_of(syl[i])));
     }
     let mut base = None;
     let mut seen_below = false;
     for i in (start..syl.len()).rev() {
         let c = cat_of(syl[i]);
-        if is_cons(c) {
+        if is_base_cons(c) {
             let sub = if i > start { subjoined_pos(syl, i, script) } else { 0 };
             if sub != POS_BELOW_C && (sub != POS_POST_C || seen_below) {
                 return Some(i);
@@ -486,9 +518,36 @@ pub(crate) fn final_reorder(
             end += 1;
         }
         final_reorder_syllable(&mut glyphs[start..end], scratch, script, has_rphf)?;
+        // Apply `init` to a word-initial pre-base matra after reph relocation (matching HarfBuzz).
+        if glyphs[start].indic_pos == POS_PRE_M
+            && (start == 0 || !blocks_indic_init(glyphs[start - 1].codepoint))
+        {
+            glyphs[start].mask |= glyph_mask::INIT;
+        }
         start = end;
     }
     Ok(())
+}
+
+#[inline]
+fn blocks_indic_init(ch: char) -> bool {
+    use rune_unicode::GeneralCategory as Gc;
+    // Matches HarfBuzz `FLAG_RANGE(FORMAT, NON_SPACING_MARK)`: Cf, Cn, Co, Cs, L*, M*.
+    matches!(
+        rune_unicode::general_category(ch),
+        Gc::Format
+            | Gc::Unassigned
+            | Gc::PrivateUse
+            | Gc::Surrogate
+            | Gc::LowercaseLetter
+            | Gc::ModifierLetter
+            | Gc::OtherLetter
+            | Gc::TitlecaseLetter
+            | Gc::UppercaseLetter
+            | Gc::SpacingMark
+            | Gc::EnclosingMark
+            | Gc::NonspacingMark
+    )
 }
 
 fn final_reorder_syllable(
@@ -626,6 +685,7 @@ pub(crate) fn gsub_feature_stage(tag: Tag) -> Option<(u8, u32)> {
         tags::PSTF => Some((9, glyph_mask::PSTF)),
         tags::VATU => Some((10, glyph_mask::VATU)),
         tags::CJCT => Some((11, glyph_mask::CJCT)),
+        tags::INIT => Some((FINAL_STAGE, glyph_mask::INIT)),
         tags::PRES => Some((FINAL_STAGE, glyph_mask::PRES)),
         tags::ABVS => Some((FINAL_STAGE, glyph_mask::ABVS)),
         tags::BLWS => Some((FINAL_STAGE, glyph_mask::BLWS)),
