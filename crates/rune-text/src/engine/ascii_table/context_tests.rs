@@ -835,3 +835,93 @@ fn dropped_ignore_sub_blocks_closed_span_and_preserves_cr_reachability() {
     assert!(has_byte(mix_st.eligible, b'\r'));
     assert!(mix_reach[super::SLOT_CR].contains(&rune_font::GlyphId::new(101)));
 }
+
+#[test]
+fn plan_segments_in_context_isolates_only_unverified_outer_edges() {
+    let table = synthetic_table(
+        PRINTABLE_MASK,
+        PRINTABLE_MASK,
+        bit(b'-') | bit(b'>'),
+        &[(b'-', b'>')],
+        None,
+        2,
+    );
+    let edge = 4_u32; // 2 * segment_pad
+
+    // Left-only emoji outer context with no interior fallback triggers marks only `0..edge` dirty
+    // (unclosed so real pre-context is passed to the shaper).
+    let left_str = "Done \u{2705} -abcdefghijklmnopqrstuvwxyz";
+    let start = "Done \u{2705}".len();
+    let left_bytes = left_str.as_bytes();
+    let left_mask = scan_plain_ascii(&left_bytes[start..]).unwrap();
+    let left_plan = table
+        .plan_segments_in_context(left_bytes, start..left_bytes.len(), left_mask, false)
+        .expect("left emoji edge should segment");
+    assert_eq!(left_plan.dirty_spans(), &[(0, edge)]);
+    assert!(!left_plan.is_closed(0));
+
+    // Right-only emoji outer context marks only `n - edge..n` dirty.
+    let right_str = "abcdefghijklmnopqrstuvwxyz- \u{2705}";
+    let end = "abcdefghijklmnopqrstuvwxyz- ".len();
+    let right_bytes = right_str.as_bytes();
+    let right_mask = scan_plain_ascii(&right_bytes[..end]).unwrap();
+    let right_plan = table
+        .plan_segments_in_context(right_bytes, 0..end, right_mask, false)
+        .expect("right emoji edge should segment");
+    assert_eq!(right_plan.dirty_spans(), &[(end as u32 - edge, end as u32)]);
+    assert!(!right_plan.is_closed(0));
+
+    // Both edges unverified (emoji on left, tab on right) keep the clean middle on the table.
+    let both_str = "\u{2705}abcdefghijklmnopqrstuvwxyz-0123456789\t";
+    let b_start = "\u{2705}".len();
+    let b_end = both_str.len() - 1;
+    let b_len = (b_end - b_start) as u32;
+    let b_mask = scan_plain_ascii(&both_str.as_bytes()[b_start..b_end]).unwrap();
+    let both_plan = table
+        .plan_segments_in_context(both_str.as_bytes(), b_start..b_end, b_mask, false)
+        .expect("both unverified edges should segment");
+    assert_eq!(both_plan.dirty_spans(), &[(0, edge), (b_len - edge, b_len)]);
+    assert!(!both_plan.is_closed(0) && !both_plan.is_closed(1));
+
+    // Verified right edge still inspects boundary-straddling ASCII pairs when left edge is emoji.
+    let mixed = "\u{2705}abcdefghijklmnopqrstuvwxyz->y";
+    let m_start = "\u{2705}".len();
+    let m_end = mixed.len() - 2;
+    let m_len = (m_end - m_start) as u32;
+    let m_mask = scan_plain_ascii(&mixed.as_bytes()[m_start..m_end]).unwrap();
+    let mixed_plan = table
+        .plan_segments_in_context(mixed.as_bytes(), m_start..m_end, m_mask, false)
+        .expect("emoji left + straddling ASCII right pair should segment");
+    assert_eq!(mixed_plan.dirty_spans(), &[(0, edge), (m_len - 3, m_len)]);
+
+    // Interior trigger overlapping the right edge merges cleanly into one unclosed trailing span.
+    let overlap = "abcdefghijklmnopqrstuvwxyz->a\u{2705}";
+    let o_end = "abcdefghijklmnopqrstuvwxyz->a".len();
+    let o_mask = scan_plain_ascii(&overlap.as_bytes()[..o_end]).unwrap();
+    let o_plan = table
+        .plan_segments_in_context(overlap.as_bytes(), 0..o_end, o_mask, false)
+        .expect("overlapping right-edge trigger should merge");
+    assert_eq!(o_plan.dirty_spans(), &[(24, o_end as u32)]);
+    assert!(!o_plan.is_closed(0));
+
+    // Short runs without enough clean interior bytes still fall back to full shaping.
+    let short = "\u{2705}-abcdefg";
+    let s_start = "\u{2705}".len();
+    let s_mask = scan_plain_ascii(&short.as_bytes()[s_start..]).unwrap();
+    assert!(table.plan_segments_in_context(short.as_bytes(), s_start..short.len(), s_mask, false).is_none());
+
+    // Real Inter-Regular: `Done ✅ ` followed by long prose keeps only the leading edge dirty.
+    let inter = build_default_table(INTER_REG);
+    let mut prose = String::from("Done \u{2705} ");
+    let p_start = "Done \u{2705}".len();
+    for _ in 0..8 {
+        prose.push_str("amber lantern orchard quiet harbor, copper meadow signal drift - steady breeze. ");
+    }
+    let p_mask = scan_plain_ascii(&prose.as_bytes()[p_start..]).unwrap();
+    let p_plan = inter
+        .plan_segments_in_context(prose.as_bytes(), p_start..prose.len(), p_mask, false)
+        .expect("Inter run after emoji should segment");
+    assert_eq!(p_plan.dirty_spans().len(), 1);
+    assert_eq!(p_plan.dirty_spans()[0], (0, u32::from(inter.segment_pad) * 2));
+    assert!(!p_plan.is_closed(0));
+}
