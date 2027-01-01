@@ -1,0 +1,1 @@
+- Drop a queued pointer-press focus change when the target control was removed, started exiting, or became unfocusable (disabled, hidden, inert, or covered by a modal) before the action drained, so the previous focus owner (such as an open dialog) keeps focus and continues receiving keyboard input (#13916).

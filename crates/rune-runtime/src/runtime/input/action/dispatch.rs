@@ -81,6 +81,11 @@ impl RuntimeCore {
                 ran
             }
             Action::FocusControl(path) => {
+                // An earlier commit in the same drain (such as a routed key flushing pending
+                // state) may have removed, disabled, hidden, or covered the pressed control.
+                if !self.node_index(&path).is_some_and(|i| self.can_focus(i)) {
+                    return false;
+                }
                 let changed = self.set_focus(app, Some(path), false);
                 one.local_only = true;
                 changed
