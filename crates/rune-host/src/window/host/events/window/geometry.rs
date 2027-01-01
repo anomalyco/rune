@@ -49,6 +49,75 @@ pub(crate) const fn resolve_macos_occluded(
     reported_occluded && (natively_occluded || minimized)
 }
 
+/// Reconciles a queued macOS `ScaleFactorChanged` scale against a live `(logical_size, scale)`
+/// snapshot from the `NSWindow` (or adopting `NSPanel`) so a live physical size is never divided
+/// by a stale queued scale factor after a rapid `1x ↔ 2x` display transition or `apply_placement`.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+pub(crate) fn resolve_macos_scale_change(
+    event_scale: f64,
+    fallback_inner: (u32, u32),
+    live_metrics: Option<((f64, f64), f64)>,
+) -> ((u32, u32), f32) {
+    if let Some(((w, h), live_scale)) = live_metrics
+        && w.is_finite()
+        && h.is_finite()
+        && live_scale.is_finite()
+        && live_scale > 0.0
+    {
+        let phys = winit::dpi::LogicalSize::new(w.max(0.0), h.max(0.0))
+            .to_physical::<u32>(live_scale);
+        return ((phys.width, phys.height), live_scale as f32);
+    }
+    (fallback_inner, event_scale as f32)
+}
+
+/// Reconciles a macOS `WindowEvent::Resized` physical `reported` size against the live `NSWindow`
+/// `(logical_size, scale)` snapshot so a deferred `Resized` captured before a `1x ↔ 2x` display
+/// transition is never divided by the new display's scale factor. Preserves zero-sized events.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+pub(crate) fn resolve_macos_resize(
+    reported: (u32, u32),
+    fallback_scale: f32,
+    live_metrics: Option<((f64, f64), f64)>,
+) -> ((u32, u32), f32) {
+    if reported.0 == 0 || reported.1 == 0 {
+        return (reported, fallback_scale);
+    }
+    if let Some(((w, h), live_scale)) = live_metrics
+        && w.is_finite()
+        && h.is_finite()
+        && w > 0.0
+        && h > 0.0
+        && live_scale.is_finite()
+        && live_scale > 0.0
+    {
+        let phys = winit::dpi::LogicalSize::new(w, h).to_physical::<u32>(live_scale);
+        if phys.width > 0 && phys.height > 0 {
+            return ((phys.width, phys.height), live_scale as f32);
+        }
+    }
+    (reported, fallback_scale)
+}
+
+#[cfg(target_os = "macos")]
+fn sample_macos_inner_size_and_scale(
+    window: &winit::window::Window,
+    fallback_scale: f64,
+) -> (winit::dpi::PhysicalSize<u32>, f32) {
+    let live = crate::platform::macos::geometry::current_content_metrics(window);
+    let fallback = live.map_or_else(
+        || {
+            let inner = window.inner_size();
+            (inner.width, inner.height)
+        },
+        |_| (0, 0),
+    );
+    let ((width, height), scale) = resolve_macos_scale_change(fallback_scale, fallback, live);
+    (winit::dpi::PhysicalSize::new(width, height), scale)
+}
+
 /// Whether `Host::on_focus_prologue` on macOS should arm one bounded `OCCLUDED_RETRY` probe after
 /// `Focused(true)` could not immediately clear `Cover::System` (for example while
 /// `NSWindow.isMiniaturized` stays true mid-deminiaturize or before `occlusionState` updates).
@@ -320,6 +389,9 @@ impl Host {
         // `contentsScale` and new-scale drawable land together with no flash.
         if scale_changed {
             l.damage.reset();
+            #[cfg(target_os = "macos")]
+            let (size, scale) = sample_macos_inner_size_and_scale(&l.window, f64::from(scale));
+            #[cfg(not(target_os = "macos"))]
             let size = l.window.inner_size();
             if size.width > 0 && size.height > 0 {
                 let (did_resize, (target_w, target_h)) = l.resize_or_stage_surface(gpu, size, cfg!(not(target_os = "windows")) && !self.wayland, &mut self.meter);
@@ -380,7 +452,16 @@ impl Host {
     ) {
         self.revoke_stall_present();
         let Some(l) = self.win.as_mut() else { return };
-                let app = &mut *self.app;
+        let app = &mut *self.app;
+        #[cfg(target_os = "macos")]
+        let (size, scale) = {
+            let live = crate::platform::macos::geometry::current_content_metrics(&l.window);
+            let fallback_scale = live.map_or_else(|| l.window.scale_factor() as f32, |(_, s)| s as f32);
+            let ((width, height), scale) =
+                resolve_macos_resize((size.width, size.height), fallback_scale, live);
+            (winit::dpi::PhysicalSize::new(width, height), scale)
+        };
+        #[cfg(not(target_os = "macos"))]
         let scale = l.window.scale_factor() as f32;
         let (chrome, titlebar) = (self.chrome, self.titlebar);
         sync_chrome_core(app.rt_mut(), l, chrome, titlebar);
@@ -598,8 +679,10 @@ impl Host {
         if let Some(shadow) = &l.native.shadow { shadow.redraw(); }
         #[cfg(target_os = "windows")]
         l.native.tooltip.invalidate_full();
-        let scale = scale_factor as f32;
-        let size = l.window.inner_size();
+        #[cfg(target_os = "macos")]
+        let (size, scale) = sample_macos_inner_size_and_scale(&l.window, scale_factor);
+        #[cfg(not(target_os = "macos"))]
+        let (size, scale) = (l.window.inner_size(), scale_factor as f32);
         // Still the old scale's size for a normal window: Windows resizes it after this
         // event. A maximised or full-screen window is not resized by winit and already
         // carries the new monitor's size from the preceding `Resized`.
@@ -709,7 +792,8 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::{
-        macos_cover_backoff_event, resolve_macos_occluded, should_arm_macos_focus_cover_probe,
+        macos_cover_backoff_event, resolve_macos_occluded, resolve_macos_resize,
+        resolve_macos_scale_change, should_arm_macos_focus_cover_probe,
         should_clear_stale_system_cover,
     };
     use crate::window::state::{Cover, Life};
@@ -819,5 +903,105 @@ mod tests {
         life.cover(Cover::System, false);
         let _ = backoff.step(macos_cover_backoff_event(Cover::System, false, was_sys, life.covered_by(Cover::System)));
         assert_eq!(backoff.deadline(), None);
+    }
+
+    #[test]
+    fn resolve_macos_scale_change_preserves_logical_size_across_1x_and_2x() {
+        let viewport = |((w, h), scale): ((u32, u32), f32)| (w as f32 / scale, h as f32 / scale);
+
+        // Normal 2x -> 1x and 1x -> 2x transitions keep the 680x125pt panel size.
+        let to_1x = resolve_macos_scale_change(1.0, (1360, 250), Some(((680.0, 125.0), 1.0)));
+        assert_eq!(to_1x, ((680, 125), 1.0));
+        assert_eq!(viewport(to_1x), (680.0, 125.0));
+
+        let to_2x = resolve_macos_scale_change(2.0, (680, 125), Some(((680.0, 125.0), 2.0)));
+        assert_eq!(to_2x, ((1360, 250), 2.0));
+        assert_eq!(viewport(to_2x), (680.0, 125.0));
+
+        // Stale queued 1x event after the window is already back on 2x must not double to 1360pt.
+        let stale_1x = resolve_macos_scale_change(1.0, (1360, 250), Some(((680.0, 125.0), 2.0)));
+        assert_eq!(stale_1x, ((1360, 250), 2.0));
+        assert_eq!(viewport(stale_1x), (680.0, 125.0));
+
+        // Stale queued 2x event after the window is already back on 1x must not halve to 340pt.
+        let stale_2x = resolve_macos_scale_change(2.0, (680, 125), Some(((680.0, 125.0), 1.0)));
+        assert_eq!(stale_2x, ((680, 125), 1.0));
+        assert_eq!(viewport(stale_2x), (680.0, 125.0));
+
+        // Missing or invalid live metrics fall back cleanly.
+        assert_eq!(resolve_macos_scale_change(2.0, (1360, 250), None), ((1360, 250), 2.0));
+        assert_eq!(
+            resolve_macos_scale_change(2.0, (1360, 250), Some(((680.0, 125.0), 0.0))),
+            ((1360, 250), 2.0),
+        );
+        assert_eq!(
+            resolve_macos_scale_change(1.0, (680, 125), Some(((f64::NAN, 125.0), 2.0))),
+            ((680, 125), 1.0),
+        );
+    }
+
+    #[test]
+    fn resolve_macos_resize_ignores_stale_scale_physical_size_in_both_directions() {
+        let viewport = |((w, h), scale): ((u32, u32), f32)| (w as f32 / scale, h as f32 / scale);
+
+        // Stale 1x Resized(680, 125) delivered on a 2x display must not halve to 340pt.
+        let on_2x = resolve_macos_resize((680, 125), 2.0, Some(((680.0, 125.0), 2.0)));
+        assert_eq!(on_2x, ((1360, 250), 2.0));
+        assert_eq!(viewport(on_2x), (680.0, 125.0));
+
+        // Stale 2x Resized(1360, 250) delivered on a 1x display must not double to 1360pt.
+        let on_1x = resolve_macos_resize((1360, 250), 1.0, Some(((680.0, 125.0), 1.0)));
+        assert_eq!(on_1x, ((680, 125), 1.0));
+        assert_eq!(viewport(on_1x), (680.0, 125.0));
+
+        // Repeated 2x <-> 1x plug/unplug cycles feeding viewport back as the panel's logical frame
+        // never drift (680 -> 340 -> 170).
+        let mut logical = (680.0_f64, 125.0_f64);
+        for (stale_scale, live_scale) in [(1.0, 2.0), (2.0, 1.0), (1.0, 2.0), (2.0, 1.0)] {
+            let stale_phys = (
+                (logical.0 * stale_scale).round() as u32,
+                (logical.1 * stale_scale).round() as u32,
+            );
+            let live_phys = (
+                (logical.0 * live_scale).round() as u32,
+                (logical.1 * live_scale).round() as u32,
+            );
+            let after_scale =
+                resolve_macos_scale_change(stale_scale, live_phys, Some((logical, live_scale)));
+            let vp_scale = viewport(after_scale);
+            assert_eq!(vp_scale, (680.0, 125.0));
+            let after_resize = resolve_macos_resize(
+                stale_phys,
+                live_scale as f32,
+                Some((logical, live_scale)),
+            );
+            let vp_resize = viewport(after_resize);
+            assert_eq!(vp_resize, (680.0, 125.0));
+            logical = (f64::from(vp_resize.0), f64::from(vp_resize.1));
+        }
+
+        // Genuine resize at the same scale (such as fit_content_height) still applies.
+        let grown = resolve_macos_resize((1360, 480), 2.0, Some(((680.0, 240.0), 2.0)));
+        assert_eq!(grown, ((1360, 480), 2.0));
+        assert_eq!(viewport(grown), (680.0, 240.0));
+
+        // Zero-sized events stay zero; missing or invalid live metrics fall back to reported.
+        assert_eq!(
+            resolve_macos_resize((0, 0), 2.0, Some(((680.0, 125.0), 2.0))),
+            ((0, 0), 2.0),
+        );
+        assert_eq!(
+            resolve_macos_resize((680, 0), 2.0, Some(((680.0, 125.0), 2.0))),
+            ((680, 0), 2.0),
+        );
+        assert_eq!(resolve_macos_resize((680, 125), 1.0, None), ((680, 125), 1.0));
+        assert_eq!(
+            resolve_macos_resize((680, 125), 1.0, Some(((0.0, 125.0), 2.0))),
+            ((680, 125), 1.0),
+        );
+        assert_eq!(
+            resolve_macos_resize((680, 125), 1.0, Some(((680.0, 125.0), -1.0))),
+            ((680, 125), 1.0),
+        );
     }
 }

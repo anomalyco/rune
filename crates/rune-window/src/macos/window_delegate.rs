@@ -615,9 +615,9 @@ impl RuneWindowDelegate {
     fn handle_scale_factor_changed(&self, scale_factor: CGFloat) {
         let win_id = self.id();
         let target = self.geometry_window();
+        let scale_factor = Some(self.scale_factor()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(scale_factor);
         let content_size = target.content_rect_for_frame_rect(target.frame()).size;
-        let suggested =
-            LogicalSize::new(content_size.width, content_size.height).to_physical::<u32>(scale_factor);
+        let suggested = LogicalSize::new(content_size.width, content_size.height).to_physical::<u32>(scale_factor);
         let shared = Arc::new(Mutex::new(suggested));
         self.ivars().app_delegate.handle_window_event(
             win_id,
@@ -633,7 +633,7 @@ impl RuneWindowDelegate {
             let logical = physical_size.to_logical::<f64>(scale_factor);
             target.set_content_size(NSSize::new(logical.width, logical.height));
         }
-        self.ivars().app_delegate.handle_window_event(win_id, WindowEvent::Resized(physical_size));
+        self.ivars().app_delegate.handle_window_event(win_id, WindowEvent::Resized(self.inner_size()));
     }
 
     fn emit_move_event(&self) {

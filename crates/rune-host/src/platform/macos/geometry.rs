@@ -211,6 +211,20 @@ unsafe extern "C" { fn CGDisplayBounds(display: u32) -> NSRect; }
     (size.width.is_finite() && size.height.is_finite()).then_some((size.width as f32, size.height as f32))
 }
 
+/// The window's current logical content size (in AppKit points) and backing scale factor, sampled
+/// together from the same `NSWindow` (or adopting `NSPanel`) so callers never pair a physical size
+/// from one display scale with a stale scale factor from another.
+#[doc(hidden)] pub fn current_content_metrics(window: &winit::window::Window) -> Option<((f64, f64), f64)> {
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    let ns = rune_ns_window(window)?;
+    let size = ns.content_rect_for_frame_rect(ns.frame()).size;
+    let scale = ns.backing_scale_factor();
+    (size.width.is_finite() && size.height.is_finite() && scale.is_finite() && scale > 0.0)
+        .then_some(((size.width.max(0.0), size.height.max(0.0)), scale))
+}
+
 /// Moves a window's outer frame to `rect` (top-down global points) without drawing: the
 /// caller draws its content at the new size in the same frame.
 #[doc(hidden)] pub fn set_window_frame(window: &winit::window::Window, [x, y, w, h]: [f32; 4]) {
