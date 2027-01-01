@@ -257,6 +257,10 @@ impl PopupContent {
         if self.autofocus_applied {
             return (false, false);
         }
+        if self.inner.core().has_focus() {
+            self.autofocus_applied = true;
+            return (false, false);
+        }
         let mut applied = false;
         let mutated = self.with_driver(state, &mut |core, app| {
             if core.focus_autofocus(app) {

@@ -251,6 +251,8 @@ impl PopupHost {
                     let h = get_host(state);
                     let now = h.clock.now();
                     let deferred = h.drain_backend_events(now);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    focus::sync_peer_focus_flags(h);
                     h.poll_clipboard(now);
                     h.poll_a11y_receive(now);
                     let (events, rev) = match h.shared.as_deref_mut() {
@@ -267,6 +269,8 @@ impl PopupHost {
 
                 let work: Vec<(PopupId, Option<u32>, PopupAnchorRect, f32)> = {
                     let h = get_host(state);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    focus::sync_peer_focus_flags(h);
                     let cur_rev = h.shared.as_deref().map_or(0, |s| s.revision);
                     let mut list = Vec::new();
                     for &id in &h.order {

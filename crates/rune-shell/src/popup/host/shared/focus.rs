@@ -33,11 +33,15 @@ pub(super) enum SharedFocusOwner {
     Popup(PopupId),
 }
 
+/// Maximum chained focus reclaims when a popup's blur handler explicitly refocuses itself.
+const MAX_FOCUS_RECLAIMS: usize = 4;
+
 /// Per-host focus coordination state stored inside [`super::SharedHostState`].
 #[derive(Default)]
 pub(super) struct SharedFocusState {
     pub(super) owner: SharedFocusOwner,
     pub(super) blur_parent: bool,
+    pub(super) parent_has_focus: bool,
     pub(super) parent_window_focused: bool,
     pub(super) pending_from_parent: Option<UnresolvedFocus>,
     pub(super) pending_to_parent: Option<UnresolvedFocus>,
@@ -146,49 +150,80 @@ fn has_unmapped_shared_popup(host: &PopupHost) -> bool {
     })
 }
 
+/// Keeps each open shared popup's `peer_focused` flag aligned with the group's single logical focus
+/// owner, waking the topmost unfocused modal popup when the group becomes unfocused (#13899).
+pub(super) fn sync_peer_focus_flags(host: &mut PopupHost) {
+    let Some(shared) = host.shared.as_deref() else { return };
+    let (owner, parent_has_focus) = (shared.focus.owner, shared.focus.parent_has_focus);
+    let mut woke_modal = false;
+    for &id in host.order.iter().rev() {
+        let Some(entry) = host.entries.get_mut(&id) else { continue };
+        if !entry.state.is_open() { continue; }
+        let Some(content) = entry.content.as_deref_mut() else { continue };
+        if !content.is_shared() { continue; }
+        let held = match owner {
+            SharedFocusOwner::Popup(owner_id) => owner_id != id,
+            SharedFocusOwner::Parent => true,
+            SharedFocusOwner::Unassigned => parent_has_focus,
+        };
+        let released = content.core_mut().set_shared_focus_held_by_peer(held);
+        if released && !woke_modal && !content.core().has_focus() && content.core().has_window_modal() {
+            content.mark_dirty();
+            entry.frame_wait.on_new_work();
+            woke_modal = true;
+        }
+    }
+    if woke_modal {
+        host.reset_frame_retry();
+    }
+}
+
+fn mark_focus_gen_seen(host: &mut PopupHost, id: PopupId) {
+    let fg = host.entries.get(&id).and_then(|e| e.content.as_deref()).map(|c| c.core().focus_gen());
+    if let (Some(fg), Some(shared)) = (fg, host.shared.as_deref_mut()) {
+        shared.focus.seen_focus_gen.insert(id, fg);
+    }
+}
+
+/// Blurs shared popup `id` and returns `(mutated, reclaimed_focus)`.
 fn blur_shared_popup<S: 'static>(
     state: &mut S,
     get_host: fn(&mut S) -> &mut PopupHost,
     id: PopupId,
     now: Instant,
-) -> bool {
+) -> (bool, bool) {
     let (mapped, has_focus) = {
         let h = get_host(state);
-        let hf = h
-            .entries
-            .get(&id)
-            .and_then(|e| e.content.as_deref())
+        let hf = h.entries.get(&id).and_then(|e| e.content.as_deref())
             .is_some_and(|c| c.is_shared() && c.core().has_focus());
         (mapped_surface_geom(h, id), hf)
     };
-    if !has_focus {
-        return false;
-    }
+    if !has_focus { return (false, false); }
     let Some((mutated, new_gen)) = with_taken_content(state, get_host, id, |s, content| {
+        let _ = content.core_mut().set_shared_focus_held_by_peer(true);
         let m = content.blur_shared(s);
         (m, content.core().focus_gen())
     }) else {
-        return false;
+        return (false, false);
     };
     if let Some(shared) = get_host(state).shared.as_deref_mut() {
         shared.focus.seen_focus_gen.insert(id, new_gen);
     }
-    let Some((rect, scale)) = mapped else {
-        return mutated;
-    };
-    let (dark, srgb) = {
-        let h = get_host(state);
-        (h.system_dark, h.srgb_blend)
-    };
+    let Some((rect, scale)) = mapped else { return (mutated, false); };
+    let (dark, srgb) = { let h = get_host(state); (h.system_dark, h.srgb_blend) };
     let flushed = with_taken_content(state, get_host, id, |s, content| {
         let m = content.flush_input_shared(s, rect, scale, dark, srgb, now);
-        (m, content.core().focus_gen(), content.is_dirty())
+        (m, content.core().focus_gen(), content.core().has_focus(), content.is_dirty())
     });
     let mut total_mut = mutated;
-    if let Some((fm, gen_after, dirty)) = flushed {
+    let mut reclaimed = false;
+    if let Some((fm, gen_after, has_focus_after, dirty)) = flushed {
         total_mut |= fm;
+        reclaimed = has_focus_after;
         let h = get_host(state);
-        if let Some(shared) = h.shared.as_deref_mut() {
+        // Only record the post-flush generation as seen when the popup stayed blurred, so an
+        // explicit refocus (or newly opened modal) during blur is observed as a new claim.
+        if !has_focus_after && let Some(shared) = h.shared.as_deref_mut() {
             shared.focus.seen_focus_gen.insert(id, gen_after);
         }
         if dirty {
@@ -198,7 +233,7 @@ fn blur_shared_popup<S: 'static>(
             h.reset_frame_retry();
         }
     }
-    total_mut
+    (total_mut, reclaimed)
 }
 
 fn blur_other_shared_popups<S: 'static>(
@@ -206,46 +241,56 @@ fn blur_other_shared_popups<S: 'static>(
     get_host: fn(&mut S) -> &mut PopupHost,
     keep: Option<PopupId>,
     now: Instant,
-) -> bool {
+) -> (bool, Option<PopupId>) {
+    sync_peer_focus_flags(get_host(state));
     let ids = shared_popup_ids_topmost_first(get_host(state));
     let mut mutated = false;
+    let mut reclaimed = None;
     for id in ids {
         if Some(id) != keep {
-            mutated |= blur_shared_popup(state, get_host, id, now);
+            let (m, rec) = blur_shared_popup(state, get_host, id, now);
+            mutated |= m;
+            if rec && reclaimed.is_none() {
+                reclaimed = Some(id);
+            }
         }
     }
-    mutated
+    (mutated, reclaimed)
 }
 
 fn claim_popup_focus<S: 'static>(
     state: &mut S,
     get_host: fn(&mut S) -> &mut PopupHost,
-    id: PopupId,
+    mut id: PopupId,
     now: Instant,
 ) -> bool {
-    let need_window_focus = {
-        let h = get_host(state);
-        let Some(shared) = h.shared.as_deref_mut() else {
-            return false;
+    let mut mutated = false;
+    for depth in 0..=MAX_FOCUS_RECLAIMS {
+        let need_window_focus = {
+            let h = get_host(state);
+            let Some(shared) = h.shared.as_deref_mut() else { return mutated };
+            shared.focus.owner = SharedFocusOwner::Popup(id);
+            shared.focus.blur_parent = true;
+            shared.focus.parent_has_focus = false;
+            shared.focus.pending_from_parent = None;
+            shared.focus.parent_window_focused
+                && h.entries.get(&id).is_some_and(|e| {
+                    !e.state.holds_keyboard_focus()
+                        && e.content.as_deref().is_some_and(|c| c.core().host.window_focused != Some(true))
+                })
         };
-        shared.focus.owner = SharedFocusOwner::Popup(id);
-        shared.focus.blur_parent = true;
-        shared.focus.pending_from_parent = None;
-        let parent_focused = shared.focus.parent_window_focused;
-        parent_focused
-            && h.entries.get(&id).is_some_and(|e| {
-                !e.state.holds_keyboard_focus()
-                    && e.content
-                        .as_deref()
-                        .is_some_and(|c| c.core().host.window_focused != Some(true))
-            })
-    };
-    let mut mutated = blur_other_shared_popups(state, get_host, Some(id), now);
-    if need_window_focus {
-        mutated |= with_taken_content(state, get_host, id, |s, content| {
-            content.window_focus_shared(s, true)
-        })
-        .unwrap_or(false);
+        let (bm, reclaimed) = blur_other_shared_popups(state, get_host, Some(id), now);
+        mutated |= bm;
+        if let Some(reclaimer) = reclaimed && depth < MAX_FOCUS_RECLAIMS {
+            mark_focus_gen_seen(get_host(state), reclaimer);
+            id = reclaimer;
+            continue;
+        }
+        if need_window_focus {
+            mutated |= with_taken_content(state, get_host, id, |s, c| c.window_focus_shared(s, true))
+                .unwrap_or(false);
+        }
+        break;
     }
     mutated
 }
@@ -331,7 +376,9 @@ pub(super) fn observe_popup_focus<S: 'static>(
         }
         (claimed, lost, unresolved, unresolved_scrolls)
     };
-    let _ = lost;
+    if lost {
+        sync_peer_focus_flags(get_host(state));
+    }
     let mut mutated = false;
     if claimed {
         mutated |= claim_popup_focus(state, get_host, id, now);
@@ -469,6 +516,7 @@ fn collect_outcome(host: &mut PopupHost, mutated: bool, handled: bool) -> Shared
             ime = Some(content.snapshot_ime_shared(origin));
         } else if let Some(shared) = host.shared.as_deref_mut() {
             shared.focus.owner = SharedFocusOwner::Unassigned;
+            sync_peer_focus_flags(host);
         }
     }
 
@@ -529,10 +577,11 @@ fn handle_sync<S: 'static>(
 
     // 1. Apply parent-side focus claim before dispatching new popup events or resolving a
     //    same-handler `tx.focus(popup_key)`.
-    let grab_just_opened = get_host(state)
-        .shared
-        .as_deref_mut()
-        .is_some_and(|sh| std::mem::take(&mut sh.focus.grab_opened_since_sync));
+    let grab_just_opened = get_host(state).shared.as_deref_mut().is_some_and(|sh| {
+        sh.focus.parent_has_focus = req.parent_has_focus;
+        sh.focus.parent_window_focused = req.parent_window_focused;
+        std::mem::take(&mut sh.focus.grab_opened_since_sync)
+    });
     if req.parent_claimed_focus && !grab_just_opened {
         let m = run_guarded(state, get_host, |s| {
             if let Some(shared) = get_host(s).shared.as_deref_mut() {
@@ -542,14 +591,18 @@ fn handle_sync<S: 'static>(
                 }
                 shared.focus.blur_parent = false;
             }
-            blur_other_shared_popups(s, get_host, None, now)
+            let (mut bm, reclaimed) = blur_other_shared_popups(s, get_host, None, now);
+            if let Some(reclaimer) = reclaimed {
+                mark_focus_gen_seen(get_host(s), reclaimer);
+                bm |= claim_popup_focus(s, get_host, reclaimer, now);
+            }
+            bm
         })
         .unwrap_or(false);
         mutated |= m;
     }
 
     if let Some(shared) = get_host(state).shared.as_deref_mut() {
-        shared.focus.parent_window_focused = req.parent_window_focused;
         if let Some(unresolved) = req.parent_unresolved_focus {
             shared.focus.pending_from_parent = Some(unresolved);
         }
@@ -692,10 +745,15 @@ fn handle_blur_all<S: 'static>(
         let now = get_host(s).clock.now();
         if let Some(shared) = get_host(s).shared.as_deref_mut() {
             shared.focus.owner = SharedFocusOwner::Parent;
+            shared.focus.parent_has_focus = true;
             shared.focus.blur_parent = false;
             shared.focus.pending_from_parent = None;
         }
-        let mut m = blur_other_shared_popups(s, get_host, None, now);
+        let (mut m, reclaimed) = blur_other_shared_popups(s, get_host, None, now);
+        if let Some(reclaimer) = reclaimed {
+            mark_focus_gen_seen(get_host(s), reclaimer);
+            m |= claim_popup_focus(s, get_host, reclaimer, now);
+        }
         m |= present_dirty_shared_popups(s, get_host, now);
         get_host(s).sync_a11y();
         m

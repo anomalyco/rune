@@ -418,10 +418,13 @@ impl RuntimeCore {
                 return cb_dirty;
             }
         }
+        // While a peer surface in the same shared-popup focus group owns logical focus, treat
+        // missing local focus as kept by that peer rather than lost on this surface (#13899).
+        let peer_holds_focus = self.shared_focus_held_by_peer();
         // Exiting visuals are already inert, so a closing modal counts as gone.
         while let Some(kept) = self.kbd.modal_top().filter(|p| self.node(p).is_none()).map(|top| {
             let inside = |f: &str| f.strip_prefix(top).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-            blurred || self.kbd.focus.path().is_some_and(|f| !inside(f) && self.node_index(f).is_some_and(|i| self.can_focus(i)))
+            blurred || peer_holds_focus || self.kbd.focus.path().is_some_and(|f| !inside(f) && self.node_index(f).is_some_and(|i| self.can_focus(i)))
         }) {
             cb_dirty |= self.modal_step(app, ModalEvent::TopRemoved { kept });
         }
@@ -429,7 +432,7 @@ impl RuntimeCore {
         // another pane's scoped modal remains open).
         for gone in self.kbd.modal_gone_paths(|p| self.node(p).is_none()) {
             let inside = |f: &str| f.strip_prefix(gone.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-            let kept = blurred || self.kbd.focus.path().is_some_and(|f| !inside(f) && self.node_index(f).is_some_and(|i| self.can_focus(i)));
+            let kept = blurred || peer_holds_focus || self.kbd.focus.path().is_some_and(|f| !inside(f) && self.node_index(f).is_some_and(|i| self.can_focus(i)));
             cb_dirty |= self.modal_step(app, ModalEvent::Removed { path: gone, kept });
         }
         let layers: rune_core::SmallVec<(usize, bool, bool), INLINE_MODAL_LAYERS> = match self.kbd.modal_scope.as_ref() {
@@ -480,7 +483,8 @@ impl RuntimeCore {
                 continue;
             }
             if !scoped {
-                let defer_step = self.kbd.pending_focus_step.is_some() && self.focused_or_virtual_host_index().is_none();
+                let defer_step = (self.kbd.pending_focus_step.is_some() || peer_holds_focus)
+                    && self.focused_or_virtual_host_index().is_none();
                 if !defer_step && !self.focused_or_virtual_host_index().is_some_and(|j| self.allowed(j)) {
                     cb_dirty |= self.modal_step(app, ModalEvent::FocusLost { path });
                 }
@@ -500,6 +504,7 @@ impl RuntimeCore {
                             }))
                 });
                 let lost_inside = self.kbd.pending_focus_step.is_none()
+                    && !peer_holds_focus
                     && self.focused_or_virtual_host_index().is_none()
                     && self.scoped_modal_lost_focus(i, &path);
                 if focused_disallowed || lost_inside {
