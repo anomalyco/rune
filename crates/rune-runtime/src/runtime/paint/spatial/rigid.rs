@@ -361,3 +361,41 @@ pub(super) fn rigid_pop_axis(vis0: f32, vis1: f32, own0: f32, own1: f32, scale: 
 pub(super) fn rigid_pop_x(vis: [f32; 4], own_bounds_px: [f32; 4], scale: f32, max_w: f32) -> (f32, f32) {
     rigid_pop_axis(vis[0], vis[2], own_bounds_px[0], own_bounds_px[2], scale, max_w)
 }
+
+/// Returns `true` when `slot` has a strict ancestor whose `RigidTranslate` scope is currently in
+/// its spill cooldown, so layout-driven descendant scopes stay closed until the ancestor re-probes
+/// instead of spilling and restarting `build()` once per nested container.
+#[inline]
+#[doc(hidden)]
+pub fn has_spilled_rigid_ancestor(
+    tree: &crate::runtime::types::TreeState,
+    spilled: &[super::SpilledScope],
+    slot: usize,
+) -> bool {
+    spilled.iter().any(|s| s.rigid_subtree && s.ttl > 0)
+        && has_spilled_rigid_ancestor_cold(tree, spilled, slot)
+}
+
+#[cold]
+#[inline(never)]
+fn has_spilled_rigid_ancestor_cold(
+    tree: &crate::runtime::types::TreeState,
+    spilled: &[super::SpilledScope],
+    slot: usize,
+) -> bool {
+    let cap = tree.slot_cap();
+    let mut cur = slot;
+    for _ in 0..cap {
+        let Some(p) = tree.get_node(cur).and_then(|n| n.parent()).filter(|&p| p < cap && p != cur) else {
+            return false;
+        };
+        let Some(pn) = tree.get_node(p) else {
+            return false;
+        };
+        if spilled.iter().any(|s| s.rigid_subtree && s.ttl > 0 && s.id == pn.id) {
+            return true;
+        }
+        cur = p;
+    }
+    false
+}
