@@ -1,9 +1,15 @@
 //! Cross-surface `Tx::focus` and `Tx::blur` routing tests for shared-state `PopupHost` popups
 //! (#13959, #13960).
 
-use crate::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Tx, el};
+use crate::{
+    App, AppSpec, Cx, El, Env, Key, KeyEvent, KeyModifierState, Mods, PhysicalInput,
+    PhysicalKeyCode, Runtime, Tx, el,
+};
 
-use super::super::super::{PopupHost, PopupId, PopupOutcome, PopupPlacement, PopupSpec};
+use super::super::super::{
+    PopupAnchorRect, PopupHost, PopupId, PopupOutcome, PopupPlacement, PopupSpec,
+};
+use super::super::{BackendEvent, host_with_mock};
 
 #[derive(Default)]
 struct State {
@@ -11,6 +17,8 @@ struct State {
     first: Option<PopupId>,
     second: Option<PopupId>,
     events: Vec<(&'static str, bool)>,
+    mods_seen: Vec<Mods>,
+    popup_press_mods: Vec<Mods>,
 }
 
 fn focus_item(key: &'static str, y: f32) -> El {
@@ -71,6 +79,15 @@ fn first_view(_: &State, _: &mut Cx<State>) -> El {
         }))
         .child(action_btn("blur", 90.0, |_, tx| tx.blur()))
         .child(
+            el().key("record-mods")
+                .role("button")
+                .label("record-mods")
+                .absolute(0.0, 90.0)
+                .size(90.0, 24.0)
+                .preserve_focus_on_press(true)
+                .on_press(|s: &mut State, tx: &mut Tx| s.popup_press_mods.push(tx.mods())),
+        )
+        .child(
             el().key("blur-then-focus-second")
                 .role("button")
                 .label("blur-then-focus-second")
@@ -121,7 +138,8 @@ fn focused_keys(rt: &mut Runtime<State>) -> Vec<String> {
 
 fn setup(initial_focus: &'static str) -> Runtime<State> {
     let app = App::new(AppSpec::new("shared-popup-focus", (400.0, 320.0), State::default, window_view))
-        .popup_host(|s| &mut s.host);
+        .popup_host(|s| &mut s.host)
+        .on_modifiers(|s, mods, _| s.mods_seen.push(mods));
     let mut rt = app.headless_runtime((400.0, 320.0), Env::default());
     settle(&mut rt);
     rt.update(|s, _| {
@@ -269,4 +287,145 @@ fn tx_blur_then_focus_in_same_handler_keeps_new_focus() {
         .expect("click blur-then-focus-second");
     settle(&mut rt);
     assert_eq!(focused_keys(&mut rt), vec!["second:second-field"]);
+}
+
+fn shift_key(pressed: bool, mods: Mods) -> PhysicalInput {
+    PhysicalInput::Key {
+        key: PhysicalKeyCode::ShiftLeft,
+        mods,
+        pressed,
+        repeat: false,
+        text: None,
+        consumed_mods: Mods::default(),
+    }
+}
+
+#[test]
+fn on_modifiers_fires_immediately_while_shared_popup_owns_focus() {
+    let none = Mods::default();
+    let shift = Mods { shift: true, ..Mods::default() };
+    let ctrl_alt = Mods { ctrl: true, alt: true, ..Mods::default() };
+
+    for initial_focus in ["win-field", "first-field"] {
+        let mut rt = setup(initial_focus);
+        rt.state.mods_seen.clear();
+
+        // X11-style order: physical key event carries pre-transition modifiers, followed by
+        // `ModifiersChanged` in the same batch before the frame drains.
+        for cycle in 0..2 {
+            assert!(rt.physical_key_input_with_modifier(shift_key(true, none), None, None, None));
+            let _ = rt.physical_observation(PhysicalInput::Modifiers(shift));
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.state.mods_seen.len(),
+                cycle * 2 + 1,
+                "{initial_focus} cycle {cycle} down: {:?}",
+                rt.state.mods_seen
+            );
+            assert_eq!(rt.state.mods_seen.last(), Some(&shift));
+
+            let up_redraw =
+                rt.physical_key_input_with_modifier(shift_key(false, shift), None, None, None);
+            let mod_redraw = rt.physical_observation(PhysicalInput::Modifiers(none));
+            assert!(up_redraw || mod_redraw, "{initial_focus} cycle {cycle} must request redraw");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.state.mods_seen.len(),
+                cycle * 2 + 2,
+                "{initial_focus} cycle {cycle} up: {:?}",
+                rt.state.mods_seen
+            );
+            assert_eq!(rt.state.mods_seen.last(), Some(&none));
+        }
+
+        // Standalone modifier transitions (for example macOS `FlagsChanged`) also fire at once.
+        assert!(rt.physical_observation(PhysicalInput::Modifiers(ctrl_alt)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.mods_seen.last(), Some(&ctrl_alt));
+        assert!(rt.physical_observation(PhysicalInput::Modifiers(none)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.mods_seen, vec![shift, none, shift, none, ctrl_alt, none]);
+    }
+}
+
+#[test]
+fn shared_popup_receives_at_rest_modifier_release_without_sticking() {
+    let none = Mods::default();
+    let shift = Mods { shift: true, ..Mods::default() };
+    let mut rt = setup("first-field");
+    let first = rt.state.first.expect("first popup open");
+
+    assert!(rt.physical_key_input_with_modifier(shift_key(true, none), None, None, None));
+    let _ = rt.physical_observation(PhysicalInput::Modifiers(shift));
+    rt.frame(1.0 / 60.0);
+    rt.state.host.simulate_click_key(first, "record-mods").expect("click while held");
+    settle(&mut rt);
+
+    // Release Shift while the parent window is at rest.
+    let _ = rt.physical_key_input_with_modifier(shift_key(false, shift), None, None, None);
+    let _ = rt.physical_observation(PhysicalInput::Modifiers(none));
+    rt.frame(1.0 / 60.0);
+    rt.state.host.simulate_click_key(first, "record-mods").expect("click after release");
+    settle(&mut rt);
+
+    assert_eq!(rt.state.popup_press_mods, vec![shift, none]);
+}
+
+#[test]
+fn on_modifiers_receives_popup_backend_modifier_events() {
+    let none = Mods::default();
+    let shift = Mods { shift: true, ..Mods::default() };
+    let app = App::new(AppSpec::new("shared-popup-mods", (400.0, 320.0), State::default, window_view))
+        .popup_host(|s| &mut s.host)
+        .on_modifiers(|s, mods, _| s.mods_seen.push(mods));
+    let mut rt = app.headless_runtime((400.0, 320.0), Env::default());
+    let (host, mock) = host_with_mock();
+    rt.state.host = host;
+    settle(&mut rt);
+
+    rt.update(|s, _| {
+        if let PopupOutcome::Native(handle) = s.host.open_shared(&popup_spec(40.0), first_view) {
+            s.first = Some(handle.id());
+        }
+    });
+    let id = rt.state.first.expect("mock popup open");
+    mock.borrow_mut().pending_events.push_back(BackendEvent::Configured {
+        id,
+        serial: 1,
+        rect: PopupAnchorRect::new(16.0, 40.0, 220.0, 120.0),
+    });
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("first-field", false));
+    settle(&mut rt);
+    rt.state.mods_seen.clear();
+
+    // Duplicate Shift-down events collapse into a single `on_modifiers` call.
+    for _ in 0..2 {
+        mock.borrow_mut().pending_events.push_back(BackendEvent::KeyboardModifiers {
+            id,
+            mods: shift,
+            modifier_state: KeyModifierState::default(),
+        });
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.mods_seen, vec![shift]);
+
+    mock.borrow_mut().pending_events.push_back(BackendEvent::KeyboardModifiers {
+        id,
+        mods: none,
+        modifier_state: KeyModifierState::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.mods_seen, vec![shift, none]);
+
+    // A down-then-up pair arriving in the same poll delivers both transitions in order.
+    for mods in [shift, none] {
+        mock.borrow_mut().pending_events.push_back(BackendEvent::KeyboardModifiers {
+            id,
+            mods,
+            modifier_state: KeyModifierState::default(),
+        });
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.mods_seen, vec![shift, none, shift, none]);
 }

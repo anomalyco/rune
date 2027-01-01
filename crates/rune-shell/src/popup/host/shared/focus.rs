@@ -63,6 +63,7 @@ pub(super) struct SharedFocusState {
     pub(super) pending_scrolls_from_parent: Vec<UnresolvedScroll>,
     pub(super) pending_scrolls_to_parent: Vec<UnresolvedScroll>,
     pub(super) keys_to_parent: Vec<ForwardedParentKey>,
+    pub(super) mods_to_parent: Vec<(crate::Mods, crate::KeyModifierState)>,
     pub(super) seen_focus_gen: FxHashMap<PopupId, u64>,
     pub(super) resolved_parent_focus: bool,
     pub(super) grab_opened_since_sync: bool,
@@ -500,6 +501,7 @@ fn collect_outcome(host: &mut PopupHost, mutated: bool, handled: bool) -> Shared
         focus_to_parent,
         scrolls_to_parent,
         keys_to_parent,
+        mods_to_parent,
     ) = match host.shared.as_deref_mut() {
         Some(shared) => (
             shared.focus.owner,
@@ -508,6 +510,7 @@ fn collect_outcome(host: &mut PopupHost, mutated: bool, handled: bool) -> Shared
             shared.focus.pending_to_parent.take(),
             std::mem::take(&mut shared.focus.pending_scrolls_to_parent),
             std::mem::take(&mut shared.focus.keys_to_parent),
+            std::mem::take(&mut shared.focus.mods_to_parent),
         ),
         None => return SharedPopupOutcome { mutated, handled, ..Default::default() },
     };
@@ -545,6 +548,7 @@ fn collect_outcome(host: &mut PopupHost, mutated: bool, handled: bool) -> Shared
         focus_to_parent,
         scrolls_to_parent,
         keys_to_parent,
+        mods_to_parent,
         ime,
     }
 }

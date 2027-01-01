@@ -190,7 +190,7 @@ impl RuntimeCore {
     /// Shift held now decides whether the next press extends a text selection, ahead of the
     /// queue the press itself skips. A key press hides a tooltip. Earlier queued actions keep
     /// their arrival-time `(held_mods, key_modifier_state)` snapshot before live state mutates.
-    fn observe_mods(&mut self, event: &PhysicalInput) {
+    pub(crate) fn observe_mods(&mut self, event: &PhysicalInput) {
         match event {
             PhysicalInput::Modifiers(m) => {
                 self.edit.set_shift(m.shift);
@@ -358,7 +358,14 @@ impl RuntimeCore {
         // The release of a modifier key the app hears needs a frame, in order like a press.
         // So does one while state changed since the last frame (a covered window keeps it
         // changed until it uncovers): the focused handler is the new view's.
-        if self.kbd.modifier_pending(&event, logical_modifier) || busy || self.commit.dirty || self.commit.retained.has_pending_live() {
+        // While a shared popup owns logical focus, queue non-FocusLost observations so the
+        // drain forwards them to the popup in order before running `App::on_modifiers`.
+        if self.kbd.modifier_pending(&event, logical_modifier)
+            || busy
+            || self.commit.dirty
+            || self.commit.retained.has_pending_live()
+            || (self.shared_popup_owns_focus() && !matches!(event, PhysicalInput::FocusLost))
+        {
             self.frame.queue.push(Action::Physical(event, None, logical_modifier));
             return !busy;
         }
@@ -604,7 +611,7 @@ impl RuntimeCore {
         ran
     }
     /// `App::on_modifiers`, when the held modifiers changed since it last heard them.
-    fn dispatch_mods(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> bool {
+    pub(crate) fn dispatch_mods(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> bool {
         if !app.has_on_mods() { return false; }
         let Some(mods) = self.kbd.take_mods_changed() else { return false };
         let mut one = self.transaction(app);

@@ -1,0 +1,1 @@
+- Popups: `App::on_modifiers` now fires immediately when modifier keys change while focus is in a shared-state popup (`PopupHost::open_shared`), instead of lagging behind by one event, and also receives modifier updates delivered directly to a grabbing shared popup (#13969).

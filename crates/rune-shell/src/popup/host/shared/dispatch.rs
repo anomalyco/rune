@@ -481,6 +481,16 @@ pub(super) fn dispatch_shared_event<S: 'static>(
         } => {
             let (mapped, dark, srgb) = {
                 let h = get_host(state);
+                #[cfg(not(target_arch = "wasm32"))]
+                if h.entries.get(&id).is_some_and(|e| e.state.is_open())
+                    && let Some(shared) = h.shared.as_deref_mut()
+                    && shared.focus.mods_to_parent.last() != Some(&(mods, modifier_state))
+                {
+                    if shared.focus.mods_to_parent.len() >= 16 {
+                        shared.focus.mods_to_parent.pop();
+                    }
+                    shared.focus.mods_to_parent.push((mods, modifier_state));
+                }
                 (mapped_surface_geom(h, id), h.system_dark, h.srgb_blend)
             };
             let Some((rect, scale)) = mapped else {
