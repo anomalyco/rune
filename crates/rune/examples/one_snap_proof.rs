@@ -64,6 +64,7 @@ impl Bench {
     }
 
     fn draw<S: 'static>(&mut self, rt: &mut Runtime<S>, clear: [f64; 4]) -> Vec<u8> {
+        self.renderer.upload_images(&self.gpu.device, &self.gpu.queue, &mut rt.images);
         self.renderer.prepare(
             &self.gpu.device,
             &self.gpu.queue,
