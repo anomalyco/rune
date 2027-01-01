@@ -48,6 +48,11 @@
 //!   descriptor structs (`LayerSpec`, `WindowSpec`, `WindowOptions`, `OverlaySpec`).
 
 #[doc(hidden)] pub mod actions;
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
+))]
+#[doc(hidden)] pub mod cpu_surface;
 #[cfg(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 #[doc(hidden)] pub mod desktop_geometry;
 #[cfg(any(

@@ -490,6 +490,10 @@ impl Frames {
         if let Some(pool) = &mut self.pool { pool.slots.forget(); }
     }
 
+    /// Marks the foreign `wl_display` dead so `Drop` abandons proxies without touching
+    /// `libwayland-client`.
+    #[doc(hidden)] pub fn mark_dead(&mut self) { self.dead = true; }
+
     #[doc(hidden)] pub fn explicit_sync(&self) -> bool { self.explicit_sync }
 
     #[doc(hidden)] pub fn last(&self) -> Option<(Vec<u8>, (u32, u32))> {

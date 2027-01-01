@@ -25,7 +25,7 @@ use super::machine::{
     X11GrabEffect, X11GrabEvent, X11GrabState, X11PopupEffect, X11PopupEvent,
     X11PopupState, step_grab, step_lifecycle,
 };
-use super::surface::{X11PopupSurface, has_live_gpu, live_max_texture_dim};
+use super::surface::{X11PopupSurface, has_surface_renderer, live_max_texture_dim};
 use super::window::X11PopupConnection;
 
 const MAX_X11_EVENTS: usize = 512;
@@ -56,7 +56,7 @@ impl X11PopupEntry {
 
 /// Non-blocking support probe for an X11 `winit::window::Window`.
 #[doc(hidden)] pub fn is_supported_for_window(window: &winit::window::Window) -> bool {
-    crate::platform::x11::window_ids(window).is_some() && has_live_gpu()
+    crate::platform::x11::window_ids(window).is_some() && has_surface_renderer()
 }
 
 /// Native X11 [`PopupBackend`] owned by [`crate::popup::PopupHost`] on Linux/BSD X11 sessions.
@@ -437,7 +437,7 @@ impl PopupBackend for X11PopupBackend {
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
         let (root_xid, screen) = crate::platform::x11::window_ids(&window)
             .ok_or(PopupFallbackReason::UnsupportedBackend)?;
-        if !has_live_gpu() {
+        if !has_surface_renderer() {
             return Err(PopupFallbackReason::NoSurfaceRenderer);
         }
 
@@ -468,19 +468,19 @@ impl PopupBackend for X11PopupBackend {
         )
         .ok_or(PopupFallbackReason::InvalidPlacement)?;
 
-        let (xwindow, raw_conn, screen_idx) = {
+        let (xwindow, raw_conn, screen_idx, visual) = {
             let conn = self.conn.as_ref().ok_or(PopupFallbackReason::BackendError)?;
             let xid = conn
                 .create_popup_window(owner_xid, resolved.physical_rect, req.passive)
                 .ok_or(PopupFallbackReason::BackendError)?;
-            (xid, conn.raw_xcb_ptr(), conn.screen())
+            (xid, conn.raw_xcb_ptr(), conn.screen(), conn.visual())
         };
 
         // SAFETY: `raw_conn` is our live owned `XCBConnection`, `xwindow` is our freshly
         // created window, and `teardown_popup` guarantees `X11PopupSurface::teardown` executes
         // strictly before `destroy_window` and before `XCBConnection` drops.
         let gpu_surface = match unsafe {
-            X11PopupSurface::try_create(raw_conn, screen_idx, xwindow, translucent)
+            X11PopupSurface::try_create(raw_conn, screen_idx, xwindow, visual, translucent)
         } {
             Ok(surf) => surf,
             Err(reason) => {

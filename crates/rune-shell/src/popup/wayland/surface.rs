@@ -14,6 +14,12 @@ use raw_window_handle::{
 };
 
 use super::positioner::PopupBufferLayout;
+#[cfg(target_os = "linux")]
+use crate::platform::cpu_frames::{Frames, wayland::Frames as WaylandCpuFrames};
+#[cfg(target_os = "linux")]
+use crate::popup::cpu_surface::PopupCpuPainter;
+#[doc(hidden)] pub use crate::popup::cpu_surface::has_surface_renderer;
+use crate::popup::cpu_surface::{PopupSurfaceKind, current_surface_kind};
 #[doc(hidden)] pub use crate::popup::gpu_surface::has_live_gpu;
 use crate::popup::gpu_surface::{PopupConfigOpts, PopupGpuSurface, live_gpu};
 use crate::popup::{PopupFallbackReason, PresentOutcome};
@@ -103,11 +109,69 @@ impl PopupSurface {
     ) -> Result<Box<dyn PopupSurfaceOps>, PopupFallbackReason> {
         let wl_display =
             NonNull::new(display_ptr as *mut c_void).ok_or(PopupFallbackReason::BackendError)?;
-        let gpu = live_gpu()?;
-        // SAFETY: caller upholds live UI-thread Wayland display and surface ownership until teardown.
-        let surface = unsafe { create_wayland_wgpu_surface(&gpu.instance, wl_display, wl_surface) }
-            .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
-        Ok(Box::new(Self(PopupGpuSurface::new(gpu, surface, true)?)))
+        match current_surface_kind()? {
+            PopupSurfaceKind::Gpu => {
+                let gpu = live_gpu()?;
+                // SAFETY: caller upholds live UI-thread Wayland display and surface ownership until
+                // teardown.
+                let surface =
+                    unsafe { create_wayland_wgpu_surface(&gpu.instance, wl_display, wl_surface) }
+                        .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+                Ok(Box::new(Self(PopupGpuSurface::new(gpu, surface, true)?)))
+            }
+            PopupSurfaceKind::Cpu => {
+                #[cfg(target_os = "linux")]
+                {
+                    let frames = WaylandCpuFrames::new(
+                        wl_display.as_ptr(),
+                        wl_surface.as_ptr(),
+                        (1, 1),
+                        true,
+                    )
+                    .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+                    Ok(Box::new(CpuPopupSurface {
+                        frames: Frames::Wayland(frames),
+                        painter: PopupCpuPainter::new(),
+                    }))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err(PopupFallbackReason::NoSurfaceRenderer)
+                }
+            }
+        }
+    }
+}
+
+/// Rune-owned Wayland `xdg_popup` `wl_shm` CPU surface used when no live shared GPU is attached.
+#[cfg(target_os = "linux")]
+struct CpuPopupSurface {
+    frames: Frames,
+    painter: PopupCpuPainter,
+}
+
+#[cfg(target_os = "linux")]
+impl PopupSurfaceOps for CpuPopupSurface {
+    fn max_texture_dim(&self) -> u32 {
+        PopupCpuPainter::max_texture_dim()
+    }
+
+    fn configure_and_present(
+        &mut self,
+        layout: PopupBufferLayout,
+        rt: &mut RuntimeCore,
+        before_present: &mut dyn FnMut(),
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
+        let size = (layout.buffer_width, layout.buffer_height);
+        self.painter
+            .present_frames(&mut self.frames, size, [0.0; 4], rt, false, before_present)
+    }
+
+    fn teardown(mut self: Box<Self>, display_dead: bool) {
+        if display_dead && let Frames::Wayland(wl) = &mut self.frames {
+            wl.mark_dead();
+        }
+        drop(self.frames);
     }
 }
 

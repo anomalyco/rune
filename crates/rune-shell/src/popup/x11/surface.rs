@@ -11,6 +11,12 @@ use std::ptr::NonNull;
 
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
 
+#[cfg(target_os = "linux")]
+use crate::platform::cpu_frames::{Frames, Put, x11::Frames as X11CpuFrames};
+#[cfg(target_os = "linux")]
+use crate::popup::cpu_surface::PopupCpuPainter;
+#[doc(hidden)] pub use crate::popup::cpu_surface::has_surface_renderer;
+use crate::popup::cpu_surface::{PopupSurfaceKind, current_surface_kind};
 use crate::popup::gpu_surface::{PopupConfigOpts, PopupGpuSurface, live_gpu};
 #[doc(hidden)] pub use crate::popup::gpu_surface::{has_live_gpu, live_max_texture_dim};
 use crate::popup::{PopupFallbackReason, PresentOutcome};
@@ -46,12 +52,25 @@ unsafe fn create_xcb_wgpu_surface(
     .ok()
 }
 
-/// Owned Vulkan GPU surface for a single X11 popup window, sharing the parent window's `Arc<Gpu>`.
-#[doc(hidden)] pub struct X11PopupSurface(PopupGpuSurface);
+#[cfg(target_os = "linux")]
+struct X11CpuSurface {
+    frames: Frames,
+    painter: PopupCpuPainter,
+}
+
+enum X11SurfaceInner {
+    Gpu(PopupGpuSurface),
+    #[cfg(target_os = "linux")]
+    Cpu(Option<Box<X11CpuSurface>>),
+}
+
+/// Owned GPU (or `CpuPainter` fallback) surface for a single X11 popup window.
+#[doc(hidden)] pub struct X11PopupSurface(X11SurfaceInner);
 
 impl X11PopupSurface {
-    /// Attaches a new `wgpu::Surface<'static>` to X11 window `xwindow`, sharing the parent's live
-    /// `Gpu`. Does not configure the swapchain or present any frame until `configure_and_present`.
+    /// Attaches a new `wgpu::Surface<'static>` (sharing the parent's live `Gpu`) or, when no live
+    /// GPU is attached on Linux, a CPU `Frames` presenter to X11 window `xwindow`. Does not
+    /// configure the swapchain or present any frame until `configure_and_present`.
     ///
     /// # Safety
     /// Same preconditions as [`create_xcb_wgpu_surface`].
@@ -60,20 +79,50 @@ impl X11PopupSurface {
         xcb_connection: *mut c_void,
         screen: usize,
         xwindow: u32,
+        visual: u32,
         translucent: bool,
     ) -> Result<Self, PopupFallbackReason> {
         let conn_ptr = NonNull::new(xcb_connection).ok_or(PopupFallbackReason::BackendError)?;
         let screen_i32 = i32::try_from(screen).map_err(|_| PopupFallbackReason::BackendError)?;
         let xid = NonZeroU32::new(xwindow).ok_or(PopupFallbackReason::BackendError)?;
-        let gpu = live_gpu()?;
-        // SAFETY: caller upholds live XCB connection and window lifetime until `teardown`.
-        let surface = unsafe { create_xcb_wgpu_surface(&gpu.instance, conn_ptr, screen_i32, xid) }
-            .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
-        Ok(Self(PopupGpuSurface::new(gpu, surface, translucent)?))
+        match current_surface_kind()? {
+            PopupSurfaceKind::Gpu => {
+                let gpu = live_gpu()?;
+                // SAFETY: caller upholds live XCB connection and window lifetime until `teardown`.
+                let surface =
+                    unsafe { create_xcb_wgpu_surface(&gpu.instance, conn_ptr, screen_i32, xid) }
+                        .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+                Ok(Self(X11SurfaceInner::Gpu(PopupGpuSurface::new(
+                    gpu,
+                    surface,
+                    translucent,
+                )?)))
+            }
+            PopupSurfaceKind::Cpu => {
+                #[cfg(target_os = "linux")]
+                {
+                    let frames = X11CpuFrames::new(xwindow, visual, translucent)
+                        .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+                    Ok(Self(X11SurfaceInner::Cpu(Some(Box::new(X11CpuSurface {
+                        frames: Frames::X11(frames),
+                        painter: PopupCpuPainter::new(),
+                    })))))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = visual;
+                    Err(PopupFallbackReason::NoSurfaceRenderer)
+                }
+            }
+        }
     }
 
     #[doc(hidden)] pub fn max_texture_dim(&self) -> u32 {
-        self.0.max_texture_dim()
+        match &self.0 {
+            X11SurfaceInner::Gpu(gpu) => gpu.max_texture_dim(),
+            #[cfg(target_os = "linux")]
+            X11SurfaceInner::Cpu(_) => PopupCpuPainter::max_texture_dim(),
+        }
     }
 
     #[doc(hidden)] pub fn configure_and_present(
@@ -82,18 +131,51 @@ impl X11PopupSurface {
         translucent: bool,
         rt: &mut RuntimeCore,
     ) -> Result<PresentOutcome, PopupFallbackReason> {
-        let opts = PopupConfigOpts::new(
-            "X11 popup",
-            "the GPU adapter can't present to this X11 popup",
-            translucent,
-            false,
-            false,
-        );
-        self.0.validate_and_configure(size, rt, opts)?;
-        self.0.present_configured(size, [0.0; 4], rt, &mut || {})
+        match &mut self.0 {
+            X11SurfaceInner::Gpu(gpu) => {
+                let opts = PopupConfigOpts::new(
+                    "X11 popup",
+                    "the GPU adapter can't present to this X11 popup",
+                    translucent,
+                    false,
+                    false,
+                );
+                gpu.validate_and_configure(size, rt, opts)?;
+                gpu.present_configured(size, [0.0; 4], rt, &mut || {})
+            }
+            #[cfg(target_os = "linux")]
+            X11SurfaceInner::Cpu(slot) => {
+                let cpu = slot
+                    .as_deref_mut()
+                    .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+                let exposed = cpu.frames.exposed(false);
+                let clear = if cpu.frames.has_alpha() {
+                    [0.0; 4]
+                } else {
+                    rt.clear_color_for([size.0 as f32, size.1 as f32])
+                };
+                cpu.painter
+                    .present_frames(&mut cpu.frames, size, clear, rt, exposed, &mut || {})
+            }
+        }
+    }
+
+    /// Re-uploads the last painted CPU frame after an X11 `Expose` event (X11 discards `PutImage`
+    /// issued while a window is still unmapped or covered).
+    #[doc(hidden)] pub fn reblit_if_cpu(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let X11SurfaceInner::Cpu(Some(cpu)) = &mut self.0
+            && cpu.frames.painted_size().is_some()
+        {
+            let _ = cpu.frames.present(Put::All);
+        }
     }
 
     #[doc(hidden)] pub fn teardown(&mut self, display_dead: bool) {
-        self.0.teardown(display_dead);
+        match &mut self.0 {
+            X11SurfaceInner::Gpu(gpu) => gpu.teardown(display_dead),
+            #[cfg(target_os = "linux")]
+            X11SurfaceInner::Cpu(slot) => drop(slot.take()),
+        }
     }
 }

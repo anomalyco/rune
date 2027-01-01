@@ -145,6 +145,14 @@ impl X11PopupBackend {
                 self.handle_xdnd_selection_notify(&sn);
             }
 
+            XEvent::Expose(e) if e.count == 0 => {
+                if let Some(&id) = self.window_to_id.get(&e.window)
+                    && let Some(surf) = self.popups.get_mut(&id).and_then(|p| p.surface.as_mut())
+                {
+                    surf.reblit_if_cpu();
+                }
+            }
+
             _ => {}
         }
     }
