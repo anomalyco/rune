@@ -24,12 +24,12 @@ impl<S: 'static> App<S> {
     /// parked device built under a different policy (call before [`crate::prewarm_gpu`],
     /// [`crate::warm_gpu`], or [`crate::warm_gpu_cache`] to avoid that).
     ///
-    /// None of Rune's current GPU backends read `memory_hints`, so this has no effect on
-    /// allocator block sizes: DX12 (Windows) always uses fixed `4 MiB` placed `DEFAULT` heaps
-    /// (with committed allocations for larger/MSAA and host-visible resources), Vulkan
-    /// (Linux/Android) always uses fixed `4 MiB` TLSF slabs under `256 KiB` (with dedicated
-    /// allocations at or above `256 KiB`), and Metal, WebGPU, WebGL2, and Noop ignore it.
-    /// Apps that tuned `4 MiB..4 MiB` blocks already get `4 MiB` by default and can drop this call.
+    /// Vulkan (Linux/Android) reads `memory_hints` for Tier-1 TLSF slabs: `MemoryUsage` (default)
+    /// grows each pool from `256 KiB` to `4 MiB`, `Performance` keeps fixed `4 MiB` slabs, and
+    /// `Manual` honors the requested range (clamped to `64 KiB..=256 MiB`, `4 KiB`-aligned, mapped
+    /// host slabs capped at `4 MiB`). DX12 (Windows) currently uses fixed `4 MiB` placed `DEFAULT`
+    /// heaps (with committed allocations for larger/MSAA and host-visible resources), and Metal,
+    /// WebGPU, WebGL2, and Noop ignore it. See [`crate::GpuMemoryPolicy`] for details.
     ///
     /// # Example
     ///

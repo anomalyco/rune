@@ -28,9 +28,8 @@ fn assert_manual_range(hints: crate::MemoryHints, expected: Range<u64>) {
 #[test]
 fn default_policy_is_memory_usage() {
     assert_eq!(GpuMemoryPolicy::default(), GpuMemoryPolicy::MemoryUsage);
-    assert_manual_range(to_wgpu_hints(&GpuMemoryPolicy::default()), MEMORY_USAGE_BLOCK_SIZE);
-    // Keep device and derived host bounds (half device, clamped to 4..=256 MiB) aligned to 4 MiB
-    // so gpu-allocator neither rounds up nor logs alignment warnings.
+    assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::default()), crate::MemoryHints::MemoryUsage));
+    // Keep the legacy constant locked at 4..8 MiB for existing callers.
     assert_eq!(MEMORY_USAGE_BLOCK_SIZE, (4 * MIB)..(8 * MIB));
     let host_start = (MEMORY_USAGE_BLOCK_SIZE.start / 2).clamp(4 * MIB, 256 * MIB);
     let host_end = (MEMORY_USAGE_BLOCK_SIZE.end / 2).clamp(4 * MIB, 256 * MIB);
@@ -43,7 +42,7 @@ fn default_policy_is_memory_usage() {
 
 #[test]
 fn converts_performance_memory_usage_and_manual_ranges() {
-    assert_manual_range(to_wgpu_hints(&GpuMemoryPolicy::MemoryUsage), MEMORY_USAGE_BLOCK_SIZE);
+    assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::MemoryUsage), crate::MemoryHints::MemoryUsage));
     assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::Performance), crate::MemoryHints::Performance));
     assert_manual_range(
         to_wgpu_hints(&GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(16 * MIB) }),
@@ -85,14 +84,14 @@ fn choose_updates_current_and_reports_effective_changes() {
 
     let _ = choose(GpuMemoryPolicy::MemoryUsage);
     assert_eq!(current(), GpuMemoryPolicy::MemoryUsage);
-    assert_manual_range(wgpu_hints(), MEMORY_USAGE_BLOCK_SIZE);
+    assert!(matches!(wgpu_hints(), crate::MemoryHints::MemoryUsage));
     assert!(!choose(GpuMemoryPolicy::MemoryUsage), "repeating active policy is a no-op");
     assert!(
-        !choose(GpuMemoryPolicy::Manual { block_size: MEMORY_USAGE_BLOCK_SIZE }),
-        "explicit Manual matching MemoryUsage produces identical effective hints",
+        choose(GpuMemoryPolicy::Manual { block_size: MEMORY_USAGE_BLOCK_SIZE }),
+        "explicit Manual(4..8 MiB) differs from MemoryUsage (which starts at 256 KiB on Vulkan)",
     );
     assert_eq!(current(), GpuMemoryPolicy::Manual { block_size: MEMORY_USAGE_BLOCK_SIZE });
-    assert!(!choose(GpuMemoryPolicy::MemoryUsage));
+    assert!(choose(GpuMemoryPolicy::MemoryUsage));
 
     assert!(choose(GpuMemoryPolicy::Performance));
     assert_eq!(current(), GpuMemoryPolicy::Performance);

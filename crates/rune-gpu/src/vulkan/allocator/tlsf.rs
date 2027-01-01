@@ -2,7 +2,8 @@
 
 use super::align_up;
 
-const TLSF_MIN_BLOCK: u64 = 256;
+use super::sizing::{TLSF_MIN_BLOCK, min_fresh_slab_capacity};
+
 const TLSF_SL_BITS: u32 = 4;
 pub(super) const TLSF_SL_COUNT: usize = 1 << TLSF_SL_BITS;
 const TLSF_FL_SHIFT: u32 = 8;
@@ -13,19 +14,7 @@ pub(super) const TLSF_FL_COUNT: usize = 24;
 #[inline]
 #[must_use]
 pub(super) fn fits_in_fresh_slab(size: u64, align: u64, slab_cap: u64) -> bool {
-    if size > slab_cap / 2 {
-        return false;
-    }
-    let Some(align) = align.max(TLSF_MIN_BLOCK).checked_next_power_of_two() else {
-        return false;
-    };
-    let Some(req_size) = align_up(size.max(TLSF_MIN_BLOCK), TLSF_MIN_BLOCK) else {
-        return false;
-    };
-    let Some(search_size) = req_size.checked_add(align - TLSF_MIN_BLOCK) else {
-        return false;
-    };
-    search_size <= slab_cap
+    min_fresh_slab_capacity(size, align).is_some_and(|needed| needed <= slab_cap)
 }
 
 /// Pure-Rust O(1) Two-Level Segregated Fit (TLSF) suballocator over a contiguous byte range.
