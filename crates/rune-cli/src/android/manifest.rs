@@ -194,7 +194,7 @@ fn resolve_android_ns_prefix<'a>(
     }
 }
 
-fn strip_xml_comments(xml: &str) -> String {
+pub(super) fn strip_xml_comments(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     while let Some(start) = rest.find("<!--") {
@@ -210,7 +210,7 @@ fn strip_xml_comments(xml: &str) -> String {
     out
 }
 
-fn find_opening_tag_span(xml: &str, tag_name: &str) -> Option<(usize, usize)> {
+pub(super) fn find_opening_tag_span(xml: &str, tag_name: &str) -> Option<(usize, usize)> {
     let needle = format!("<{tag_name}");
     let needle_bytes = needle.as_bytes();
     let bytes = xml.as_bytes();
@@ -377,7 +377,7 @@ pub fn validate_android_activity_name(activity: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-fn find_tag_end(slice: &str) -> Option<usize> {
+pub(super) fn find_tag_end(slice: &str) -> Option<usize> {
     let bytes = slice.as_bytes();
     let mut quote: Option<u8> = None;
     for (idx, &b) in bytes.iter().enumerate() {
@@ -397,14 +397,14 @@ fn find_tag_end(slice: &str) -> Option<usize> {
     None
 }
 
-fn extract_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
+pub(super) fn extract_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
     iter_tag_attrs(tag)
         .into_iter()
         .find(|(name, _)| *name == attr_name)
         .map(|(_, val)| val)
 }
 
-fn iter_tag_attrs(tag: &str) -> Vec<(&str, &str)> {
+pub(super) fn iter_tag_attrs(tag: &str) -> Vec<(&str, &str)> {
     let bytes = tag.as_bytes();
     let mut idx = 0usize;
     // Skip leading `<` and the element tag name itself.

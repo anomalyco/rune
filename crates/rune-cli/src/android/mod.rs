@@ -16,6 +16,7 @@ pub mod cli;
 pub mod config;
 pub mod dex;
 pub mod jni_libs;
+pub mod libraries;
 pub mod manifest;
 pub mod metadata;
 pub mod pipeline;
