@@ -21,7 +21,68 @@ const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
 const DETERMINISTIC_DOS_TIME: u16 = 0x0000;
 const DETERMINISTIC_DOS_DATE: u16 = 0x0021;
 /// Maximum uncompressed size permitted when extracting a single ZIP/APK entry (512 MiB).
-const MAX_ZIP_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum total uncompressed bytes permitted when extracting an entire library archive (512 MiB).
+pub const MAX_ZIP_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Parsed read-only view over a ZIP/JAR/AAR archive parsed once from memory.
+pub struct ZipArchive<'a> {
+    entries: Vec<ZipArchiveEntry<'a>>,
+}
+
+/// One validated entry inside a [`ZipArchive`].
+pub struct ZipArchiveEntry<'a> {
+    pub name: String,
+    pub is_dir: bool,
+    pub compression_method: u16,
+    pub crc32: u32,
+    pub uncompressed_size: u32,
+    payload: &'a [u8],
+}
+
+impl<'a> ZipArchive<'a> {
+    /// Parses a ZIP/JAR/AAR archive from `bytes`, rejecting path traversal, symlinks, and
+    /// duplicate file entries while tolerating directory entries (including `./` and duplicate
+    /// directory records emitted by some JAR packagers).
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, CliError> {
+        let parsed = parse_zip_entries_raw(
+            bytes,
+            ZipParseOptions {
+                allow_lenient_dirs: true,
+                reject_symlinks: true,
+            },
+        )?;
+        let entries = parsed
+            .into_iter()
+            .map(|e| ZipArchiveEntry {
+                name: e.name,
+                is_dir: e.is_dir,
+                compression_method: e.compression_method,
+                crc32: e.crc32,
+                uncompressed_size: e.uncompressed_size,
+                payload: e.payload,
+            })
+            .collect();
+        Ok(Self { entries })
+    }
+
+    pub fn entries(&self) -> &[ZipArchiveEntry<'a>] {
+        &self.entries
+    }
+}
+
+impl ZipArchiveEntry<'_> {
+    /// Extracts and CRC-verifies this entry's uncompressed bytes.
+    pub fn read_data(&self) -> Result<Vec<u8>, CliError> {
+        inflate_zip_entry(
+            &self.name,
+            self.compression_method,
+            self.uncompressed_size,
+            self.crc32,
+            self.payload,
+        )
+    }
+}
 
 /// Compression mode for an entry written into a ZIP/APK archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +157,7 @@ pub fn normalize_zip_path(raw: &str) -> Result<String, CliError> {
                 "ZIP entry path contains forbidden `..` segment: {raw}"
             )));
         }
-        if parts.is_empty() && has_windows_drive_prefix(seg) {
+        if has_windows_drive_prefix(seg) {
             return Err(error_fmt(format_args!(
                 "ZIP entry path cannot contain a Windows drive prefix: {raw}"
             )));
@@ -264,42 +325,52 @@ pub fn read_zip_entry_data(bytes: &[u8], entry_name: &str) -> Result<Vec<u8>, Cl
         .into_iter()
         .find(|e| e.name == target)
         .ok_or_else(|| error_fmt(format_args!("ZIP entry not found: {target}")))?;
-    let uncompressed_size = u64::from(entry.uncompressed_size);
-    if uncompressed_size > MAX_ZIP_ENTRY_BYTES {
+    inflate_zip_entry(
+        &target,
+        entry.compression_method,
+        entry.uncompressed_size,
+        entry.crc32,
+        entry.payload,
+    )
+}
+
+fn inflate_zip_entry(
+    target: &str,
+    compression_method: u16,
+    uncompressed_size: u32,
+    expected_crc: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, CliError> {
+    let uncompressed_u64 = u64::from(uncompressed_size);
+    if uncompressed_u64 > MAX_ZIP_ENTRY_BYTES {
         return Err(error_fmt(format_args!(
-            "ZIP entry `{target}` exceeds maximum uncompressed size ({uncompressed_size} > {MAX_ZIP_ENTRY_BYTES} bytes)"
+            "ZIP entry `{target}` exceeds maximum uncompressed size ({uncompressed_u64} > {MAX_ZIP_ENTRY_BYTES} bytes)"
         )));
     }
-    let data = match entry.compression_method {
-        METHOD_STORED => entry.payload.to_vec(),
-        METHOD_DEFLATED => rune_deflate::decompress_raw_limit(
-            entry.payload,
-            entry.uncompressed_size as usize,
-        )
-        .map_err(|err| {
-            error_fmt(format_args!(
-                "failed to inflate ZIP entry `{target}`: {err}"
-            ))
-        })?,
+    let data = match compression_method {
+        METHOD_STORED => payload.to_vec(),
+        METHOD_DEFLATED => rune_deflate::decompress_raw_limit(payload, uncompressed_size as usize)
+            .map_err(|err| {
+                error_fmt(format_args!(
+                    "failed to inflate ZIP entry `{target}`: {err}"
+                ))
+            })?,
         other => {
             return Err(error_fmt(format_args!(
                 "unsupported ZIP compression method {other} for `{target}`"
             )));
         }
     };
-    if data.len() != entry.uncompressed_size as usize {
+    if data.len() != uncompressed_size as usize {
         return Err(error_fmt(format_args!(
-            "ZIP entry `{target}` uncompressed size mismatch: expected {}, got {}",
-            entry.uncompressed_size,
+            "ZIP entry `{target}` uncompressed size mismatch: expected {uncompressed_size}, got {}",
             data.len()
         )));
     }
     let actual_crc = crc32(&data);
-    if actual_crc != entry.crc32 {
+    if actual_crc != expected_crc {
         return Err(error_fmt(format_args!(
-            "ZIP entry `{target}` CRC-32 mismatch: expected {:#010x}, got {:#010x}",
-            entry.crc32,
-            actual_crc
+            "ZIP entry `{target}` CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
         )));
     }
     Ok(data)
@@ -316,12 +387,19 @@ struct ParsedZipEntry<'a> {
     compressed_size: u32,
     uncompressed_size: u32,
     name: String,
+    is_dir: bool,
     local_extra: &'a [u8],
     cd_extra: &'a [u8],
     comment: &'a [u8],
     internal_attrs: u16,
     external_attrs: u32,
     payload: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+struct ZipParseOptions {
+    allow_lenient_dirs: bool,
+    reject_symlinks: bool,
 }
 
 struct CentralDirRecord {
@@ -462,6 +540,19 @@ fn finish_zip(out: &mut Vec<u8>, records: &[CentralDirRecord]) -> Result<(), Cli
 }
 
 fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> {
+    parse_zip_entries_raw(
+        bytes,
+        ZipParseOptions {
+            allow_lenient_dirs: false,
+            reject_symlinks: false,
+        },
+    )
+}
+
+fn parse_zip_entries_raw(
+    bytes: &[u8],
+    options: ZipParseOptions,
+) -> Result<Vec<ParsedZipEntry<'_>>, CliError> {
     let eocd_pos = find_eocd(bytes)?;
     let total_entries = read_u16(bytes, eocd_pos + 10)?;
     let cd_size = read_u32(bytes, eocd_pos + 12)? as usize;
@@ -476,6 +567,7 @@ fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> 
 
     let mut entries = Vec::with_capacity(usize::from(total_entries));
     let mut seen_names = BTreeSet::new();
+    let mut seen_dirs = BTreeSet::new();
     let mut pos = cd_offset;
     for _ in 0..total_entries {
         if pos + 46 > cd_end {
@@ -508,18 +600,45 @@ fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> 
         if comment_end > cd_end {
             return Err(CliError::new("truncated ZIP central directory variable fields"));
         }
+        let cd_extra = &bytes[name_end..extra_end];
+        let comment = &bytes[extra_end..comment_end];
+        pos = comment_end;
 
-        let raw_name = String::from_utf8(bytes[name_start..name_end].to_vec())
-            .map_err(|_| CliError::new("non-UTF-8 entry name in base APK ZIP"))?;
+        let raw_name = String::from_utf8(bytes[name_start..name_end].to_vec()).map_err(|_| {
+            if options.allow_lenient_dirs {
+                CliError::new("non-UTF-8 entry name in ZIP archive")
+            } else {
+                CliError::new("non-UTF-8 entry name in base APK ZIP")
+            }
+        })?;
+        let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
+
+        if options.reject_symlinks {
+            let unix_mode = (external_attrs >> 16) & 0o170000;
+            if (version_made_by >> 8) == 3 && unix_mode == 0o120000 {
+                return Err(error_fmt(format_args!(
+                    "refusing symlink entry in ZIP archive: {raw_name}"
+                )));
+            }
+        }
+
+        if options.allow_lenient_dirs
+            && is_dir
+            && raw_name.trim_matches(['/', '\\', '.']).is_empty()
+            && !raw_name.contains("..")
+        {
+            continue;
+        }
         let name = normalize_zip_path(&raw_name)?;
-        if !seen_names.insert(name.clone()) {
+        if options.allow_lenient_dirs && is_dir {
+            if !seen_dirs.insert(name.clone()) {
+                continue;
+            }
+        } else if !seen_names.insert(name.clone()) {
             return Err(error_fmt(format_args!(
                 "duplicate ZIP entry path in archive: {name}"
             )));
         }
-        let cd_extra = &bytes[name_end..extra_end];
-        let comment = &bytes[extra_end..comment_end];
-        pos = comment_end;
 
         if lfh_offset + 30 > cd_offset {
             return Err(CliError::new("corrupt ZIP local header offset"));
@@ -549,6 +668,7 @@ fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> 
             compressed_size,
             uncompressed_size,
             name,
+            is_dir,
             local_extra: &bytes[local_extra_start..data_start],
             cd_extra,
             comment,

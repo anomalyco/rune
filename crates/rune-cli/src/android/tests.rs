@@ -636,7 +636,9 @@ fn abi_matrix_and_command_builders_cover_universal_split_and_cross_platform_cp()
         Path::new("android.jar"),
         Path::new("AndroidManifest.xml"),
         28,
-        Some(Path::new("compiled.zip")),
+        &[PathBuf::from("compiled.zip")],
+        &[],
+        &[],
         Some(Path::new("gen")),
         None,
         Path::new("base.apk"),
@@ -651,6 +653,7 @@ fn abi_matrix_and_command_builders_cover_universal_split_and_cross_platform_cp()
         Path::new("android.jar"),
         Path::new("classes"),
         Some(Path::new("kotlin-stdlib.jar")),
+        &[],
         Path::new("classes"),
         &[PathBuf::from("R.java")],
     );
@@ -661,13 +664,17 @@ fn abi_matrix_and_command_builders_cover_universal_split_and_cross_platform_cp()
         Path::new("android.jar"),
         Path::new("classes"),
         None,
+        &[],
         Path::new("classes"),
         &[PathBuf::from("R.java")],
     );
     assert_eq!(javac_unix[5], OsString::from("android.jar:classes"));
 
     let kt_args = build_kotlinc_args(
+        HostOs::Linux,
         Path::new("android.jar"),
+        &[],
+        false,
         Path::new("classes.jar"),
         &[PathBuf::from("RuneActivity.kt")],
         &[],
@@ -679,7 +686,8 @@ fn abi_matrix_and_command_builders_cover_universal_split_and_cross_platform_cp()
         28,
         Path::new("dex"),
         Path::new("classes.jar"),
-        Path::new("kotlin-stdlib.jar"),
+        Some(Path::new("kotlin-stdlib.jar")),
+        &[],
     );
     assert!(d8_args.contains(&OsString::from("28")));
     assert!(d8_args.contains(&OsString::from("kotlin-stdlib.jar")));

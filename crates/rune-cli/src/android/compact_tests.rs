@@ -375,7 +375,9 @@ fn r8_args_aapt2_proguard_metadata_and_d8_fallback() {
         Path::new("android.jar"),
         Path::new("staged/AndroidManifest.xml"),
         26,
-        None,
+        &[],
+        &[],
+        &[],
         None,
         Some(Path::new("work/aapt2-proguard-rules.pro")),
         Path::new("work/base.apk"),
@@ -411,7 +413,8 @@ fn r8_args_aapt2_proguard_metadata_and_d8_fallback() {
             PathBuf::from("consumer.pro"),
         ],
         Path::new("work/classes.jar"),
-        Path::new("/kotlin/lib/kotlin-stdlib.jar"),
+        Some(Path::new("/kotlin/lib/kotlin-stdlib.jar")),
+        &[],
     );
     assert_eq!(r8[0], OsString::from("-cp"));
     assert_eq!(r8[2], OsString::from("com.android.tools.r8.R8"));
@@ -479,6 +482,7 @@ fn r8_args_aapt2_proguard_metadata_and_d8_fallback() {
         &tmp.path().join("work"),
         Some(&aapt_rules),
         None,
+        &[],
         &[user_rules.clone()],
     )
     .unwrap();
@@ -565,8 +569,11 @@ fn r8_args_aapt2_proguard_metadata_and_d8_fallback() {
         &tmp.path().join("work"),
         &tmp.path().join("work/dex"),
         &tmp.path().join("work/classes.jar"),
+        &[],
+        false,
         Some(&aapt_rules),
         Some(&shipped_rules),
+        &[],
         |_prog, _args, label| {
             called.borrow_mut().push(label.to_string());
             Ok(())

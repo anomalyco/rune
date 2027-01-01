@@ -16,13 +16,16 @@ pub mod cli;
 pub mod config;
 pub mod dex;
 pub mod jni_libs;
+pub mod libraries;
 pub mod manifest;
+pub mod manifest_merge;
 pub mod metadata;
 pub mod pipeline;
 pub mod plan;
 pub mod sign;
 pub mod so;
 pub mod toolchain;
+mod xml;
 pub mod zip;
 
 #[cfg(test)]
@@ -30,9 +33,15 @@ mod compact_tests;
 #[cfg(test)]
 mod jni_libs_tests;
 #[cfg(test)]
+mod libraries_tests;
+#[cfg(test)]
+mod manifest_merge_tests;
+#[cfg(test)]
 mod so_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod zip_tests;
 
 use std::fmt;
 

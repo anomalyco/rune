@@ -113,6 +113,7 @@ pub struct FileAndroidConfig {
     pub manifest: Option<PathBuf>,
     pub res: Option<PathBuf>,
     pub sources: Option<Vec<PathBuf>>,
+    pub libraries: Option<Vec<PathBuf>>,
     pub jni_libs: Option<Vec<PathBuf>>,
     pub rune_kotlin_dir: Option<PathBuf>,
     pub min_sdk: Option<u32>,
@@ -146,6 +147,7 @@ pub struct ResolvedAndroidConfig {
     pub res_dir: Option<PathBuf>,
     pub res_explicit: bool,
     pub sources: Vec<PathBuf>,
+    pub libraries: Vec<PathBuf>,
     pub jni_libs: Vec<PathBuf>,
     pub rune_kotlin_dir: Option<PathBuf>,
     pub min_sdk: Option<u32>,
@@ -266,6 +268,19 @@ pub fn resolve_android_config_with_env(
         }
     }
 
+    let mut libraries = merged.libraries.unwrap_or_default();
+    for lib in &args.libraries {
+        if lib.as_os_str().is_empty() {
+            return Err(CliError::usage(
+                "--library requires a `.jar`, `.aar`, or directory path",
+            ));
+        }
+        let resolved = resolve_relative(cwd, lib);
+        if !libraries.contains(&resolved) {
+            libraries.push(resolved);
+        }
+    }
+
     let mut jni_libs = merged.jni_libs.unwrap_or_default();
     for dir in &args.jni_libs {
         if dir.as_os_str().is_empty() {
@@ -339,6 +354,7 @@ pub fn resolve_android_config_with_env(
         res_dir,
         res_explicit,
         sources,
+        libraries,
         jni_libs,
         rune_kotlin_dir,
         min_sdk,
@@ -498,6 +514,20 @@ fn parse_android_table(
                 .collect(),
         );
     }
+    if let Some(item) = table.get("libraries") {
+        let raw = expect_string_array(item, "libraries", path)?;
+        let mut resolved = Vec::with_capacity(raw.len());
+        for s in raw {
+            if s.trim().is_empty() {
+                return Err(invalid_field(path, "libraries", "entries must not be empty"));
+            }
+            let p = resolve_relative(base_dir, Path::new(&s));
+            if !resolved.contains(&p) {
+                resolved.push(p);
+            }
+        }
+        cfg.libraries = Some(resolved);
+    }
     if let Some(item) = table.get("jni_libs") {
         let raw = expect_string_array(item, "jni_libs", path)?;
         let mut resolved = Vec::with_capacity(raw.len());
@@ -561,6 +591,7 @@ fn apply_overlay(dst: &mut FileAndroidConfig, src: FileAndroidConfig) {
     if src.manifest.is_some() { dst.manifest = src.manifest; }
     if src.res.is_some() { dst.res = src.res; }
     if src.sources.is_some() { dst.sources = src.sources; }
+    if src.libraries.is_some() { dst.libraries = src.libraries; }
     if src.jni_libs.is_some() { dst.jni_libs = src.jni_libs; }
     if src.rune_kotlin_dir.is_some() { dst.rune_kotlin_dir = src.rune_kotlin_dir; }
     if src.min_sdk.is_some() { dst.min_sdk = src.min_sdk; }

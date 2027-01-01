@@ -157,9 +157,13 @@ compact = true
 # minify = true
 # keep_debug_symbols = true
 proguard_rules = ["android/proguard-rules.pro"]
+# Optional `.jar` and `.aar` libraries (individual files or directories):
+# libraries = ["libs/okhttp.jar", "libs/some-kit.aar"]
 # Optional Gradle-style extra shared libraries (`<dir>/<abi>/*.so`):
 # jni_libs = ["android/jniLibs"]
 ```
+
+Pass repeatable `--library <path>` (or `libraries = [...]` in `[android]` / `[package.metadata.rune.android]`) to include local `.jar` and `.aar` library archives (or directories containing them) without Gradle. Standalone `.jar` files and each `.aar`'s `classes.jar` / `libs/*.jar` are added to `kotlinc`/`javac` classpaths and `d8`/`R8` inputs (automatically avoiding duplicate `kotlin-stdlib` when a library already bundles `kotlin/Unit.class`), `.aar` `res/` and `assets/` are linked via `aapt2` with `--auto-add-overlay` and `--extra-packages` so each library gets its own `R` class, `.aar` `AndroidManifest.xml` entries are merged into the app manifest (expanding `${applicationId}`, qualifying relative component names, checking `minSdkVersion`, and merging nested provider `<meta-data>`), `.aar` `proguard.txt` and JAR `META-INF/proguard/*` consumer rules are fed to R8 when minifying, `.aar` `jni/<abi>/*.so` libraries are verified, stripped, and packed like `jni_libs`, and non-class Java classpath resources (including merged `META-INF/services/*`) are packed into the APK.
 
 Pass repeatable `--jni-libs <dir>` (or `jni_libs = [...]` in `[android]` / `[package.metadata.rune.android]`) to package extra native `.so` libraries laid out like Gradle's `jniLibs` (`<dir>/<abi>/*.so`). They are resolved during `.so` `DT_NEEDED` verification alongside the NDK sysroot, staged with the same `--strip` mode (without mutating the originals), and packed into `lib/<abi>/` with the same compression and 16 KiB alignment as the main library.
 
