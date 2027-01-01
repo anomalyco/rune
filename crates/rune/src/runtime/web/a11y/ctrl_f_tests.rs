@@ -242,3 +242,65 @@ fn wrapped_hanging_ws_sibling_control_labels_and_textbox_clip_box() {
         "wrapped line tw must exclude hanging space: line0={line0_tw} vs alpha_only={alpha_only}",
     );
 }
+
+#[test]
+fn control_wrapped_runs_distinguish_mid_word_word_boundary_sibling_and_newline() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().padding(8.0).gap(6.0)
+            .child(
+                row().key("hyphen-btn").role("button").w(90.0).on_press(|_: &mut ()| {})
+                    .child(text("blue-kite-20270101").font(TextStyle::new(14.0, 400.0)).wrap().w(80.0)),
+            )
+            .child(
+                row().key("word-btn").role("button").w(60.0).on_press(|_: &mut ()| {})
+                    .child(text("alpha beta").font(TextStyle::new(14.0, 400.0)).wrap().w(48.0)),
+            )
+            .child(
+                row().key("multi-btn").role("button").gap(8.0).on_press(|_: &mut ()| {})
+                    .child(text("Open").font(TextStyle::new(14.0, 400.0)))
+                    .child(text("file").font(TextStyle::new(14.0, 400.0))),
+            )
+            .child(
+                row().key("newline-btn").role("button").w(160.0).on_press(|_: &mut ()| {})
+                    .child(text("First\nSecond").font(TextStyle::new(14.0, 400.0)).wrap().w(140.0)),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 320.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    let items = rt.web_a11y_items();
+    let json_items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
+
+    // Hyphen/mid-word wrap keeps exact text, emits positioned runs, and sets no sep_before.
+    let hyphen = find_item(&items, "hyphen-btn");
+    assert_eq!(hyphen.text, "blue-kite-20270101");
+    assert!(hyphen.runs.len() >= 2, "expected 'blue-kite-20270101' to wrap at 80pt: {:?}", hyphen.runs);
+    assert!(hyphen.runs.iter().all(|r| r.rect.is_some() && !r.sep_before));
+    assert_eq!(hyphen.runs.iter().map(|r| r.text.as_str()).collect::<String>(), "blue-kite-20270101");
+    let jhyphen = find_json(&json_items, "hyphen-btn");
+    assert_eq!(jhyphen["t"], json!("blue-kite-20270101"));
+    assert!(jhyphen["u"].as_array().unwrap().iter().all(|r| r.get("sb").is_none()));
+
+    // Word-boundary wrap retains trailing whitespace on the first line and sets no sep_before.
+    let word = find_item(&items, "word-btn");
+    assert_eq!(word.text, "alpha beta");
+    assert_eq!(word.runs.len(), 2, "expected 'alpha beta' to wrap at 48pt: {:?}", word.runs);
+    assert_eq!((word.runs[0].text.as_str(), word.runs[0].sep_before), ("alpha ", false));
+    assert_eq!((word.runs[1].text.as_str(), word.runs[1].sep_before), ("beta", false));
+
+    // Separate child text nodes stay separated by sep_before.
+    let multi = find_item(&items, "multi-btn");
+    assert_eq!(multi.text, "Open file");
+    assert_eq!(multi.runs.len(), 2);
+    assert_eq!((multi.runs[0].text.as_str(), multi.runs[0].sep_before), ("Open", false));
+    assert_eq!((multi.runs[1].text.as_str(), multi.runs[1].sep_before), ("file", true));
+
+    // Explicit newline keeps a separator between the two positioned line runs.
+    let newline = find_item(&items, "newline-btn");
+    assert_eq!(newline.text, "First\nSecond");
+    assert_eq!(newline.runs.len(), 2, "expected explicit newline to emit two runs: {:?}", newline.runs);
+    assert_eq!((newline.runs[0].text.as_str(), newline.runs[0].sep_before), ("First", false));
+    assert_eq!((newline.runs[1].text.as_str(), newline.runs[1].sep_before), ("Second", true));
+    assert_eq!(find_json(&json_items, "newline-btn")["u"][1]["sb"], json!(1));
+}

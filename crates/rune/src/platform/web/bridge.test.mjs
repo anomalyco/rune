@@ -19239,3 +19239,92 @@ test('focusA11y targets the semantic element for scrollable containers instead o
         bridge.destroy(h);
     }
 });
+
+test('syncA11y sets aria-label on buttons and links with mid-word wrapped positioned runs without losing Ctrl+F spans', () => {
+    const { h } = setup();
+    try {
+        const f = ['sans', 400, 20, 0, false, 'start'];
+        bridge.syncA11y(h, JSON.stringify([
+            // Hyphen wrap inside a single token: position:absolute spans would otherwise add a space.
+            {
+                k: 'button', p: '#0/hyphen', t: 'blue-kite-20270101', r: [0, 0, 90, 40], s: 14, f,
+                u: [{ t: 'blue-kite-', r: [0, 0, 90, 20] }, { t: '20270101', r: [0, 20, 90, 20] }],
+            },
+            // Mid-word Latin wrap and CJK wrap.
+            {
+                k: 'button', p: '#0/latin', t: 'foobar', r: [0, 44, 40, 40], s: 14, f,
+                u: [{ t: 'foo', r: [0, 0, 24, 20] }, { t: 'bar', r: [0, 20, 24, 20] }],
+            },
+            {
+                k: 'button', p: '#0/cjk', t: '日本語テスト', r: [0, 88, 56, 40], s: 14, f,
+                u: [{ t: '日本語', r: [0, 0, 42, 20] }, { t: 'テスト', r: [0, 20, 42, 20] }],
+            },
+            // Link with a mid-word wrap gets aria-label too.
+            {
+                k: 'link', p: '#0/link', h: 'https://example.com', t: 'blue-kite-20270101', r: [0, 132, 90, 40], s: 14, f,
+                u: [{ t: 'blue-kite-', r: [0, 0, 90, 20] }, { t: '20270101', r: [0, 20, 90, 20] }],
+            },
+            // Mid-word wrap combined with an explicit newline collapses ASCII whitespace in aria-label.
+            {
+                k: 'button', p: '#0/mixed', t: 'blue-kite-20270101\nReady', r: [0, 176, 90, 60], s: 14, f,
+                u: [
+                    { t: 'blue-kite-', r: [0, 0, 90, 20] },
+                    { t: '20270101', r: [0, 20, 90, 20] },
+                    { t: 'Ready', r: [0, 40, 50, 20], sb: 1 },
+                ],
+            },
+            // Word-boundary wrap, sibling text nodes, explicit newline (sb: 1), and single-line keep name-from-contents.
+            {
+                k: 'button', p: '#0/words', t: 'alpha beta', r: [0, 240, 60, 40], s: 14, f,
+                u: [{ t: 'alpha ', r: [0, 0, 40, 20] }, { t: 'beta', r: [0, 20, 32, 20] }],
+            },
+            {
+                k: 'button', p: '#0/siblings', t: 'Save Ctrl+S', r: [0, 284, 120, 24], s: 14, f,
+                u: [{ t: 'Save', r: [0, 0, 32, 20] }, { t: 'Ctrl+S', r: [48, 0, 48, 20], sb: 1 }],
+            },
+            {
+                k: 'button', p: '#0/newline', t: 'First\nSecond', r: [0, 312, 100, 40], s: 14, f,
+                u: [{ t: 'First', r: [0, 0, 40, 20] }, { t: 'Second', r: [0, 20, 52, 20], sb: 1 }],
+            },
+            {
+                k: 'button', p: '#0/single', t: 'blue-kite-20270101', r: [0, 356, 160, 24], s: 14, f,
+                u: [{ t: 'blue-kite-20270101', r: [0, 0, 150, 20] }],
+            },
+        ]));
+
+        const hyphen = h.a11yNodes.get('button:#0/hyphen');
+        assert.equal(hyphen.getAttribute('aria-label'), 'blue-kite-20270101');
+        assert.equal(hyphen.children.length, 2);
+        assert.match(hyphen.children[0].style.cssText, /position:absolute;left:0px;top:0px;/);
+        assert.match(hyphen.children[1].style.cssText, /position:absolute;left:0px;top:20px;/);
+
+        assert.equal(h.a11yNodes.get('button:#0/latin').getAttribute('aria-label'), 'foobar');
+        assert.equal(h.a11yNodes.get('button:#0/cjk').getAttribute('aria-label'), '日本語テスト');
+        assert.equal(h.a11yNodes.get('a:#0/link').getAttribute('aria-label'), 'blue-kite-20270101');
+        assert.equal(h.a11yNodes.get('button:#0/mixed').getAttribute('aria-label'), 'blue-kite-20270101 Ready');
+
+        assert.equal(h.a11yNodes.get('button:#0/words').getAttribute('aria-label'), null);
+        assert.equal(h.a11yNodes.get('button:#0/siblings').getAttribute('aria-label'), null);
+        assert.equal(h.a11yNodes.get('button:#0/newline').getAttribute('aria-label'), null);
+        assert.equal(h.a11yNodes.get('button:#0/single').getAttribute('aria-label'), null);
+
+        // Un-wrapping back to a single run via patch clears the synthesized aria-label.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                {
+                    k: 'button', p: '#0/hyphen', t: 'blue-kite-20270101', r: [0, 0, 160, 24], s: 14, f,
+                    u: [{ t: 'blue-kite-20270101', r: [0, 0, 150, 20] }],
+                },
+                {
+                    k: 'link', p: '#0/link', h: 'https://example.com', t: 'blue-kite-20270101', r: [0, 132, 160, 24], s: 14, f,
+                    u: [{ t: 'blue-kite-20270101', r: [0, 0, 150, 20] }],
+                },
+            ],
+        }));
+        assert.equal(hyphen.getAttribute('aria-label'), null);
+        assert.equal(h.a11yNodes.get('a:#0/link').getAttribute('aria-label'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});

@@ -506,16 +506,31 @@ fn push_leaf_control_runs(
             }
         } else if bp.lines.len() <= 32 && nj.elided.is_none() && spec.case().is_none() && !has_spoken_rewrite(spec) {
             let content = spec.content_str();
-            let mut tmp = Vec::with_capacity(bp.lines.len());
+            let mut tmp: Vec<A11yRun> = Vec::with_capacity(bp.lines.len());
             let mut ok = true;
+            let mut had_break = false;
             for k in 0..bp.lines.len() {
                 let rec = bp.lines[k];
                 let (a, b) = (rec.byte_start as usize, rec.byte_end as usize);
                 if b < a || b > content.len() || !content.is_char_boundary(a) || !content.is_char_boundary(b) { ok = false; break; }
-                let slice = content[a..b].trim_end_matches(['\r', '\n']);
-                if slice.trim().is_empty() { continue; }
-                let Some(rect) = bp.line(k).and_then(|l| line_rect_css(rel[0] + ox, rel[1] + oy, l.metrics(), spec.style.size, to_pt, scale)) else { ok = false; break; };
-                tmp.push(positioned_run(slice.to_owned(), rect));
+                let Some(lv) = bp.line(k) else { ok = false; break; };
+                let raw_slice = &content[a..b];
+                let slice = raw_slice.trim_end_matches(['\r', '\n']);
+                let ends_break = slice.len() < raw_slice.len() || lv.break_reason() == BreakReason::Explicit;
+                if slice.trim().is_empty() {
+                    had_break |= ends_break || !raw_slice.is_empty();
+                    continue;
+                }
+                let Some(rect) = line_rect_css(rel[0] + ox, rel[1] + oy, lv.metrics(), spec.style.size, to_pt, scale) else { ok = false; break; };
+                let mut run = positioned_run(slice.to_owned(), rect);
+                if had_break
+                    && tmp.last().is_some_and(|prev| prev.text.chars().last().is_some_and(|c| !c.is_whitespace()))
+                    && !slice.starts_with(char::is_whitespace)
+                {
+                    run.sep_before = true;
+                }
+                tmp.push(run);
+                had_break = ends_break;
             }
             if ok && !tmp.is_empty() { out.extend(tmp); return Some(trimmed.to_owned()); }
         }
