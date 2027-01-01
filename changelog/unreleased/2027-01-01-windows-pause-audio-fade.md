@@ -1,0 +1,1 @@
+- Video (Windows): pausing or muting/stopping a video `Player` now ramps the outgoing PCM samples smoothly to silence over 8 ms (raised-cosine, plus a 10 ms silence pad) and drains the WASAPI render buffer before calling `IAudioClient::Stop()`, eliminating the full-level click caused by stepping `IAudioStreamVolume` faster than the ~10 ms shared-mode engine period (#13939).
