@@ -69,10 +69,6 @@ impl Drop for SurfaceImporter {
         self.deferred.stop();
         #[cfg(not(target_arch = "wasm32"))]
         self.completion.stop();
-        #[cfg(target_os = "linux")]
-        if let Some(dmabuf) = &mut self.linux {
-            dmabuf.stop();
-        }
         #[cfg(target_os = "android")]
         if let Some(ahb) = &mut self.android {
             ahb.stop();
@@ -619,7 +615,9 @@ impl SurfaceImporter {
         { self.macos.as_mut().is_some_and(macos::Importer::flush) }
         #[cfg(target_os = "windows")]
         { self.windows.as_mut().is_some_and(windows::Importer::take_needs_poll) }
-        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+        #[cfg(target_os = "linux")]
+        { self.linux.as_mut().is_some_and(linux::Importer::take_needs_poll) }
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux")))]
         { false }
     }
 
