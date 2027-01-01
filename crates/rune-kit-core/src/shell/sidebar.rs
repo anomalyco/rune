@@ -13,6 +13,7 @@ use rune::{
 use rune_headless::Lens;
 
 use super::reorder::Reorder;
+use crate::containers::{ViewportScrollBar, scroll_bar_setters};
 use crate::overlays::combobox::builder_setters;
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 
@@ -68,6 +69,7 @@ pub struct Sidebar {
     header_pad: [f32; 2],
     row_gap: f32,
     row_height: Option<f32>,
+    scroll_bar: ViewportScrollBar,
 }
 
 impl Sidebar {
@@ -82,6 +84,7 @@ impl Sidebar {
             header_pad: [0.0, INSET],
             row_gap: 0.0,
             row_height: None,
+            scroll_bar: ViewportScrollBar::None,
         }
     }
     builder_setters! {
@@ -111,6 +114,7 @@ impl Sidebar {
         self.row_height = Some(points.max(1.0));
         self
     }
+    scroll_bar_setters!(scroll_bar);
     /// Adds a collapsible [`SidebarSection`] to the list. Replaces any prior [`Self::virtual_rows`]
     /// or [`Self::body`].
     pub fn section(self, s: SidebarSection) -> Self {
@@ -147,7 +151,7 @@ impl Sidebar {
     ///
     /// Builds a flush `sidebar-body` slot (`.w_full().grow(1.0).min_h(0.0)`) and gives `e`
     /// `.w_full().grow(1.0).min_h(0.0)` so its viewport receives a bounded height without extra
-    /// sizing calls. Omits `sidebar-scroll`, scroll edge fade, horizontal `inset`, `role("list")`,
+    /// sizing calls. Omits `sidebar-scroll`, [`Self::scroll_bar`], scroll edge fade, horizontal `inset`, `role("list")`,
     /// `focus_group` and `focus_follows` so the child owns scrolling, padding, scroll bars and
     /// keyboard/ARIA semantics; `sidebar-header` and `sidebar-footer` keep their `inset`,
     /// `header_gap` and `header_padding`. To inset custom content, pass `e.px(inset)`.
@@ -174,10 +178,10 @@ impl Sidebar {
             Body::Custom(body) => {
                 col().key("sidebar-body").w_full().grow(1.0).min_h(0.0).child(body.w_full().grow(1.0).min_h(0.0))
             }
-            Body::Items(items) => sidebar_scroll_list(self.label, inset, row_height, |list| {
+            Body::Items(items) => sidebar_scroll_list(self.label, inset, row_height, self.scroll_bar.resolve(k), |list| {
                 list.pb(INSET).gap(self.row_gap).children(items.into_iter().map(|f| f(k)))
             }),
-            Body::Virtual(count, rows) => sidebar_scroll_list(self.label, inset, row_height, |list| {
+            Body::Virtual(count, rows) => sidebar_scroll_list(self.label, inset, row_height, self.scroll_bar.resolve(k), |list| {
                 bind_virtual_rows(list, count, row_height, rows)
             }),
         };
@@ -206,16 +210,22 @@ fn bind_virtual_rows(list: El, count: usize, height: f32, rows: Rc<dyn VirtualRo
     list.growth(GrowthSpec::default()).virtual_rows_erased(count, height, pin_row_key(move |s, i| key_rows.key(s, i)), move |s, i| rows.build(s, i))
 }
 
-fn sidebar_scroll_list(label: String, inset: f32, row_height: f32, populate: impl FnOnce(El) -> El) -> El {
+fn sidebar_scroll_list(
+    label: String, inset: f32, row_height: f32, bar: Option<crate::ScrollBarStyle>, populate: impl FnOnce(El) -> El,
+) -> El {
     let list = populate(col().key("sidebar-list").role("list").label(label).focus_group().focus_follows().w_full().px(inset));
-    col()
+    let viewport = col()
         .key("sidebar-scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .scroll_fade(ScrollFade::strength(row_height).below_sticky().with_end(ScrollFade::strength(16.0)))
-        .child(list)
+        .child(list);
+    match bar {
+        Some(style) => crate::ScrollBar::scroll_bar_styled(viewport, style),
+        None => viewport,
+    }
 }
 
 /// A section's header row: its title, an optional count, a disclosure triangle and a trailing
