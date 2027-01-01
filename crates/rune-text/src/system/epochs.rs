@@ -137,6 +137,46 @@ impl TextSystem {
         true
     }
 
+    /// Records the host window's backing scale (device pixels per CSS pixel) and active UI zoom
+    /// (`Cx::zoom`) so the browser `platform_face` backend divides device-pixel font sizes by the
+    /// window scale only, keeping `style.size * zoom` in Canvas 2D `ctx.font`.
+    ///
+    /// On `wasm32` (`web-browser`), changing `zoom` drops cached shaped layouts because optical
+    /// sizing and tracking depend on the zoomed CSS font size (including when
+    /// `window_scale * zoom` stays constant or when lent measurement runs at scale `1.0`).
+    #[doc(hidden)]
+    pub fn set_platform_scale(&mut self, window_scale: f32, zoom: f32) {
+        let ws = if window_scale.is_finite() && window_scale > 0.0 { window_scale } else { 0.0 };
+        let z = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+        self.platform_window_scale = ws;
+        if self.platform_zoom.to_bits() != z.to_bits() {
+            self.platform_zoom = z;
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+            self.drop_shaped();
+        }
+    }
+
+    /// Effective Canvas 2D backing scale for a layout shaped at `layout_scale`
+    /// (`window_scale * zoom`).
+    ///
+    /// Returns `window_scale` directly when `layout_scale == window_scale * zoom` (avoiding `f32`
+    /// round-trip drift), `layout_scale / zoom` for other scales (such as lent `scale = 1.0`
+    /// measurement calls or oversampled ink probes), and `layout_scale` unchanged when `zoom == 1.0`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn platform_scale_for(&self, layout_scale: f32) -> f32 {
+        let zoom = self.platform_zoom;
+        if zoom == 1.0 {
+            return layout_scale;
+        }
+        let ws = self.platform_window_scale;
+        if ws > 0.0 && layout_scale == ws * zoom {
+            ws
+        } else {
+            layout_scale / zoom
+        }
+    }
+
     /// Drops every layout, run and measurement shaped so far, for new families or a new
     /// language. Glyphs stay in the atlas under their own font's key until they age out.
     pub(crate) fn drop_shaped(&mut self) {

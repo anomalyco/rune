@@ -131,3 +131,35 @@ fn cx_zoom_change_via_update_snaps_layout_immediately() {
     assert_eq!(root_in.target, [0.0, 0.0, 1024.0, 640.0]);
     assert!(!root_in.moving);
 }
+
+#[cfg(feature = "text-full")]
+#[test]
+fn cx_zoom_keeps_text_platform_scale_at_window_scale() {
+    let mut rt = Runtime::new(
+        ZoomState { zoom: 1.0, panel_w: 200.0 },
+        view,
+        (1280.0, 800.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.core().text.platform_scale_for(rt.env().scale), 2.0);
+
+    rt.update(|s, _| s.zoom = 1.125);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.env().scale, 2.25);
+    assert_eq!(rt.core().text.platform_scale_for(rt.env().scale), 2.0);
+
+    rt.update(|s, _| s.zoom = 0.875);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.env().scale, 1.75);
+    assert_eq!(rt.core().text.platform_scale_for(rt.env().scale), 2.0);
+
+    // Moving between displays via set_viewport and step_viewport tracks window_scale, not env.scale.
+    rt.set_viewport((1280.0, 800.0), 1.0);
+    assert_eq!(rt.env().scale, 0.875);
+    assert_eq!(rt.core().text.platform_scale_for(rt.env().scale), 1.0);
+
+    rt.step_viewport((1200.0, 800.0), 1.5);
+    assert_eq!(rt.env().scale, 1.5 * 0.875);
+    assert_eq!(rt.core().text.platform_scale_for(rt.env().scale), 1.5);
+}

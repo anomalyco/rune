@@ -125,6 +125,7 @@ impl RuntimeCore {
     /// already the zoom.
     #[doc(hidden)] pub fn apply_zoom(&mut self, k: f32) -> bool {
         let Some((viewport, scale)) = self.host.set_zoom(k) else { return false };
+        self.text.set_platform_scale(self.host.zoom.window_scale, self.host.zoom.k);
         self.change_viewport(viewport, scale);
         // The window's controls and the caption buttons it draws are in window points.
         self.commit.dirty = true;

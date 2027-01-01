@@ -215,6 +215,10 @@ pub struct TextSystem {
     last_unicode_line_breaks: bool,
     /// Paint-only vertical baseline calibration toggle for the active text leaf.
     calibrate_baseline: bool,
+    /// Host window backing scale (device px per CSS px) and active `Cx::zoom` for web
+    /// `platform_face` optical sizing (`0.0` = unset, `1.0` = unzoomed).
+    platform_window_scale: f32,
+    platform_zoom: f32,
     /// Monotonic per-instance identifier for scoping lent `font_epoch()` values.
     pub(crate) instance_id: u64,
     /// Optional pluggable host text measurer (`None` on the default Parley path).

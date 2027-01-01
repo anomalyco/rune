@@ -514,7 +514,7 @@ impl TextSystem {
                     let font_cell_px = match cell_cache.get(cell_key) {
                         Some(v) => v,
                         None => {
-                            let v = crate::fonts::web_fallback::with_platform_scale(scale, || {
+                            let v = crate::fonts::web_fallback::with_platform_scale(self.platform_scale_for(scale), || {
                                 self.primary_mono_cell_px(mono_family, font_px, weight, italic)
                             });
                             cell_cache.insert(cell_key, v);
