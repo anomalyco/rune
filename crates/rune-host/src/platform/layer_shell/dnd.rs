@@ -54,6 +54,9 @@ pub struct DragIconSurfaceTag;
 pub struct LiveSource {
     source: WlDataSource,
     icon: Option<DragIconSurface>,
+    bounds: [f32; 4],
+    press: (f32, f32),
+    backing: Option<rune_core::color::Color>,
     writers: Vec<ActiveWriter>,
 }
 
@@ -68,6 +71,7 @@ pub struct DndState {
     next_fd_id: FdId,
     pending_fds: FxHashMap<FdId, OwnedFd>,
     pending_done: FxHashMap<DragId, Done>,
+    pending_action: FxHashMap<DragId, rune_transfer::drag_out::OnDragAction>,
     sources: FxHashMap<DragId, LiveSource>,
     writer_done_tx: mpsc::Sender<(DragId, bool)>,
     writer_done_rx: mpsc::Receiver<(DragId, bool)>,
@@ -89,6 +93,7 @@ impl Default for DndState {
             next_fd_id: 1,
             pending_fds: FxHashMap::default(),
             pending_done: FxHashMap::default(),
+            pending_action: FxHashMap::default(),
             sources: FxHashMap::default(),
             writer_done_tx,
             writer_done_rx,
@@ -177,6 +182,7 @@ impl DndState {
             drop(live.icon);
             live.source.destroy();
         }
+        self.pending_action.clear();
         for (_, done) in self.pending_done.drain() {
             report_done(done, DragOutcome::Cancelled);
         }
@@ -202,6 +208,7 @@ impl DndState {
             std::mem::forget(live.icon);
             std::mem::forget(live.source);
         }
+        self.pending_action.clear();
         for (_, done) in self.pending_done.drain() {
             report_done(done, DragOutcome::Cancelled);
         }

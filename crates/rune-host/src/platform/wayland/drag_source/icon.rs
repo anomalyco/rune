@@ -54,6 +54,13 @@ impl PreparedIcon {
 
 /// Maps a logical `(dx, dy)` hotspot offset to `wl_surface.offset` on v5+ or
 /// `wl_surface.attach(buf, dx, dy)` on v1..=4.
+/// Computes the relative `(dx, dy)` delta from `prev` to `next` when replacing the buffer on an
+/// already-committed Wayland drag-icon `wl_surface` (whose `offset` / `attach` coordinates are
+/// relative to the previous buffer's top-left corner).
+#[doc(hidden)] pub const fn offset_delta(prev: (i32, i32), next: (i32, i32)) -> (i32, i32) {
+    (next.0.saturating_sub(prev.0), next.1.saturating_sub(prev.1))
+}
+
 #[doc(hidden)] pub const fn attach_placement((dx, dy): (i32, i32), surface_version: u32) -> AttachPlacement {
     if surface_version >= 5 {
         AttachPlacement::SurfaceOffset { dx, dy }
@@ -212,6 +219,11 @@ impl PreparedIcon {
         viewport: Option<WpViewport>,
         buffer: WlBuffer,
         pool: WlShmPool,
+        /// Immediately preceding buffer/pool retained across one replacement commit so the
+        /// compositor can finish reading it before destruction.
+        retired: Option<(WlBuffer, WlShmPool)>,
+        offset: (i32, i32),
+        buffer_scale: i32,
     }
 
     impl Drop for DragIconSurface {
@@ -222,6 +234,91 @@ impl PreparedIcon {
             self.surface.destroy();
             self.buffer.destroy();
             self.pool.destroy();
+            if let Some((buf, pool)) = self.retired.take() {
+                buf.destroy();
+                pool.destroy();
+            }
+        }
+    }
+
+    impl DragIconSurface {
+        /// Uploads `icon` into a fresh `wl_shm` buffer, attaches it to this live drag-icon
+        /// `wl_surface` with the relative hotspot offset delta, damages, and commits it.
+        #[doc(hidden)] pub fn update<D>(
+            &mut self,
+            shm: &WlShm,
+            viewporter: Option<&WpViewporter>,
+            qh: &QueueHandle<D>,
+            icon: &PreparedIcon,
+        ) -> bool
+        where
+            D: Dispatch<WlShmPool, ()>
+                + Dispatch<WlBuffer, ()>
+                + Dispatch<WpViewport, ()>
+                + 'static,
+        {
+            let Some(fd) = create_shm_fd(&icon.argb8888) else { return false };
+            let (Ok(byte_len), Ok(width), Ok(height)) = (
+                i32::try_from(icon.argb8888.len()),
+                i32::try_from(icon.width),
+                i32::try_from(icon.height),
+            ) else {
+                return false;
+            };
+            let Some(stride) = width.checked_mul(4) else { return false };
+            let pool = shm.create_pool(fd.as_fd(), byte_len, qh, ());
+            let buffer = pool.create_buffer(0, width, height, stride, Format::Argb8888, qh, ());
+            let version = self.surface.version();
+            let effective_viewport_size = icon.viewport_destination(version);
+            if let Some((dst_w, dst_h)) = effective_viewport_size.filter(|&(w, h)| w > 0 && h > 0) {
+                if self.viewport.is_none()
+                    && let Some(vp_mgr) = viewporter
+                {
+                    self.viewport = Some(vp_mgr.get_viewport(&self.surface, qh, ()));
+                }
+                if let Some(vp) = &self.viewport {
+                    vp.set_destination(dst_w, dst_h);
+                }
+            } else if let Some(vp) = self.viewport.take() {
+                vp.destroy();
+            }
+            if version >= 3 {
+                let want_scale = if self.viewport.is_some() { 1 } else { icon.buffer_scale.max(1) };
+                if want_scale != self.buffer_scale {
+                    self.surface.set_buffer_scale(want_scale);
+                    self.buffer_scale = want_scale;
+                }
+            }
+            let delta = super::offset_delta(self.offset, icon.offset);
+            match super::attach_placement(delta, version) {
+                super::AttachPlacement::SurfaceOffset { dx, dy } => {
+                    self.surface.attach(Some(&buffer), 0, 0);
+                    if dx != 0 || dy != 0 {
+                        self.surface.offset(dx, dy);
+                    }
+                }
+                super::AttachPlacement::AttachOffset { dx, dy } => {
+                    self.surface.attach(Some(&buffer), dx, dy);
+                }
+            }
+            if version >= 4 {
+                self.surface.damage_buffer(0, 0, width, height);
+            } else if self.viewport.is_some()
+                && let Some((dst_w, dst_h)) = effective_viewport_size
+            {
+                self.surface.damage(0, 0, dst_w, dst_h);
+            } else {
+                self.surface.damage(0, 0, width, height);
+            }
+            self.surface.commit();
+            self.offset = icon.offset;
+            let old_buf = std::mem::replace(&mut self.buffer, buffer);
+            let old_pool = std::mem::replace(&mut self.pool, pool);
+            if let Some((b, p)) = self.retired.replace((old_buf, old_pool)) {
+                b.destroy();
+                p.destroy();
+            }
+            true
         }
     }
 
@@ -301,9 +398,12 @@ impl PreparedIcon {
                 vp.set_destination(dst_w, dst_h);
                 vp
             });
-        if viewport.is_none() && icon.buffer_scale > 1 && surface.version() >= 3 {
+        let buffer_scale = if viewport.is_none() && icon.buffer_scale > 1 && surface.version() >= 3 {
             surface.set_buffer_scale(icon.buffer_scale);
-        }
+            icon.buffer_scale
+        } else {
+            1
+        };
         match super::attach_placement(icon.offset, surface.version()) {
             super::AttachPlacement::SurfaceOffset { dx, dy } => {
                 surface.attach(Some(&buffer), 0, 0);
@@ -325,6 +425,6 @@ impl PreparedIcon {
             surface.damage(0, 0, width, height);
         }
         surface.commit();
-        Some(DragIconSurface { surface, viewport, buffer, pool })
+        Some(DragIconSurface { surface, viewport, buffer, pool, retired: None, offset: icon.offset, buffer_scale })
     }
 }

@@ -410,3 +410,95 @@ fn drag_image_el_releases_on_same_and_cross_thread_drop() {
     std::thread::spawn(move || drop(remote)).join().expect("join drop thread");
     assert_eq!(rune_el::drag_image::pending_count_for_test(), before);
 }
+
+#[test]
+fn on_drag_action_and_tx_set_drag_image_track_active_session_lifecycle() {
+    use crate::{Env, Runtime, el::{el, row, text}};
+
+    #[derive(Default)]
+    struct App {
+        actions: Vec<Option<DragOperation>>,
+        ended: Vec<DragOutcome>,
+    }
+
+    let mut rt = Runtime::new(
+        App::default(),
+        |_, _| {
+            el().w_full().h_full().child(
+                el().key("row")
+                    .size(160.0, 28.0)
+                    .drag_out(|_: &App| Some(DragItem::new().text("3 entries").allow_move()))
+                    .on_drag_action(|s: &mut App, op, tx| {
+                        s.actions.push(op);
+                        let label = match op {
+                            Some(DragOperation::Move) => "Move 3",
+                            Some(DragOperation::Copy) => "Copy 3",
+                            _ => "3 entries",
+                        };
+                        let color = if op == Some(DragOperation::Move) {
+                            Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+                        } else {
+                            Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }
+                        };
+                        tx.set_drag_image(DragImage::el(
+                            row().w(100.0).h(20.0).fill(color).child(text(label).color(Color::WHITE)),
+                        ));
+                    })
+                    .on_drag_end(|s: &mut App, outcome, tx| {
+                        s.ended.push(outcome);
+                        // After the session ends, set_drag_image is ignored.
+                        tx.set_drag_image(DragImage::rgba(2, 2, &[0; 16]).unwrap());
+                    }),
+            )
+        },
+        (400.0, 300.0),
+        Env::new(true, 2.0),
+    );
+    rt.core_mut().set_os_drag(true);
+    rt.frame(0.0);
+
+    // No active session: set_drag_image is a no-op.
+    rt.update(|_, tx| tx.set_drag_image(DragImage::rgba(2, 2, &[0; 16]).unwrap()));
+    rt.frame(0.0);
+    assert!(rt.take_drag_image_request().is_none());
+
+    // Start the drag session.
+    rt.pointer_down(20.0, 14.0);
+    rt.pointer_move(20.0 + DRAG_THRESHOLD + 2.0, 14.0);
+    let start = rt.take_drag_out().expect("drag_out started");
+    let path = start.path.clone();
+    rt.frame(0.0);
+
+    // Target chooses Move -> callback runs and queues a red DragImage::el.
+    rt.drag_action_sink().borrow_mut().push((path.clone(), Some(DragOperation::Move)));
+    assert!(rt.drag_ends_pending());
+    rt.frame(0.0);
+    assert_eq!(rt.state.actions, [Some(DragOperation::Move)]);
+    let (img_move, bounds) = rt.take_drag_image_request().expect("Move queued set_drag_image");
+    assert_eq!(bounds, start.bounds);
+    let res_move = start::resolve_drag_image(&img_move, rt.core_mut(), bounds, 2.0, None)
+        .expect("resolved Move DragImage::el");
+    let dec_move = crate::tooling::test_png::load_from_memory(res_move.png_data()).expect("png");
+    assert_eq!(dec_move.dimensions(), (200, 40));
+    assert_eq!(dec_move.get_pixel(190, 20).0, [255, 0, 0, 255]);
+
+    // Target changes to Copy -> callback runs and queues a blue DragImage::el.
+    rt.drag_action_sink().borrow_mut().push((path.clone(), Some(DragOperation::Copy)));
+    rt.frame(0.0);
+    assert_eq!(rt.state.actions, [Some(DragOperation::Move), Some(DragOperation::Copy)]);
+    let (img_copy, bounds) = rt.take_drag_image_request().expect("Copy queued set_drag_image");
+    let res_copy = start::resolve_drag_image(&img_copy, rt.core_mut(), bounds, 2.0, None)
+        .expect("resolved Copy DragImage::el");
+    let dec_copy = crate::tooling::test_png::load_from_memory(res_copy.png_data()).expect("png");
+    assert_eq!(dec_copy.get_pixel(190, 20).0, [0, 0, 255, 255]);
+
+    // Session ends -> on_drag_end runs, and set_drag_image during/after end does nothing.
+    rt.drag_end_sink().borrow_mut().push((path, DragOutcome::Copied));
+    rt.frame(0.0);
+    assert_eq!(rt.state.ended, [DragOutcome::Copied]);
+    assert!(rt.take_drag_image_request().is_none());
+
+    rt.update(|_, tx| tx.set_drag_image(DragImage::rgba(2, 2, &[0; 16]).unwrap()));
+    rt.frame(0.0);
+    assert!(rt.take_drag_image_request().is_none());
+}

@@ -299,6 +299,10 @@ impl State {
         time: u32,
     },
     ScheduleTimeout(Duration),
+    ActionChanged {
+        drag_id: DragId,
+        action: Option<rune_transfer::drag_out::DragOperation>,
+    },
     Complete {
         drag_id: DragId,
         outcome: DragOutcome,

@@ -109,6 +109,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         keymap,
         control_click_presses,
         on_drag_start,
+        on_drag_action,
         on_drag_end,
         drop,
         app_drag,
@@ -231,6 +232,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         }
         && a.control_click_presses == *control_click_presses
         && opt_rc_eq(&a.on_drag_start, on_drag_start)
+        && opt_rc_eq(&a.on_drag_action, on_drag_action)
         && opt_rc_eq(&a.on_drag_end, on_drag_end)
         && same_drop(&a.drop, drop)
         && same_app_drag(&a.app_drag, app_drag)

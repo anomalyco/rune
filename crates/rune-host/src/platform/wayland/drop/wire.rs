@@ -42,7 +42,7 @@ use super::watch::{
     WakePool, destroy_globals, has_viewporter_global, seat_globals, wayland_ids,
     wayland_surface_id,
 };
-use rune_transfer::drag_out::DragOutcome;
+use rune_transfer::drag_out::{DragImage, DragOutcome, OnDragAction};
 use crate::machine::{Attempt, Seq};
 use crate::platform::wayland::drag_source::icon::PreparedIcon;
 use crate::platform::wayland::drag_source::machine::DragId;
@@ -155,23 +155,51 @@ impl Drop for DropTarget {
     icon: Option<PreparedIcon>,
     done: Done,
 ) {
+    begin_drag_with_action(window, within_app, offers, actions_mask, icon, ([0.0; 4], (0.0, 0.0), None), None, done);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn begin_drag_with_action(
+    window: &winit::window::Window,
+    within_app: bool,
+    offers: Vec<OfferedMime>,
+    actions_mask: u32,
+    icon: Option<PreparedIcon>,
+    icon_meta: ([f32; 4], (f32, f32), Option<rune_core::color::Color>),
+    on_action: Option<OnDragAction>,
+    done: Done,
+) {
     let Some((display_ptr, surface_id, surface_obj_id)) = wayland_surface_id(window) else {
-        report_done(done, DragOutcome::Cancelled);
-        return;
+        return report_done(done, DragOutcome::Cancelled);
     };
     let Some(captured) = serial::wire::latest_press(display_ptr, surface_id) else {
-        report_done(done, DragOutcome::Cancelled);
-        return;
+        return report_done(done, DragOutcome::Cancelled);
     };
     let mut done_opt = Some(done);
     CONTROLLERS.with(|map| {
         let mut map = map.borrow_mut();
         let Some(controller) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else { return };
         if let Some(done) = done_opt.take() {
-            controller.begin_drag(captured.seat, captured.serial, surface_id, surface_obj_id, within_app, offers, actions_mask, icon, done);
+            controller.begin_drag(captured.seat, captured.serial, surface_id, surface_obj_id, within_app, offers, actions_mask, icon, icon_meta, on_action, done);
         }
     });
     if let Some(done) = done_opt { report_done(done, DragOutcome::Cancelled); }
+}
+
+/// Replaces the drag-icon buffer of the active outgoing Wayland drag started by `window`.
+#[doc(hidden)] pub fn set_drag_image(window: &winit::window::Window, image: &DragImage) -> bool {
+    if !has_any_controller() || image.is_deferred() { return false; }
+    let Some((display_ptr, surface_id, _)) = wayland_surface_id(window) else { return false };
+    let scale = window.scale_factor() as f32;
+    CONTROLLERS.try_with(|map| {
+        let mut map = map.borrow_mut();
+        let Some(c) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else { return false };
+        let has_vp = c.globals.as_ref().is_some_and(has_viewporter_global);
+        let qh = c.queue.handle();
+        let ok = c.state.drag_source.update_icon(surface_id, c.globals.as_ref(), &qh, image, scale, has_vp, &mut c.state.needs_flush);
+        if ok { c.flush_if_needed(); }
+        ok
+    }).unwrap_or(false)
 }
 
 /// Whether `window`'s display controller currently has an outgoing Wayland drag in flight.
@@ -634,6 +662,8 @@ impl Controller {
         offers: Vec<OfferedMime>,
         actions_mask: u32,
         icon: Option<PreparedIcon>,
+        icon_meta: ([f32; 4], (f32, f32), Option<rune_core::color::Color>),
+        on_action: Option<OnDragAction>,
         done: Done,
     ) {
         let Ok(origin_wl_surface) = WlSurface::from_id(&self.conn, origin_obj_id) else {
@@ -652,7 +682,7 @@ impl Controller {
         let qh = self.queue.handle();
         self.state.drag_source.start_drag(
             manager, self.globals.as_ref(), &seat_dev.device, &origin_wl_surface,
-            origin_surface, seat, serial, within_app, offers, actions_mask, icon, done,
+            origin_surface, seat, serial, within_app, offers, actions_mask, icon, icon_meta, on_action, done,
             &qh, &self.state.wakers, &mut self.state.needs_flush,
         );
         self.flush_if_needed();

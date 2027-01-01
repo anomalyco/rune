@@ -112,6 +112,7 @@ use queue::{handler_name_for, stall_path};
     /// A held press's drag hearing the pointer again (`Tx::drag_repeat_after`).
     DragRepeat(types::NodePath, Drag, crate::PointerButton),
     DragStart(types::NodePath),
+    DragAction(types::NodePath, Option<crate::DragOperation>),
     DragEnd(types::NodePath, crate::DragOutcome),
     /// A phase of an `El::on_edge_drag` swipe (`runtime/input/edge_drag.rs`).
     EdgeDrag(types::NodePath, Drag),

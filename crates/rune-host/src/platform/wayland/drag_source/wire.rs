@@ -23,7 +23,8 @@ use super::icon::shm::{DragIconSurface, build_icon_surface_with_viewport};
 use super::machine::{self, DragId, Effect, Event, FdId};
 use super::mime::OfferedMime;
 use super::report_done;
-use rune_transfer::drag_out::DragOutcome;
+use rune_core::color::Color;
+use rune_transfer::drag_out::{DragOutcome, OnDragAction, report_action};
 use crate::platform::wayland::drop::machine::SurfaceId;
 use crate::platform::wayland::drop::watch::WakePool;
 use crate::platform::wayland::pipe_write::unix::ActiveWriter;
@@ -33,6 +34,9 @@ use crate::platform::wayland::pipe_write::unix::ActiveWriter;
 #[doc(hidden)] pub struct LiveSource {
     source: WlDataSource,
     icon: Option<DragIconSurface>,
+    bounds: [f32; 4],
+    press: (f32, f32),
+    backing: Option<Color>,
     writers: Vec<ActiveWriter>,
 }
 
@@ -45,6 +49,7 @@ use crate::platform::wayland::pipe_write::unix::ActiveWriter;
     next_fd_id: FdId,
     pending_fds: FxHashMap<FdId, OwnedFd>,
     pending_done: FxHashMap<DragId, Done>,
+    pending_action: FxHashMap<DragId, OnDragAction>,
     sources: FxHashMap<DragId, LiveSource>,
     writer_done_tx: mpsc::Sender<(DragId, bool)>,
     writer_done_rx: mpsc::Receiver<(DragId, bool)>,
@@ -61,6 +66,7 @@ impl DragSourceWire {
             next_fd_id: 1,
             pending_fds: FxHashMap::default(),
             pending_done: FxHashMap::default(),
+            pending_action: FxHashMap::default(),
             sources: FxHashMap::default(),
             writer_done_tx,
             writer_done_rx,
@@ -94,6 +100,8 @@ impl DragSourceWire {
         offers: Vec<OfferedMime>,
         actions_mask: u32,
         mut icon: Option<PreparedIcon>,
+        icon_meta: ([f32; 4], (f32, f32), Option<Color>),
+        on_action: Option<OnDragAction>,
         done: Done,
         qh: &QueueHandle<D>,
         wakers: &WakePool,
@@ -112,6 +120,9 @@ impl DragSourceWire {
         let drag_id = self.next_drag_id;
         self.next_drag_id = self.next_drag_id.wrapping_add(1).max(1);
         self.pending_done.insert(drag_id, done);
+        if let Some(cb) = on_action {
+            self.pending_action.insert(drag_id, cb);
+        }
         let version = manager.version();
         let with_icon = icon.is_some();
         let effects = machine::step(&mut self.state, Event::Start {
@@ -156,6 +167,9 @@ impl DragSourceWire {
                     self.sources.insert(drag_id, LiveSource {
                         source,
                         icon: icon_surface,
+                        bounds: icon_meta.0,
+                        press: icon_meta.1,
+                        backing: icon_meta.2,
                         writers: Vec::new(),
                     });
                 }
@@ -198,6 +212,59 @@ impl DragSourceWire {
             vp_mgr.destroy();
         }
         surface
+    }
+
+    /// Replaces the drag-icon buffer of the active session owned by `origin_surface`, if any.
+    /// Returns `false` when no active session belongs to `origin_surface` or the session started
+    /// without an icon surface.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn update_icon<D>(
+        &mut self,
+        origin_surface: SurfaceId,
+        globals: Option<&GlobalList>,
+        qh: &QueueHandle<D>,
+        image: &rune_transfer::drag_out::DragImage,
+        scale: f32,
+        has_viewporter: bool,
+        needs_flush: &mut bool,
+    ) -> bool
+    where
+        D: Dispatch<WlShmPool, ()>
+            + Dispatch<WlBuffer, ()>
+            + Dispatch<WpViewporter, ()>
+            + Dispatch<WpViewport, ()>
+            + 'static,
+    {
+        let machine::State::Active(ref session) = self.state else { return false };
+        if session.origin_surface != origin_surface {
+            return false;
+        }
+        let drag_id = session.drag_id;
+        let Some(shm) = &self.shm else { return false };
+        let Some(live) = self.sources.get_mut(&drag_id) else { return false };
+        let Some(icon_surface) = live.icon.as_mut() else { return false };
+        let composited = live.backing.and_then(|bg| image.over(bg));
+        let pic = composited.as_ref().unwrap_or(image);
+        let Some(prep) = super::icon::prepare_icon_with_viewport(
+            pic,
+            live.bounds,
+            live.press,
+            scale,
+            has_viewporter,
+        ) else {
+            return false;
+        };
+        let vp_mgr = prep
+            .viewport_destination(icon_surface.surface.version())
+            .and_then(|_| globals?.bind::<WpViewporter, _, _>(qh, 1..=1, ()).ok());
+        let ok = icon_surface.update(shm, vp_mgr.as_ref(), qh, &prep);
+        if let Some(vp_mgr) = vp_mgr {
+            vp_mgr.destroy();
+        }
+        if ok {
+            *needs_flush = true;
+        }
+        ok
     }
 
     /// Handles one `wl_data_source` event dispatched on the shared Wayland event queue.
@@ -289,6 +356,7 @@ impl DragSourceWire {
             std::mem::forget(live.icon);
             std::mem::forget(live.source);
         }
+        self.pending_action.clear();
         for (_, done) in self.pending_done.drain() {
             report_done(done, DragOutcome::Cancelled);
         }
@@ -317,6 +385,7 @@ impl DragSourceWire {
             drop(live.icon);
             live.source.destroy();
         }
+        self.pending_action.clear();
         for (_, done) in self.pending_done.drain() {
             report_done(done, DragOutcome::Cancelled);
         }
@@ -369,7 +438,13 @@ impl DragSourceWire {
                     live.source.destroy();
                 }
             }
+            Effect::ActionChanged { drag_id, action } => {
+                if let Some(cb) = self.pending_action.get(&drag_id) {
+                    report_action(cb.as_ref(), action);
+                }
+            }
             Effect::Complete { drag_id, outcome } => {
+                self.pending_action.remove(&drag_id);
                 if let Some(done) = self.pending_done.remove(&drag_id) {
                     report_done(done, outcome);
                 }

@@ -147,6 +147,7 @@ use rune_transfer::drag_out::DragImage;
     #[doc(hidden)] pub struct DragIconWindow {
         window: u32,
         colormap: Option<u32>,
+        depth: u8,
         hotspot: (i16, i16),
     }
 
@@ -249,53 +250,17 @@ use rune_transfer::drag_out::DragImage;
             ).ok();
             // Upload pixels into a backing pixmap and bind as background_pixmap so the server
             // repaints automatically on moves with zero Expose round-trips.
-            let pixmap = conn.generate_id().ok()?;
-            let gc = conn.generate_id().ok()?;
-            if conn.create_pixmap(depth, pixmap, window, icon.width, icon.height).is_err()
-                || conn.create_gc(gc, pixmap, &CreateGCAux::new().graphics_exposures(0)).is_err()
-            {
+            if !upload_background_pixmap(conn, window, depth, icon) {
                 conn.destroy_window(window).ok();
                 if let Some(cm) = colormap {
                     conn.free_colormap(cm).ok();
                 }
                 return None;
             }
-            let most = conn.maximum_request_bytes().saturating_sub(PUT_IMAGE_HEADER);
-            let stride = usize::from(icon.width) * 4;
-            let mut row_y = 0u16;
-            while row_y < icon.height && stride > 0 && stride <= most {
-                let rows = ((most / stride) as u16).max(1).min(icon.height - row_y);
-                let start = usize::from(row_y) * stride;
-                let end = start + usize::from(rows) * stride;
-                if conn
-                    .put_image(
-                        ImageFormat::Z_PIXMAP,
-                        pixmap,
-                        gc,
-                        icon.width,
-                        rows,
-                        0,
-                        row_y as i16,
-                        0,
-                        depth,
-                        &icon.bgra_premul[start..end],
-                    )
-                    .is_err()
-                {
-                    break;
-                }
-                row_y += rows;
-            }
-            conn.change_window_attributes(
-                window,
-                &ChangeWindowAttributesAux::new().background_pixmap(pixmap),
-            ).ok();
-            conn.free_gc(gc).ok();
-            conn.free_pixmap(pixmap).ok();
             conn.map_window(window).ok();
             conn.clear_area(false, window, 0, 0, icon.width, icon.height).ok();
             conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE)).ok();
-            Some(Self { window, colormap, hotspot: icon.hotspot })
+            Some(Self { window, colormap, depth, hotspot: icon.hotspot })
         }
 
         #[inline]
@@ -320,11 +285,87 @@ use rune_transfer::drag_out::DragImage;
             Ok(())
         }
 
+        /// Replaces this floating icon window's pixels, size, and hotspot in place and redraws it
+        /// anchored under `(root_x, root_y)`.
+        #[doc(hidden)] pub fn update(
+            &mut self,
+            conn: &XcbConn,
+            icon: &PreparedX11Icon,
+            root_x: i16,
+            root_y: i16,
+        ) -> Result<(), ConnectionError> {
+            self.hotspot = icon.hotspot;
+            let (x, y) = icon_window_origin(root_x, root_y, self.hotspot);
+            conn.configure_window(
+                self.window,
+                &ConfigureWindowAux::new()
+                    .x(i32::from(x))
+                    .y(i32::from(y))
+                    .width(u32::from(icon.width))
+                    .height(u32::from(icon.height))
+                    .stack_mode(StackMode::ABOVE),
+            )?;
+            if upload_background_pixmap(conn, self.window, self.depth, icon) {
+                conn.clear_area(false, self.window, 0, 0, icon.width, icon.height)?;
+            }
+            Ok(())
+        }
+
         #[doc(hidden)] pub fn destroy(self, conn: &XcbConn) {
             conn.destroy_window(self.window).ok();
             if let Some(cm) = self.colormap {
                 conn.free_colormap(cm).ok();
             }
         }
+    }
+
+    fn upload_background_pixmap(
+        conn: &XcbConn,
+        window: u32,
+        depth: u8,
+        icon: &PreparedX11Icon,
+    ) -> bool {
+        let (Ok(pixmap), Ok(gc)) = (conn.generate_id(), conn.generate_id()) else {
+            return false;
+        };
+        if conn.create_pixmap(depth, pixmap, window, icon.width, icon.height).is_err()
+            || conn.create_gc(gc, pixmap, &CreateGCAux::new().graphics_exposures(0)).is_err()
+        {
+            conn.free_pixmap(pixmap).ok();
+            return false;
+        }
+        let most = conn.maximum_request_bytes().saturating_sub(PUT_IMAGE_HEADER);
+        let stride = usize::from(icon.width) * 4;
+        let mut row_y = 0u16;
+        while row_y < icon.height && stride > 0 && stride <= most {
+            let rows = ((most / stride) as u16).max(1).min(icon.height - row_y);
+            let start = usize::from(row_y) * stride;
+            let end = start + usize::from(rows) * stride;
+            if conn
+                .put_image(
+                    ImageFormat::Z_PIXMAP,
+                    pixmap,
+                    gc,
+                    icon.width,
+                    rows,
+                    0,
+                    row_y as i16,
+                    0,
+                    depth,
+                    &icon.bgra_premul[start..end],
+                )
+                .is_err()
+            {
+                break;
+            }
+            row_y += rows;
+        }
+        conn.change_window_attributes(
+            window,
+            &ChangeWindowAttributesAux::new().background_pixmap(pixmap),
+        ).ok();
+        conn.free_gc(gc).ok();
+        conn.free_pixmap(pixmap).ok();
+        true
     }
 }

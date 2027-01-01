@@ -62,6 +62,8 @@ impl<S: 'static> Runtime<S> {
         split #[doc(hidden)] pub fn peek_app_drag_out_item(&self) -> Option<crate::DragItem>;
         core_mut #[doc(hidden)] pub fn take_drag_out(&mut self) -> Option<crate::drag_out::DragOutStart>;
         core #[doc(hidden)] pub fn drag_end_sink(&self) -> crate::drag_out::DragEnds;
+        core #[doc(hidden)] pub fn drag_action_sink(&self) -> crate::drag_out::DragActions;
+        core_mut #[doc(hidden)] pub fn take_drag_image_request(&mut self) -> Option<(crate::DragImage, [f32; 4])>;
         core #[doc(hidden)] pub fn drag_ends_pending(&self) -> bool;
         core_mut #[doc(hidden)] pub fn set_os_drag(&mut self, supported: bool);
         /// Whether built-in text drag-and-drop is enabled for `text_input` fields in this runtime

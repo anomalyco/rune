@@ -7,7 +7,7 @@
 //! window close, display loss, or shutdown.
 
 use super::mime::{DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, OfferedMime, OfferedPayload};
-use rune_transfer::drag_out::DragOutcome;
+use rune_transfer::drag_out::{DragOperation, DragOutcome};
 use crate::platform::wayland::drop::machine::SurfaceId;
 
 /// Maximum concurrent background pipe-writer threads permitted for one active drag session.
@@ -43,6 +43,17 @@ impl SourceAction {
             Self::Ask
         } else {
             Self::None
+        }
+    }
+
+    /// Maps this Wayland `dnd_action` to the public [`DragOperation`], if any.
+    #[inline]
+    #[doc(hidden)] pub const fn to_drag_operation(self) -> Option<DragOperation> {
+        match self {
+            Self::None => None,
+            Self::Copy => Some(DragOperation::Copy),
+            Self::Move => Some(DragOperation::Move),
+            Self::Ask => Some(DragOperation::Ask),
         }
     }
 
@@ -185,6 +196,8 @@ impl State {
     CancelWriters { drag_id: DragId },
     /// Destroy the `wl_data_source` proxy and its drag icon surface.
     DestroySource { drag_id: DragId },
+    /// Notify the source that the compositor/target's chosen action changed.
+    ActionChanged { drag_id: DragId, action: Option<DragOperation> },
     /// Deliver the final [`DragOutcome`] to the app's `on_drag_end` sink (exactly once).
     Complete { drag_id: DragId, outcome: DragOutcome },
     /// Flush the Wayland queue.
@@ -250,7 +263,11 @@ impl State {
             if let Some(s) = session_mut(state, drag_id)
                 && s.version >= 3
             {
-                s.selected_action = SourceAction::from_wayland_mask(mask);
+                let next = SourceAction::from_wayland_mask(mask);
+                if next != s.selected_action {
+                    s.selected_action = next;
+                    out.push(Effect::ActionChanged { drag_id, action: next.to_drag_operation() });
+                }
             }
         }
         Event::Send { drag_id, mime, fd_id } => {

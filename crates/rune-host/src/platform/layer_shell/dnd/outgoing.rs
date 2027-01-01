@@ -8,7 +8,7 @@ use rune_wayland::protocol::wl_surface::{self, WlSurface};
 use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use super::{DndState, Done, DragIconSurfaceTag, LAYER_SEAT_ID, LiveSource};
-use rune_transfer::drag_out::{DragImage, DragOutStart, DragOutcome};
+use rune_transfer::drag_out::{DragImage, DragOutStart, DragOutcome, OnDragAction, report_action};
 use crate::platform::layer_shell::{LayerSurface, State};
 use crate::platform::wayland::drag_source::icon::{PreparedIcon, prepare_icon_with_viewport};
 use crate::platform::wayland::drag_source::icon::shm::build_icon_surface_with_viewport;
@@ -79,7 +79,13 @@ impl DndState {
                     live.source.destroy();
                 }
             }
+            SrcEffect::ActionChanged { drag_id, action } => {
+                if let Some(cb) = self.pending_action.get(&drag_id) {
+                    report_action(cb.as_ref(), action);
+                }
+            }
             SrcEffect::Complete { drag_id, outcome } => {
+                self.pending_action.remove(&drag_id);
                 if let Some(done) = self.pending_done.remove(&drag_id) {
                     report_done(done, outcome);
                 }
@@ -177,6 +183,18 @@ impl LayerSurface {
         scale: f32,
         done: Done,
     ) {
+        self.begin_drag_with_action(start, snapshot, scale, None, done);
+    }
+
+    /// Like [`Self::begin_drag`], also reporting target-chosen action changes to `on_action`.
+    pub fn begin_drag_with_action(
+        &mut self,
+        start: DragOutStart,
+        snapshot: Option<DragImage>,
+        scale: f32,
+        on_action: Option<OnDragAction>,
+        done: Done,
+    ) {
         if self.state.readiness.closed() || self.state.readiness.closing() {
             report_done(done, DragOutcome::Cancelled);
             return;
@@ -203,6 +221,9 @@ impl LayerSurface {
         let drag_id = self.state.dnd.next_drag_id;
         self.state.dnd.next_drag_id = self.state.dnd.next_drag_id.wrapping_add(1).max(1);
         self.state.dnd.pending_done.insert(drag_id, done);
+        if let Some(cb) = on_action {
+            self.state.dnd.pending_action.insert(drag_id, cb);
+        }
         let version = manager.version();
         let with_icon = prepared_icon.is_some();
         let origin_surface = self.surface.id().protocol_id();
@@ -257,6 +278,9 @@ impl LayerSurface {
                     self.state.dnd.sources.insert(drag_id, LiveSource {
                         source,
                         icon: icon_surface,
+                        bounds: start.bounds,
+                        press: start.press,
+                        backing: start.item.backing(),
                         writers: Vec::new(),
                     });
                 }
@@ -267,5 +291,35 @@ impl LayerSurface {
             self.state.dnd.needs_flush = false;
             self.flush_checked();
         }
+    }
+
+    /// Replaces the drag-icon buffer of this layer-shell surface's active outgoing drag session.
+    /// Returns `false` when no drag is active or the session started without an icon surface.
+    pub fn set_drag_image(&mut self, image: &DragImage, scale: f32) -> bool {
+        if self.state.readiness.closed() || self.state.readiness.closing() || image.is_deferred() {
+            return false;
+        }
+        let src_machine::State::Active(ref session) = self.state.dnd.source_state else {
+            return false;
+        };
+        let drag_id = session.drag_id;
+        let Some(shm) = self.globals.shm() else { return false };
+        let has_viewporter = self.globals.has_viewporter();
+        let Some(live) = self.state.dnd.sources.get_mut(&drag_id) else { return false };
+        let Some(icon_surface) = live.icon.as_mut() else { return false };
+        let composited = live.backing.and_then(|bg| image.over(bg));
+        let pic = composited.as_ref().unwrap_or(image);
+        let Some(prep) = prepare_icon_with_viewport(pic, live.bounds, live.press, scale, has_viewporter) else {
+            return false;
+        };
+        let vp = prep
+            .viewport_destination(icon_surface.surface.version())
+            .and_then(|_| self.globals.viewporter());
+        let qh = self.queue.handle();
+        let ok = icon_surface.update(&shm, vp.as_ref(), &qh, &prep);
+        if ok {
+            self.flush_checked();
+        }
+        ok
     }
 }

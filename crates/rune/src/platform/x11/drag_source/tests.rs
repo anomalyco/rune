@@ -315,7 +315,7 @@ fn xdnd_v5_happy_path_enter_position_status_drop_selection_finished() {
             action: XdndAction::Move,
         },
     );
-    assert!(status_fx.is_empty());
+    assert_eq!(status_fx, [Effect::ActionChanged { drag_id: 1, action: Some(crate::drag_out::DragOperation::Move) }]);
 
     // Motion inside suppress_rect with same modifier sends only MoveDragIcon (no XdndPosition).
     let inside_fx = step(
@@ -569,6 +569,7 @@ fn position_coalescing_target_switching_stale_status_and_waiting_drop_behave_per
     assert_eq!(
         flush_pos,
         vec![
+            Effect::ActionChanged { drag_id: 2, action: Some(crate::drag_out::DragOperation::Copy) },
             Effect::SendPosition {
                 target: target(500),
                 source_window: 20,

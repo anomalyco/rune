@@ -162,7 +162,7 @@ fn status_throttles_thousand_hz_burst_and_honors_negative_suppress_rect() {
         },
     );
     // Final pending move (-500 + 999 % 80 = -461, -190) falls inside the negative suppress_rect.
-    assert!(after_status.is_empty());
+    assert_eq!(after_status, [Effect::ActionChanged { drag_id: 1, action: Some(crate::drag_out::DragOperation::Copy) }]);
 
     // Leaving the negative suppress_rect sends XdndPosition with the exact negative coordinate.
     let outside = step(
@@ -615,4 +615,80 @@ fn x11_stream_manager_direct_incr_failure_and_disconnect() {
     let fx = wait_pump(&mut mgr2, &wake_rx2);
     assert!(matches!(fx[0], Effect::RefuseSelection { requestor: 14, .. }));
     assert!(mgr2.has_failed());
+}
+
+#[test]
+fn xdnd_status_emits_deduplicated_action_changes_and_clears_on_leave_and_timeout() {
+    use crate::drag_out::DragOperation;
+
+    let a = atoms();
+    let t1 = TargetInfo { window: 500, proxy: 500, version: XDND_VERSION };
+    let mut state = State::Idle;
+    let _ = step(&mut state, &a, Event::Start {
+        drag_id: 7,
+        origin_window: 10,
+        source_window: 20,
+        timestamp: 1,
+        offered_ops: DragOperations::ALL | DragOperations::ASK,
+        within_app: false,
+        offers: vec![(a.targets, Arc::from(b"x".as_slice()))],
+        max_direct_bytes: 4096,
+    });
+    let _ = step(&mut state, &a, Event::PointerMotion {
+        root_x: 10, root_y: 10, timestamp: 2, mods: Mods::default(),
+        target: Some(t1), is_own_window: false,
+    });
+    let status = |accepted, action| Event::XdndStatus {
+        target: 500, accepted, want_position: true, suppress_rect: None, action,
+    };
+    let fx1 = step(&mut state, &a, status(true, XdndAction::Move));
+    assert_eq!(fx1, [Effect::ActionChanged { drag_id: 7, action: Some(DragOperation::Move) }]);
+
+    // Send another position and repeat Move -> deduplicated.
+    let _ = step(&mut state, &a, Event::PointerMotion {
+        root_x: 12, root_y: 10, timestamp: 3, mods: Mods::default(),
+        target: Some(t1), is_own_window: false,
+    });
+    assert!(step(&mut state, &a, status(true, XdndAction::Move)).is_empty());
+
+    // Change to Copy, then Link.
+    let _ = step(&mut state, &a, Event::PointerMotion {
+        root_x: 14, root_y: 10, timestamp: 4, mods: Mods::default(),
+        target: Some(t1), is_own_window: false,
+    });
+    assert_eq!(
+        step(&mut state, &a, status(true, XdndAction::Copy)),
+        [Effect::ActionChanged { drag_id: 7, action: Some(DragOperation::Copy) }],
+    );
+    let _ = step(&mut state, &a, Event::PointerMotion {
+        root_x: 16, root_y: 10, timestamp: 5, mods: Mods::default(),
+        target: Some(t1), is_own_window: false,
+    });
+    assert_eq!(
+        step(&mut state, &a, status(true, XdndAction::Link)),
+        [Effect::ActionChanged { drag_id: 7, action: Some(DragOperation::Link) }],
+    );
+
+    // Status timeout resets accepted action to None.
+    let _ = step(&mut state, &a, Event::PointerMotion {
+        root_x: 18, root_y: 10, timestamp: 6, mods: Mods::default(),
+        target: Some(t1), is_own_window: false,
+    });
+    assert_eq!(
+        step(&mut state, &a, Event::Timeout),
+        [Effect::ActionChanged { drag_id: 7, action: None }],
+    );
+
+    // Re-accept with Copy (draining the prior timed-out reply first), then leave target -> None.
+    let _ = step(&mut state, &a, Event::PointerMotion {
+        root_x: 20, root_y: 10, timestamp: 7, mods: Mods::default(),
+        target: Some(t1), is_own_window: false,
+    });
+    let _ = step(&mut state, &a, status(true, XdndAction::Copy));
+    let _ = step(&mut state, &a, status(true, XdndAction::Copy));
+    let leave = step(&mut state, &a, Event::PointerMotion {
+        root_x: 200, root_y: 200, timestamp: 8, mods: Mods::default(),
+        target: None, is_own_window: false,
+    });
+    assert!(leave.contains(&Effect::ActionChanged { drag_id: 7, action: None }));
 }

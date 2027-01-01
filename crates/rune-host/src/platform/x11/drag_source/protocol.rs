@@ -62,6 +62,18 @@ impl XdndAction {
         }
     }
 
+    /// Maps this XDND action to the public [`DragOperation`], if any.
+    #[inline]
+    #[doc(hidden)] pub const fn to_drag_operation(self) -> Option<DragOperation> {
+        match self {
+            Self::Copy => Some(DragOperation::Copy),
+            Self::Move => Some(DragOperation::Move),
+            Self::Link => Some(DragOperation::Link),
+            Self::Ask => Some(DragOperation::Ask),
+            Self::None | Self::Private => None,
+        }
+    }
+
     /// Decodes an X11 atom ID into an [`XdndAction`]. Unknown atoms map to `None`.
     #[inline]
     #[doc(hidden)] pub const fn from_atom(atom: u32, atoms: &XdndAtoms) -> Self {

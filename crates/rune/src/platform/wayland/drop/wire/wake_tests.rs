@@ -482,6 +482,8 @@ fn drag_source_on_display_lost_resets_active_state_and_fires_cancelled_without_w
         vec![OfferedMime::eager("text/plain".into(), Arc::from(b"hi".as_slice()))],
         1,
         Some(icon),
+        ([0.0; 4], (0.0, 0.0), None),
+        None,
         Box::new(move |outcome| outcomes_cb.lock().unwrap().push(outcome)),
         &qh,
         &wakers,

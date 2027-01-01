@@ -6,7 +6,7 @@ use super::mime::{
     MIME_TEXT_UTF8, MIME_URI_LIST, assemble_offers, dnd_action_mask, encode_uri_list,
     offers_from_item, offers_from_item_with_portal,
 };
-use crate::drag_out::{DragItem, DragOperations, DragOutcome};
+use crate::drag_out::{DragItem, DragOperation, DragOperations, DragOutcome};
 
 #[test]
 fn uri_list_encodes_rfc2483_paths_and_roundtrips_through_drop_decoder() {
@@ -150,6 +150,7 @@ fn v3_drag_lifecycle_drop_send_and_finish_delivers_action_outcome() {
     assert_eq!(effects[1], Effect::Flush);
 
     assert!(step(&mut state, Event::Target { drag_id: 1, mime: Some(MIME_TEXT_UTF8.into()) }).is_empty());
+    assert_eq!(step(&mut state, Event::Action { drag_id: 1, mask: DND_ACTION_MOVE }), [Effect::ActionChanged { drag_id: 1, action: Some(DragOperation::Move) }]);
     assert!(step(&mut state, Event::Action { drag_id: 1, mask: DND_ACTION_MOVE }).is_empty());
     assert!(step(&mut state, Event::DropPerformed { drag_id: 1 }).is_empty());
     assert!(matches!(state, State::Dropped(_)));
@@ -259,16 +260,16 @@ fn compositor_event_order_variants_and_escape_after_hover_send_behave_per_protoc
         drag_id: 20, seat: 1, origin_surface: 1, serial: 1, version: 3,
         within_app: false, offers: offers.clone(), actions_mask: DND_ACTION_COPY | DND_ACTION_MOVE, with_icon: false,
     });
-    assert!(step(&mut state, Event::Action { drag_id: 20, mask: DND_ACTION_COPY }).is_empty());
+    assert_eq!(step(&mut state, Event::Action { drag_id: 20, mask: DND_ACTION_COPY }), [Effect::ActionChanged { drag_id: 20, action: Some(DragOperation::Copy) }]);
     assert!(step(&mut state, Event::Target { drag_id: 20, mime: Some(MIME_TEXT_UTF8.into()) }).is_empty());
     let hover_send = step(&mut state, Event::Send { drag_id: 20, mime: MIME_TEXT_UTF8.into(), fd_id: 1 });
     assert!(matches!(hover_send.as_slice(), [Effect::WritePipe { fd_id: 1, .. }]));
     assert!(step(&mut state, Event::WriterFinished { drag_id: 20 }).is_empty());
-    assert!(step(&mut state, Event::Action { drag_id: 20, mask: DND_ACTION_MOVE }).is_empty());
+    assert_eq!(step(&mut state, Event::Action { drag_id: 20, mask: DND_ACTION_MOVE }), [Effect::ActionChanged { drag_id: 20, action: Some(DragOperation::Move) }]);
     assert!(step(&mut state, Event::Target { drag_id: 20, mime: None }).is_empty());
-    assert!(step(&mut state, Event::Action { drag_id: 20, mask: DND_ACTION_NONE }).is_empty());
+    assert_eq!(step(&mut state, Event::Action { drag_id: 20, mask: DND_ACTION_NONE }), [Effect::ActionChanged { drag_id: 20, action: None }]);
     assert!(step(&mut state, Event::Target { drag_id: 20, mime: Some(MIME_TEXT_UTF8.into()) }).is_empty());
-    assert!(step(&mut state, Event::Action { drag_id: 20, mask: DND_ACTION_COPY }).is_empty());
+    assert_eq!(step(&mut state, Event::Action { drag_id: 20, mask: DND_ACTION_COPY }), [Effect::ActionChanged { drag_id: 20, action: Some(DragOperation::Copy) }]);
     assert!(step(&mut state, Event::DropPerformed { drag_id: 20 }).is_empty());
     let end_fx = step(&mut state, Event::Finished { drag_id: 20 });
     assert!(end_fx.contains(&Effect::Complete { drag_id: 20, outcome: DragOutcome::Copied }));
@@ -382,10 +383,10 @@ fn v3_ask_action_resolves_after_drop_performed_or_cancels_cleanly() {
         within_app: false, offers: offers.clone(), actions_mask: offered, with_icon: false,
     });
     assert!(matches!(&start_fx[0], Effect::StartDrag { actions_mask: Some(7), .. }));
-    assert!(step(&mut state, Event::Action { drag_id: 40, mask: DND_ACTION_ASK }).is_empty());
+    assert_eq!(step(&mut state, Event::Action { drag_id: 40, mask: DND_ACTION_ASK }), [Effect::ActionChanged { drag_id: 40, action: Some(DragOperation::Ask) }]);
     assert!(step(&mut state, Event::DropPerformed { drag_id: 40 }).is_empty());
     assert!(matches!(state, State::Dropped(ref s) if s.selected_action == SourceAction::Ask));
-    assert!(step(&mut state, Event::Action { drag_id: 40, mask: DND_ACTION_MOVE }).is_empty());
+    assert_eq!(step(&mut state, Event::Action { drag_id: 40, mask: DND_ACTION_MOVE }), [Effect::ActionChanged { drag_id: 40, action: Some(DragOperation::Move) }]);
     let send_fx = step(&mut state, Event::Send { drag_id: 40, mime: MIME_TEXT_UTF8.into(), fd_id: 1 });
     assert!(matches!(send_fx.as_slice(), [Effect::WritePipe { fd_id: 1, .. }]));
     let end_fx = step(&mut state, Event::Finished { drag_id: 40 });

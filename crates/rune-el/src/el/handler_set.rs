@@ -17,7 +17,7 @@ use crate::el::visuals::slot::{
     COLD_POOL_GAUGE, ColdRcPool, clear_cold_rc_pool, park_cold_rc, pop_cold_rc, trim_cold_rc_pool,
 };
 use crate::el::{
-    A11yActionFn, A11yTextActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn,
+    A11yActionFn, A11yTextActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragActionFn, DragEndFn, DragFn,
     DragOutFn, DropSpec, InputKeyFn, LanguagesFn, LayoutTxFn, MagicTapFn, ModalSpec, PasteFn,
     PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollOffsetTxFn, ScrollSnapFn,
     SelectionChangeFn,
@@ -279,7 +279,7 @@ impl DerefMut for HandlersMid {
     /// `El::control_click_presses`: on macOS, keep Ctrl + primary click a primary press.
     pub control_click_presses: bool,
     pub on_drag_start: Option<PressFn>,
-    pub on_drag_end: Option<DragEndFn>,
+    pub on_drag_action: Option<DragActionFn>, pub on_drag_end: Option<DragEndFn>,
     pub drop: Option<Box<DropSpec>>,
     pub app_drag: Option<Box<crate::app_drag::AppDragSourceSpec>>,
     pub app_drop: Option<Box<crate::app_drag::AppDropSpec>>,
@@ -753,7 +753,7 @@ impl Empty for HandlersRare {
         keymap: None,
         control_click_presses: false,
         on_drag_start: None,
-        on_drag_end: None,
+        on_drag_action: None, on_drag_end: None,
         drop: None,
         app_drag: None,
         app_drop: None,

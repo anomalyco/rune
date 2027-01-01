@@ -366,4 +366,26 @@ impl Tx {
             self.cold_mut().start_drag_out = Some(item);
         }
     }
+
+    /// Replace the picture shown under the pointer by the active OS
+    /// [`El::drag_out`](crate::El::drag_out) session this window (or overlay) started.
+    ///
+    /// Accepts both raster [`DragImage`](crate::DragImage) values and deferred
+    /// [`DragImage::el`](crate::DragImage::el) trees (laid out and drawn synchronously with the
+    /// window's fonts, `Env`, and scale). Does nothing when no session is running, when a deferred
+    /// `El` lays out to zero size, or on platforms whose public API cannot replace the drag
+    /// picture mid-session.
+    ///
+    /// Platform support:
+    /// - **Wayland**: attaches and commits a new `wl_shm` buffer on the active drag-icon
+    ///   `wl_surface` (no-op if the session started without an icon surface).
+    /// - **X11**: updates the backing pixmap, size, and position of the floating drag-icon window.
+    /// - **macOS**: updates the active `NSDraggingSession`'s items via
+    ///   `enumerateDraggingItemsWithOptions:forView:classes:searchOptions:usingBlock:`.
+    /// - **Windows**: no-op (`IDragSourceHelper` / `IDragSourceHelper2` sets the bitmap once
+    ///   before `DoDragDrop`, with no documented API to replace it mid-drag).
+    /// - **iOS / Android / Web**: no-op.
+    pub fn set_drag_image(&mut self, image: crate::DragImage) {
+        self.cold_mut().set_drag_image = Some(image);
+    }
 }
