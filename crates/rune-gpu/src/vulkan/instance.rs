@@ -330,37 +330,32 @@ impl VulkanInstance {
     }
 
     /// Picks the best adapter matching `power` and optional `compatible_surface`.
-    pub fn request_adapter(
-        &self,
-        power: PowerPreference,
-        compatible_surface: Option<&VulkanSurface>,
-    ) -> Result<Option<VulkanAdapter>, VulkanError> {
+    pub fn request_adapter(&self, power: PowerPreference, compatible_surface: Option<&VulkanSurface>) -> Result<Option<VulkanAdapter>, VulkanError> {
+        self.request_adapter_with_fallback(power, false, compatible_surface)
+    }
+
+    pub(crate) fn request_adapter_with_fallback(&self, power: PowerPreference, force_fallback: bool, compatible_surface: Option<&VulkanSurface>) -> Result<Option<VulkanAdapter>, VulkanError> {
         let mut candidates = self.enumerate_adapters()?;
         if let Some(surface) = compatible_surface {
             candidates.retain(|a| surface.is_adapter_supported(a));
         }
-        // `min_by_key` returns the first minimum, preserving driver enumeration order on ties
-        // without instantiating a full sort over `VulkanAdapter`.
-        Ok(candidates.into_iter().min_by_key(|a| adapter_rank(a.info.device_type, power)))
+        Ok(select_adapter(candidates, power, force_fallback, |a| a.info.device_type))
     }
 }
 
+pub(crate) fn select_adapter<A>(candidates: impl IntoIterator<Item = A>, power: PowerPreference, force_fallback: bool, device_type: impl Fn(&A) -> DeviceType) -> Option<A> {
+    // `min_by_key` returns the first minimum, preserving driver enumeration order on ties.
+    candidates.into_iter().filter(|a| !force_fallback || device_type(a) == DeviceType::Cpu).min_by_key(|a| adapter_rank(device_type(a), power))
+}
+
 fn adapter_rank(ty: DeviceType, power: PowerPreference) -> u8 {
-    match power {
-        PowerPreference::HighPerformance => match ty {
-            DeviceType::DiscreteGpu => 0,
-            DeviceType::IntegratedGpu => 1,
-            DeviceType::VirtualGpu => 2,
-            DeviceType::Other => 3,
-            DeviceType::Cpu => 4,
-        },
-        PowerPreference::LowPower | PowerPreference::None => match ty {
-            DeviceType::IntegratedGpu => 0,
-            DeviceType::DiscreteGpu => 1,
-            DeviceType::VirtualGpu => 2,
-            DeviceType::Other => 3,
-            DeviceType::Cpu => 4,
-        },
+    let high = matches!(power, PowerPreference::HighPerformance);
+    match ty {
+        DeviceType::DiscreteGpu => u8::from(!high),
+        DeviceType::IntegratedGpu => u8::from(high),
+        DeviceType::VirtualGpu => 2,
+        DeviceType::Other => 3,
+        DeviceType::Cpu => 4,
     }
 }
 

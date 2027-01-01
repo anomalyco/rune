@@ -346,6 +346,31 @@ pub(crate) fn validate_required_features(
     Ok(shader_f16_mode)
 }
 
+/// Selects the Vulkan 1.0 `VkPhysicalDeviceFeatures` enabled when opening a logical device.
+///
+/// Enables `robustBufferAccess` whenever supported so out-of-bounds buffer accesses via shader
+/// descriptors or vertex/index bindings are clamped or discarded instead of faulting GPU memory.
+#[must_use]
+pub(crate) fn build_enabled_v10_features(
+    sup_v10: &vk::PhysicalDeviceFeatures,
+) -> vk::PhysicalDeviceFeatures {
+    vk::PhysicalDeviceFeatures {
+        robust_buffer_access: sup_v10.robust_buffer_access,
+        dual_src_blend: sup_v10.dual_src_blend,
+        independent_blend: sup_v10.independent_blend,
+        sampler_anisotropy: sup_v10.sampler_anisotropy,
+        image_cube_array: sup_v10.image_cube_array,
+        depth_clamp: sup_v10.depth_clamp,
+        fill_mode_non_solid: sup_v10.fill_mode_non_solid,
+        fragment_stores_and_atomics: sup_v10.fragment_stores_and_atomics,
+        vertex_pipeline_stores_and_atomics: sup_v10.vertex_pipeline_stores_and_atomics,
+        multi_draw_indirect: sup_v10.multi_draw_indirect,
+        shader_sampled_image_array_dynamic_indexing: sup_v10.shader_sampled_image_array_dynamic_indexing,
+        shader_clip_distance: sup_v10.shader_clip_distance,
+        ..Default::default()
+    }
+}
+
 /// Resolves the enabled [`Features`] reported by a logical Vulkan device from the caller's
 /// validated `required_features`, masking out bits whose underlying Vulkan extension or
 /// logical-device feature was not enabled.
