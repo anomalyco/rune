@@ -882,3 +882,7 @@ mod focus_step_and_scroll {
         assert!(!popup_el(&rt, first, "step-parent").focused);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "host_shared_modal_tests.rs"]
+mod modal_tests;

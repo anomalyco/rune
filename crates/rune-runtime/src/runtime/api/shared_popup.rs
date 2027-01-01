@@ -109,6 +109,7 @@ mod imp {
     pub struct SharedPopupSyncReq {
         pub parent_commit_gen: u64,
         pub parent_claimed_focus: bool,
+        pub parent_has_focus: bool,
         pub parent_window_focused: bool,
         pub parent_unresolved_focus: Option<UnresolvedFocus>,
         pub parent_unresolved_scrolls: Vec<UnresolvedScroll>,
@@ -155,6 +156,9 @@ mod imp {
     #[doc(hidden)]
     pub struct SharedPopupFocus {
         pub popup_focused: bool,
+        /// True on a shared popup while a peer surface (another shared popup or the parent window)
+        /// owns the group's single logical focus.
+        pub peer_focused: bool,
         pub suppress_unresolved: bool,
         pub suppress_unresolved_scrolls: bool,
         pub last_seen_focus_gen: u64,
@@ -184,6 +188,32 @@ mod imp {
                 return false;
             };
             sp.popup_focused && !(self.kbd.has_focus() && self.kbd.focus_gen != sp.last_seen_focus_gen)
+        }
+
+        /// Returns `true` when this surface has no local focus and a peer surface in the same
+        /// shared-popup focus group owns logical focus, so already-open or closing modals do not
+        /// treat missing local focus as lost focus.
+        #[inline]
+        pub(crate) fn shared_focus_held_by_peer(&self) -> bool {
+            !self.kbd.has_focus()
+                && self
+                    .kbd
+                    .shared_popup
+                    .as_deref()
+                    .is_some_and(|sp| sp.peer_focused || sp.popup_focused)
+        }
+
+        /// Records whether a peer surface in the shared-popup focus group owns logical focus.
+        /// Returns `true` when the flag transitioned from `true` to `false`.
+        #[inline]
+        #[doc(hidden)]
+        pub fn set_shared_focus_held_by_peer(&mut self, held: bool) -> bool {
+            let Some(sp) = self.kbd.shared_popup.as_deref_mut() else {
+                return false;
+            };
+            let released = sp.peer_focused && !held;
+            sp.peer_focused = held;
+            released
         }
 
         #[inline]
@@ -378,17 +408,18 @@ mod imp {
                 return false;
             }
             self.enable_shared_popup_focus();
+            let parent_has_focus = self.kbd.has_focus();
             let (parent_claimed_focus, parent_unresolved_focus, parent_unresolved_scrolls) = {
                 let focus_gen = self.kbd.focus_gen;
-                let has_focus = self.kbd.has_focus();
                 let sp = self.kbd.shared_popup.get_or_insert_with(Default::default);
-                let claimed = has_focus && focus_gen != sp.last_seen_focus_gen;
+                let claimed = parent_has_focus && focus_gen != sp.last_seen_focus_gen;
                 sp.last_seen_focus_gen = focus_gen;
                 (claimed, sp.unresolved_focus.take(), std::mem::take(&mut sp.unresolved_scrolls))
             };
             let req = SharedPopupSyncReq {
                 parent_commit_gen: self.commit.commit_gen(),
                 parent_claimed_focus,
+                parent_has_focus,
                 parent_window_focused: self.host.window_focused != Some(false),
                 parent_unresolved_focus,
                 parent_unresolved_scrolls,
@@ -417,7 +448,13 @@ mod imp {
                     popup_focused = false;
                     blur_parent = false;
                     ime = None;
-                    let _ = app.shared_popup_op(SharedPopupOp::BlurAll, tx);
+                    let blur_out = app.shared_popup_op(SharedPopupOp::BlurAll, tx);
+                    if blur_out.popup_focused {
+                        popup_focused = true;
+                        blur_parent = blur_out.blur_parent;
+                        ime = blur_out.ime;
+                        self.kbd.focus_request = None;
+                    }
                     changed = true;
                 } else if outcome.mutated {
                     // The popup handler mutated `S`, so the target element may appear on the
@@ -443,6 +480,7 @@ mod imp {
                 changed |= self.set_focus(app, None, false);
             }
 
+            let mut popup_released = false;
             if let Some(sp) = self.kbd.shared_popup.as_deref_mut() {
                 let prev_focused = sp.popup_focused;
                 sp.popup_focused = popup_focused;
@@ -457,8 +495,13 @@ mod imp {
                     if prev_focused && sp.ime.composing {
                         self.edit.ime_reset = true;
                     }
+                    popup_released = prev_focused;
                     sp.ime = SharedPopupIme::default();
                 }
+            }
+            if popup_released && self.kbd.modal_scope.is_some() && !self.kbd.has_focus() {
+                self.commit.dirty = true;
+                changed = true;
             }
 
             if !outcome.keys_to_parent.is_empty() {
@@ -609,6 +652,10 @@ impl crate::runtime::RuntimeCore {
     #[inline(always)]
     #[doc(hidden)]
     pub fn shared_popup_owns_focus(&self) -> bool {
+        false
+    }
+    #[inline(always)]
+    pub(crate) fn shared_focus_held_by_peer(&self) -> bool {
         false
     }
     #[inline(always)]

@@ -481,3 +481,103 @@ fn shared_popup_a11y_tracks_logical_focus_without_grab_and_parent_activation() {
     assert_eq!(last_for(second), Some(false));
     assert!(!rt.core().shared_popup_owns_focus());
 }
+
+#[test]
+fn shared_modal_popup_a11y_focus_tracks_single_owner() {
+    use crate::{App, AppSpec};
+    use super::super::PopupGrabPolicy;
+
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+        first: Option<PopupId>,
+        second: Option<PopupId>,
+    }
+
+    fn btn(key: &'static str, y: f32) -> El {
+        el().key(key)
+            .role("button")
+            .label(key)
+            .absolute(10.0, y)
+            .size(80.0, 24.0)
+            .focusable(true)
+            .child(text(key))
+    }
+
+    fn first_view(_: &State, _: &mut Cx<State>) -> El {
+        el().key("modal-panel")
+            .w_full()
+            .h_full()
+            .modal(false, |_: &mut State| {})
+            .child(btn("a", 8.0))
+            .child(btn("b", 40.0))
+    }
+
+    fn second_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().child(btn("c", 8.0))
+    }
+
+    fn window_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().child(btn("win-btn", 10.0))
+    }
+
+    let app = App::new(AppSpec::new("shared-modal-a11y", (420.0, 200.0), State::default, window_view))
+        .popup_host(|s| &mut s.host);
+    let mut rt = app.headless_runtime((420.0, 200.0), Env::default());
+    let dummy_shared = Rc::new(RefCell::new(MockShared::default()));
+    let log = install_recording_a11y(&mut rt.state.host, &dummy_shared, true);
+
+    rt.window_focus(true);
+    rt.update(|s, _| {
+        let spec = |x| {
+            PopupSpec::new(PopupPlacement::at_point(x, 10.0, (120.0, 80.0)))
+                .grab(PopupGrabPolicy::None)
+                .dismiss_on_outside_click(false)
+        };
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec(120.0), first_view) {
+            s.first = Some(h.id());
+        }
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec(260.0), second_view) {
+            s.second = Some(h.id());
+        }
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    let first = rt.state.first.expect("first popup");
+    let second = rt.state.second.expect("second popup");
+    let last_host_focus = |pid: PopupId| {
+        log.borrow().focus.iter().rev().find(|(p, _)| *p == pid).map(|(_, f)| *f)
+    };
+    let last_tree_focus = |pid: PopupId| {
+        log.borrow().updates.iter().rev().find(|(p, _)| *p == pid).map(|(_, u)| u.focus)
+    };
+
+    let a_id = find_node(&log.borrow().updates, first, Role::Button, "a").expect("button a");
+    let b_id = find_node(&log.borrow().updates, first, Role::Button, "b").expect("button b");
+    let c_id = find_node(&log.borrow().updates, second, Role::Button, "c").expect("button c");
+    assert_eq!(last_host_focus(first), Some(true));
+    assert_eq!(last_host_focus(second), Some(false));
+    assert_eq!(last_tree_focus(first), Some(a_id));
+
+    // Moving focus to `second` moves both adapter host focus and tree focus off `first`'s modal.
+    rt.state.host.simulate_click_key(second, "c").expect("click c");
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(last_host_focus(first), Some(false));
+    assert_eq!(last_host_focus(second), Some(true));
+    assert_eq!(last_tree_focus(second), Some(c_id));
+    assert_ne!(last_tree_focus(first), Some(a_id));
+    assert_ne!(last_tree_focus(first), Some(b_id));
+    assert!(rt.core().shared_popup_owns_focus());
+
+    // Moving focus back to the parent window clears both popups' a11y host focus.
+    rt.click("win-btn");
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(last_host_focus(first), Some(false));
+    assert_eq!(last_host_focus(second), Some(false));
+    assert!(!rt.core().shared_popup_owns_focus());
+}
