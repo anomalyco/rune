@@ -1,20 +1,65 @@
 //! Focus-retention checks for `sync_requested_focus`, including live-model verification when a
-//! reused `region` or `memo` still holds a pre-focus `InputSpec` snapshot.
+//! reused `region` or `memo` still holds a pre-focus `InputSpec` snapshot, and keeping focus when
+//! an already-focused unbound `text_input` gains an `on_edit` accessor.
 
 use super::*;
 
+#[inline]
+fn is_unbound_input(n: &Node) -> bool {
+    n.cold
+        .get()
+        .and_then(|c| c.rare.get())
+        .and_then(|r| r.input.as_deref())
+        .is_some_and(|i| i.access.is_none())
+}
+
 impl RuntimeCore {
+    /// Whether `path` was a present `text_input` without an `on_edit` accessor immediately before
+    /// this commit.
+    fn was_unbound_input(
+        &self,
+        old_view: &types::OldTreeView<'_>,
+        slot: usize,
+        path: &str,
+        summary_ready: bool,
+    ) -> bool {
+        if old_view.old_is_present(slot)
+            && let Some(old) = old_view.old_node(slot)
+            && old.path == path
+        {
+            return is_unbound_input(old);
+        }
+        let matches = |i: usize| {
+            old_view.old_is_present(i)
+                && old_view.old_node(i).is_some_and(|old| old.path == path && is_unbound_input(old))
+        };
+        if summary_ready {
+            self.commit.prev_summary_inputs().iter().copied().any(matches)
+        } else {
+            (0..old_view.saved_slot_len()).any(matches)
+        }
+    }
+
     /// A reused `region` or `memo` (either after `discard_measured` rolls back a tentative pass in
     /// `settle_reads_and_focus`, or when a cached `Built` root is re-flattened on a later commit)
     /// can leave the currently focused node's `InputSpec` snapshot at `edit.focused == false` even
-    /// though the app's live `TextEdit` is still focused.
+    /// though the app's live `TextEdit` is still focused. Likewise, when a focused `text_input`
+    /// without `on_edit` gains an accessor, Rune had no `TextEdit` to mark focused before the
+    /// commit, so the first pass (`old_view.is_some()`) keeps it and lets focus sync push
+    /// `focused = true` into the newly bound editor.
     ///
-    /// Returns the focused slot only when it is still present, focusable, visible, enabled, and its
-    /// live `TextEdit` reports `focused == true`. Fields whose snapshot already says `true` are
-    /// skipped so a `Tracked<TextEdit>` is never mutably borrowed on unrelated commits.
+    /// Returns the focused slot only when it is still present, focusable, visible, and enabled, and
+    /// either just gained its accessor on the first pass or its live `TextEdit` reports
+    /// `focused == true`. Fields whose snapshot already says `true` are skipped so a
+    /// `Tracked<TextEdit>` is never mutably borrowed on unrelated commits.
     #[cold]
     #[inline(never)]
-    pub(super) fn focused_input_live_slot(&self, app: &mut dyn AppDriver) -> Option<usize> {
+    pub(super) fn focused_input_live_slot(
+        &self,
+        app: &mut dyn AppDriver,
+        old_view: Option<&types::OldTreeView<'_>>,
+        summary_ready: bool,
+    ) -> Option<usize> {
         let p = self.kbd.focus.path()?;
         let mut candidate: Option<(usize, crate::el::EditFn)> = None;
         let _ = any_present_node_at_path(&self.tree, p, |j, n| {
@@ -40,6 +85,9 @@ impl RuntimeCore {
             true
         });
         let (slot, access) = candidate?;
+        if old_view.is_some_and(|old| self.was_unbound_input(old, slot, p, summary_ready)) {
+            return Some(slot);
+        }
         access(app.states()).is_some_and(|edit| edit.focused).then_some(slot)
     }
 

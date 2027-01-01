@@ -1,0 +1,1 @@
+- Keep keyboard focus on a focused `text_input` when it gains `on_edit` (or `on_edit_opt`), syncing `focused = true` into the newly bound `TextEdit` on the first focus-reconciliation pass while still dropping focus if the field is blurred, disabled, hidden, opted out, or unmounted in the same commit (#13915).
