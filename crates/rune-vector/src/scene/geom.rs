@@ -367,6 +367,7 @@ pub(crate) struct ShapeExt {
     pub(crate) image: Option<ImageLeaf>,
     pub(crate) fill_trim: Option<TrimTracks>,
     pub(crate) stroke_trim_simultaneous: bool,
+    pub(crate) stroke_overlap_free: bool,
     pub(crate) rect_top_right: bool,
     pub(crate) rect_reverse: bool,
     pub(crate) stroke_gradient: Option<Track<ShapeGradient>>,

@@ -97,6 +97,7 @@ pub struct StrokeStyle {
     dash_array: Vec<f32>,
     dash_offset: f32,
     hairline: bool,
+    overlap_free: bool,
 }
 
 impl Default for StrokeStyle {
@@ -108,6 +109,7 @@ impl Default for StrokeStyle {
             dash_array: Vec::new(),
             dash_offset: 0.0,
             hairline: false,
+            overlap_free: false,
         }
     }
 }
@@ -128,6 +130,17 @@ impl StrokeStyle {
     /// Whether this style renders as a 1-device-pixel hairline stroke.
     #[inline]
     pub fn is_hairline(&self) -> bool { self.hairline }
+
+    /// Opts opaque curved round-cap/round-join polylines into overlap-free expansion so adjacent
+    /// segment AA fringes do not double-blend at joints (used by Lottie strokes).
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_overlap_free(mut self, overlap_free: bool) -> Self { self.overlap_free = overlap_free; self }
+
+    /// Whether opaque curved round-cap/round-join polylines opt into overlap-free expansion.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_overlap_free(&self) -> bool { self.overlap_free }
 
     /// Sets the line cap rendered at open endpoints and dash ends.
     pub fn with_cap(mut self, cap: LineCap) -> Self { self.cap = cap; self }
@@ -213,7 +226,7 @@ impl StrokeStyle {
         if self.dash_array.is_empty() || (factor - 1.0).abs() <= f32::EPSILON {
             return self.clone();
         }
-        let mut out = StrokeStyle { cap: self.cap, join: self.join, miter_limit: self.miter_limit, dash_array: Vec::new(), dash_offset: 0.0, hairline: self.hairline };
+        let mut out = StrokeStyle { cap: self.cap, join: self.join, miter_limit: self.miter_limit, dash_array: Vec::new(), dash_offset: 0.0, hairline: self.hairline, overlap_free: self.overlap_free };
         if !factor.is_finite() || factor <= 0.0 {
             return out;
         }

@@ -445,7 +445,10 @@ fn attach_paint_ext(
 ) {
     let need_fill_trim = fill_trim.is_some();
     let need_stroke_ext = stroke.is_some_and(|s| {
-        s.gradient.is_some() || !s.dash_tracks.is_empty() || s.trim_simultaneous
+        s.gradient.is_some()
+            || !s.dash_tracks.is_empty()
+            || s.trim_simultaneous
+            || (s.stroke.cap == rune_shape::LineCap::Round && s.stroke.join == rune_shape::LineJoin::Round)
     });
     if !need_fill_trim && !need_stroke_ext {
         return;
@@ -458,6 +461,8 @@ fn attach_paint_ext(
         ext.stroke_gradient = ps.gradient.clone();
         ext.dash_tracks = ps.dash_tracks.clone();
         ext.stroke_trim_simultaneous = ps.trim_simultaneous;
+        ext.stroke_overlap_free = ps.stroke.cap == rune_shape::LineCap::Round
+            && ps.stroke.join == rune_shape::LineJoin::Round;
     }
 }
 

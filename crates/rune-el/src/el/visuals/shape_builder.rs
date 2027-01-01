@@ -32,7 +32,7 @@ use crate::shape::{Op, Shape};
                 && styled.style.join() == crate::shape::LineJoin::Round;
             styled.style.is_dashed()
                 || styled.style.cap() == crate::LineCap::Square
-                || !(single_open || (styled.color.a >= 0.9995 && round_solid))
+                || !(single_open || (styled.color.a >= 0.9995 && round_solid && !styled.style.is_overlap_free()))
         }
         Op::FillCompound { rule, .. } => rule.is_inverse(),
         Op::FillArea { area, .. } => area.rule().is_inverse(),

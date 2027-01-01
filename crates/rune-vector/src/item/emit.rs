@@ -409,9 +409,14 @@ impl VectorShape {
         };
         let scale = stroke.scale_width;
         let has_anim_dash = ext.is_some_and(|e| !e.dash_tracks.is_empty());
+        let overlap_free = ext.is_some_and(|e| e.stroke_overlap_free)
+            && path.subpaths.iter().any(|s| s.closed || s.points.len() > 2);
         let grad = ext.and_then(|e| e.stroke_gradient.as_ref());
-        if grad.is_some() || has_anim_dash || stroke.is_styled() {
+        if grad.is_some() || has_anim_dash || overlap_free || stroke.is_styled() {
             let mut style = stroke.resolved_style(t);
+            if overlap_free {
+                style = style.with_overlap_free(true);
+            }
             if let Some(e) = ext && !e.dash_tracks.is_empty() {
                 let dashes: Vec<f32> = e.dash_tracks.iter().map(|d| d.sample(t).max(0.0)).collect();
                 style = style.with_dash_array(dashes).with_dash_offset(stroke.dash_offset.sample(t));
