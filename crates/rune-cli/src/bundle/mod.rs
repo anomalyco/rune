@@ -26,6 +26,8 @@ mod archive_tests;
 #[cfg(test)]
 mod dmg_tests;
 #[cfg(test)]
+mod linux_files_tests;
+#[cfg(test)]
 mod linux_tests;
 #[cfg(test)]
 mod msix_tests;
