@@ -188,6 +188,7 @@ impl<T: 'static> Overlay<T> {
         fn file_dialog_due() -> bool;
         fn open_popup();
         fn apply_window_focus(focused: bool);
+        fn apply_key_modifier_state(state: crate::KeyModifierState) -> bool;
         fn open_file_dialog() -> bool;
         fn refuse_hidden_file_dialog() -> bool;
         fn ready(showing: bool);

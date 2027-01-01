@@ -1,0 +1,1 @@
+- Overlays: on Wayland layer-shell and session-lock surfaces (and XWayland overlays), a `wl_keyboard.modifiers` event that changes `KeyModifierState` (such as releasing Caps Lock to turn it off) now marks the overlay dirty and releases any active frame hold so `poll` sees the new lock state immediately; unchanged states still schedule no frame (#13974).
