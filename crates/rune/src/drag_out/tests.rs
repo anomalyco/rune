@@ -231,3 +231,182 @@ fn wayland_and_x11_offer_promised_files_lazily_without_invoking_writers() {
         assert_eq!(parse_xds_destination(bad), None, "expected None for {:?}", String::from_utf8_lossy(bad));
     }
 }
+
+#[test]
+fn drag_image_el_renders_at_scale_matching_capture_el_and_notifies_on_image() {
+    use std::sync::Mutex;
+    use crate::{Env, Runtime, el::{el, row, text}};
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<DragImage>();
+    assert_send_sync::<DragItem>();
+
+    fn pill() -> crate::El {
+        row()
+            .w(120.0)
+            .h(24.0)
+            .fill(Color { r: 0.1, g: 0.2, b: 0.4, a: 1.0 })
+            .child(text("3 entries").color(Color::WHITE))
+    }
+
+    super::register_drag_out();
+    let seen: Arc<Mutex<Vec<DragImage>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let mut rt = Runtime::new(
+        sink,
+        |_, _| {
+            el().w_full().h_full().child(
+                el().key("row").size(200.0, 32.0).drag_out(|sink: &Arc<Mutex<Vec<DragImage>>>| {
+                    let sink = Arc::clone(sink);
+                    Some(
+                        DragItem::new()
+                            .text("3 entries")
+                            .image(DragImage::el(pill()).hotspot(12.0, 8.0))
+                            .on_image(move |img| sink.lock().unwrap().push(img.clone())),
+                    )
+                }),
+            )
+        },
+        (400.0, 300.0),
+        Env::new(true, 2.0),
+    );
+    rt.core_mut().set_os_drag(true);
+    rt.frame(0.0);
+
+    // Expected pixels from capture_el of the exact same tree at scale 2.
+    let expected = rt.capture_el_pixels(pill(), (120.0, 24.0), 2.0).expect("capture_el");
+    assert_eq!(expected.size(), (240, 48));
+
+    // Press and move past DRAG_THRESHOLD: session starts immediately on the threshold move.
+    rt.pointer_down(20.0, 16.0);
+    rt.pointer_move(20.0 + DRAG_THRESHOLD + 2.0, 16.0);
+    let mut start = rt.take_drag_out().expect("drag_out starts on threshold move");
+    assert!(start.item.drag_image().is_some_and(DragImage::is_deferred));
+    assert_eq!(start.item.drag_image().unwrap().png_data(), &[] as &[u8]);
+
+    // CPU fallback path (no GPU).
+    let clear = rt.core().clear_color();
+    start::resolve_drag_item_image(&mut start.item, rt.core_mut(), start.bounds, 2.0, None);
+    let snap = start::capture_and_notify(&start.item, clear, start.rect, None);
+    assert!(snap.is_none(), "resolved DragImage::el must not capture a fallback snapshot");
+
+    let delivered = seen.lock().unwrap();
+    assert_eq!(delivered.len(), 1);
+    let img = &delivered[0];
+    assert!(!img.is_deferred());
+    assert_eq!(img.points(), Some((120.0, 24.0)));
+    assert_eq!(img.hotspot_point(), Some((12.0, 8.0)));
+    let decoded = crate::tooling::test_png::load_from_memory(img.png_data()).expect("valid png");
+    assert_eq!(decoded.dimensions(), (240, 48));
+    assert_eq!(decoded.as_raw(), expected.rgba().as_slice());
+    assert_eq!(rune_el::drag_image::pending_count_for_test(), 0);
+}
+
+#[test]
+fn drag_image_el_supports_intrinsic_percent_explicit_size_and_clone() {
+    use crate::{Env, Runtime, el::{el, row, text}};
+
+    let mut rt = Runtime::new((), |_, _| el().w_full().h_full(), (800.0, 600.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+
+    // Intrinsic pill shrinks to its content rather than filling the 800x600 window.
+    let auto_img = DragImage::el(row().px(10.0).py(4.0).fill(Color::BLACK).child(text("3 entries").color(Color::WHITE)));
+    let resolved = start::resolve_drag_image(&auto_img, rt.core_mut(), [0.0, 0.0, 200.0, 32.0], 2.0, None)
+        .expect("intrinsic pill renders");
+    let decoded = crate::tooling::test_png::load_from_memory(resolved.png_data()).expect("valid png");
+    assert!(decoded.width() > 0 && decoded.width() < 800, "unexpected width {}", decoded.width());
+    assert!(decoded.height() > 0 && decoded.height() < 200, "unexpected height {}", decoded.height());
+
+    // Percentage root dimensions resolve against source bounds and over_element keeps top-left.
+    let pct_img = DragImage::el(el().w_full().h_full().fill(Color::WHITE)).over_element();
+    let pct_res = start::resolve_drag_image(&pct_img, rt.core_mut(), [10.0, 20.0, 80.0, 30.0], 2.0, None)
+        .expect("percent root renders");
+    let pct_dec = crate::tooling::test_png::load_from_memory(pct_res.png_data()).expect("valid png");
+    assert_eq!(pct_dec.dimensions(), (160, 60));
+    assert_eq!(pct_res.frame([10.0, 20.0, 80.0, 30.0], (25.0, 25.0), (80.0, 30.0)), [10.0, 20.0, 80.0, 30.0]);
+
+    // Explicit .size(w, h) sets the layout box and renders crisply at scale; clones stay reusable.
+    let sized = DragImage::el(el().w_full().h_full().fill(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })).size(50.0, 20.0);
+    let sized_clone = sized.clone();
+    let r1 = start::resolve_drag_image(&sized, rt.core_mut(), [0.0; 4], 2.0, None).expect("first clone");
+    let r2 = start::resolve_drag_image(&sized_clone, rt.core_mut(), [0.0; 4], 2.0, None).expect("second clone");
+    assert_eq!(r1.png_data(), r2.png_data());
+    let s_dec = crate::tooling::test_png::load_from_memory(r1.png_data()).expect("valid png");
+    assert_eq!(s_dec.dimensions(), (100, 40));
+    drop((auto_img, pct_img, sized, sized_clone));
+    assert_eq!(rune_el::drag_image::pending_count_for_test(), 0);
+}
+
+#[test]
+fn drag_image_el_zero_size_falls_back_to_snapshot_and_gpu_path_renders() {
+    use std::sync::Mutex;
+    use crate::{Env, Runtime, el::el, render::{Gpu, Instance, KIND_RECT, NO_CLIP, Renderer}};
+
+    super::register_drag_out();
+    let mut rt = Runtime::new((), |_, _| el().w_full().h_full(), (200.0, 200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    // Without a GPU, a zero-sized El clears the deferred image and does not invoke on_image.
+    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let mut zero_no_gpu = DragItem::new()
+        .text("empty")
+        .image(DragImage::el(el()))
+        .on_image(move |img| sink.lock().unwrap().push(img.png_data().to_vec()));
+    start::resolve_drag_item_image(&mut zero_no_gpu, rt.core_mut(), [0.0, 0.0, 8.0, 8.0], 2.0, None);
+    assert!(zero_no_gpu.drag_image().is_none());
+    assert!(start::capture_and_notify(&zero_no_gpu, [0.0; 4], [0.0, 0.0, 8.0, 8.0], None).is_none());
+    assert!(seen.lock().unwrap().is_empty());
+
+    // With a headless GPU, zero-sized El falls back to the element snapshot, and a non-zero El
+    // renders synchronously on the GPU.
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8UnormSrgb);
+    let inst = Instance {
+        rect: [0.0, 0.0, 8.0, 8.0],
+        radii: [0.0; 4],
+        fill: Color::WHITE.premul(1.0),
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let mut atlas = crate::text::Atlas::new();
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &[inst], (8, 8));
+
+    let sink = Arc::clone(&seen);
+    let mut zero_gpu = DragItem::new()
+        .text("empty")
+        .image(DragImage::el(el()))
+        .on_image(move |img| sink.lock().unwrap().push(img.png_data().to_vec()));
+    start::resolve_drag_item_image(&mut zero_gpu, rt.core_mut(), [0.0, 0.0, 8.0, 8.0], 1.0, Some((&gpu, &mut renderer)));
+    assert!(zero_gpu.drag_image().is_none());
+    let source = SnapshotSource { gpu: &gpu, renderer: &renderer, size: (8, 8), scale: 1.0 };
+    let shot = start::capture_and_notify(&zero_gpu, [0.0; 4], [0.0, 0.0, 8.0, 8.0], Some(source))
+        .expect("fallback snapshot");
+    assert_eq!(*seen.lock().unwrap(), [shot.png_data().to_vec()]);
+
+    let gpu_img = DragImage::el(el().size(40.0, 16.0).fill(Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }));
+    let resolved = start::resolve_drag_image(&gpu_img, rt.core_mut(), [0.0; 4], 2.0, Some((&gpu, &mut renderer)))
+        .expect("GPU DragImage::el renders");
+    let decoded = crate::tooling::test_png::load_from_memory(resolved.png_data()).expect("valid png");
+    assert_eq!(decoded.dimensions(), (80, 32));
+    assert_eq!(decoded.get_pixel(40, 16).0, [0, 255, 0, 255]);
+}
+
+#[test]
+fn drag_image_el_releases_on_same_and_cross_thread_drop() {
+    use crate::el::el;
+
+    let before = rune_el::drag_image::pending_count_for_test();
+    let local = DragImage::el(el().size(10.0, 10.0));
+    assert_eq!(rune_el::drag_image::pending_count_for_test(), before + 1);
+    drop(local);
+    assert_eq!(rune_el::drag_image::pending_count_for_test(), before);
+
+    let remote = DragImage::el(el().size(10.0, 10.0));
+    assert_eq!(rune_el::drag_image::pending_count_for_test(), before + 1);
+    std::thread::spawn(move || drop(remote)).join().expect("join drop thread");
+    assert_eq!(rune_el::drag_image::pending_count_for_test(), before);
+}

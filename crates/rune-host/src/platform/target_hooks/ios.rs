@@ -394,7 +394,12 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
     }
 
     fn begin_drag_out_at_window(&mut self, x: f32, y: f32) -> Option<DragOutStart> {
-        self.rt.as_deref_mut()?.begin_drag_out_at_window(x, y)
+        let rt = self.rt.as_deref_mut()?;
+        let mut start = rt.begin_drag_out_at_window(x, y)?;
+        let core = rt.core_mut();
+        let scale = core.env.scale;
+        crate::render::offscreen::resolve_drag_item_image(&mut start.item, core, start.bounds, scale, None);
+        Some(start)
     }
 
     fn key_up(&mut self, ev: KeyEvent) {

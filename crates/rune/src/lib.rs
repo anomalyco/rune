@@ -327,7 +327,8 @@ pub use desktop_pointer::{
 };
 #[cfg(feature = "full-runtime")]
 pub use drag_out::{
-    DragDataError, DragImage, DragItem, DragOperation, DragOperations, DragOutcome, LazyDragData,
+    DragDataError, DragImage, DragImageEl, DragItem, DragOperation, DragOperations, DragOutcome,
+    LazyDragData,
     PromisedFile,
 };
 #[cfg(feature = "full-runtime")]

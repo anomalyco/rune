@@ -187,7 +187,7 @@ impl Host {
         }
         // AppKit needs the drag session started inside this mouse-dragged event.
         if let Some(start) = drag_out {
-            begin_host_drag_out(self.gpu.as_ref(), l, app.rt(), &self.native_handle, scale, start);
+            begin_host_drag_out(self.gpu.as_mut(), l, app.rt_mut(), &self.native_handle, scale, start);
         }
         let has_input_time = crate::input::time::current().is_some();
         for_each_cursor_move_step(redraw, has_input_time, |step| match step {
@@ -330,7 +330,7 @@ impl Host {
             l.apply_cursor_core(app.rt(), focused);
         }
         if let Some(start) = app.rt_mut().take_drag_out() {
-            begin_host_drag_out(self.gpu.as_ref(), l, app.rt(), &self.native_handle, scale, start);
+            begin_host_drag_out(self.gpu.as_mut(), l, app.rt_mut(), &self.native_handle, scale, start);
         }
         if !(is_edge && self.dispatch_immediate_pointer(event_loop)) {
             self.reset_frame_hold();

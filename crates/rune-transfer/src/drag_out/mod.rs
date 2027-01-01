@@ -52,7 +52,9 @@ mod png_enc;
 #[doc(hidden)]
 pub use png_enc::{encode_png, encode_png_stored};
 mod drag_image;
-pub use drag_image::DragImage;
+#[doc(hidden)]
+pub use drag_image::DeferredDragImage;
+pub use drag_image::{DragImage, DragImageEl};
 #[cfg(test)]
 use drag_image::Placement;
 mod operation;
@@ -450,9 +452,17 @@ impl DragItem {
     /// `snapshot`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn image_shown(&self, snapshot: Option<&DragImage>) {
-        if let (Some(f), Some(image)) = (&self.on_image.0, self.image.as_ref().or(snapshot)) {
+        let own = self.image.as_ref().filter(|img| !img.is_deferred());
+        if let (Some(f), Some(image)) = (&self.on_image.0, own.or(snapshot)) {
             f(image);
         }
+    }
+
+    /// Replaces or clears the attached [`DragImage`] (used by hosts after resolving
+    /// [`DragImage::el`]).
+    #[doc(hidden)]
+    pub fn set_image(&mut self, image: Option<DragImage>) {
+        self.image = image;
     }
 
     /// Show the drag image composited over `color`, so it's opaque even where the element or
@@ -649,7 +659,7 @@ pub type DragEnds = std::rc::Rc<std::cell::RefCell<Vec<(String, DragOutcome)>>>;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn picture(item: &DragItem, snapshot: Option<DragImage>) -> Option<DragImage> {
-    let picture = item.drag_image().cloned().or(snapshot)?;
+    let picture = item.drag_image().filter(|img| !img.is_deferred()).cloned().or(snapshot)?;
     match item.backing() {
         Some(backing) => picture.over(backing).or(Some(picture)),
         None => Some(picture),

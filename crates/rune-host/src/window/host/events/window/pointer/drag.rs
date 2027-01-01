@@ -175,7 +175,7 @@ impl Host {
         let Some(start) = self.app.rt_mut().take_drag_out() else { return };
         if let Some(l) = self.win.as_mut() {
             let scale = l.window.scale_factor() as f32;
-            begin_host_drag_out(self.gpu.as_ref(), l, self.app.rt(), &self.native_handle, scale, start);
+            begin_host_drag_out(self.gpu.as_mut(), l, self.app.rt_mut(), &self.native_handle, scale, start);
         } else {
             self.app.rt().drag_end_sink().borrow_mut().push((start.path, rune_transfer::drag_out::DragOutcome::Cancelled));
         }
@@ -206,14 +206,21 @@ impl Host {
 
 /// Starts an armed OS drag-out session from a pointer or touch move event.
 #[doc(hidden)] pub fn begin_host_drag_out(
-    gpu: Option<&(std::sync::Arc<crate::render::Gpu>, crate::render::Renderer)>,
+    mut gpu: Option<&mut (std::sync::Arc<crate::render::Gpu>, crate::render::Renderer)>,
     l: &mut crate::window::surface::Win,
-    rt: &crate::runtime::RuntimeCore,
+    rt: &mut crate::runtime::RuntimeCore,
     native_handle: &crate::window::handle::WindowHandle,
     scale: f32,
-    start: rune_transfer::drag_out::DragOutStart,
+    mut start: rune_transfer::drag_out::DragOutStart,
 ) {
-    let source = gpu.map(|(gpu, renderer)| crate::overlay::runtime_hooks::shell_presenters::SnapshotSource {
+    crate::render::offscreen::resolve_drag_item_image(
+        &mut start.item,
+        rt,
+        start.bounds,
+        scale,
+        gpu.as_deref_mut().map(|(g, r)| (&**g, r)),
+    );
+    let source = gpu.as_deref().map(|(gpu, renderer)| crate::overlay::runtime_hooks::shell_presenters::SnapshotSource {
         gpu, renderer, size: (l.config.width, l.config.height), scale,
     });
     let handle = native_handle.clone();

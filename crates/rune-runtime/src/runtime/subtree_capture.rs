@@ -296,27 +296,6 @@ impl RuntimeCore {
         size: (f32, f32),
         options: SubtreeCaptureOptions,
     ) -> Result<SubtreeCapture, String> {
-        const DETACHED_ROOT_KEY: &str = "__rune_capture_el_root";
-        type Slot = std::cell::Cell<Option<El>>;
-        fn detached_view(slot: &Slot, _: &mut Cx<Slot>) -> El {
-            let child = slot.take().unwrap_or_else(crate::el::el);
-            crate::el::el().key(DETACHED_ROOT_KEY).w_full().h_full().child(child)
-        }
-        struct BorrowGuard<'a> {
-            host: &'a mut RuntimeCore,
-            scratch: Runtime<Slot>,
-            images_swapped: bool,
-        }
-        impl Drop for BorrowGuard<'_> {
-            fn drop(&mut self) {
-                if self.images_swapped {
-                    std::mem::swap(&mut self.host.images, &mut self.scratch.core_mut().images);
-                    self.host.images.end_overlay_frame();
-                }
-                std::mem::swap(&mut self.host.text, &mut self.scratch.core_mut().text);
-            }
-        }
-
         let (w, h) = size;
         if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
             return Err(format!("capture size must be finite and positive, got ({w}, {h})"));
@@ -335,7 +314,118 @@ impl RuntimeCore {
                 return Err(format!("capture ({}x{}) exceeds max_bytes budget ({max_bytes})", pw as u32, ph as u32));
             }
         }
+        self.run_detached_capture(root, (w, h), scale, false, options)
+    }
 
+    /// Lays out and paints a detached [`El`] tree for [`DragImage::el`](crate::DragImage::el) into
+    /// an isolated [`SubtreeCapture`] over a transparent background, bounded to `max_dim` device
+    /// pixels per side.
+    ///
+    /// When `explicit_size` is `Some((w, h))`, `root` is laid out inside that logical box (capped
+    /// to `max_dim`). When `None`, percentage root dimensions resolve against `source_size`, auto
+    /// width is capped to the window width, and `root` shrinks to its intrinsic size. Returns
+    /// `Err` when the laid-out size is zero.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn prepare_detached_drag_capture(
+        &mut self,
+        mut root: El,
+        explicit_size: Option<(f32, f32)>,
+        source_size: [f32; 2],
+        scale: f32,
+        max_dim: u32,
+    ) -> Result<SubtreeCapture, String> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(format!("capture scale must be finite and positive, got {scale}"));
+        }
+        let max_dim = max_dim.max(1);
+        let max_pt = (max_dim as f32 - 0.5).max(1.0) / scale;
+        let opts = SubtreeCaptureOptions::new().scale(scale);
+        let capture = if let Some((w, h)) = explicit_size {
+            if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                return Err(format!("drag image size must be finite and positive, got ({w}, {h})"));
+            }
+            self.prepare_detached_capture(root, (w.min(max_pt), h.min(max_pt)), opts)?
+        } else {
+            let resolve_dim = |d: Dimension, src: f32| -> (Dimension, bool) {
+                if d.is_auto() {
+                    return (d, true);
+                }
+                if d.maybe_resolve(None).is_some() {
+                    return (d, false);
+                }
+                if src.is_finite() && src > 0.0 && let Some(px) = d.maybe_resolve(Some(src)) {
+                    return (length(px), false);
+                }
+                (auto(), true)
+            };
+            let sz = root.style.size();
+            let (w_dim, w_auto) = resolve_dim(sz.width, source_size[0]);
+            let (h_dim, _) = resolve_dim(sz.height, source_size[1]);
+            root.style.set_size(Size { width: w_dim, height: h_dim });
+            let canvas_w = if w_auto && self.viewport.0.is_finite() && self.viewport.0 > 0.0 {
+                self.viewport.0.min(max_pt)
+            } else {
+                max_pt
+            };
+            self.run_detached_capture(root, (canvas_w, max_pt), scale, true, opts)?
+        };
+        let (pw, ph) = capture.size;
+        if pw == 0 || ph == 0 {
+            return Err("drag image element has zero size".into());
+        }
+        if pw > max_dim || ph > max_dim {
+            return Err(too_large_err("drag_image", pw, ph, max_dim));
+        }
+        Ok(capture)
+    }
+
+    fn run_detached_capture(
+        &mut self,
+        root: El,
+        canvas: (f32, f32),
+        scale: f32,
+        intrinsic: bool,
+        options: SubtreeCaptureOptions,
+    ) -> Result<SubtreeCapture, String> {
+        const DETACHED_ROOT_KEY: &str = "__rune_capture_el_root";
+        type Slot = std::cell::Cell<Option<(El, bool, f32, f32)>>;
+        fn detached_view(slot: &Slot, _: &mut Cx<Slot>) -> El {
+            let (child, intrinsic, max_w, max_h) =
+                slot.take().unwrap_or_else(|| (crate::el::el(), false, 0.0, 0.0));
+            if intrinsic {
+                crate::el::el()
+                    .w_full()
+                    .h_full()
+                    .items_start()
+                    .justify_start()
+                    .child(
+                        crate::el::el()
+                            .key(DETACHED_ROOT_KEY)
+                            .shrink()
+                            .max_w(max_w)
+                            .max_h(max_h)
+                            .child(child),
+                    )
+            } else {
+                crate::el::el().key(DETACHED_ROOT_KEY).w_full().h_full().child(child)
+            }
+        }
+        struct BorrowGuard<'a> {
+            host: &'a mut RuntimeCore,
+            scratch: Runtime<Slot>,
+            images_swapped: bool,
+        }
+        impl Drop for BorrowGuard<'_> {
+            fn drop(&mut self) {
+                if self.images_swapped {
+                    std::mem::swap(&mut self.host.images, &mut self.scratch.core_mut().images);
+                    self.host.images.end_overlay_frame();
+                }
+                std::mem::swap(&mut self.host.text, &mut self.scratch.core_mut().text);
+            }
+        }
+
+        let (w, h) = canvas;
         let mut placeholder = TextSystem::with_config(
             crate::text::FontConfig::new().bundled_fonts(false).system_fonts(false),
         );
@@ -347,7 +437,11 @@ impl RuntimeCore {
         scratch_core.set_dither(self.paint.dither);
         scratch_core.reduced_motion = self.reduced_motion;
         scratch_core.commit.defaults = self.commit.defaults.clone();
-        let scratch = Runtime::from_core(scratch_core, std::cell::Cell::new(Some(root)), detached_view);
+        let scratch = Runtime::from_core(
+            scratch_core,
+            std::cell::Cell::new(Some((root, intrinsic, w, h))),
+            detached_view,
+        );
         let mut guard = BorrowGuard { host: self, scratch, images_swapped: false };
         // Build the scratch frame with its own empty ImageAtlas so `end_frame()` does not clear
         // the live window's shown images; then borrow `host.images` for the isolated capture walk.

@@ -470,3 +470,87 @@ impl super::Renderer {
         }
     }
 }
+
+/// Maximum device-pixel dimension per side for a synchronously rendered `DragImage::el` picture.
+/// Matches the strictest desktop drag-icon cap (X11's 2048 px / 16 MiB RGBA).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_DRAG_EL_DIM: u32 = 2048;
+
+/// Resolves a deferred `DragImage::el` into a raster PNG `DragImage` using `rt`'s fonts, `Env`,
+/// and `scale`, rendering on `gpu` when available and falling back to the CPU painter otherwise.
+///
+/// Already-raster images are cloned unchanged. Returns `None` if a deferred element is missing,
+/// lays out to zero size, or cannot be rendered (so callers fall back to the element snapshot).
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn resolve_drag_image(
+    image: &rune_transfer::drag_out::DragImage,
+    rt: &mut crate::runtime::RuntimeCore,
+    source_bounds: [f32; 4],
+    scale: f32,
+    gpu: Option<(&super::Gpu, &mut super::Renderer)>,
+) -> Option<rune_transfer::drag_out::DragImage> {
+    let Some(handle) = image.deferred() else {
+        return Some(image.clone());
+    };
+    let root = rune_el::drag_image::take_or_clone(handle)?;
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { rt.env.scale };
+    let max_dim = gpu
+        .as_ref()
+        .map_or(MAX_DRAG_EL_DIM, |(_, r)| r.max_texture_dim().min(MAX_DRAG_EL_DIM));
+    crate::el::used::mark_subtree_capture();
+    let capture = rt
+        .prepare_detached_drag_capture(
+            root,
+            image.points(),
+            [source_bounds[2], source_bounds[3]],
+            scale,
+            max_dim,
+        )
+        .ok()?;
+    let gpu_pixels = gpu.and_then(|(gpu, renderer)| {
+        renderer
+            .capture_subtree_paint_pixels(
+                &gpu.device,
+                &gpu.queue,
+                &mut rt.images,
+                &mut rt.text.atlas,
+                &capture,
+            )
+            .ok()
+    });
+    let pixels = match gpu_pixels {
+        Some(px) => px,
+        None => crate::runtime::host_hooks::paint_prepared_subtree_pixels(
+            &capture,
+            "drag_image",
+            &mut rt.text.atlas,
+            &rt.images,
+        )
+        .ok()?,
+    };
+    let (w, h, png) = pixels.with_rgba(|w, h, rgba| {
+        rune_transfer::drag_out::encode_png(w, h, rgba).map(|png| (w, h, png))
+    })??;
+    Some(image.with_rendered_png(png, (w as f32 / scale, h as f32 / scale)))
+}
+
+/// Resolves a deferred `DragImage::el` attached to `item` in place, clearing it if rendering
+/// yields `None` (such as a zero-sized `El`) so the host falls back to the element snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn resolve_drag_item_image(
+    item: &mut rune_transfer::drag_out::DragItem,
+    rt: &mut crate::runtime::RuntimeCore,
+    source_bounds: [f32; 4],
+    scale: f32,
+    gpu: Option<(&super::Gpu, &mut super::Renderer)>,
+) {
+    if !item.drag_image().is_some_and(rune_transfer::drag_out::DragImage::is_deferred) {
+        return;
+    }
+    let resolved = item
+        .drag_image()
+        .and_then(|img| resolve_drag_image(img, rt, source_bounds, scale, gpu));
+    item.set_image(resolved);
+}
