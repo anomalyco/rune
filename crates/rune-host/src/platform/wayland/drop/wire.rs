@@ -197,7 +197,7 @@ impl Drop for DropTarget {
         let has_vp = c.globals.as_ref().is_some_and(has_viewporter_global);
         let qh = c.queue.handle();
         let ok = c.state.drag_source.update_icon(surface_id, c.globals.as_ref(), &qh, image, scale, has_vp, &mut c.state.needs_flush);
-        if ok { c.flush_if_needed(); }
+        if ok { let _ = c.flush_queue(); }
         ok
     }).unwrap_or(false)
 }

@@ -542,6 +542,7 @@ impl Host {
             self.app.rt_mut().refuse_payment("cannot open a payment sheet while the window is hidden");
         }
         self.hidden_input(event_loop);
+        if !self.gpu_loss_failed() { self.apply_pending_drag_image(); }
         #[cfg(target_os = "macos")]
         self.run_macos_post_frame_chores();
         self.a11y_turn();

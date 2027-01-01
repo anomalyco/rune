@@ -155,14 +155,14 @@ impl Host {
         #[cfg(target_os = "macos")]
         if (satisfied || demote_skip) && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission() && !l.native.momentum_pace.has_pending()) {
             let rt = self.app.rt();
-            if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && !self.window_motion_pending() && !self.opacity_moving() {
+            if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.drag_ends_pending() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && !self.window_motion_pending() && !self.opacity_moving() {
                 return;
             }
         }
         #[cfg(target_os = "windows")]
         if win32_satisfied && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission() && !crate::platform::win32::repaint_owed(&l.window)) {
             let rt = self.app.rt();
-            if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && !self.window_motion_pending() && !self.opacity_moving() {
+            if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.drag_ends_pending() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && !self.window_motion_pending() && !self.opacity_moving() {
                 if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Painted); }
                 return;
             }

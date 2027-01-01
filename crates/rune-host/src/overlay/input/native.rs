@@ -156,6 +156,7 @@ impl OverlayCore {
             });
             self.apply_input(rt);
             self.apply_cursor(rt);
+            self.apply_pending_drag_image(rt);
             return;
         }
         let Some(window) = self.live_window().cloned() else {
@@ -181,12 +182,12 @@ impl OverlayCore {
 
     /// Applies any queued `Tx::set_drag_image` update to this overlay's active OS drag session.
     fn apply_pending_drag_image(&mut self, rt: &mut RuntimeCore) {
-        let Some((image, bounds)) = rt.take_drag_image_request() else { return };
+        if rt.pointer.drag_image_request.is_none() || rt.pointer.drag_out_request.is_some() {
+            return;
+        }
         let scale = self.surface.live().map_or(rt.env.scale, |l| l.scale);
-        let Some(resolved) = crate::render::offscreen::resolve_drag_image(
-            &image,
+        let Some(resolved) = crate::render::offscreen::take_resolved_drag_image(
             rt,
-            bounds,
             scale,
             self.gpu.as_deref().zip(self.renderer.as_mut()),
         ) else {

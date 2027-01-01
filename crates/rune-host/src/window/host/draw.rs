@@ -87,9 +87,15 @@ impl Host {
     fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
         let Some(guard) = frame::DrawGuard::enter(self) else { return };
         #[cfg(target_os = "macos")]
-        rune_objc::autoreleasepool(|| guard.host.draw_inner(resizing, from_display_tick));
+        rune_objc::autoreleasepool(|| {
+            guard.host.draw_inner(resizing, from_display_tick);
+            if !guard.host.gpu_loss_failed() { guard.host.apply_pending_drag_image(); }
+        });
         #[cfg(not(target_os = "macos"))]
-        guard.host.draw_inner(resizing, from_display_tick);
+        {
+            guard.host.draw_inner(resizing, from_display_tick);
+            if !guard.host.gpu_loss_failed() { guard.host.apply_pending_drag_image(); }
+        }
     }
 
     fn draw_inner(&mut self, resizing: bool, from_display_tick: bool) {
