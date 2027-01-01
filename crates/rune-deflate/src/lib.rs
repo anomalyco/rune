@@ -4,7 +4,7 @@
 //! - **RFC 1950** zlib container wrapping and unwrapping (with `FCHECK` and Adler-32 checks).
 //! - **RFC 1952** gzip container wrapping and unwrapping (including `FEXTRA`, `FNAME`, `FCOMMENT`,
 //!   `FHCRC`, CRC-32, `ISIZE`, and concatenated multi-member streams).
-//! - **IEEE 802.3 CRC-32** (slicing-by-8, incremental hasher, and GF(2) `combine`).
+//! - **IEEE 802.3 CRC-32** (slicing-by-16, or slicing-by-8 on `wasm32`; incremental hasher and GF(2) `combine`).
 //! - **Adler-32** (deferred-modulo 4 KiB blocks and incremental hasher).
 //! - Reusable [`InflateScratch`] / [`DeflateScratch`] buffers for zero-allocation steady-state
 //!   calls, plus optional `std` [`Read`](std::io::Read) / [`Write`](std::io::Write) adapters.

@@ -1,0 +1,1 @@
+- Speed up IEEE 802.3 CRC-32 in `rune-deflate` on non-`wasm32` targets by switching `Crc32::update` from slicing-by-8 (8 KiB table) to slicing-by-16 (16 KiB table) with an 8-byte tail step, keeping the compact 8 KiB slicing-by-8 table on `wasm32` (#14000).
