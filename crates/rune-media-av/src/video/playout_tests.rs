@@ -790,3 +790,66 @@ fn loop_seam_with_aac_overrun_drops_overlapped_priming_and_plays_continuously() 
     let ramp = ramp_frames(sr);
     assert!(fast_out[ramp..].iter().all(|&s| (s - 0.5).abs() < 1e-3));
 }
+
+#[test]
+fn writable_frames_holds_back_silence_above_low_water_until_audio_arrives() {
+    let sr = 48_000.0;
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(1, sr);
+    let low_water = (sr * LOW_WATER_SECS).round() as u32; // 1920 frames (40 ms)
+
+    // Before the first write (cursor == None), return full `free`.
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 4_320, 480), 480);
+
+    // Push 2.990..3.008 s (864 frames) and drain 2.990..3.005 s (720 frames), leaving 144 frames.
+    feed.push_pcm(2.990, dc_pcm(864, 1, 0.5), 1, sr, 0.0).expect("tail");
+    let mut warm = vec![0.0_f32; 720];
+    assert_eq!(feed.fill(&mut playout, &mut warm, 1, sr, 2.990, 2.900), None);
+
+    // With 90 ms of padding, write only the remaining 144 real frames instead of 480 with silence.
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 4_320, 480), 144);
+    let mut tail = vec![0.0_f32; 144];
+    assert!(feed.fill(&mut playout, &mut tail, 1, sr, 3.005, 2.915).is_some());
+    assert!(tail.iter().all(|&s| (s - 0.5).abs() < 1e-5));
+
+    // Queue is now dry at 3.008 s: defer silence while padding stays >= low_water (40 ms).
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 3_840, 960), 0);
+    assert_eq!(feed.writable_frames(1, sr, 1.0, low_water, 2_880), 0);
+    assert_eq!(feed.writable_frames(1, sr, 2.0, 3_840, 960), 0);
+
+    // Once padding dips below low_water, write only enough silence to refill to low_water.
+    assert_eq!(feed.writable_frames(1, sr, 1.0, low_water - 240, 3_120), 240);
+    // Tiny buffers smaller than low_water still clamp cleanly to `free`.
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 480, 480), 480);
+
+    // When the next loop's audio arrives before padding hits low_water, playout stays continuous
+    // with zero silence and no fade-in ramp.
+    feed.push_pcm(3.008, dc_pcm(2_400, 1, 0.5), 1, sr, 3.008).expect("next loop");
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 2_400, 2_400), 2_400);
+    let mut next = vec![0.0_f32; 480];
+    let off = feed.fill(&mut playout, &mut next, 1, sr, 3.008, 2.958).expect("in sync");
+    assert!(off.abs() < 1e-9);
+    assert!(next.iter().all(|&s| (s - 0.5).abs() < 1e-5));
+
+    // An internal gap before a later buffered chunk is not stalled.
+    feed.cursor = Some(3.058);
+    feed.push_pcm(3.100, dc_pcm(480, 1, 0.5), 1, sr, 0.0).expect("after gap");
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 4_320, 480), 480);
+    assert_eq!(feed.writable_frames(1, sr, 1.5, 4_320, 480), 480);
+}
+
+#[test]
+fn discard_staged_removes_only_next_loop_tail_and_keeps_current_pass() {
+    let sr = 1_000.0;
+    let mut feed = Feed::new();
+    let p1_end = feed.push_pcm(2.908, dc_pcm(100, 2, 0.25), 2, sr, 0.0).expect("p1");
+    feed.push_pcm(3.000, dc_pcm(100, 2, 0.75), 2, sr, p1_end).expect("p2 a");
+    feed.push_pcm(3.100, dc_pcm(100, 2, 0.75), 2, sr, p1_end).expect("p2 b");
+    assert_eq!(feed.chunks.len(), 3);
+    assert_eq!(feed.samples, 600);
+
+    feed.discard_staged(Some(p1_end), 3.000, 2, sr);
+    assert_eq!(feed.chunks.len(), 1);
+    assert_eq!(feed.samples, 200);
+    assert!((feed.chunks[0].pts - 2.908).abs() < 1e-9);
+}

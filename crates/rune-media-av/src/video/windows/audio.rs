@@ -22,11 +22,11 @@ use self::endpoint::{
 };
 #[cfg(test)]
 use self::stream::is_rebind_hresult;
+pub(super) use self::stream::samples;
 use self::stream::{
     DeviceMonitor, Stream, WaitResult, create_wake_event, signal_event, wait_audio_or_control,
     wait_control,
 };
-use super::super::pcm::decode_f32_samples;
 use super::super::playout::{Drift, Feed, Playout, is_audible_rate};
 use super::machine::Anchor;
 use super::mf::Sound;
@@ -114,7 +114,7 @@ impl Queue {
         self.push_pcm(pts, samples, skip_before)
     }
 
-    fn push_pcm(&self, pts: f64, samples: Vec<f32>, skip_before: f64) -> Option<f64> {
+    pub(super) fn push_pcm(&self, pts: f64, samples: Vec<f32>, skip_before: f64) -> Option<f64> {
         lock(&self.feed).push_pcm(
             pts,
             samples,
@@ -140,6 +140,11 @@ impl Queue {
             return;
         }
         feed.discard_before(pos, usize::from(self.sound.channels), f64::from(self.sound.rate));
+    }
+
+    /// Drops pre-queued next-loop sound when looping is disabled before the wrap lands.
+    pub(super) fn discard_staged(&self, prev_end: Option<f64>, first_pts: f64) {
+        lock(&self.feed).discard_staged(prev_end, first_pts, usize::from(self.sound.channels), f64::from(self.sound.rate));
     }
 
     pub(super) fn set_gain(&self, gain: f32) {
@@ -302,25 +307,6 @@ impl Drop for Output {
     }
 }
 
-/// A decoded float sample's interleaved values.
-fn samples(sample: &IMFSample) -> Option<Vec<f32>> {
-    // SAFETY: the buffer is locked for the copy and unlocked unconditionally by
-    // `MfBufferLockGuard` on return or unwind; Media Foundation promises neither alignment nor a
-    // non-null pointer for an empty buffer, so the bytes are read as bytes.
-    unsafe {
-        let buffer = sample.ConvertToContiguousBuffer().ok()?;
-        let (mut base, mut len) = (std::ptr::null_mut(), 0u32);
-        buffer.Lock(&mut base, None, Some(&mut len)).ok()?;
-        let _lock = super::mf::MfBufferLockGuard::OneD(&buffer);
-        let len = usize::try_from(len).ok().filter(|&n| n <= isize::MAX as usize)?;
-        let bytes: &[u8] = if base.is_null() || len == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(base, len)
-        };
-        Some(decode_f32_samples(bytes))
-    }
-}
 
 enum FillOutcome {
     Exit,
@@ -647,6 +633,18 @@ fn run_worker(
                 StreamFault::ZeroFree
             };
             state.handle_fault(fault, now, Some(anchor.position(now)));
+            continue;
+        }
+        let free = if state.started {
+            let guard = lock(state.feed);
+            if guard.stream != state.stream_id || guard.flush_gen != seen_flush {
+                continue;
+            }
+            guard.writable_frames(state.channels, state.rate, anchor.rate, padding, free)
+        } else {
+            free
+        };
+        if free == 0 {
             continue;
         }
         let Ok(layout) = format.f32_buffer_layout(free as usize) else {
