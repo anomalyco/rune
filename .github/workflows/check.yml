@@ -50,6 +50,8 @@ jobs:
           --features rune/speech,rune/hot,rune/test-support,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging
       - name: Check isolated flat-core hello-400k
         run: cargo check --locked --profile dev-cold -p hello-400k --bins
+      - name: Test rune-dev-guard
+        run: cargo test --locked --manifest-path tools/rune-dev-guard/Cargo.toml
 
   wasm-check:
     runs-on: ubuntu-latest

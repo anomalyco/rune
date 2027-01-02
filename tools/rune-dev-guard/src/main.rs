@@ -209,19 +209,19 @@ fn normalize_lit(lit: &mut syn::Lit) {
 fn scrub_constructor_literals(expr: &mut syn::Expr) {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
+        if let syn::Expr::Unary(u) = &mut *cur
+            && matches!(u.op, syn::UnOp::Neg(_))
+            && let syn::Expr::Lit(l) = &mut *u.expr
+            && matches!(l.lit, syn::Lit::Int(_) | syn::Lit::Float(_))
+        {
+            normalize_lit(&mut l.lit);
+            let normalized = l.clone();
+            *cur = syn::Expr::Lit(normalized);
+            continue;
+        }
         match cur {
             syn::Expr::Lit(l) => normalize_lit(&mut l.lit),
-            syn::Expr::Unary(u) => {
-                if matches!(u.op, syn::UnOp::Neg(_))
-                    && let syn::Expr::Lit(l) = &mut *u.expr
-                    && matches!(l.lit, syn::Lit::Int(_) | syn::Lit::Float(_))
-                {
-                    normalize_lit(&mut l.lit);
-                    *cur = syn::Expr::Lit(l.clone());
-                } else {
-                    stack.push(&mut u.expr);
-                }
-            }
+            syn::Expr::Unary(u) => stack.push(&mut u.expr),
             syn::Expr::Binary(b) => { stack.push(&mut b.right); stack.push(&mut b.left); }
             syn::Expr::Cast(c) => stack.push(&mut c.expr),
             syn::Expr::Paren(p) => stack.push(&mut p.expr),
