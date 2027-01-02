@@ -322,6 +322,7 @@ fn clear_failed_drops_only_failed_entries_and_keeps_lru_consistent() {
     c.insert(key("pending"), CacheEntry::Pending);
     c.insert(key("failed-1"), CacheEntry::Failed);
     c.insert(key("failed-2"), CacheEntry::Failed);
+    c.insert(key("timed-out"), CacheEntry::TimedOut);
 
     assert!(c.clear_failed());
     assert!(!c.clear_failed());
@@ -329,7 +330,41 @@ fn clear_failed_drops_only_failed_entries_and_keeps_lru_consistent() {
     assert!(c.entries.contains_key(&key("pending")));
     assert!(!c.entries.contains_key(&key("failed-1")));
     assert!(!c.entries.contains_key(&key("failed-2")));
+    assert!(!c.entries.contains_key(&key("timed-out")));
     assert_eq!(c.lru_keys().len(), c.entries.len());
+}
+
+#[test]
+fn take_bitmaps_drops_ready_and_timed_out_while_retaining_pending_and_failed() {
+    let mut c = MathCache::default();
+    c.insert(
+        key("ready"),
+        CacheEntry::Ready(RenderedMath {
+            id: 1,
+            pixels: Pixels::new(),
+            width_pt: 10.0,
+            height_pt: 10.0,
+            baseline_pt: 8.0,
+            margin_pt: 1.0,
+            byte_len: 512,
+        }),
+    );
+    c.insert(key("pending"), CacheEntry::Pending);
+    c.insert(key("failed"), CacheEntry::Failed);
+    c.insert(key("timed-out"), CacheEntry::TimedOut);
+
+    let (dropped, cleared_timed_out) = c.take_bitmaps();
+    assert_eq!(dropped.len(), 1);
+    assert!(cleared_timed_out);
+    assert!(!c.entries.contains_key(&key("ready")));
+    assert!(!c.entries.contains_key(&key("timed-out")));
+    assert!(c.entries.contains_key(&key("pending")));
+    assert!(c.entries.contains_key(&key("failed")));
+    assert_eq!(c.lru_keys().len(), c.entries.len());
+
+    let (dropped2, cleared_timed_out2) = c.take_bitmaps();
+    assert!(dropped2.is_empty());
+    assert!(!cleared_timed_out2);
 }
 
 #[test]

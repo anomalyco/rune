@@ -11,9 +11,11 @@
 //!   base URL configured via [`set_web_math_base_url`]) on the first math render, falling back to
 //!   plain-text rendering if offline or unavailable.
 //! - **Host-enforced isolation:** every limit (16 KiB input, 40M fuel, 16 MiB linear memory,
-//!   250 ms wall-clock deadline, 4096×4096 max texture dim, 4 MiB max single bitmap, 2048 dash cap,
-//!   and full `RM01` wire validation) is enforced outside the guest. Any failure falls back to
-//!   syntax-highlighted code and is negatively cached so it is never retried on scroll or hover.
+//!   250 ms thread-CPU deadline on native / watchdog on web, 4096×4096 max texture dim, 4 MiB max
+//!   single bitmap, 2048 dash cap, and full `RM01` wire validation) is enforced outside the guest.
+//!   Deterministic failures fall back to syntax-highlighted code and are negatively cached;
+//!   transient deadline misses retry up to a bounded cap before caching `TimedOut` (which clears
+//!   on [`Client::rest`]).
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
@@ -277,6 +279,12 @@ pub(crate) enum MathStatus {
     Failed,
 }
 
+enum RenderOutcome {
+    Ready(raster::Rasterized),
+    Failed,
+    TimedOut,
+}
+
 static CACHE: OnceLock<Mutex<MathCache>> = OnceLock::new();
 static CLIENTS: Mutex<Vec<std::sync::Weak<ClientState>>> = Mutex::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -353,9 +361,10 @@ impl Client {
             all
         });
         if all_rest {
-            let (mut dropped_bitmaps, mut still_resting) = (Vec::new(), false);
+            let (mut dropped_bitmaps, mut cleared_timed_out, mut still_resting) = (Vec::new(), false, false);
             if let Ok(mut guard) = cache().lock() && RESTING_ALL.load(Ordering::Acquire) {
-                dropped_bitmaps = guard.take_bitmaps();
+                (dropped_bitmaps, cleared_timed_out) = guard.take_bitmaps();
+                for job in &mut guard.waiting { job.retries = 0; }
                 let MathCache { entries, finished, .. } = &mut *guard;
                 let kept: std::collections::HashSet<(&str, bool)> =
                     entries.keys().map(|k| (k.src.as_ref(), k.display)).collect();
@@ -363,6 +372,7 @@ impl Client {
                 still_resting = true;
             }
             drop(dropped_bitmaps);
+            if cleared_timed_out { BASE_URL_EPOCH.fetch_add(1, Ordering::Release); }
             if still_resting {
                 cache::prune_waiting_reloads();
                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -419,34 +429,62 @@ pub fn version(key: &str) -> u64 {
     version_with_epoch(key, BASE_URL_EPOCH.load(Ordering::Acquire))
 }
 
+#[cfg(test)]
 fn finish_job(key: MathKey, rendered: Option<raster::Rasterized>) {
-    let entry = match rendered {
-        Some(r) => CacheEntry::Ready(RenderedMath {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            pixels: r.pixels,
-            width_pt: r.width_pt,
-            height_pt: r.height_pt,
-            baseline_pt: r.baseline_pt,
-            margin_pt: r.margin_pt,
-            byte_len: r.byte_len,
-        }),
-        None => CacheEntry::Failed,
+    let outcome = rendered.map_or(RenderOutcome::Failed, RenderOutcome::Ready);
+    finish_job_outcome(key, 0.0, Color::BLACK, 1.0, outcome, cache::MAX_TIMEOUT_RETRIES);
+}
+
+fn finish_job_outcome(key: MathKey, em_pt: f32, ink: Color, scale: f32, outcome: RenderOutcome, retries: u8) {
+    let (mut queued_retry, mut changed) = (false, true);
+    let mut entry = match outcome {
+        RenderOutcome::Ready(r) => Some(CacheEntry::Ready(RenderedMath {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed), pixels: r.pixels, width_pt: r.width_pt,
+            height_pt: r.height_pt, baseline_pt: r.baseline_pt, margin_pt: r.margin_pt, byte_len: r.byte_len,
+        })),
+        RenderOutcome::Failed => Some(CacheEntry::Failed),
+        RenderOutcome::TimedOut => None,
     };
-    let (evicted, discarded) = if let Ok(mut guard) = cache().lock() {
+    let evicted = if let Ok(mut guard) = cache().lock() {
         let src_key = key.src_key();
-        let out = if matches!(entry, CacheEntry::Ready(_)) && RESTING_ALL.load(Ordering::Acquire) {
-            guard.remove_entry(&key);
-            (Vec::new(), Some(entry))
-        } else {
-            (guard.insert_returning_evicted(key, entry), None)
-        };
-        guard.finished.record(src_key);
-        out
-    } else { (Vec::new(), Some(entry)) };
-    drop(evicted);
-    drop(discarded);
-    cache::drain_waiting_reloads_native();
-    notify_clients();
+        match entry.take() {
+            None if !matches!(guard.entries.get(&key).map(|c| &c.entry), Some(CacheEntry::Pending)) => {
+                changed = false;
+                Vec::new()
+            }
+            None if RESTING_ALL.load(Ordering::Acquire) => {
+                guard.remove_entry(&key);
+                guard.finished.record(src_key);
+                Vec::new()
+            }
+            None if retries < cache::MAX_TIMEOUT_RETRIES && guard.waiting.len() < MAX_WAITING => {
+                if !guard.waiting.iter().any(|w| w.key == key) {
+                    guard.waiting.push_back(Waiting { key, em_pt, ink, scale, retries: retries.saturating_add(1) });
+                }
+                queued_retry = true;
+                Vec::new()
+            }
+            None => {
+                let ev = if retries < cache::MAX_TIMEOUT_RETRIES { guard.remove_entry(&key); Vec::new() }
+                    else { guard.insert_returning_evicted(key, CacheEntry::TimedOut) };
+                guard.finished.record(src_key);
+                ev
+            }
+            Some(e) if matches!(e, CacheEntry::Ready(_)) && RESTING_ALL.load(Ordering::Acquire) => {
+                guard.remove_entry(&key);
+                guard.finished.record(src_key);
+                entry = Some(e);
+                Vec::new()
+            }
+            Some(e) => { let ev = guard.insert_returning_evicted(key, e); guard.finished.record(src_key); ev }
+        }
+    } else { Vec::new() };
+    drop((evicted, entry));
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    if !queued_retry { pump_waiting(); } else { cache::drain_waiting_reloads_native(); }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let _ = queued_retry;
+    if changed { notify_clients(); }
 }
 
 fn notify_clients() {
@@ -488,7 +526,7 @@ fn fail_waiting() {
         CACHE.get().and_then(|c| c.lock().ok().map(|mut g| (g.waiting.drain(..).collect(), g.take_waiting_reloads()))).unwrap_or_default();
     for item in reloads { item.target.rearm_gpu_only_reload(); }
     for job in waiting {
-        finish_job(job.key, None);
+        finish_job_outcome(job.key, job.em_pt, job.ink, job.scale, RenderOutcome::Failed, job.retries);
     }
 }
 
@@ -523,7 +561,7 @@ fn set_web_math_base_url_inner(base_url: &str) {
 fn pump_waiting() {
     while !RESTING_ALL.load(Ordering::Acquire) {
         let Some(job) = CACHE.get().and_then(|c| c.lock().ok()?.waiting.pop_front()) else { break };
-        if !send(job.key.clone(), job.em_pt, job.ink, job.scale) {
+        if !send(job.key.clone(), job.em_pt, job.ink, job.scale, job.retries) {
             if let Ok(mut guard) = cache().lock() {
                 guard.waiting.push_front(job);
             }
@@ -533,11 +571,11 @@ fn pump_waiting() {
     cache::pump_waiting_reloads();
 }
 
-fn send(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
+fn send(key: MathKey, em_pt: f32, ink: Color, scale: f32, retries: u8) -> bool {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    return sandbox::enqueue(key, em_pt, ink, scale);
+    return sandbox::enqueue(key, em_pt, ink, scale, retries);
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    return web_worker::enqueue(key, em_pt, ink, scale);
+    return web_worker::enqueue(key, em_pt, ink, scale, retries);
 }
 
 /// Whether a fenced code block's info-string language names display math (`latex` or `math`),
@@ -663,14 +701,14 @@ fn poll_or_enqueue_styled(source: &str, display: bool, body_pt: f32, ink: Color,
     let (status, pending_src) = match outcome {
         Outcome::Hit(status) => (status, None),
         Outcome::Miss(key) => {
-            let status = if send(key.clone(), body_pt, ink, scale) {
+            let status = if send(key.clone(), body_pt, ink, scale, 0) {
                 MathStatus::Pending
             } else {
                 // The queue is full: the render waits its turn (still Pending), or, past that, this build
                 // shows the code and the next build of the row asks again.
                 let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
                 if !RESTING_ALL.load(Ordering::Acquire) && guard.waiting.len() < MAX_WAITING {
-                    guard.waiting.push_back(Waiting { key: key.clone(), em_pt: body_pt, ink, scale });
+                    guard.waiting.push_back(Waiting { key: key.clone(), em_pt: body_pt, ink, scale, retries: 0 });
                     MathStatus::Pending
                 } else {
                     guard.remove_entry(&key);

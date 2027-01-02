@@ -40,8 +40,8 @@ use super::web_assets::{
     normalize_base_url, verify_asset_sha256,
 };
 use super::wire::{self, MAX_WIRE_BYTES};
-use super::worker_machine::{Effect, Event, MAX_QUEUED, Machine};
-use super::{MathKey, fail_waiting, finish_job, notify_clients, pump_waiting};
+use super::worker_machine::{Effect, Event, FinishOutcome, MAX_QUEUED, Machine};
+use super::{MathKey, RenderOutcome, fail_waiting, finish_job_outcome, notify_clients, pump_waiting};
 
 pub(super) const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_WASM_INFLATE_BYTES: usize = 4 * 1024 * 1024;
@@ -87,6 +87,7 @@ struct Job {
     em_pt: f32,
     ink: Color,
     scale: f32,
+    retries: u8,
     reload: Option<(Pixels, u8)>,
 }
 
@@ -497,7 +498,7 @@ fn drive_assets(cell: &Rc<RefCell<WebSandbox>>, first: AssetEvent) {
                     } else {
                         for job in pending {
                             if cell.borrow().assets.is_failed() {
-                                finish(job, None);
+                                finish(job, FinishOutcome::Failed);
                             } else {
                                 drive(cell, Event::Enqueue { job, now: now() });
                             }
@@ -519,7 +520,7 @@ fn drive_assets(cell: &Rc<RefCell<WebSandbox>>, first: AssetEvent) {
                         abort_guard(&g);
                     }
                     for job in pending {
-                        finish(job, None);
+                        finish(job, FinishOutcome::Failed);
                     }
                     fail_waiting();
                 }
@@ -567,7 +568,7 @@ fn drive(cell: &Rc<RefCell<WebSandbox>>, first: Event<Job>) {
                         arm_timer(cell, attempt, due);
                     }
                 }
-                Effect::Finish { job, bytes } => finish(job, bytes.as_deref()),
+                Effect::Finish { job, outcome } => finish(job, outcome),
             }
         }
         if trigger_wasm_decode_failed {
@@ -742,21 +743,29 @@ pub(super) fn set_base_url(base_url: &str) -> SetBaseUrlOutcome {
     })
 }
 
-fn finish(job: Job, bytes: Option<&[u8]>) {
+fn finish(job: Job, outcome: FinishOutcome) {
     if let Some((target, retries)) = job.reload {
         if !cache::reload_needed(&target) { cache::finish_reload(job.key, target, None, retries); return; }
         let Some((key, target)) = cache::defer_reload_if_resting(job.key, target, retries) else { return };
+        let bytes = match &outcome { FinishOutcome::Bytes(b) => Some(b.as_slice()), _ => None };
         let rendered = bytes.and_then(wire::decode).and_then(|d| raster::rasterize_bytes_for_key(&d, &key));
         cache::finish_reload(key, target, rendered, retries);
         return;
     }
-    let key = if bytes.is_some() { let Some(k) = cache::discard_if_resting(job.key) else { return }; k } else { job.key };
-    let rendered = bytes.and_then(wire::decode).and_then(|d| raster::rasterize_with_reload(&d, job.em_pt, job.ink, job.scale, &key));
-    finish_job(key, rendered);
+    let (key, out) = match outcome {
+        FinishOutcome::Bytes(bytes) => {
+            let Some(key) = cache::discard_if_resting(job.key) else { return };
+            let rendered = wire::decode(&bytes).and_then(|d| raster::rasterize_with_reload(&d, job.em_pt, job.ink, job.scale, &key));
+            (key, rendered.map_or(RenderOutcome::Failed, RenderOutcome::Ready))
+        }
+        FinishOutcome::Failed => (job.key, RenderOutcome::Failed),
+        FinishOutcome::TimedOut => (job.key, RenderOutcome::TimedOut),
+    };
+    finish_job_outcome(key, job.em_pt, job.ink, job.scale, out, job.retries);
 }
 
-pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool { enqueue_job(Job { key, em_pt, ink, scale, reload: None }) }
-pub(super) fn enqueue_reload(key: MathKey, target: Pixels, retries: u8) -> bool { enqueue_job(Job { key, em_pt: 0.0, ink: Color::BLACK, scale: 1.0, reload: Some((target, retries)) }) }
+pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32, retries: u8) -> bool { enqueue_job(Job { key, em_pt, ink, scale, retries, reload: None }) }
+pub(super) fn enqueue_reload(key: MathKey, target: Pixels, retries: u8) -> bool { enqueue_job(Job { key, em_pt: 0.0, ink: Color::BLACK, scale: 1.0, retries: 0, reload: Some((target, retries)) }) }
 
 fn enqueue_job(job: Job) -> bool {
     SANDBOX.with(|cell| {
@@ -770,10 +779,7 @@ fn enqueue_job(job: Job) -> bool {
             }
         };
         match status {
-            BundleStatus::Ready => {
-                drive(cell, Event::Enqueue { job, now: now() });
-                true
-            }
+            BundleStatus::Ready => { drive(cell, Event::Enqueue { job, now: now() }); true }
             BundleStatus::Pending => {
                 if cell.borrow().assets.can_apply_stamped_urls() {
                     let (w, f) = super::read_stamped_math_urls();
@@ -783,10 +789,7 @@ fn enqueue_job(job: Job) -> bool {
                 drive_assets(cell, AssetEvent::EnsureLoaded);
                 true
             }
-            BundleStatus::Failed => {
-                finish(job, None);
-                true
-            }
+            BundleStatus::Failed => { finish(job, FinishOutcome::Failed); true }
         }
     })
 }
