@@ -1,0 +1,240 @@
+name: fuzz
+
+# Scheduled nightly (and manual) coverage-guided libFuzzer runs for Rune's image, font, SVG, and
+# Markdown parsers. Intentionally excluded from pull_request and push triggers so PR CI stays fast,
+# and intentionally not SHA-gated so the cached corpus keeps growing across unchanged `dev` commits.
+# Crash inputs and logs are uploaded as workflow artifacts on failure (no auto-opened issues).
+on:
+  schedule:
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: "libFuzzer -max_total_time per target in seconds (1-600)"
+        required: false
+        default: "120"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  FUZZ_TARGET_TRIPLE: x86_64-unknown-linux-gnu
+  # Enable `-Z sanitizer=address` on the repo's pinned rust-toolchain.toml compiler.
+  RUSTC_BOOTSTRAP: "1"
+  SANCOV_FLAGS: >-
+    --cfg fuzzing
+    -C passes=sancov-module
+    -C llvm-args=-sanitizer-coverage-level=4
+    -C llvm-args=-sanitizer-coverage-inline-8bit-counters
+    -C llvm-args=-sanitizer-coverage-pc-table
+    -C llvm-args=-sanitizer-coverage-trace-compares
+
+jobs:
+  parsers:
+    name: Fuzz pure-Rust parsers
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          shared-key: fuzz-parsers-linux
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+      - name: Restore and save parser fuzz corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-parsers-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-parsers-
+      - name: Build pure-Rust fuzz targets
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="$SANCOV_FLAGS" cargo build \
+            --locked \
+            --manifest-path fuzz/Cargo.toml \
+            --release \
+            --target "$FUZZ_TARGET_TRIPLE" \
+            --bins
+      - name: Run pure-Rust fuzz targets
+        env:
+          SECONDS_INPUT: ${{ inputs.seconds_per_target || '120' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$SECONDS_INPUT" =~ ^[0-9]+$ ]] || [ "$SECONDS_INPUT" -lt 1 ] || [ "$SECONDS_INPUT" -gt 600 ]; then
+            echo "::error::seconds_per_target must be an integer between 1 and 600 (got '$SECONDS_INPUT')"
+            exit 2
+          fi
+
+          seeds_root="$RUNNER_TEMP/fuzz-seeds"
+          targets=(jpeg webp png gif exr avif_parse font svg markdown)
+          for t in "${targets[@]}"; do
+            mkdir -p "fuzz/corpus/$t" "fuzz/artifacts/$t" "$seeds_root/$t"
+          done
+
+          copy_seed() {
+            local dst="$1"
+            shift
+            for src in "$@"; do
+              if [ -f "$src" ] && [ "$(wc -c < "$src")" -le 65536 ]; then
+                cp -f "$src" "$dst/"
+              fi
+            done
+          }
+
+          copy_seed "$seeds_root/jpeg" examples/web-hello/assets/proof.jpg
+          copy_seed "$seeds_root/png" crates/rune-el/src/input/cursor/*.png
+          copy_seed "$seeds_root/avif_parse" www/public/img/hello-320.avif www/public/img/glass-380.avif www/public/img/light-380.avif
+          copy_seed "$seeds_root/font" crates/rune/tests/coretext/Inter-Bold-subset.ttf
+          copy_seed "$seeds_root/svg" site/public/favicon.svg www/public/favicon.svg demo/motion/*.svg
+          copy_seed "$seeds_root/markdown" README.md SECURITY.md
+          printf '\x76\x2f\x31\x01\x02\x00\x00\x00' > "$seeds_root/exr/magic"
+
+          {
+            echo "### Pure-Rust parser fuzzing (${SECONDS_INPUT}s/target)"
+            echo
+            echo "| Target | Status | Corpus files |"
+            echo "| --- | --- | ---: |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          bin_dir="fuzz/target/$FUZZ_TARGET_TRIPLE/release"
+          failed=0
+          for t in "${targets[@]}"; do
+            echo "::group::fuzz $t"
+            log="fuzz/artifacts/$t/run.log"
+            if "$bin_dir/$t" \
+              -max_total_time="$SECONDS_INPUT" \
+              -max_len=65536 \
+              -rss_limit_mb=2048 \
+              -timeout=25 \
+              -print_final_stats=1 \
+              -artifact_prefix="fuzz/artifacts/$t/" \
+              "fuzz/corpus/$t" \
+              "$seeds_root/$t" 2>&1 | tee "$log"; then
+              status="pass"
+              rm -f "$log"
+            else
+              status="FAIL"
+              failed=$((failed + 1))
+            fi
+            echo "::endgroup::"
+            count=$(find "fuzz/corpus/$t" -type f | wc -l | tr -d ' ')
+            echo "| \`$t\` | $status | $count |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          if [ "$failed" -gt 0 ]; then
+            echo "::error::$failed fuzz target(s) failed; inspect uploaded crash artifacts."
+            exit 1
+          fi
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-parsers
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 30
+
+  image-native:
+    name: Fuzz rune-image HEIF/AVIF (ASan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install runtime HEIF/AVIF decoders
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libheif1
+          sudo apt-get install -y --no-install-recommends libdav1d7 || \
+            echo "::warning::libdav1d7 package unavailable; AVIF will exercise the libheif fallback"
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          shared-key: fuzz-image-native-asan-linux
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+      - name: Restore and save HEIF/AVIF fuzz corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/image_heif_avif
+          key: fuzz-corpus-image-native-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-image-native-
+      - name: Build image_heif_avif under AddressSanitizer
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="$SANCOV_FLAGS -Z sanitizer=address" cargo build \
+            --locked \
+            --manifest-path fuzz/Cargo.toml \
+            --release \
+            --target "$FUZZ_TARGET_TRIPLE" \
+            --features native-image \
+            --bin image_heif_avif
+      - name: Run image_heif_avif under AddressSanitizer
+        env:
+          SECONDS_INPUT: ${{ inputs.seconds_per_target || '120' }}
+          # Disable LeakSanitizer noise from dlopen'd system libheif/libdav1d plugin globals while
+          # keeping heap/stack/global overflow, use-after-free, and double-free checks active.
+          ASAN_OPTIONS: detect_leaks=0:allocator_may_return_null=1
+        run: |
+          set -euo pipefail
+          if ! [[ "$SECONDS_INPUT" =~ ^[0-9]+$ ]] || [ "$SECONDS_INPUT" -lt 1 ] || [ "$SECONDS_INPUT" -gt 600 ]; then
+            echo "::error::seconds_per_target must be an integer between 1 and 600 (got '$SECONDS_INPUT')"
+            exit 2
+          fi
+
+          seeds="$RUNNER_TEMP/fuzz-seeds/image_heif_avif"
+          mkdir -p fuzz/corpus/image_heif_avif fuzz/artifacts/image_heif_avif "$seeds"
+          for src in www/public/img/hello-320.avif www/public/img/glass-380.avif www/public/img/light-380.avif; do
+            if [ -f "$src" ] && [ "$(wc -c < "$src")" -le 65536 ]; then
+              cp -f "$src" "$seeds/"
+            fi
+          done
+
+          log="fuzz/artifacts/image_heif_avif/run.log"
+          status="pass"
+          if "fuzz/target/$FUZZ_TARGET_TRIPLE/release/image_heif_avif" \
+            -max_total_time="$SECONDS_INPUT" \
+            -max_len=65536 \
+            -rss_limit_mb=2048 \
+            -timeout=25 \
+            -print_final_stats=1 \
+            -artifact_prefix="fuzz/artifacts/image_heif_avif/" \
+            fuzz/corpus/image_heif_avif \
+            "$seeds" 2>&1 | tee "$log"; then
+            rm -f "$log"
+          else
+            status="FAIL"
+          fi
+
+          count=$(find fuzz/corpus/image_heif_avif -type f | wc -l | tr -d ' ')
+          {
+            echo "### Native HEIF/AVIF fuzzing (ASan, ${SECONDS_INPUT}s)"
+            echo
+            echo "| Target | Status | Corpus files |"
+            echo "| --- | --- | ---: |"
+            echo "| \`image_heif_avif\` | $status | $count |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          [ "$status" = "pass" ]
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-image-native
+          path: fuzz/artifacts/image_heif_avif
+          if-no-files-found: ignore
+          retention-days: 30

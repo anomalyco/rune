@@ -1,0 +1,114 @@
+[workspace]
+
+[package]
+name = "rune-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Coverage-guided libFuzzer harnesses for Rune's image, font, SVG, and Markdown parsers"
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+default = []
+# Enables the `image_heif_avif` target, which exercises `rune-image`'s runtime-loaded
+# native HEIF/AVIF decoders (`libheif`, `libdav1d`, or Apple `ImageIO`).
+native-image = ["dep:rune-image"]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rune-avif-parse = { path = "../crates/rune-avif-parse" }
+rune-codecs = { path = "../crates/rune-codecs" }
+rune-exr = { path = "../crates/rune-exr" }
+rune-font = { path = "../crates/rune-font" }
+rune-image = { path = "../crates/rune-image", default-features = false, features = ["animated", "avif", "heif", "icc"], optional = true }
+rune-jpeg = { path = "../crates/rune-jpeg" }
+rune-markdown = { path = "../crates/rune-markdown" }
+rune-svg = { path = "../crates/rune-svg", features = ["svg", "text", "animated"] }
+rune-webp = { path = "../crates/rune-webp" }
+
+[profile.release]
+opt-level = 3
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+lto = false
+codegen-units = 16
+strip = "none"
+
+[profile.release.build-override]
+opt-level = 0
+debug = 0
+
+[[bin]]
+name = "jpeg"
+path = "fuzz_targets/jpeg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webp"
+path = "fuzz_targets/webp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "png"
+path = "fuzz_targets/png.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gif"
+path = "fuzz_targets/gif.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exr"
+path = "fuzz_targets/exr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "avif_parse"
+path = "fuzz_targets/avif_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "font"
+path = "fuzz_targets/font.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "svg"
+path = "fuzz_targets/svg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "markdown"
+path = "fuzz_targets/markdown.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_heif_avif"
+path = "fuzz_targets/image_heif_avif.rs"
+required-features = ["native-image"]
+test = false
+doc = false
+bench = false
