@@ -2087,3 +2087,130 @@ test('loadSync records synchronous early-call loads, resolves slot function name
     }
     assert.equal('__runeSplitSyncLoads' in fakeGlobal, false);
 });
+
+test('loadSync and stub loader bridge throw SplitLoadError instead of recursing when a chunk does not fill the stub slot (#14095)', () => {
+    // Chunk A populates Table(0)[1]; Chunk B populates Table(0)[2].
+    const makeChunk = (slot, retVal) => new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [
+            1,
+            ...encodeStr(MAIN_IMPORT_MODULE), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
+        ]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(9, [1, 0x00, 0x41, slot, 0x0b, 1, 0]),
+        ...encodeSec(10, [1, 4, 0, 0x41, retVal, 0x0b]),
+    ]);
+    const chunkA = makeChunk(1, 11);
+    const chunkB = makeChunk(2, 22);
+
+    // Main module with a real placeholder stub at Table(0)[2] calling loader at Table(0)[3]
+    // with (chunk_idx=1, target_slot=2) then re-dispatching to Table(0)[2].
+    const makeMain = (stubChunkIdx) => new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        // Types: 0 = () -> i32, 1 = (i32, i32) -> ()
+        ...encodeSec(1, [2, 0x60, 0, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 0]),
+        // Funcs: 0 = stub (ty 0), 1 = loader_slot getter (ty 0), 2 = call_cold (ty 0)
+        ...encodeSec(3, [3, 0, 0, 0]),
+        // Table(0): initial 4 funcref
+        ...encodeSec(4, [1, 0x70, 0x00, 4]),
+        // Exports: __indirect_function_table, __rune_split_loader_slot, call_cold
+        ...encodeSec(7, [
+            3,
+            ...encodeStr('__indirect_function_table'), 0x01, 0,
+            ...encodeStr('__rune_split_loader_slot'), 0x00, 1,
+            ...encodeStr('call_cold'), 0x00, 2,
+        ]),
+        // Element: Table(0)[2] = func 0 (placeholder stub)
+        ...encodeSec(9, [1, 0x00, 0x41, 2, 0x0b, 1, 0]),
+        // Code:
+        // func 0 (stub): call_indirect(ty 1, slot 3)(stubChunkIdx, 2); call_indirect(ty 0, slot 2)()
+        // func 1 (getter): i32.const 3
+        // func 2 (call_cold): call_indirect(ty 0, slot 2)()
+        ...encodeSec(10, [
+            3,
+            16, 0, 0x41, stubChunkIdx, 0x41, 2, 0x41, 3, 0x11, 1, 0, 0x41, 2, 0x11, 0, 0, 0x0b,
+            4, 0, 0x41, 3, 0x0b,
+            7, 0, 0x41, 2, 0x11, 0, 0, 0x0b,
+        ]),
+    ]);
+
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm', hash: '0'.repeat(64), raw_bytes: 8, brotli_bytes: null },
+        shared: null,
+        chunks: [
+            {
+                name: 'lists',
+                file: 'lists.aaaaaaaaaaaa.wasm',
+                hash: 'a'.repeat(64),
+                sha256: sha256Hex(chunkA),
+                raw_bytes: chunkA.length,
+                brotli_bytes: null,
+                imports: ['main'],
+                split_points: [],
+            },
+            {
+                name: 'cold-0',
+                file: 'cold-0.bbbbbbbbbbbb.wasm',
+                hash: 'b'.repeat(64),
+                sha256: sha256Hex(chunkB),
+                raw_bytes: chunkB.length,
+                brotli_bytes: null,
+                imports: ['main'],
+                split_points: [],
+            },
+        ],
+    };
+    const syncFetch = (url) => {
+        if (url.endsWith('lists.aaaaaaaaaaaa.wasm')) return { ok: true, status: 200, bytes: chunkA };
+        if (url.endsWith('cold-0.bbbbbbbbbbbb.wasm')) return { ok: true, status: 200, bytes: chunkB };
+        return { ok: false, status: 404, bytes: null };
+    };
+
+    // 1. Matching index (chunk_idx = 1 -> cold-0 -> fills Table(0)[2]): succeeds and returns 22.
+    {
+        const mainInst = new WebAssembly.Instance(new WebAssembly.Module(makeMain(1)));
+        const loader = createSplitLoader({
+            global: {},
+            manifest,
+            mainBuildId: MAIN_BUILD_ID,
+            baseUrl: 'https://example.test/app',
+            syncFetch,
+        });
+        try {
+            loader.bindMain(mainInst.exports);
+            assert.equal(mainInst.exports.call_cold(), 22);
+        } finally {
+            loader.destroy();
+        }
+    }
+
+    // 2. Mismatched index (chunk_idx = 0 -> lists -> fills Table(0)[1], not [2]):
+    //    must fail immediately with SplitLoadError('COMPILE') on both fresh and cached loads,
+    //    never recursing into RangeError: Maximum call stack size exceeded.
+    {
+        const mainInst = new WebAssembly.Instance(new WebAssembly.Module(makeMain(0)));
+        const loader = createSplitLoader({
+            global: {},
+            manifest,
+            mainBuildId: MAIN_BUILD_ID,
+            baseUrl: 'https://example.test/app',
+            syncFetch,
+        });
+        try {
+            loader.bindMain(mainInst.exports);
+            assert.throws(
+                () => mainInst.exports.call_cold(),
+                (err) => err instanceof SplitLoadError && err.code === 'COMPILE' && /Table\(0\)\[2\]/.test(err.message),
+            );
+            // Calling again when `lists` is already cached must still throw SplitLoadError, not overflow.
+            assert.throws(
+                () => mainInst.exports.call_cold(),
+                (err) => err instanceof SplitLoadError && err.code === 'COMPILE' && /Table\(0\)\[2\]/.test(err.message),
+            );
+        } finally {
+            loader.destroy();
+        }
+    }
+});

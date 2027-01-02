@@ -478,12 +478,13 @@ pub fn finalize_manifest_dir_with_tag(
         }
         None => None,
     };
+    // Preserve `prev.chunks` order: profile-guided placeholder stubs in `main.wasm` bake each
+    // chunk's 0-based manifest position as an `i32` index.
     let mut chunks_loaded = Vec::with_capacity(prev.chunks.len());
     for (c, (bytes, hash)) in prev.chunks.iter().zip(loaded_iter) {
         let new_file = format_chunk_filename(&c.name, &hash, chunk_tag);
         chunks_loaded.push((c.clone(), bytes, hash, new_file));
     }
-    rune_core::sort::small_sort_unstable_by(&mut chunks_loaded, |a, b| a.0.name < b.0.name);
 
     // 3. Compute unified post-opt 16-hex-char `build_id`.
     let mut hash_entries: Vec<(&str, &str)> = Vec::new();
