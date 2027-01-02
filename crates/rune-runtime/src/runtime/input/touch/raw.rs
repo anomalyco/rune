@@ -360,9 +360,9 @@ impl RuntimeCore {
         if phase != TouchPhase::Cancelled { self.sync_primary_pointer(pointer); }
         let start = self.frame.queue.len();
         let mut dispatch = |rt: &mut Self| match phase {
-            TouchPhase::Started => rt.observe_pointer_down(x, y, true, Some(id), |rt| rt.touch_down(app, id, x, y, time)),
+            TouchPhase::Started => rt.observe_pointer_down(x, y, None, Some(id), |rt| rt.touch_down(app, id, x, y, time)),
             TouchPhase::Moved => rt.observe_pointer_touch_move(x, y, |rt| rt.touch_move(app, id, x, y, time)),
-            TouchPhase::Ended | TouchPhase::Cancelled => rt.observe_pointer_up(x, y, true, Some(id), phase == TouchPhase::Cancelled, |rt| rt.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled)),
+            TouchPhase::Ended | TouchPhase::Cancelled => rt.observe_pointer_up(x, y, None, Some(id), phase == TouchPhase::Cancelled, |rt| rt.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled)),
         };
         if let Some(telemetry) = telemetry { self.with_pointer_telemetry(telemetry, dispatch); } else { dispatch(self); }
         let spawned = self.frame.queue.split_off(start);
