@@ -1,0 +1,1 @@
+- `PopupHost::open_shared`: focused non-grabbing shared popups now receive `El::on_key_up`, `El::key_layer_up`, and `El::space_activates_on_release` key releases forwarded from their owning window even when nothing in the window itself listens for key releases (#14089).

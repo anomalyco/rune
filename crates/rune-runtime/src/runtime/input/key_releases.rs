@@ -294,13 +294,15 @@ impl RuntimeCore {
         true
     }
 
-    /// Some element or app capture hook hears key releases, so a host maps them to logical keys.
+    /// Some element, app capture hook, or focused shared popup may hear key releases, so a host
+    /// maps them to logical keys.
     #[doc(hidden)] pub fn wants_key_up(&self) -> bool {
         self.tree.has_key_up
             || self.kbd.has_on_key_up_capture
             || self.kbd.armed_space.is_held()
             || !self.frame.queue.is_empty()
             || self.commit.dirty
+            || self.shared_popup_owns_focus()
     }
 
     /// Records a key press for [`Self::route_key_up`]: whether it belongs to an open IME
