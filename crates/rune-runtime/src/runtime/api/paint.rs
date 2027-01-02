@@ -60,6 +60,7 @@ impl RuntimeCore {
         if self.paint.spatial.disabled != disabled {
             self.paint.spatial.disabled = disabled;
             self.paint.spatial.pure_scroll_stamp = None;
+            self.paint.repaint_pending = true;
             self.commit.dirty = true;
         }
     }

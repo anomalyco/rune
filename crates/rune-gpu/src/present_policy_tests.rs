@@ -2,11 +2,13 @@ use super::{
     ARM_VENDOR_ID, CPU_FIRST_ENV, DX12_CPU_GLYPH_FILL_ENV, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID,
     MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR,
     MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD, NVIDIA_VENDOR_ID, OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID,
-    defer_macos_intel_for, disables_compact_glyphs, dx12_disables_compact_glyphs,
+    defer_macos_intel_for, disables_compact_glyphs, disables_spatial_nodes,
+    dx12_disables_compact_glyphs,
     dx12_disables_sub4byte_t2t_copy, dx12_driver_version, dx12_handover_swapchain_kind,
     dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames, is_dx12_warp,
     is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
     is_low_fill_rate_intel_igpu, is_mobile_gpu, is_nvidia_kepler_device_id, is_nvidia_kepler_nvk,
+    is_nvidia_kepler_proprietary_vulkan,
     outline_gliding_for_adapter_with,
     parse_dx12_driver_version, parse_macos_intel_defer_override, parse_outline_glide_override,
     pick_preferred_macos_metal_index, should_prefer_cpu_for_macos_gpu,
@@ -683,6 +685,52 @@ fn nvidia_kepler_nvk_matches_only_kepler_on_mesa_nvk_vulkan() {
         assert!(!is_nvidia_kepler_device_id(device), "must not treat {device:#06x} ({name}) as Kepler");
         let newer = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, device, name, "NVK");
         assert!(!is_nvidia_kepler_nvk(&newer), "must not defer {name} ({device:#06x})");
+    }
+}
+
+#[test]
+fn disables_spatial_nodes_matches_only_proprietary_nvidia_kepler_vulkan() {
+    use crate::{Backend, DeviceType};
+
+    for (device, name) in [
+        (0x0FC0, "NVIDIA GK107"),
+        (0x0FC6, "NVIDIA GeForce GTX 650"),
+        (0x1004, "NVIDIA GeForce GTX 780"),
+        (0x1007, "NVIDIA GeForce GTX 780"),
+        (0x100A, "NVIDIA GeForce GTX 780 Ti"),
+        (0x1180, "NVIDIA GeForce GTX 680"),
+        (0x11C0, "NVIDIA GeForce GTX 660"),
+        (0x128B, "NVIDIA GeForce GT 710"),
+        (0x12BF, "NVIDIA GK208"),
+    ] {
+        let native = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, device, name, "Vulkan");
+        assert!(is_nvidia_kepler_proprietary_vulkan(&native), "expected proprietary Kepler for {name} ({device:#06x})");
+        assert!(disables_spatial_nodes(&native), "expected spatial nodes disabled for {name} ({device:#06x})");
+
+        let mut prop = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, device, name, "NVIDIA");
+        prop.driver_info = "470.256.02".into();
+        assert!(disables_spatial_nodes(&prop));
+    }
+
+    // Mesa NVK is excluded (handled separately by `is_nvidia_kepler_nvk`).
+    let nvk_name = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x1004, "NVIDIA GeForce GTX 780 (NVK GK110)", "Vulkan");
+    assert!(!is_nvidia_kepler_proprietary_vulkan(&nvk_name));
+    assert!(!disables_spatial_nodes(&nvk_name));
+    let nvk_driver = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x1004, "NVIDIA GeForce GTX 780", "NVK");
+    assert!(!disables_spatial_nodes(&nvk_driver));
+
+    // Non-Vulkan backends, non-NVIDIA vendors, Fermi neighbors, and Maxwell+ stay enabled.
+    for backend in [Backend::Dx12, Backend::Gl, Backend::Metal, Backend::BrowserWebGpu, Backend::Noop] {
+        let other = adapter(backend, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x1004, "NVIDIA GeForce GTX 780", "NVIDIA");
+        assert!(!disables_spatial_nodes(&other), "must not match backend {backend:?}");
+    }
+    for vendor in [INTEL_VENDOR_ID, 0x1002, 0x10005] {
+        let other = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, vendor, 0x1004, "GPU", "Vulkan");
+        assert!(!disables_spatial_nodes(&other), "must not match vendor {vendor:#06x}");
+    }
+    for device in [0x0FBF, 0x1040, 0x117F, 0x1200, 0x127F, 0x12C0, 0x1380, 0x13C0, 0x1B06, 0x2684] {
+        let other = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, device, "NVIDIA GPU", "Vulkan");
+        assert!(!disables_spatial_nodes(&other), "must not match device {device:#06x}");
     }
 }
 

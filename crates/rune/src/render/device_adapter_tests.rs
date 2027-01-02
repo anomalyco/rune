@@ -118,6 +118,63 @@ fn cx_gpu_adapter_info_is_none_on_headless_cpu_runtime_and_invalidates_on_transi
 }
 
 #[test]
+fn attaching_proprietary_kepler_vulkan_disables_spatial_nodes_and_repaints_flat() {
+    use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
+    use rune_host::overlay::surface::apply_attached_gpu_renderer;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("grid")
+            .size(200.0, 160.0)
+            .scroll(ScrollSpec::default())
+            .children((0..8).map(|_| {
+                el()
+                    .size(140.0, 128.0)
+                    .shrink_by(0.0)
+                    .radius(6.0)
+                    .clip_rounded(6.0)
+                    .fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 })
+            }))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.spatial_nodes_enabled());
+    assert!(!rt.spatial_nodes().is_empty(), "expected active spatial scroll scope before handover");
+    assert!(rt.instances().iter().any(|inst| inst.spatial_id() != 0));
+
+    // Newer NVIDIA Vulkan GPUs keep spatial nodes enabled.
+    let rtx = rune_gpu::AdapterInfo {
+        name: "NVIDIA GeForce RTX 4090".into(),
+        vendor: rune_gpu::present_policy::NVIDIA_VENDOR_ID,
+        device: 0x2684,
+        driver: "Vulkan".into(),
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::DiscreteGpu, rune_gpu::Backend::Vulkan)
+    };
+    apply_attached_gpu_renderer(rt.core_mut(), &rtx);
+    assert!(rt.spatial_nodes_enabled());
+
+    // Proprietary NVIDIA Kepler Vulkan (e.g. GTX 780 on 470.xx) disables spatial nodes and forces
+    // a flat repaint even when the view tree itself is unchanged.
+    let gtx780 = rune_gpu::AdapterInfo {
+        name: "NVIDIA GeForce GTX 780".into(),
+        vendor: rune_gpu::present_policy::NVIDIA_VENDOR_ID,
+        device: 0x1004,
+        driver: "Vulkan".into(),
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::DiscreteGpu, rune_gpu::Backend::Vulkan)
+    };
+    apply_attached_gpu_renderer(rt.core_mut(), &gtx780);
+    assert!(!rt.spatial_nodes_enabled());
+    rt.frame(0.0);
+    assert!(rt.spatial_nodes().is_empty(), "spatial node table must clear after disabling");
+    assert!(rt.draw_chunks().is_empty(), "draw chunks must clear after disabling");
+    assert!(
+        rt.instances().iter().all(|inst| inst.spatial_id() == 0),
+        "all instances must repaint flat with spatial_id == 0",
+    );
+}
+
+#[test]
 fn window_handle_and_app_handle_gpu_adapter_info_track_attach_release_and_close() {
     let app = crate::App::new(crate::AppSpec::new("adapter", (64.0, 48.0), || (), |_, _| crate::el()));
     let app_handle = app.handle();
