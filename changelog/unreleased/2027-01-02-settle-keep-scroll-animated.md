@@ -1,0 +1,1 @@
+- Preserve keep-scroll when `Tx::animated()` follows `Tx::settle_keep_scroll()` in the same commit, so scrolled-up `stick_bottom` viewports are no longer re-pinned to the bottom while still landing running tracks.

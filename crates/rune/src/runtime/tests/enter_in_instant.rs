@@ -352,6 +352,26 @@ fn settle_keep_scroll_lands_enter_in_instant_and_preserves_scrolled_up_virtual_a
     while rt.frame(1.0 / 120.0) {}
     let y_settled = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r-0-20")).unwrap().rect[1];
     assert!((y_settled - y_before).abs() <= 0.5, "held row stayed within <= 0.5 px after fill: {y_before} -> {y_settled}");
+
+    // 3. `tx.settle_keep_scroll()` followed by `tx.animated()` must not re-pin the scrolled-up
+    // `stick_bottom` viewport to the bottom.
+    rt.update(|s, tx| {
+        s.open_thought = false;
+        tx.settle_keep_scroll();
+        tx.animated();
+    });
+    for _ in 0..16 {
+        if !rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    let y_anim = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("r-0-20"))
+        .expect("r-0-20 must stay mounted instead of jumping to the bottom")
+        .rect[1];
+    assert!((y_anim - y_before).abs() <= 0.5, "settle_keep_scroll + animated kept scrolled-up anchor: {y_before} -> {y_anim}");
 }
 
 #[test]
