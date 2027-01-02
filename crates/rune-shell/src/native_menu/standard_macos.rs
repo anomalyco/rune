@@ -563,7 +563,7 @@ unsafe fn commit_composition(view: &NSView) {
 fn key_down(event: &NSEvent) -> KeyDown {
     let flags = event.modifier_flags();
     KeyDown {
-        chars: event.characters_ignoring_modifiers().map(|s| s.to_string()).unwrap_or_default(),
+        chars: super::repeat_macos::command_aware_characters(event).unwrap_or_default(),
         cmd: flags.contains(NSEventModifierFlags::Command),
         shift: flags.contains(NSEventModifierFlags::Shift),
         alt: flags.contains(NSEventModifierFlags::Option),

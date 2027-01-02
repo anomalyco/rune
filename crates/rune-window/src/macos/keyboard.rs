@@ -112,14 +112,21 @@ pub(crate) fn event_mods(event: &NSEvent) -> Modifiers {
     modifiers_from_flags(event.modifier_flags())
 }
 
-/// Translates `scancode` with zero modifiers using Carbon's active `UCKeyboardLayout`.
-pub(crate) fn get_modifierless_char(scancode: u16) -> Key {
-    let mut string = [0u16; 16];
+/// Carbon `cmdKey >> 8` modifier state for `UCKeyTranslate`.
+const UC_CMD_KEY_STATE: u32 = 1 << 0;
+/// Carbon `shiftKey >> 8` modifier state for `UCKeyTranslate`.
+const UC_SHIFT_KEY_STATE: u32 = 1 << 1;
+
+#[inline]
+fn is_printable_layout_text(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(char::is_control)
+}
+
+/// Borrows the active Carbon `UCKeyboardLayout` and hardware keyboard type for one call.
+fn with_current_keyboard_layout<R>(f: impl FnOnce(*const ffi::UCKeyboardLayout, u8) -> R) -> Option<R> {
     // SAFETY: `TISCopyCurrentKeyboardLayoutInputSource` returns a `+1` CoreFoundation object or null.
     let raw_source = unsafe { ffi::TISCopyCurrentKeyboardLayoutInputSource() };
-    let Some(input_source) = NonNull::new(raw_source) else {
-        return Key::Unidentified(NativeKey::MacOS(scancode));
-    };
+    let input_source = NonNull::new(raw_source)?;
     // SAFETY: Taking ownership of the `+1` CoreFoundation object returned above.
     let _input_source_guard: Option<CfRef<CFType>> =
         unsafe { CfRef::from_create_rule(input_source.as_ptr().cast_const().cast::<CFType>()) };
@@ -128,19 +135,32 @@ pub(crate) fn get_modifierless_char(scancode: u16) -> Key {
         ffi::TISGetInputSourceProperty(input_source.as_ptr(), ffi::kTISPropertyUnicodeKeyLayoutData)
     };
     if layout_data.is_null() {
-        return Key::Unidentified(NativeKey::MacOS(scancode));
+        return None;
     }
     // SAFETY: `layout_data` is a `CFData` owned by `input_source`, kept alive by `_input_source_guard`.
     let layout = unsafe { CFDataGetBytePtr(layout_data.cast::<CFData>().cast_const()) }
         .cast::<ffi::UCKeyboardLayout>();
     if layout.is_null() {
-        return Key::Unidentified(NativeKey::MacOS(scancode));
+        return None;
     }
     let keyboard_type = run_on_main(|_mtm| {
         // SAFETY: `LMGetKbdType` is safe on the main thread.
         unsafe { ffi::LMGetKbdType() }
     });
+    Some(f(layout, keyboard_type))
+}
 
+/// Translates `scancode` against `layout` with Carbon `modifier_key_state` (`modifiers >> 8`).
+///
+/// # Safety
+/// `layout` must point to valid, live `UCKeyboardLayout` bytes for the duration of the call.
+unsafe fn translate_with_layout(
+    layout: *const ffi::UCKeyboardLayout,
+    scancode: u16,
+    modifier_key_state: u32,
+    keyboard_type: u8,
+) -> Option<SmolStr> {
+    let mut string = [0u16; 16];
     let mut result_len: ffi::UniCharCount = 0;
     let mut dead_keys: u32 = 0;
     // SAFETY: `layout` points to valid `UCKeyboardLayout` bytes; output slice has length `string.len()`.
@@ -149,7 +169,7 @@ pub(crate) fn get_modifierless_char(scancode: u16) -> Key {
             layout,
             scancode,
             ffi::K_UC_KEY_ACTION_DISPLAY,
-            0,
+            modifier_key_state,
             u32::from(keyboard_type),
             ffi::K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK,
             &raw mut dead_keys,
@@ -159,10 +179,101 @@ pub(crate) fn get_modifierless_char(scancode: u16) -> Key {
         )
     };
     if status != 0 || result_len == 0 {
-        return Key::Unidentified(NativeKey::MacOS(scancode));
+        return None;
     }
     let len = (result_len as usize).min(string.len());
-    Key::Character(SmolStr::new(String::from_utf16_lossy(&string[..len])))
+    Some(SmolStr::new(String::from_utf16_lossy(&string[..len])))
+}
+
+/// Resolves `(logical, base)` when a layout switches a key's character under `⌘` (such as
+/// "Dvorak - QWERTY ⌘", Cyrillic, Hebrew, Arabic, Greek, Thai, or Pinyin punctuation).
+///
+/// Returns `None` when the `⌘` table matches the unmodified table (US, ABC, plain Dvorak,
+/// Colemak, German, French, etc.) or produces no printable text. Keeping those layouts on
+/// `charactersIgnoringModifiers` preserves shifted punctuation (such as `⌘⇧=` -> `"+"` on US
+/// and `⌘⇧7` -> `"/"` on German, where `UCKeyTranslate`'s `cmdKey | shiftKey` table omits Shift)
+/// as well as synthesized `NSEvent` characters.
+pub(super) fn resolve_command_layer(
+    base: Option<&str>,
+    cmd: Option<&str>,
+    cmd_shift: Option<&str>,
+    has_shift: bool,
+) -> Option<(SmolStr, SmolStr)> {
+    let cmd = cmd.filter(|s| is_printable_layout_text(s))?;
+    if base == Some(cmd) {
+        return None;
+    }
+    let logical = if has_shift {
+        if let Some(shifted) = cmd_shift.filter(|s| is_printable_layout_text(s) && *s != cmd) {
+            SmolStr::new(shifted)
+        } else if cmd.len() == 1 && cmd.as_bytes()[0].is_ascii_lowercase() {
+            // "Dvorak - QWERTY ⌘" keeps letters lowercase in its `cmdKey | shiftKey` table;
+            // uppercase single ASCII letters to match `charactersIgnoringModifiers` on US.
+            SmolStr::new(cmd.to_ascii_uppercase())
+        } else {
+            SmolStr::new(cmd)
+        }
+    } else {
+        SmolStr::new(cmd)
+    };
+    Some((logical, SmolStr::new(cmd)))
+}
+
+/// Translates `scancode`'s unmodified key and optional `⌘`-layer `(logical, base)` override.
+///
+/// # Safety
+/// `layout` must point to valid, live `UCKeyboardLayout` bytes for the duration of the call.
+pub(super) unsafe fn translate_command_layer(
+    layout: *const ffi::UCKeyboardLayout,
+    scancode: u16,
+    keyboard_type: u8,
+    has_shift: bool,
+) -> (Key, Option<(SmolStr, SmolStr)>) {
+    // SAFETY: caller guarantees `layout` is valid, live `UCKeyboardLayout` data.
+    let base = unsafe { translate_with_layout(layout, scancode, 0, keyboard_type) };
+    // SAFETY: caller guarantees `layout` is valid, live `UCKeyboardLayout` data.
+    let cmd = unsafe { translate_with_layout(layout, scancode, UC_CMD_KEY_STATE, keyboard_type) };
+    let cmd_shift = if has_shift
+        && cmd.as_deref().is_some_and(|c| is_printable_layout_text(c) && base.as_deref() != Some(c))
+    {
+        // SAFETY: caller guarantees `layout` is valid, live `UCKeyboardLayout` data.
+        unsafe {
+            translate_with_layout(
+                layout,
+                scancode,
+                UC_CMD_KEY_STATE | UC_SHIFT_KEY_STATE,
+                keyboard_type,
+            )
+        }
+    } else {
+        None
+    };
+    let override_pair =
+        resolve_command_layer(base.as_deref(), cmd.as_deref(), cmd_shift.as_deref(), has_shift);
+    let base_key =
+        base.map_or_else(|| Key::Unidentified(NativeKey::MacOS(scancode)), Key::Character);
+    (base_key, override_pair)
+}
+
+/// Translates `scancode` with zero modifiers using Carbon's active `UCKeyboardLayout`.
+pub(crate) fn get_modifierless_char(scancode: u16) -> Key {
+    with_current_keyboard_layout(|layout, keyboard_type| {
+        // SAFETY: `layout` is live `UCKeyboardLayout` data for the duration of this closure.
+        unsafe { translate_with_layout(layout, scancode, 0, keyboard_type) }
+    })
+    .flatten()
+    .map_or_else(|| Key::Unidentified(NativeKey::MacOS(scancode)), Key::Character)
+}
+
+/// Returns `scancode`'s `⌘`-layer character when the active layout switches it under `⌘`.
+pub(super) fn command_layer_char(scancode: u16) -> Option<SmolStr> {
+    with_current_keyboard_layout(|layout, keyboard_type| {
+        // SAFETY: `layout` is live `UCKeyboardLayout` data for the duration of this closure.
+        unsafe { translate_command_layer(layout, scancode, keyboard_type, false) }
+            .1
+            .map(|(_, base)| base)
+    })
+    .flatten()
 }
 
 fn get_logical_key_char(ns_event: &NSEvent, modifierless_chars: &str) -> Key {
@@ -194,19 +305,35 @@ pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bo
 
     let key_from_code = code_to_key(physical_key, scancode);
     let (logical_key, key_without_modifiers) = if matches!(key_from_code, Key::Unidentified(_)) {
-        let key_without_modifiers = get_modifierless_char(scancode);
         let modifiers = ns_event.modifier_flags();
         let has_ctrl = modifiers.contains(NSEventModifierFlags::Control);
         let has_cmd = modifiers.contains(NSEventModifierFlags::Command);
-
-        let logical_key = match text_with_all_modifiers.as_ref() {
-            Some(text) if !has_ctrl && !has_cmd => Key::Character(text.clone()),
-            _ => match key_without_modifiers.as_ref() {
-                Key::Character(ch) => get_logical_key_char(ns_event, ch),
-                _ => key_without_modifiers.clone(),
-            },
+        let has_shift = modifiers.contains(NSEventModifierFlags::Shift);
+        let (base_key, cmd_layer) = if has_cmd {
+            with_current_keyboard_layout(|layout, keyboard_type| {
+                // SAFETY: `layout` is live `UCKeyboardLayout` data for the duration of this closure.
+                unsafe { translate_command_layer(layout, scancode, keyboard_type, has_shift) }
+            })
+            .unwrap_or((Key::Unidentified(NativeKey::MacOS(scancode)), None))
+        } else {
+            (get_modifierless_char(scancode), None)
         };
-        (logical_key, key_without_modifiers)
+
+        if let Some((logical, cmd_base)) = cmd_layer {
+            // Report the ⌘-layer character for both `logical_key` and `key_without_modifiers` so
+            // shortcut matching neither follows nor double-matches the unmodified layer (for
+            // example, ⌘W also matching ⌘, on "Dvorak - QWERTY ⌘").
+            (Key::Character(logical), Key::Character(cmd_base))
+        } else {
+            let logical_key = match text_with_all_modifiers.as_ref() {
+                Some(text) if !has_ctrl && !has_cmd => Key::Character(text.clone()),
+                _ => match base_key.as_ref() {
+                    Key::Character(ch) => get_logical_key_char(ns_event, ch),
+                    _ => base_key.clone(),
+                },
+            };
+            (logical_key, base_key)
+        }
     } else {
         (key_from_code.clone(), key_from_code)
     };

@@ -213,3 +213,235 @@ fn appkit_swallowed_ctrl_key_down_matches_tab_and_escape_only() {
     assert!(!is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, shift, 0x30, Some("\u{19}")));
     assert!(!is_appkit_swallowed_ctrl_key_down(NSEventType::KeyUp, ctrl, 0x30, Some("\t")));
 }
+
+#[test]
+fn resolve_command_layer_switches_only_when_command_table_differs() {
+    use super::resolve_command_layer;
+    use crate::keyboard::SmolStr;
+
+    let pair = |logical: &str, base: &str| Some((SmolStr::new(logical), SmolStr::new(base)));
+
+    // Layouts whose ⌘ table matches the unmodified table stay on `charactersIgnoringModifiers`
+    // (preserving US ⌘⇧= -> "+", German ⌘⇧7 -> "/", plain Dvorak, and AZERTY).
+    assert_eq!(resolve_command_layer(Some("w"), Some("w"), Some("w"), false), None);
+    assert_eq!(resolve_command_layer(Some("="), Some("="), Some("="), true), None);
+    assert_eq!(resolve_command_layer(Some("7"), Some("7"), Some("7"), true), None);
+    assert_eq!(resolve_command_layer(Some(","), Some(","), Some(","), false), None);
+    assert_eq!(resolve_command_layer(Some("&"), Some("&"), Some("1"), true), None);
+
+    // "Dvorak - QWERTY ⌘": letters and punctuation switch to the QWERTY ⌘ layer for both
+    // `logical_key` and `key_without_modifiers` so ⌘W does not also match ⌘,.
+    assert_eq!(resolve_command_layer(Some(","), Some("w"), None, false), pair("w", "w"));
+    assert_eq!(resolve_command_layer(Some("w"), Some(","), None, false), pair(",", ","));
+    assert_eq!(resolve_command_layer(Some("y"), Some("t"), Some("t"), true), pair("T", "t"));
+    assert_eq!(resolve_command_layer(Some("]"), Some("="), Some("+"), true), pair("+", "="));
+    assert_eq!(resolve_command_layer(Some("/"), Some("["), Some("{"), true), pair("{", "["));
+    assert_eq!(resolve_command_layer(Some("w"), Some(","), Some("<"), true), pair("<", ","));
+
+    // Non-Latin layouts (Cyrillic, Hebrew, Greek, Pinyin punctuation) switch to their ⌘ layer.
+    assert_eq!(resolve_command_layer(Some("й"), Some("q"), Some("Q"), true), pair("Q", "q"));
+    assert_eq!(resolve_command_layer(Some("/"), Some("q"), None, false), pair("q", "q"));
+    assert_eq!(resolve_command_layer(Some(";"), Some("q"), None, false), pair("q", "q"));
+    assert_eq!(resolve_command_layer(Some("【"), Some("["), Some("{"), true), pair("{", "["));
+
+    // Missing, empty, or control-character ⌘ translations never override the key.
+    assert_eq!(resolve_command_layer(Some("ё"), None, None, false), None);
+    assert_eq!(resolve_command_layer(Some("ё"), Some(""), None, false), None);
+    assert_eq!(resolve_command_layer(None, Some("\u{10}"), None, false), None);
+    assert_eq!(resolve_command_layer(Some("a"), Some("\u{01}"), None, false), None);
+    // A control-character `cmdKey | shiftKey` entry falls back to the printable ⌘ entry.
+    assert_eq!(resolve_command_layer(Some("y"), Some("t"), Some("\u{14}"), true), pair("T", "t"));
+    assert_eq!(resolve_command_layer(Some("]"), Some("="), Some("\u{1d}"), true), pair("=", "="));
+    // A printable ⌘ entry with no unmodified translation still resolves.
+    assert_eq!(resolve_command_layer(None, Some("q"), None, false), pair("q", "q"));
+}
+
+const KB_LAYOUT_CHILD_ENV: &str = "RUNE_WINDOW_KB_LAYOUT_MAIN_CHILD";
+
+extern "C" fn run_kb_layout_child() {
+    if rune_core::env::var_os(KB_LAYOUT_CHILD_ENV).is_none() {
+        return;
+    }
+    let Some(mtm) = super::super::MainThreadMarker::new() else {
+        return;
+    };
+    let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rune_objc::autoreleasepool(|| translate_command_layer_on_main(mtm));
+    }))
+    .is_ok();
+    std::process::exit(if passed { 0 } else { 1 });
+}
+
+#[allow(unsafe_code)]
+#[used]
+// SAFETY: Mach-O `__DATA,__mod_init_func` holds C-ABI function pointers invoked by dyld on the
+// main thread before `main` (matching `fullscreen_tests.rs`).
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static RUN_KB_LAYOUT_CHILD: extern "C" fn() = run_kb_layout_child;
+
+#[test]
+fn translate_command_layer_matches_installed_macos_layouts() {
+    if let Some(mtm) = super::super::MainThreadMarker::new() {
+        rune_objc::autoreleasepool(|| translate_command_layer_on_main(mtm));
+        return;
+    }
+    assert!(
+        rune_core::env::var_os(KB_LAYOUT_CHILD_ENV).is_none(),
+        "keyboard layout test re-run did not execute on the main thread",
+    );
+    let name = std::thread::current()
+        .name()
+        .map(str::to_owned)
+        .expect("test thread must be named");
+    let exe = std::env::current_exe().expect("current test binary path");
+    let status = std::process::Command::new(exe)
+        .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+        .env(KB_LAYOUT_CHILD_ENV, "1")
+        .status()
+        .expect("spawn main-thread keyboard layout test child");
+    assert!(status.success(), "main-thread keyboard layout test failed ({status})");
+}
+
+#[allow(unsafe_code)]
+fn translate_command_layer_on_main(_mtm: super::super::MainThreadMarker) {
+    use std::ffi::{CString, c_char, c_void};
+    use std::ptr;
+
+    use super::super::ffi;
+    use super::translate_command_layer;
+    use crate::keyboard::SmolStr;
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn TISCreateInputSourceList(filter: *const c_void, all: u8) -> *const c_void;
+        static kTISPropertyInputSourceID: *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            s: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFDictionaryCreate(
+            alloc: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            count: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+        fn CFRelease(value: *const c_void);
+    }
+
+    fn with_layout(id: &str, f: impl FnOnce(*const ffi::UCKeyboardLayout, u8)) -> bool {
+        let c_id = CString::new(id).expect("valid layout id");
+        // SAFETY: verified on the main thread above; every created CF object is released once,
+        // and `list` stays alive while `f` reads the layout's `CFData` bytes.
+        unsafe {
+            let value = CFStringCreateWithCString(ptr::null(), c_id.as_ptr(), 0x0800_0100);
+            let key = kTISPropertyInputSourceID;
+            let filter = CFDictionaryCreate(
+                ptr::null(),
+                &raw const key,
+                &raw const value,
+                1,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            );
+            let list = TISCreateInputSourceList(filter, 1);
+            CFRelease(filter);
+            CFRelease(value);
+            if list.is_null() {
+                return false;
+            }
+            let found = CFArrayGetCount(list) > 0;
+            if found {
+                let src = CFArrayGetValueAtIndex(list, 0).cast_mut().cast::<ffi::TISInputSource>();
+                let data =
+                    ffi::TISGetInputSourceProperty(src, ffi::kTISPropertyUnicodeKeyLayoutData);
+                assert!(!data.is_null(), "{id} has no Unicode layout data");
+                let layout = CFDataGetBytePtr(data.cast_const()).cast::<ffi::UCKeyboardLayout>();
+                assert!(!layout.is_null(), "{id} has null layout bytes");
+                f(layout, ffi::LMGetKbdType());
+            }
+            CFRelease(list);
+            found
+        }
+    }
+
+    let pair = |logical: &str, base: &str| Some((SmolStr::new(logical), SmolStr::new(base)));
+    let check = |layout, kbd, code, shift| {
+        // SAFETY: `layout` is a live `UCKeyboardLayout` borrowed from `with_layout`.
+        unsafe { translate_command_layer(layout, code, kbd, shift) }
+    };
+
+    // ANSI virtual key codes.
+    const K_F: u16 = 3;
+    const K_C: u16 = 8;
+    const K_V: u16 = 9;
+    const K_Q: u16 = 12;
+    const K_W: u16 = 13;
+    const K_T: u16 = 17;
+    const K_EQ: u16 = 24;
+    const K_7: u16 = 26;
+    const K_LBRACKET: u16 = 33;
+    const K_K: u16 = 40;
+    const K_COMMA: u16 = 43;
+
+    let checked_dq = with_layout("com.apple.keylayout.DVORAK-QWERTYCMD", |layout, kbd| {
+        assert_eq!(check(layout, kbd, K_W, false), (Key::Character(",".into()), pair("w", "w")));
+        assert_eq!(check(layout, kbd, K_COMMA, false), (Key::Character("w".into()), pair(",", ",")));
+        assert_eq!(check(layout, kbd, K_T, false), (Key::Character("y".into()), pair("t", "t")));
+        assert_eq!(check(layout, kbd, K_T, true), (Key::Character("y".into()), pair("T", "t")));
+        assert_eq!(check(layout, kbd, K_K, false), (Key::Character("t".into()), pair("k", "k")));
+        assert_eq!(check(layout, kbd, K_C, false), (Key::Character("j".into()), pair("c", "c")));
+        assert_eq!(check(layout, kbd, K_V, false), (Key::Character("k".into()), pair("v", "v")));
+        assert_eq!(check(layout, kbd, K_F, false), (Key::Character("u".into()), pair("f", "f")));
+        assert_eq!(check(layout, kbd, K_Q, false), (Key::Character("'".into()), pair("q", "q")));
+        assert_eq!(check(layout, kbd, K_EQ, true), (Key::Character("]".into()), pair("+", "=")));
+        assert_eq!(
+            check(layout, kbd, K_LBRACKET, true),
+            (Key::Character("/".into()), pair("{", "[")),
+        );
+    });
+    assert!(checked_dq, "com.apple.keylayout.DVORAK-QWERTYCMD should be installed on macOS");
+
+    for id in [
+        "com.apple.keylayout.US",
+        "com.apple.keylayout.Dvorak",
+        "com.apple.keylayout.German",
+        "com.apple.keylayout.French",
+    ] {
+        with_layout(id, |layout, kbd| {
+            for code in [K_Q, K_W, K_T, K_K, K_C, K_V, K_F, K_COMMA, K_EQ, K_7, K_LBRACKET] {
+                assert_eq!(check(layout, kbd, code, false).1, None, "{id} key {code}");
+                assert_eq!(check(layout, kbd, code, true).1, None, "{id} shift key {code}");
+            }
+        });
+    }
+
+    with_layout("com.apple.keylayout.Russian", |layout, kbd| {
+        assert_eq!(check(layout, kbd, K_V, false).1, pair("v", "v"));
+        assert_eq!(check(layout, kbd, K_Q, true).1, pair("Q", "q"));
+    });
+    with_layout("com.apple.keylayout.Hebrew", |layout, kbd| {
+        assert_eq!(check(layout, kbd, K_Q, false), (Key::Character("/".into()), pair("q", "q")));
+        assert_eq!(
+            check(layout, kbd, K_LBRACKET, false),
+            (Key::Character("]".into()), pair("[", "[")),
+        );
+    });
+    with_layout("com.apple.keylayout.Greek", |layout, kbd| {
+        assert_eq!(check(layout, kbd, K_Q, false), (Key::Character(";".into()), pair("q", "q")));
+    });
+    with_layout("com.apple.keylayout.PinyinKeyboard", |layout, kbd| {
+        assert_eq!(check(layout, kbd, K_LBRACKET, false).1, pair("[", "["));
+        assert_eq!(check(layout, kbd, K_LBRACKET, true).1, pair("{", "["));
+    });
+}

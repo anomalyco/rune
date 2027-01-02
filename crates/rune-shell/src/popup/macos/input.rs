@@ -395,7 +395,7 @@ fn handle_local_event(mailbox: &Rc<RefCell<MacPopupMailbox>>, event: &NSEvent) -
             let repeat = pressed && event.is_a_repeat().unwrap_or(false);
             let mac_mods = decode_mac_flags(event.modifier_flags());
             let chars = event.characters().map(|s| s.to_string_utf8());
-            let unmod = event.characters_ignoring_modifiers().map(|s| s.to_string_utf8());
+            let unmod = crate::native_menu::repeat_macos::command_aware_characters(event);
             if let Some(routed) = mb.key_focus.route_key(MacKeyInput {
                 key_code,
                 mods: mac_mods,
