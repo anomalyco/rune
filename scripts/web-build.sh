@@ -1396,7 +1396,10 @@ validate_dual_gpu_features() {
 # panicked or torn-down instance in place can drop the old module's references (`wasm`,
 # `wasmInstance`, `wasmModule`, and cached linear-memory typed-array views) via `releaseInstance()`
 # and turn `FinalizationRegistry` callbacks (`CLOSURE_DTORS` and wrapper finalizers) into no-ops
-# once `wasm` is cleared.
+# once `wasm` is cleared. On `--split` builds, also wires `globalThis.__runeSplitBindMain(wasm, module)`
+# inside `__wbg_finalize_init` before `wasm.__wbindgen_start()` so profile-split cold functions
+# reached during `start` can load their chunks synchronously instead of trapping on an empty
+# loader slot.
 patch_wasm_bindgen_release() {
     local js_path=$1 dts_path=$2 bg_dts_path=${3:-} pre_split_wasm=${4:-} main_split_wasm=${5:-}
     [[ -f $js_path ]] || return 0
@@ -1677,6 +1680,201 @@ def discover_release_bindings(code: str) -> list[str]:
     return declared
 
 
+FINALIZE_INIT_RE = re.compile(
+    r"\bfunction\s+__wbg_finalize_init\s*\(([^)]*)\)\s*\{"
+)
+
+
+def strip_js_comments_and_strings(line: str, in_block_comment: bool):
+    out = []
+    delta = 0
+    quote = None
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                in_block_comment = False
+                out.append("  ")
+                i += 2
+                continue
+            out.append(" ")
+        elif quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            out.append(" ")
+        else:
+            if ch == "/" and i + 1 < n and line[i + 1] == "/":
+                break
+            if ch == "/" and i + 1 < n and line[i + 1] == "*":
+                in_block_comment = True
+                out.append("  ")
+                i += 2
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+                out.append(" ")
+            else:
+                if ch == "{":
+                    delta += 1
+                elif ch == "}":
+                    delta -= 1
+                out.append(ch)
+        i += 1
+    return "".join(out), delta, in_block_comment
+
+
+def find_matching_brace(code: str, open_idx: int) -> int:
+    depth = 1
+    i = open_idx + 1
+    n = len(code)
+    quote = None
+    escaped = False
+    in_line_comment = False
+    in_block_comment = False
+    while i < n and depth > 0:
+        ch = code[i]
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+        elif in_block_comment:
+            if ch == "*" and i + 1 < n and code[i + 1] == "/":
+                in_block_comment = False
+                i += 2
+                continue
+        elif quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch == "/" and i + 1 < n and code[i + 1] == "/":
+                in_line_comment = True
+                i += 2
+                continue
+            if ch == "/" and i + 1 < n and code[i + 1] == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+        i += 1
+    return i - 1 if depth == 0 else -1
+
+
+def build_split_bind_hook(wasm_var: str, mod_arg: str, indent: str, inline: bool) -> str:
+    resolve_expr = (
+        "(typeof globalThis.window === 'object' && globalThis.window !== null "
+        "&& typeof globalThis.window.__runeSplitBindMain === 'function' "
+        "? globalThis.window.__runeSplitBindMain : undefined) "
+        "?? globalThis.__runeSplitBindMain"
+    )
+    if inline:
+        return (
+            "{ const __runeBindMain = typeof globalThis !== 'undefined' "
+            f"? ({resolve_expr}) : undefined; "
+            f"if (typeof __runeBindMain === 'function') __runeBindMain({wasm_var}, {mod_arg}); }} "
+        )
+    return (
+        f"{indent}if (typeof globalThis !== 'undefined') {{\n"
+        f"{indent}    const __runeBindMain = {resolve_expr};\n"
+        f"{indent}    if (typeof __runeBindMain === 'function') __runeBindMain({wasm_var}, {mod_arg});\n"
+        f"{indent}}}\n"
+    )
+
+
+def inject_split_bind_before_start(code: str) -> str:
+    if "__runeSplitBindMain" in code:
+        return code
+
+    m = FINALIZE_INIT_RE.search(code)
+    if m is not None:
+        open_idx = m.end() - 1
+        close_idx = find_matching_brace(code, open_idx)
+        if close_idx != -1:
+            params = []
+            for item in split_top_level_commas(m.group(1)):
+                ident = re.match(r"^\s*([A-Za-z_$][\w$]*)", item)
+                if ident:
+                    params.append(ident.group(1))
+            inst_param = params[0] if len(params) >= 1 else "instance"
+            mod_arg = params[1] if len(params) >= 2 else "undefined"
+            body = code[open_idx + 1 : close_idx]
+            wasm_match = re.search(
+                r"\b([A-Za-z_$][\w$]*)\s*=\s*" + re.escape(inst_param) + r"\.exports\b",
+                body,
+            )
+            wasm_var = wasm_match.group(1) if wasm_match else "wasm"
+            start_re = re.compile(
+                r"\b" + re.escape(wasm_var) + r"(?:\?\.)?\.__wbindgen_start\s*(?:\?\.)?\("
+            )
+            return_re = re.compile(r"\breturn\s+" + re.escape(wasm_var) + r"\b")
+
+            lines = body.splitlines(keepends=True)
+            depth = 0
+            in_block = False
+            start_hit = None
+            return_hit = None
+            for idx, line in enumerate(lines):
+                clean, delta, in_block = strip_js_comments_and_strings(line, in_block)
+                if start_hit is None:
+                    sm = start_re.search(clean)
+                    if sm is not None:
+                        start_hit = (idx, sm.start(), clean)
+                if depth == 0 and return_hit is None:
+                    rm = return_re.search(clean)
+                    if rm is not None:
+                        return_hit = (idx, rm.start(), clean)
+                depth = max(0, depth + delta)
+
+            hit = start_hit if start_hit is not None else return_hit
+            if hit is not None:
+                target_idx, col, clean = hit
+                target_line = lines[target_idx]
+                clean_prefix = clean[:col]
+                last_sep = max(clean_prefix.rfind(";"), clean_prefix.rfind("{"))
+                if last_sep != -1:
+                    split_col = col if not clean_prefix[last_sep + 1 :].strip() else last_sep + 1
+                    inline_hook = build_split_bind_hook(wasm_var, mod_arg, "", inline=True)
+                    left = target_line[:split_col]
+                    right = target_line[split_col:]
+                    sep_space = " " if left and not left[-1].isspace() else ""
+                    lines[target_idx] = left + sep_space + inline_hook + right
+                else:
+                    indent = target_line[: len(target_line) - len(target_line.lstrip(" \t"))]
+                    lines.insert(
+                        target_idx,
+                        build_split_bind_hook(wasm_var, mod_arg, indent, inline=False),
+                    )
+                return code[: open_idx + 1] + "".join(lines) + code[close_idx:]
+
+    fallback_re = re.compile(r"(?m)^([ \t]*)(wasm(?:\?\.)?\.__wbindgen_start\s*(?:\?\.)?\()")
+    fm = fallback_re.search(code)
+    if fm is not None:
+        indent = fm.group(1)
+        hook = build_split_bind_hook(
+            "wasm",
+            "typeof wasmModule !== 'undefined' ? wasmModule : undefined",
+            indent,
+            inline=False,
+        )
+        return code[: fm.start()] + hook + code[fm.start() :]
+    return code
+
+
+orig_src = src
 if "export function releaseInstance(" not in src:
     src = guard_finalization_registries(src)
 
@@ -1696,6 +1894,11 @@ if "export function releaseInstance(" not in src:
     if src and not src.endswith("\n"):
         src += "\n"
     src += snippet
+
+if strip_split:
+    src = inject_split_bind_before_start(src)
+
+if src != orig_src:
     js_path.write_text(src, encoding="utf-8")
 
 bridge_names = set()

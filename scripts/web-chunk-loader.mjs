@@ -8,6 +8,7 @@ export const SPLIT_LOAD_SYNC_GLOBAL = '__runeSplitLoadSync';
 export const SPLIT_SYNC_LOADS_GLOBAL = '__runeSplitSyncLoads';
 export const SPLIT_PREFETCH_GLOBAL = '__runeSplitPrefetch';
 export const SPLIT_CHUNKS_GLOBAL = '__runeSplitChunks';
+export const SPLIT_BIND_MAIN_GLOBAL = '__runeSplitBindMain';
 export const LOADER_SLOT_EXPORT = '__rune_split_loader_slot';
 export const BUILD_ID_GLOBAL = '__runeBuildId';
 export const MAIN_IMPORT_MODULE = 'm';
@@ -27,6 +28,14 @@ const LOADER_BRIDGE_WASM = new Uint8Array([
     0x07, 0x05, 0x01, 0x01, 0x6C, 0x00, 0x01,
     0x0A, 0x0A, 0x01, 0x08, 0x00, 0x20, 0x00, 0x20, 0x01, 0x10, 0x00, 0x0B,
 ]);
+
+let loaderBridgeModule = null;
+function getLoaderBridgeModule() {
+    if (!loaderBridgeModule) {
+        loaderBridgeModule = new WebAssembly.Module(LOADER_BRIDGE_WASM);
+    }
+    return loaderBridgeModule;
+}
 
 const PROFILE_MAGIC = new Uint8Array([0x52, 0x50, 0x52, 0x4F, 0x46, 0x01, 0x00, 0x00]); // "RPROF\x01\x00\x00"
 
@@ -1008,6 +1017,9 @@ export function createSplitLoader(options = {}) {
     let mainBuildIdVerified = false;
     let mainWasmFetchPromise = null;
     let publishedBuildId = null;
+    let boundBridgeTable = null;
+    let boundBridgeSlot = -1;
+    let boundBridgeFunc = null;
     let destroyed = false;
     let resolveMainReady;
     const mainReady = new Promise((resolve) => {
@@ -1094,12 +1106,26 @@ export function createSplitLoader(options = {}) {
             && typeof WebAssembly?.Table === 'function'
             && mainExports.__indirect_function_table instanceof WebAssembly.Table
         ) {
+            const table = mainExports.__indirect_function_table;
             const slot = mainExports[LOADER_SLOT_EXPORT]() >>> 0;
-            const bridge = new WebAssembly.Instance(
-                new WebAssembly.Module(LOADER_BRIDGE_WASM),
-                { e: { l: (chunkIndex, tableSlot) => { loadSync(chunkIndex >>> 0, { slot: tableSlot >>> 0 }); } } },
-            );
-            mainExports.__indirect_function_table.set(slot, bridge.exports.l);
+            let alreadyWired = false;
+            if (table === boundBridgeTable && slot === boundBridgeSlot && boundBridgeFunc !== null) {
+                try {
+                    alreadyWired = table.get(slot) === boundBridgeFunc;
+                } catch {
+                    alreadyWired = false;
+                }
+            }
+            if (!alreadyWired) {
+                const bridge = new WebAssembly.Instance(
+                    getLoaderBridgeModule(),
+                    { e: { l: (chunkIndex, tableSlot) => { loadSync(chunkIndex >>> 0, { slot: tableSlot >>> 0 }); } } },
+                );
+                table.set(slot, bridge.exports.l);
+                boundBridgeTable = table;
+                boundBridgeSlot = slot;
+                boundBridgeFunc = bridge.exports.l;
+            }
         }
         maybePublishVerifiedBuildId();
         resolveMainReady(mainImportObj);
@@ -1926,6 +1952,19 @@ export function createSplitLoader(options = {}) {
     const syncLoadsFn = () => syncLoads();
     const prefetchFn = (chunkName, loadOptions) => prefetch(chunkName, loadOptions);
     const chunksFn = () => chunks();
+    const bindMainFn = (mainExports, mainModule) => {
+        if (destroyed) return null;
+        const bindOptions = (
+            mainModule
+            && (
+                typeof WebAssembly.Module?.customSections === 'function'
+                || mainModuleRef !== null
+            )
+        )
+            ? { mainModule }
+            : {};
+        return bindMain(mainExports, bindOptions);
+    };
     if (target) {
         try {
             const prev = target[SPLIT_LOAD_GLOBAL];
@@ -1941,6 +1980,7 @@ export function createSplitLoader(options = {}) {
             target[SPLIT_SYNC_LOADS_GLOBAL] = syncLoadsFn;
             target[SPLIT_PREFETCH_GLOBAL] = prefetchFn;
             target[SPLIT_CHUNKS_GLOBAL] = chunksFn;
+            target[SPLIT_BIND_MAIN_GLOBAL] = bindMainFn;
         } catch {
             // Ignore non-writable global objects.
         }
@@ -1975,6 +2015,9 @@ export function createSplitLoader(options = {}) {
                 if (target[SPLIT_CHUNKS_GLOBAL] === chunksFn) {
                     delete target[SPLIT_CHUNKS_GLOBAL];
                 }
+                if (target[SPLIT_BIND_MAIN_GLOBAL] === bindMainFn) {
+                    delete target[SPLIT_BIND_MAIN_GLOBAL];
+                }
                 if (isActive && publishedBuildId !== null && target[BUILD_ID_GLOBAL] === publishedBuildId) {
                     delete target[BUILD_ID_GLOBAL];
                 }
@@ -1985,6 +2028,9 @@ export function createSplitLoader(options = {}) {
         mainBytesRef = null;
         mainModuleRef = null;
         mainWasmFetchPromise = null;
+        boundBridgeTable = null;
+        boundBridgeSlot = -1;
+        boundBridgeFunc = null;
         publishedBuildIds.delete(fn);
         publishedBuildId = null;
     }

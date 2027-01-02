@@ -8,6 +8,7 @@ import {
     BUILD_ID_GLOBAL,
     MAIN_IMPORT_MODULE,
     SHARED_IMPORT_MODULE,
+    SPLIT_BIND_MAIN_GLOBAL,
     SPLIT_CHUNKS_GLOBAL,
     SPLIT_LOAD_GLOBAL,
     SPLIT_PREFETCH_GLOBAL,
@@ -2086,4 +2087,204 @@ test('loadSync records synchronous early-call loads, resolves slot function name
         loader.destroy();
     }
     assert.equal('__runeSplitSyncLoads' in fakeGlobal, false);
+});
+
+test('createSplitLoader exposes __runeSplitBindMain so bindMain runs before __wbindgen_start, reuses the table bridge, and cleans up on destroy (#14096)', async () => {
+    // Build a real Wasm main module with:
+    //   Table(0)[2] = placeholder stub: call_indirect Table(0)[3](0, 2); return call_indirect Table(0)[2]()
+    //   __rune_split_loader_slot() -> 3
+    //   __wbindgen_start() -> stores Table(0)[2]() into global 0
+    //   get_result() -> global 0
+    const mainWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        // Types: 0: () -> i32, 1: (i32, i32) -> (), 2: () -> ()
+        ...encodeSec(1, [
+            3,
+            0x60, 0, 1, 0x7f,
+            0x60, 2, 0x7f, 0x7f, 0,
+            0x60, 0, 0,
+        ]),
+        // Funcs: 0=stub (type 0), 1=__rune_split_loader_slot (type 0), 2=__wbindgen_start (type 2), 3=get_result (type 0)
+        ...encodeSec(3, [4, 0, 0, 2, 0]),
+        // Table(0): funcref min 4
+        ...encodeSec(4, [1, 0x70, 0x00, 4]),
+        // Memory: min 1 page
+        ...encodeSec(5, [1, 0x00, 1]),
+        // Global 0: mut i32 = 0
+        ...encodeSec(6, [1, 0x7f, 0x01, 0x41, 0x00, 0x0b]),
+        // Exports
+        ...encodeSec(7, [
+            5,
+            ...encodeStr('memory'), 0x02, 0,
+            ...encodeStr('__indirect_function_table'), 0x01, 0,
+            ...encodeStr('__rune_split_loader_slot'), 0x00, 1,
+            ...encodeStr('__wbindgen_start'), 0x00, 2,
+            ...encodeStr('get_result'), 0x00, 3,
+        ]),
+        // Active element segment: Table(0)[2] = func 0 (placeholder stub); slot 3 starts null.
+        ...encodeSec(9, [1, 0x00, 0x41, 2, 0x0b, 1, 0]),
+        // Code bodies
+        ...encodeSec(10, [
+            4,
+            // func 0 (stub): i32.const 0; i32.const 2; i32.const 3; call_indirect ty=1 tbl=0; i32.const 2; call_indirect ty=0 tbl=0; end
+            16, 0, 0x41, 0, 0x41, 2, 0x41, 3, 0x11, 1, 0, 0x41, 2, 0x11, 0, 0, 0x0b,
+            // func 1 (__rune_split_loader_slot): i32.const 3; end
+            4, 0, 0x41, 3, 0x0b,
+            // func 2 (__wbindgen_start): i32.const 2; call_indirect ty=0 tbl=0; global.set 0; end
+            9, 0, 0x41, 2, 0x11, 0, 0, 0x24, 0, 0x0b,
+            // func 3 (get_result): global.get 0; end
+            4, 0, 0x23, 0, 0x0b,
+        ]),
+        ...encodeCustom('rune_build_id', MAIN_BUILD_ID),
+    ]);
+    const nameSub = [1, 0, ...encodeStr('web_split::cold_start_fn')];
+    const coldWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [
+            1,
+            ...encodeStr(MAIN_IMPORT_MODULE), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 3,
+        ]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(9, [1, 0x00, 0x41, 2, 0x0b, 1, 0]),
+        ...encodeSec(10, [1, 4, 0, 0x41, 42, 0x0b]),
+        ...encodeSec(0, [...encodeStr('name'), 0x01, ...encodeU32(nameSub.length), ...nameSub]),
+    ]);
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm', hash: '0'.repeat(64), raw_bytes: mainWasm.length, brotli_bytes: null },
+        shared: null,
+        chunks: [{
+            name: 'cold-0',
+            file: 'cold-0.bbbbbbbbbbbb.wasm',
+            hash: 'b'.repeat(64),
+            sha256: sha256Hex(coldWasm),
+            raw_bytes: coldWasm.length,
+            brotli_bytes: null,
+            imports: ['main'],
+            split_points: [],
+        }],
+    };
+    const mainMod = new WebAssembly.Module(mainWasm);
+
+    // Without pre-start binding, __wbindgen_start traps on the empty loader slot with null function.
+    const unboundInst = new WebAssembly.Instance(mainMod);
+    assert.throws(() => unboundInst.exports.__wbindgen_start(), /null function/i);
+
+    const fakeGlobal = {};
+    const loader = createSplitLoader({
+        global: fakeGlobal,
+        manifest,
+        baseUrl: 'https://example.test/app',
+        syncFetch: (url) => (url.endsWith('cold-0.bbbbbbbbbbbb.wasm')
+            ? { ok: true, status: 200, bytes: coldWasm }
+            : { ok: false, status: 404, bytes: null }),
+    });
+    assert.equal(SPLIT_BIND_MAIN_GLOBAL, '__runeSplitBindMain');
+    assert.equal(typeof fakeGlobal[SPLIT_BIND_MAIN_GLOBAL], 'function');
+
+    try {
+        const inst = new WebAssembly.Instance(mainMod);
+        // Simulate patched __wbg_finalize_init binding main before __wbindgen_start.
+        fakeGlobal[SPLIT_BIND_MAIN_GLOBAL](inst.exports, mainMod);
+        inst.exports.__wbindgen_start();
+        assert.equal(inst.exports.get_result(), 42);
+        const records = loader.syncLoads();
+        assert.equal(records.length, 1);
+        assert.equal(records[0].chunk, 'cold-0');
+        assert.equal(records[0].slot, 2);
+        assert.equal(records[0].function, 'web_split::cold_start_fn');
+
+        // A follow-up explicit bindMain(exports, { mainModule }) reuses the already-installed bridge.
+        const wiredBridge = inst.exports.__indirect_function_table.get(3);
+        loader.bindMain(inst.exports, { mainModule: mainMod });
+        assert.strictEqual(inst.exports.__indirect_function_table.get(3), wiredBridge);
+    } finally {
+        const loader2 = createSplitLoader({ global: fakeGlobal, manifest });
+        const hook2 = fakeGlobal[SPLIT_BIND_MAIN_GLOBAL];
+        loader.destroy();
+        assert.strictEqual(fakeGlobal[SPLIT_BIND_MAIN_GLOBAL], hook2, 'destroying superseded loader must not remove active bindMain hook');
+        loader2.destroy();
+        assert.equal(SPLIT_BIND_MAIN_GLOBAL in fakeGlobal, false);
+    }
+
+    // Without WebAssembly.Module.customSections, __runeSplitBindMain preserves options.mainBuildId,
+    // options.mainBytes, and the fallback manifest.main.file fetch (never poisoning mainBuildIdKnown = null).
+    const origCustomSections = WebAssembly.Module.customSections;
+    Object.defineProperty(WebAssembly.Module, 'customSections', {
+        value: undefined,
+        configurable: true,
+        writable: true,
+    });
+    const noCsGlobal = {};
+    const noCsLoader = createSplitLoader({
+        global: noCsGlobal,
+        manifest,
+        mainBuildId: MAIN_BUILD_ID,
+        baseUrl: 'https://example.test/app',
+        syncFetch: (url) => (url.endsWith('cold-0.bbbbbbbbbbbb.wasm')
+            ? { ok: true, status: 200, bytes: coldWasm }
+            : { ok: false, status: 404, bytes: null }),
+    });
+    const bytesGlobal = {};
+    const bytesLoader = createSplitLoader({
+        global: bytesGlobal,
+        manifest,
+        mainBytes: mainWasm,
+        baseUrl: 'https://example.test/app',
+        fetch: async (url) => (url.endsWith('cold-0.bbbbbbbbbbbb.wasm')
+            ? { ok: true, status: 200, arrayBuffer: async () => coldWasm.slice().buffer }
+            : { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) }),
+        syncFetch: (url) => (url.endsWith('cold-0.bbbbbbbbbbbb.wasm')
+            ? { ok: true, status: 200, bytes: coldWasm }
+            : { ok: false, status: 404, bytes: null }),
+    });
+    const fallbackGlobal = {};
+    let fetchedMainCount = 0;
+    const fallbackLoader = createSplitLoader({
+        global: fallbackGlobal,
+        manifest,
+        baseUrl: 'https://example.test/app',
+        fetch: async (url) => {
+            if (url.endsWith('app_bg.wasm')) {
+                fetchedMainCount += 1;
+                return { ok: true, status: 200, arrayBuffer: async () => mainWasm.slice().buffer };
+            }
+            if (url.endsWith('cold-0.bbbbbbbbbbbb.wasm')) {
+                return { ok: true, status: 200, arrayBuffer: async () => coldWasm.slice().buffer };
+            }
+            return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+        },
+    });
+    try {
+        const inst = new WebAssembly.Instance(mainMod);
+        noCsGlobal[SPLIT_BIND_MAIN_GLOBAL](inst.exports, mainMod);
+        inst.exports.__wbindgen_start();
+        assert.equal(inst.exports.get_result(), 42);
+
+        // options.mainBytes: both sync start load and async load must verify rune_build_id from mainBytes.
+        const instBytes = new WebAssembly.Instance(mainMod);
+        bytesGlobal[SPLIT_BIND_MAIN_GLOBAL](instBytes.exports, mainMod);
+        instBytes.exports.__wbindgen_start();
+        assert.equal(instBytes.exports.get_result(), 42);
+        bytesLoader.reset();
+        const asyncRes = await bytesLoader.load('cold-0');
+        assert.equal(asyncRes.buildId, MAIN_BUILD_ID);
+
+        // No compileMain / mainBytes / mainBuildId: async load falls back to fetching manifest.main.file.
+        const instFallback = new WebAssembly.Instance(mainMod);
+        fallbackGlobal[SPLIT_BIND_MAIN_GLOBAL](instFallback.exports, mainMod);
+        const fallbackRes = await fallbackLoader.load('cold-0');
+        assert.equal(fallbackRes.buildId, MAIN_BUILD_ID);
+        assert.equal(fetchedMainCount, 1);
+    } finally {
+        noCsLoader.destroy();
+        bytesLoader.destroy();
+        fallbackLoader.destroy();
+        Object.defineProperty(WebAssembly.Module, 'customSections', {
+            value: origCustomSections,
+            configurable: true,
+            writable: true,
+        });
+    }
 });

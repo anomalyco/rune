@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants, gunzipSync } from 'node:zlib';
 
@@ -806,6 +806,264 @@ test('--sw generates a working precache service worker, registers it, and guards
         const jsHash2 = sha256_16(join(out2, 'app.js'));
         assert.equal((await env2.fetch(`${env2.scope}app.js?v=${jsHash2}`)).ok, true);
         assert.equal(await env2.fetch(`${env2.scope}app.js?v=ffffffffffffffff`), null);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('web-build --split patches __wbg_finalize_init to bind splitLoader before __wbindgen_start so cold start functions load synchronously (#14096)', async () => {
+    const ws = makeStubWorkspace();
+    const encodeU32 = (n) => {
+        const out = [];
+        let v = n >>> 0;
+        do {
+            let b = v & 0x7f;
+            v >>>= 7;
+            if (v) b |= 0x80;
+            out.push(b);
+        } while (v);
+        return out;
+    };
+    const encodeStr = (s) => {
+        const bytes = [...new TextEncoder().encode(s)];
+        return [...encodeU32(bytes.length), ...bytes];
+    };
+    const encodeSec = (id, payload) => [id, ...encodeU32(payload.length), ...payload];
+    const encodeCustom = (name, text) =>
+        encodeSec(0, [...encodeStr(name), ...new TextEncoder().encode(text)]);
+
+    const buildId = '0123456789abcdef';
+    const mainWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [
+            3,
+            0x60, 0, 1, 0x7f,
+            0x60, 2, 0x7f, 0x7f, 0,
+            0x60, 0, 0,
+        ]),
+        ...encodeSec(3, [4, 0, 0, 2, 0]),
+        ...encodeSec(4, [1, 0x70, 0x00, 4]),
+        ...encodeSec(5, [1, 0x00, 1]),
+        ...encodeSec(6, [1, 0x7f, 0x01, 0x41, 0x00, 0x0b]),
+        ...encodeSec(7, [
+            5,
+            ...encodeStr('memory'), 0x02, 0,
+            ...encodeStr('__indirect_function_table'), 0x01, 0,
+            ...encodeStr('__rune_split_loader_slot'), 0x00, 1,
+            ...encodeStr('__wbindgen_start'), 0x00, 2,
+            ...encodeStr('get_result'), 0x00, 3,
+        ]),
+        ...encodeSec(9, [1, 0x00, 0x41, 2, 0x0b, 1, 0]),
+        ...encodeSec(10, [
+            4,
+            16, 0, 0x41, 0, 0x41, 2, 0x41, 3, 0x11, 1, 0, 0x41, 2, 0x11, 0, 0, 0x0b,
+            4, 0, 0x41, 3, 0x0b,
+            9, 0, 0x41, 2, 0x11, 0, 0, 0x24, 0, 0x0b,
+            4, 0, 0x23, 0, 0x0b,
+        ]),
+        ...encodeCustom('rune_build_id', buildId),
+    ]);
+    const coldWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [
+            1,
+            ...encodeStr('m'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 3,
+        ]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(9, [1, 0x00, 0x41, 2, 0x0b, 1, 0]),
+        ...encodeSec(10, [1, 4, 0, 0x41, 57, 0x0b]),
+    ]);
+
+    try {
+        // Override stub wasm-bindgen to emit realistic wasm-bindgen 0.2.129 --target web JS.
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        const emitBindgen = (finalizeBody) => {
+            writeFileSync(bindgenPath, `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=
+out_name=
+in_wasm=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        --target) shift 2 ;;
+        --*) shift ;;
+        *) in_wasm=$1; shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+cat <<'JS' > "$out_dir/\${out_name}.js"
+let wasmModule, wasmInstance, wasm;
+let cachedDataViewMemory0 = null;
+function __wbg_finalize_init(instance, module) {
+${finalizeBody}
+}
+export function initSync(module) {
+    if (wasm !== undefined) return wasm;
+    if (Object.getPrototypeOf(module) === Object.prototype) ({ module } = module);
+    if (!(module instanceof WebAssembly.Module)) module = new WebAssembly.Module(module);
+    const instance = new WebAssembly.Instance(module, {});
+    return __wbg_finalize_init(instance, module);
+}
+export default async function __wbg_init(module_or_path) {
+    if (wasm !== undefined) return wasm;
+    if (typeof module_or_path !== 'undefined' && Object.getPrototypeOf(module_or_path) === Object.prototype) {
+        ({ module_or_path } = module_or_path);
+    }
+    const module = module_or_path instanceof WebAssembly.Module
+        ? module_or_path
+        : await WebAssembly.compile(module_or_path);
+    const instance = await WebAssembly.instantiate(module, {});
+    return __wbg_finalize_init(instance, module);
+}
+JS
+cp "$in_wasm" "$out_dir/\${out_name}_bg.wasm"
+`);
+            chmodSync(bindgenPath, 0o755);
+        };
+
+        // 1. Standard multi-line __wbg_finalize_init calling wasm.__wbindgen_start().
+        emitBindgen(`    wasm = instance.exports;
+    wasmModule = module;
+    wasmInstance = instance;
+    cachedDataViewMemory0 = null;
+    wasm.__wbindgen_start();
+    return wasm;`);
+
+        const nonSplitOut = join(ws.dir, 'out-nonsplit');
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--opt-level', 'none', '--out', nonSplitOut], {
+            cwd: ws.dir,
+            env: ws.env,
+            stdio: 'pipe',
+        });
+        const nonSplitJs = readFileSync(join(nonSplitOut, 'app.js'), 'utf8');
+        assert.equal(nonSplitJs.includes('__runeSplitBindMain'), false, 'non-split builds must not inject __runeSplitBindMain');
+
+        runBuild(ws, ['--split', '--opt-level', 'none']);
+        const patchedJs = readFileSync(join(ws.out, 'app.js'), 'utf8');
+        const bindIdx = patchedJs.indexOf('__runeBindMain(wasm, module)');
+        const startIdx = patchedJs.indexOf('wasm.__wbindgen_start()');
+        assert.ok(bindIdx !== -1, 'split build app.js must call __runeSplitBindMain(wasm, module)');
+        assert.ok(patchedJs.includes('globalThis.window.__runeSplitBindMain'), 'split hook must check globalThis.window.__runeSplitBindMain first to match resolveGlobal()');
+        assert.ok(startIdx !== -1 && bindIdx < startIdx, '__runeSplitBindMain must run before wasm.__wbindgen_start()');
+
+        const { createSplitLoader } = await import(`${pathToFileURL(join(ws.out, 'chunk-loader.js')).href}?t=${Date.now()}`);
+        const appMod = await import(`${pathToFileURL(join(ws.out, 'app.js')).href}?t=${Date.now()}-async`);
+        const manifest = {
+            build_id: buildId,
+            main: { file: 'app_bg.wasm', hash: '0'.repeat(64), raw_bytes: mainWasm.length, brotli_bytes: null },
+            shared: null,
+            chunks: [{
+                name: 'cold-0',
+                file: 'cold-0.cccccccccccc.wasm',
+                hash: 'c'.repeat(64),
+                sha256: sha256(coldWasm),
+                raw_bytes: coldWasm.length,
+                brotli_bytes: null,
+                imports: ['main'],
+                split_points: [],
+            }],
+        };
+        const mainModule = new WebAssembly.Module(mainWasm);
+        const makeLoader = () => createSplitLoader({
+            manifest,
+            baseUrl: 'https://example.test/app',
+            syncFetch: (url) => (url.endsWith('cold-0.cccccccccccc.wasm')
+                ? { ok: true, status: 200, bytes: coldWasm }
+                : { ok: false, status: 404, bytes: null }),
+        });
+        const splitLoader = makeLoader();
+        try {
+            // Exact index.html / bootRune() ordering: await init() then bindMain().
+            const mainExports = await appMod.default({ module_or_path: mainModule });
+            splitLoader.bindMain(mainExports, { mainModule });
+            assert.equal(mainExports.get_result(), 57);
+            assert.equal(splitLoader.syncLoads().length, 1);
+            assert.equal(splitLoader.syncLoads()[0].chunk, 'cold-0');
+
+            // releaseInstance + initSync also binds before __wbindgen_start().
+            appMod.releaseInstance();
+            splitLoader.reset();
+            const syncExports = appMod.initSync({ module: mainModule });
+            assert.equal(syncExports.get_result(), 57);
+            assert.equal(splitLoader.syncLoads().length, 1);
+        } finally {
+            splitLoader.destroy();
+        }
+
+        // Distinct globalThis.window !== globalThis (e.g. JSDOM / VM harness) resolves window.__runeSplitBindMain.
+        const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+        const origWindow = globalThis.window;
+        const distinctWindow = {};
+        globalThis.window = distinctWindow;
+        const winLoader = makeLoader();
+        try {
+            assert.equal(typeof distinctWindow.__runeSplitBindMain, 'function');
+            assert.equal('__runeSplitBindMain' in globalThis, false);
+            appMod.releaseInstance();
+            const winExports = await appMod.default({ module_or_path: mainModule });
+            assert.equal(winExports.get_result(), 57);
+            assert.equal(winLoader.syncLoads().length, 1);
+        } finally {
+            winLoader.destroy();
+            if (hadWindow) {
+                globalThis.window = origWindow;
+            } else {
+                delete globalThis.window;
+            }
+        }
+
+        // 2. Single-line block comment, single-line conditional, braced conditional, and no-start layouts.
+        const runVariant = async (name, finalizeBody, expectRunsStart = true) => {
+            emitBindgen(finalizeBody);
+            const variantOut = join(ws.dir, `out-${name}`);
+            execFileSync('bash', [SCRIPT, 'demo', '--split', '--no-html', '--opt-level', 'none', '--out', variantOut], {
+                cwd: ws.dir,
+                env: ws.env,
+                stdio: 'pipe',
+            });
+            const js = readFileSync(join(variantOut, 'app.js'), 'utf8');
+            const vAssign = js.indexOf('wasm = instance.exports;');
+            const vBind = js.indexOf('__runeBindMain(wasm, module)');
+            assert.ok(vAssign !== -1 && vBind !== -1 && vAssign < vBind, `${name}: bind must run after wasm = instance.exports`);
+            if (expectRunsStart) {
+                const vStart = js.indexOf('wasm.__wbindgen_start()');
+                assert.ok(vStart !== -1 && vBind < vStart, `${name}: bind must run before wasm.__wbindgen_start()`);
+                const vMod = await import(`${pathToFileURL(join(variantOut, 'app.js')).href}?t=${Date.now()}-${name}`);
+                const vLoader = makeLoader();
+                try {
+                    const vExports = await vMod.default({ module_or_path: mainModule });
+                    assert.equal(vExports.get_result(), 57, `${name}: cold start chunk must load synchronously`);
+                    assert.equal(vLoader.syncLoads().length, 1);
+                } finally {
+                    vLoader.destroy();
+                }
+            } else {
+                const vRet = js.indexOf('return wasm;');
+                assert.ok(vRet !== -1 && vBind < vRet, `${name}: bind must run before return wasm`);
+            }
+        };
+
+        await runVariant(
+            'single-block-comment',
+            `wasm = instance.exports; /* c */ wasm.__wbindgen_start(); return wasm;`,
+        );
+        await runVariant(
+            'single-conditional',
+            `wasm = instance.exports; if (wasm.__wbindgen_start) wasm.__wbindgen_start(); return wasm;`,
+        );
+        await runVariant(
+            'braced-conditional',
+            `    wasm = instance.exports;\n    wasmModule = module;\n    if (typeof wasm.__wbindgen_start === 'function') {\n        wasm.__wbindgen_start();\n    }\n    return wasm;`,
+        );
+        await runVariant(
+            'nostart',
+            `    wasm = instance.exports;\n    wasmModule = module;\n    return wasm;`,
+            false,
+        );
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }

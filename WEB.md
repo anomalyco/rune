@@ -482,9 +482,11 @@ scripts/web-build.sh my-app --split --profile start.prof --out target/web
   `cold-0`, `cold-1`, … up to `--max-chunk-bytes` (default `6291456`, 6 MiB, leaving headroom
   below Chromium's 8 MB main-thread synchronous `new WebAssembly.Module` limit); constants shared
   by two or more chunks move to `shared`. `main` keeps vtables and fills each cold `Table(0)` slot
-  with a placeholder stub that calls `Table(0)[__rune_split_loader_slot()]` (wired automatically by
-  `bindMain()` in `chunk-loader.js` to synchronous `loadSync`, using synchronous XHR +
-  `new WebAssembly.Module` so early calls also work inside non-JSPI frame and event callbacks) and
+  with a placeholder stub that calls `Table(0)[__rune_split_loader_slot()]` (wired automatically
+  before `wasm.__wbindgen_start()` via `window.__runeSplitBindMain` / `globalThis.__runeSplitBindMain`
+  and `bindMain()` in `chunk-loader.js` to synchronous `loadSync`, using synchronous XHR +
+  `new WebAssembly.Module` so early calls work both during `start` and inside non-JSPI frame and
+  event callbacks) and
   then re-dispatches to the real function once the chunk overwrites its slot. Warm `cold-*` chunks
   asynchronously after the first frame with `rune::split::prefetch_idle()`.
 - **Reporting and gating synchronous early calls:** Each placeholder stub passes
