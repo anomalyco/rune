@@ -526,3 +526,161 @@ fn reveal_started_by_scroll_read_recommit_arms_wake() {
         }
     }
 }
+
+/// A reveal started during `follow_keeps_repaint_loop_cold` (when `on_scroll_offset` resizes a
+/// live-sized virtual list and triggers `commit_virtual_scroll` after `paint::build`) must still
+/// report `AnimSource::REVEAL` (or arm a `reveal_fps` wake when otherwise idle).
+#[test]
+fn reveal_started_by_follow_keeps_scroll_sync_arms_wake() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct KeepState {
+        open: bool,
+        armed: Rc<Cell<bool>>,
+        fired: Rc<Cell<bool>>,
+        grow: Rc<Cell<bool>>,
+        vh: crate::Live<f32>,
+    }
+
+    fn view(s: &KeepState, _: &mut Cx<KeepState>) -> El {
+        let armed = Rc::clone(&s.armed);
+        let fired = Rc::clone(&s.fired);
+        let grow = Rc::clone(&s.grow);
+        let vh = s.vh.clone();
+        let row_grow = Rc::clone(&s.grow);
+        let content = if s.grow.get() { "start added words" } else { "start" };
+        col()
+            .key("root")
+            .size(300.0, 1400.0)
+            .child(
+                text(content)
+                    .key("t")
+                    .w_full()
+                    .wrap()
+                    .font(TextStyle::new(14.0, 400.0))
+                    .reveal(0.2),
+            )
+            .child(
+                col()
+                    .key("scroller")
+                    .size(280.0, 100.0)
+                    .scroll(ScrollSpec::default())
+                    .on_scroll_offset(move |_| {
+                        if armed.get() && !fired.get() {
+                            fired.set(true);
+                            grow.set(true);
+                            vh.set(1200.0);
+                        }
+                    })
+                    .child(el().key("spacer").w_full().h(if s.open { 200.0 } else { 20.0 }).shrink_by(0.0))
+                    .child(el().key("anchor").w_full().h(30.0).shrink_by(0.0))
+                    .child(el().key("tail").w_full().h(600.0).shrink_by(0.0)),
+            )
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .h(60.0)
+                    .live_height(&s.vh)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        col()
+                            .key("vgrow")
+                            .w_full()
+                            .growth(crate::GrowthSpec::default())
+                            .child(
+                                col()
+                                    .key("vlist")
+                            .w_full()
+                            .virtual_rows(
+                                120,
+                                30.0,
+                                |_: &KeepState, i| format!("vr-{i}").into(),
+                                move |_: &KeepState, i| {
+                                    if i == 0 {
+                                        let txt = if row_grow.get() { "row added words" } else { "row" };
+                                        col().w_full().h(30.0).child(
+                                            text(txt)
+                                                .key("vt")
+                                                .font(TextStyle::new(14.0, 400.0))
+                                                .reveal(0.2),
+                                        )
+                                    } else {
+                                        el().w_full().h(30.0)
+                                    }
+                                },
+                            ),
+                            ),
+                    ),
+            )
+    }
+
+    for fps in [30.0_f32, 0.0] {
+        let armed = Rc::new(Cell::new(false));
+        let fired = Rc::new(Cell::new(false));
+        let grow = Rc::new(Cell::new(false));
+        let state = KeepState {
+            open: true,
+            armed: Rc::clone(&armed),
+            fired: Rc::clone(&fired),
+            grow: Rc::clone(&grow),
+            vh: crate::Live::new(60.0),
+        };
+        let mut rt = Runtime::new(state, view, (300.0, 1400.0), Env::new(true, 1.0));
+        rt.set_reveal_fps(fps);
+        rt.frame(0.0);
+        rt.update(|_, tx| {
+            tx.instant();
+            tx.scroll_to("scroller", 0.0, 180.0);
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.motion.has_fading_reveals(&rt.scene));
+
+        // Start an animated shrink above `anchor` with `keep_on_screen`, step dt=0 so the commit
+        // and its initial `on_scroll_offset` run while `armed` is false, then arm for the
+        // `follow_keeps` scroll compensation frame.
+        rt.update(|s, tx| {
+            s.open = false;
+            tx.animated();
+            tx.motion(Spring::new(0.2, 0.0));
+            tx.keep_on_screen("anchor");
+        });
+        rt.frame(0.0);
+        assert!(!fired.get());
+        let commits_before = rt.commit.commits;
+        armed.set(true);
+        let animating = rt.frame(1.0 / 120.0);
+        assert!(fired.get(), "fps={fps}: follow_keeps should fire on_scroll_offset");
+        assert!(
+            rt.commit.commits > commits_before,
+            "fps={fps}: live_height growth in on_scroll_offset should trigger commit_virtual_scroll (commits={commits_before} -> {})",
+            rt.commit.commits,
+        );
+        assert!(
+            rt.motion.has_fading_reveals(&rt.scene),
+            "fps={fps}: follow_keeps virtual commit should start a reveal (commits={commits_before} -> {})",
+            rt.commit.commits,
+        );
+        if fps > 0.0 {
+            if animating {
+                assert_ne!(
+                    rt.motion.anim_sources & AnimSource::REVEAL, 0,
+                    "fps={fps}: animating frame with follow_keeps reveal must report AnimSource::REVEAL",
+                );
+            } else {
+                assert!(
+                    rt.wake_deadline().is_some(),
+                    "fps={fps}: capped reveal started in follow_keeps must arm a wake",
+                );
+            }
+        } else {
+            assert!(animating, "fps=0: uncapped reveal started in follow_keeps must animate");
+            assert_ne!(
+                rt.motion.anim_sources & AnimSource::REVEAL, 0,
+                "fps=0: uncapped reveal started in follow_keeps must report AnimSource::REVEAL",
+            );
+        }
+    }
+}
