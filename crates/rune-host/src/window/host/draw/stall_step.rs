@@ -4,9 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::Duration;
-
 use crate::time::Instant;
+use crate::window::host::stall_present::{
+    StallHandoff, floor_to_refresh_grid, round_to_refresh_grid,
+};
 #[cfg(target_os = "macos")]
 use super::*;
 
@@ -53,19 +54,30 @@ impl StallPrestepGate {
 /// Computes the post-stall motion sample instant after a `stall_present` worker drew during a
 /// slow pre-acquire runtime step.
 ///
-/// Because `revoke_stall_present_for_draw` joins any in-flight worker turn before `after` is
-/// captured, every worker frame in the revoked epoch started at `<= after` and sampled at
-/// `<= after + worker_lead`. Taking `max(next_tick, after + worker_lead)` keeps the first
-/// main-thread frame back monotonic with what the worker already put on screen.
+/// Rounds `next_tick` onto the worker's `anchor + n * period` refresh grid (because
+/// `DisplayLink::tick_after` returns `after + period` rather than a vsync-aligned instant while
+/// the main-run-loop display link was paused by the stall), and clamps at or above the worker's
+/// last presented sample so the first main-thread frame back neither lands mid-refresh nor snaps
+/// backward. When `next_tick` or `last_sample_at` is absent, falls back to `after + lead` floored
+/// onto the same grid (matching the worker's own upper bound after `revoke_stall_present_for_draw`
+/// joins any in-flight turn).
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 #[inline]
 pub(crate) fn stall_resample_target(
     stepped_to: Instant,
     after: Instant,
     next_tick: Option<Instant>,
-    worker_lead: Duration,
+    handoff: StallHandoff,
 ) -> Option<Instant> {
-    let target = next_tick.unwrap_or(after).max(after + worker_lead);
+    let raw_lead = after.checked_add(handoff.lead).unwrap_or(after);
+    let candidate = match next_tick {
+        Some(tick) => round_to_refresh_grid(handoff.anchor, handoff.period, tick),
+        None => floor_to_refresh_grid(handoff.anchor, handoff.period, raw_lead),
+    };
+    let min_sample = handoff
+        .last_sample_at
+        .unwrap_or_else(|| floor_to_refresh_grid(handoff.anchor, handoff.period, raw_lead));
+    let target = candidate.max(min_sample);
     (target > stepped_to).then_some(target)
 }
 
@@ -159,7 +171,7 @@ impl WindowFrame<'_> {
     /// current display target (without re-running `poll()`, handlers, or `view()`) so the first
     /// main-thread frame back does not snap backward to the pre-stall pose.
     pub(super) fn finish_stall_guarded_step(&mut self, info: &mut StepInfo) {
-        let Some(worker_lead) = self.host.revoke_stall_present_for_draw() else {
+        let Some(handoff) = self.host.revoke_stall_present_for_draw() else {
             return;
         };
         if self.state.hidden
@@ -176,7 +188,7 @@ impl WindowFrame<'_> {
             .and_then(|l| l.native.pacing.as_ref())
             .map(|p| p.tick_after(after));
         let Some(resample_at) =
-            stall_resample_target(self.host.clock.last(), after, next_tick, worker_lead)
+            stall_resample_target(self.host.clock.last(), after, next_tick, handoff)
         else {
             return;
         };
@@ -201,6 +213,7 @@ impl WindowFrame<'_> {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
+    use std::time::Duration;
 
     use super::*;
     use crate::window::host::stall_present::{StallLeaseCore, TurnOutcome, WorkerWake};
@@ -233,36 +246,108 @@ mod tests {
     }
 
     #[test]
-    fn resample_target_stays_monotonic_past_worker_lead_and_next_tick() {
-        let base = crate::time::now();
-        let stepped_to = base + Duration::from_millis(33);
-        let after = base + Duration::from_millis(167);
+    fn resample_target_aligns_to_refresh_grid_and_stays_monotonic() {
+        let anchor = crate::time::now();
+        let period = Duration::from_millis(16);
         let lead = Duration::from_millis(14);
+        let stepped_to = anchor + period;
+        let handoff = |last_sample_at| StallHandoff {
+            anchor,
+            period,
+            lead,
+            last_sample_at,
+        };
 
-        // Next vsync is sooner than `after + lead`: clamp to `after + lead` so we never snap
-        // behind a worker frame that started just before `after`.
+        // `tick_after` just past a grid slot (162 ms = 10 * 16 + 2) rounds down onto the grid.
+        let after_early = anchor + Duration::from_millis(146);
         assert_eq!(
-            stall_resample_target(stepped_to, after, Some(base + Duration::from_millis(168)), lead),
+            stall_resample_target(
+                stepped_to,
+                after_early,
+                Some(after_early + period),
+                handoff(Some(anchor + 9 * period)),
+            ),
+            Some(anchor + 10 * period),
+        );
+
+        // `tick_after` past the midpoint (170 ms = 10 * 16 + 10) rounds up to the next grid slot.
+        let after_late = anchor + Duration::from_millis(154);
+        assert_eq!(
+            stall_resample_target(
+                stepped_to,
+                after_late,
+                Some(after_late + period),
+                handoff(Some(anchor + 10 * period)),
+            ),
+            Some(anchor + 11 * period),
+        );
+
+        // Never step behind the worker's last presented sample even if `next_tick` rounds lower.
+        assert_eq!(
+            stall_resample_target(
+                stepped_to,
+                after_early,
+                Some(after_early + period),
+                handoff(Some(anchor + 11 * period)),
+            ),
+            Some(anchor + 11 * period),
+        );
+
+        // Without a recorded presented sample, clamp to `floor(after + lead)` on the grid.
+        let after = anchor + Duration::from_millis(165);
+        assert_eq!(
+            stall_resample_target(
+                stepped_to,
+                after,
+                Some(anchor + Duration::from_millis(166)),
+                handoff(None),
+            ),
+            Some(anchor + 11 * period),
+        );
+
+        // Unpaced (`next_tick == None`): falls back to `floor(after + lead)` clamped by last sample.
+        assert_eq!(
+            stall_resample_target(stepped_to, after, None, handoff(Some(anchor + 10 * period))),
+            Some(anchor + 11 * period),
+        );
+        assert_eq!(
+            stall_resample_target(stepped_to, after, None, handoff(Some(anchor + 12 * period))),
+            Some(anchor + 12 * period),
+        );
+
+        // Zero period fallback preserves raw `next_tick` / `after + lead` monotonicity.
+        let ungridded = StallHandoff {
+            anchor,
+            period: Duration::ZERO,
+            lead,
+            last_sample_at: None,
+        };
+        assert_eq!(
+            stall_resample_target(stepped_to, after, Some(after + Duration::from_millis(1)), ungridded),
             Some(after + lead),
         );
-        // Next vsync is further ahead than `after + lead`: follow the display-link target.
-        let next = base + Duration::from_millis(184);
         assert_eq!(
-            stall_resample_target(stepped_to, after, Some(next), lead),
-            Some(next),
+            stall_resample_target(stepped_to, after, Some(after + Duration::from_millis(20)), ungridded),
+            Some(after + Duration::from_millis(20)),
         );
-        // Unpaced: uses `after + lead`.
+
+        // Already stepped onto (or past) the snapped grid slot: keep the existing target.
         assert_eq!(
-            stall_resample_target(stepped_to, after, None, lead),
-            Some(after + lead),
-        );
-        // Already stepped at or past the candidate target: no resample needed.
-        assert_eq!(
-            stall_resample_target(after + lead, after, None, lead),
+            stall_resample_target(
+                anchor + 10 * period,
+                after_early,
+                Some(after_early + period),
+                handoff(Some(anchor + 9 * period)),
+            ),
             None,
         );
         assert_eq!(
-            stall_resample_target(after + lead + Duration::from_millis(5), after, None, lead),
+            stall_resample_target(
+                anchor + 12 * period,
+                after_early,
+                Some(after_early + period),
+                handoff(Some(anchor + 10 * period)),
+            ),
             None,
         );
     }
