@@ -222,7 +222,14 @@ fn two_handlers_merge_as_dev_did() {
 /// its event clears the whole intent (`action.rs`).
 #[test]
 fn a_direct_write_of_the_intent_matches_devs_flags() {
-    let starts = [Commit::Animate, Commit::Instant, Commit::Settle, Commit::SettleAnimated];
+    let starts = [
+        Commit::Animate,
+        Commit::Instant,
+        Commit::Settle,
+        Commit::SettleKeepScroll,
+        Commit::SettleAnimated,
+        Commit::SettleAnimatedKeepScroll,
+    ];
     for start in starts {
         for animate_layout in [true, false] {
             let mut tx = Tx { commit: start, ..Tx::default() };
@@ -314,10 +321,27 @@ fn settle_keep_scroll_lands_and_snaps_without_pinning_bottom() {
     assert_eq!(tx.commit, Commit::SettleKeepScroll);
     assert!(!tx.commit.pins_bottom());
 
-    // Merging with `Animate` or `Instant` preserves `SettleKeepScroll`; merging with `Settle` upgrades to pin bottom.
+    // A later `animated()` clears the snap while still landing tracks and keeping scroll unpinned.
+    tx.animated();
+    assert_eq!(tx.commit, Commit::SettleAnimatedKeepScroll);
+    assert!(!tx.commit.snaps());
+    assert!(tx.commit.lands());
+    assert!(!tx.commit.pins_bottom());
+    assert_eq!(tx.commit.without_input(), Commit::SettleKeepScroll);
+    tx.instant();
+    assert_eq!(tx.commit, Commit::SettleKeepScroll);
+    assert!(!tx.commit.pins_bottom());
+
+    // Merging with `Animate` or `Instant` preserves keep-scroll; merging with `Settle` or
+    // `SettleAnimated` upgrades to pin bottom.
     assert_eq!(Commit::SettleKeepScroll.merge(Commit::Animate), Commit::SettleKeepScroll);
     assert_eq!(Commit::SettleKeepScroll.merge(Commit::Instant), Commit::SettleKeepScroll);
     assert_eq!(Commit::SettleKeepScroll.merge(Commit::SettleKeepScroll), Commit::SettleKeepScroll);
     assert_eq!(Commit::SettleKeepScroll.merge(Commit::Settle), Commit::Settle);
     assert_eq!(Commit::Settle.merge(Commit::SettleKeepScroll), Commit::Settle);
+    assert_eq!(Commit::SettleAnimatedKeepScroll.merge(Commit::Animate), Commit::SettleAnimatedKeepScroll);
+    assert_eq!(Commit::SettleAnimatedKeepScroll.merge(Commit::Instant), Commit::SettleKeepScroll);
+    assert_eq!(Commit::SettleAnimatedKeepScroll.merge(Commit::SettleKeepScroll), Commit::SettleKeepScroll);
+    assert_eq!(Commit::SettleAnimatedKeepScroll.merge(Commit::SettleAnimated), Commit::SettleAnimated);
+    assert_eq!(Commit::SettleAnimatedKeepScroll.merge(Commit::Settle), Commit::Settle);
 }

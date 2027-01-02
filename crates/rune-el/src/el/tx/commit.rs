@@ -26,6 +26,9 @@ use rune_motion::{Anim, Spring};
     /// Land every running track, and still animate this change's own layout: `settle` then
     /// `animated`.
     SettleAnimated,
+    /// Land every running track without re-pinning scrolled-up stick-to-bottom viewports, and still
+    /// animate this change's own layout: `settle_keep_scroll` then `animated`.
+    SettleAnimatedKeepScroll,
 }
 
 impl Commit {
@@ -37,6 +40,7 @@ impl Commit {
             (Self::Settle, _) => "settle",
             (Self::SettleKeepScroll, _) => "settle-keep-scroll",
             (Self::SettleAnimated, _) => "settle-animated",
+            (Self::SettleAnimatedKeepScroll, _) => "settle-animated-keep-scroll",
         }
     }
 
@@ -61,20 +65,28 @@ impl Commit {
 
     /// This change lands every running track: growth, reveals and motion.
     #[doc(hidden)] pub fn lands(self) -> bool {
-        matches!(self, Commit::Settle | Commit::SettleKeepScroll | Commit::SettleAnimated)
+        matches!(
+            self,
+            Commit::Settle
+                | Commit::SettleKeepScroll
+                | Commit::SettleAnimated
+                | Commit::SettleAnimatedKeepScroll
+        )
     }
 
     /// This change also re-pins stick-to-bottom viewports to their end (`Tx::settle` /
-    /// `Runtime::settle_all`). A window reveal settle (`Commit::SettleKeepScroll`) lands motion
-    /// without throwing away a reader's scrolled-up position.
+    /// `Runtime::settle_all`). A keep-scroll settle (`Commit::SettleKeepScroll` /
+    /// `Commit::SettleAnimatedKeepScroll`) lands motion without throwing away a reader's
+    /// scrolled-up position.
     #[doc(hidden)] pub fn pins_bottom(self) -> bool {
         matches!(self, Commit::Settle | Commit::SettleAnimated)
     }
 
-    /// Set or clear the snap, keeping whether running tracks land.
+    /// Set or clear the snap, keeping whether running tracks land and whether stick-to-bottom
+    /// viewports stay unpinned.
     #[doc(hidden)] pub fn snap(self, snaps: bool) -> Commit {
-        if self == Commit::SettleKeepScroll && snaps {
-            return Commit::SettleKeepScroll;
+        if self.lands() && !self.pins_bottom() {
+            return if snaps { Commit::SettleKeepScroll } else { Commit::SettleAnimatedKeepScroll };
         }
         Commit::new(snaps, self.lands())
     }
@@ -100,7 +112,8 @@ impl Commit {
             (true, false, _) => Commit::Instant,
             (true, true, true) => Commit::Settle,
             (true, true, false) => Commit::SettleKeepScroll,
-            (false, true, _) => Commit::SettleAnimated,
+            (false, true, true) => Commit::SettleAnimated,
+            (false, true, false) => Commit::SettleAnimatedKeepScroll,
         }
     }
 }
