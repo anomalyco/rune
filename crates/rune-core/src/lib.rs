@@ -172,6 +172,7 @@ pub use rest_hooks::hash_usable_cap;
 pub use rune_alloc::SmallBuf;
 #[doc(hidden)]
 pub use rune_alloc::SmallVec;
+pub use runtime_pods::pointer::PointerButton;
 pub use selector::Selector;
 pub use selector::SelectorInvalidator;
 pub use system_prefs::{ScrollBars, ShortcutsInhibitStatus, SystemAccent, SystemContrast};

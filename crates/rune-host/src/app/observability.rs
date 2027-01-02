@@ -186,7 +186,7 @@ impl<S: 'static> App<S> {
     /// synthesized click/tap, move, or scroll) on this window.
     ///
     /// Reports only privacy-safe metadata ([`WindowPointerEvent`](crate::WindowPointerEvent)):
-    /// interaction kind, logical window position, dispatch timestamp, platform `input_time`,
+    /// interaction kind, optional mouse button, logical window position, dispatch timestamp, platform `input_time`,
     /// window key, target `node_id`, static `role`, optional compile-time `trace_name`,
     /// `disabled`, and [`PointerHandled`](crate::PointerHandled) (`None`, `BuiltIn`, or
     /// `Handler`) — never dynamic element keys, text, or input content. Zero-cost when unset.

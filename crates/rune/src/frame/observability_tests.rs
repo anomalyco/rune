@@ -682,3 +682,211 @@ fn raw_first_multi_touch_does_not_synthesize_click() {
         1
     );
 }
+
+#[test]
+fn pointer_hook_reports_every_mouse_button_and_none_for_touch_move_scroll() {
+    use crate::{PointerButton, TouchPhase};
+
+    let events = Rc::new(RefCell::new(Vec::<WindowPointerEvent>::new()));
+    let mut rt = build_demo_runtime(Some(Rc::clone(&events)), "btn-win");
+
+    // Primary reports Down, Up, and Click with Some(Primary).
+    rt.button_down(20.0, 60.0, PointerButton::Primary);
+    rt.button_up(20.0, 60.0, PointerButton::Primary);
+    rt.frame(1.0 / 60.0);
+    {
+        let seen: Vec<_> = events.borrow().iter().map(|e| (e.kind(), e.button())).collect();
+        assert_eq!(
+            seen,
+            vec![
+                (WindowPointerKind::Down, Some(PointerButton::Primary)),
+                (WindowPointerKind::Up, Some(PointerButton::Primary)),
+                (WindowPointerKind::Click, Some(PointerButton::Primary)),
+            ]
+        );
+    }
+    events.borrow_mut().clear();
+
+    // Every non-primary button reports Down and Up with its exact button and no Click.
+    for button in [
+        PointerButton::Secondary,
+        PointerButton::Middle,
+        PointerButton::Back,
+        PointerButton::Forward,
+        PointerButton::Other(9),
+    ] {
+        rt.button_down(20.0, 60.0, button);
+        rt.pointer_move(40.0, 60.0);
+        rt.button_up(40.0, 60.0, button);
+        rt.frame(1.0 / 60.0);
+        let seen: Vec<_> = events.borrow().iter().map(|e| (e.kind(), e.button())).collect();
+        assert_eq!(
+            seen,
+            vec![
+                (WindowPointerKind::Down, Some(button)),
+                (WindowPointerKind::Move, None),
+                (WindowPointerKind::Up, Some(button)),
+            ],
+            "unexpected sequence for {button:?}"
+        );
+        events.borrow_mut().clear();
+    }
+
+    // Overlapping buttons distinguish each press and release in order.
+    rt.button_down(20.0, 60.0, PointerButton::Primary);
+    rt.button_down(20.0, 60.0, PointerButton::Secondary);
+    rt.button_down(20.0, 60.0, PointerButton::Middle);
+    rt.button_up(20.0, 60.0, PointerButton::Middle);
+    rt.button_up(20.0, 60.0, PointerButton::Secondary);
+    rt.button_up(20.0, 60.0, PointerButton::Primary);
+    rt.frame(1.0 / 60.0);
+    {
+        let seen: Vec<_> = events.borrow().iter().map(|e| (e.kind(), e.button())).collect();
+        assert_eq!(
+            seen,
+            vec![
+                (WindowPointerKind::Down, Some(PointerButton::Primary)),
+                (WindowPointerKind::Down, Some(PointerButton::Secondary)),
+                (WindowPointerKind::Down, Some(PointerButton::Middle)),
+                (WindowPointerKind::Up, Some(PointerButton::Middle)),
+                (WindowPointerKind::Up, Some(PointerButton::Secondary)),
+                (WindowPointerKind::Up, Some(PointerButton::Primary)),
+                (WindowPointerKind::Click, Some(PointerButton::Primary)),
+            ]
+        );
+    }
+    events.borrow_mut().clear();
+
+    // Scroll and touch events report button() == None.
+    rt.wheel(20.0, 240.0, -20.0);
+    rt.touch(1, TouchPhase::Started, 20.0, 60.0, 0.10);
+    rt.touch(1, TouchPhase::Moved, 21.0, 60.0, 0.11);
+    rt.touch(1, TouchPhase::Ended, 21.0, 60.0, 0.12);
+    {
+        let log = events.borrow();
+        assert!(log.iter().any(|e| e.kind() == WindowPointerKind::Scroll));
+        assert!(log.iter().any(|e| e.kind() == WindowPointerKind::Down));
+        assert!(log.iter().any(|e| e.kind() == WindowPointerKind::Move));
+        assert!(log.iter().any(|e| e.kind() == WindowPointerKind::Up));
+        assert!(log.iter().any(|e| e.kind() == WindowPointerKind::Click));
+        assert!(log.iter().all(|e| e.button().is_none()));
+    }
+}
+
+#[test]
+fn pointer_hook_classifies_extra_button_targets_and_handled_state() {
+    use crate::PointerButton;
+
+    #[derive(Default)]
+    struct BtnState {
+        middle: u32,
+        opted: u32,
+        extra: u32,
+        secondary: u32,
+    }
+
+    fn view(_s: &BtnState, _cx: &mut Cx<BtnState>) -> El {
+        col()
+            .size(200.0, 200.0)
+            .child(
+                el().trace_name("middle_btn")
+                    .size(200.0, 40.0)
+                    .on_middle_press(|s: &mut BtnState| s.middle += 1)
+                    .child(el().trace_name("middle_child").size(200.0, 40.0)),
+            )
+            .child(
+                el().trace_name("opted_btn")
+                    .size(200.0, 40.0)
+                    .pointer_buttons([PointerButton::Back, PointerButton::Other(9)])
+                    .on_press(|s: &mut BtnState| s.opted += 1)
+                    .child(el().trace_name("opted_child").size(200.0, 40.0)),
+            )
+            .child(
+                el().trace_name("on_button_box")
+                    .size(200.0, 40.0)
+                    .on_button(|s: &mut BtnState, _b, _tx| {
+                        s.extra += 1;
+                        true
+                    }),
+            )
+            .child(
+                el().trace_name("secondary_only")
+                    .size(200.0, 40.0)
+                    .on_secondary_press(|s: &mut BtnState, _p, _tx| s.secondary += 1),
+            )
+    }
+
+    let events = Rc::new(RefCell::new(Vec::<WindowPointerEvent>::new()));
+    let sink = Rc::clone(&events);
+    let app = App::new(AppSpec::new("extra-btn-obs", (200.0, 200.0), BtnState::default, view))
+        .on_window_pointer(move |ev| sink.borrow_mut().push(ev.clone()));
+    let (spec, state, _, runtime) = app.into_parts(None);
+    let mut rt = crate::app::runtime_for_configured(
+        &spec,
+        state,
+        spec.size,
+        Env::new(false, 1.0),
+        Arc::new(|| {}),
+        Some(runtime),
+    );
+    rt.frame(1.0 / 60.0);
+
+    // Middle press on a child of `on_middle_press` targets the holding ancestor as Handler.
+    rt.button_down(20.0, 20.0, PointerButton::Middle);
+    rt.button_up(20.0, 20.0, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.middle, 1);
+    {
+        let log = events.borrow();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].trace_name(), Some("middle_btn"));
+        assert_eq!(log[0].handled(), PointerHandled::Handler);
+        assert_eq!(log[1].trace_name(), Some("middle_btn"));
+        assert_eq!(log[1].handled(), PointerHandled::Handler);
+    }
+    events.borrow_mut().clear();
+
+    // Opted-in `pointer_buttons` targets the holding ancestor as Handler; un-opted Forward is None.
+    for button in [PointerButton::Back, PointerButton::Other(9)] {
+        rt.button_down(20.0, 60.0, button);
+        rt.button_up(20.0, 60.0, button);
+        rt.frame(1.0 / 60.0);
+        let log = events.borrow();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].trace_name(), Some("opted_btn"));
+        assert_eq!(log[0].handled(), PointerHandled::Handler);
+        assert_eq!(log[1].trace_name(), Some("opted_btn"));
+        assert_eq!(log[1].handled(), PointerHandled::Handler);
+        drop(log);
+        events.borrow_mut().clear();
+    }
+    assert_eq!(rt.state.opted, 2);
+
+    rt.button_down(20.0, 60.0, PointerButton::Forward);
+    rt.button_up(20.0, 60.0, PointerButton::Forward);
+    assert_eq!(events.borrow()[0].handled(), PointerHandled::None);
+    assert_eq!(events.borrow()[1].handled(), PointerHandled::None);
+    events.borrow_mut().clear();
+
+    // `on_button` marks Down as Handler.
+    rt.button_down(20.0, 100.0, PointerButton::Forward);
+    rt.button_up(20.0, 100.0, PointerButton::Forward);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.extra, 1);
+    assert_eq!(events.borrow()[0].handled(), PointerHandled::Handler);
+    events.borrow_mut().clear();
+
+    // A secondary-only element is Handler for Secondary, not for Middle/Back.
+    rt.button_down(20.0, 140.0, PointerButton::Middle);
+    rt.button_up(20.0, 140.0, PointerButton::Middle);
+    assert_eq!(events.borrow()[0].handled(), PointerHandled::None);
+    assert_eq!(events.borrow()[1].handled(), PointerHandled::None);
+    events.borrow_mut().clear();
+
+    rt.button_down(20.0, 140.0, PointerButton::Secondary);
+    rt.button_up(20.0, 140.0, PointerButton::Secondary);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.secondary, 1);
+    assert_eq!(events.borrow()[0].handled(), PointerHandled::Handler);
+    assert_eq!(events.borrow()[1].handled(), PointerHandled::Handler);
+}

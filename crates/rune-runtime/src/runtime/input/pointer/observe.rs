@@ -134,7 +134,7 @@ impl RuntimeCore {
             return;
         };
         let hook = Rc::clone(&obs.hook);
-        let event = self.build_pointer_event(kind, x, y, node_idx, handled);
+        let event = self.build_pointer_event(kind, None, x, y, node_idx, handled);
         emit_hook(&hook, &event);
     }
 
@@ -178,7 +178,7 @@ impl RuntimeCore {
             obs.last_down = None;
         }
         let target_idx = target_idx.or_else(|| self.top_hit(x, y));
-        let event = self.build_pointer_event(WindowPointerKind::Scroll, x, y, target_idx, handled);
+        let event = self.build_pointer_event(WindowPointerKind::Scroll, None, x, y, target_idx, handled);
         let hook = Rc::clone(&obs.hook);
         self.host.pointer_obs = Some(obs);
         emit_hook(&hook, &event);
@@ -188,6 +188,18 @@ impl RuntimeCore {
     fn selection_obs_active(&self) -> bool {
         self.edit.selectable.phase.selection().is_some()
             || self.edit.input_click.dragging_path().is_some()
+    }
+
+    #[inline]
+    fn primary_paste_pending(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.primary_paste_pending()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     fn scroll_fingerprint(&self) -> (usize, u64) {
@@ -226,27 +238,44 @@ impl RuntimeCore {
         (handled, queued_click, target_idx)
     }
 
-    fn node_down_handled(&self, i: usize, x: f32, y: f32, primary: bool) -> PointerHandled {
+    fn node_down_handled(
+        &self,
+        i: usize,
+        x: f32,
+        y: f32,
+        button: crate::PointerButton,
+    ) -> PointerHandled {
         let Some(n) = self.tree.get_node(i) else {
             return PointerHandled::None;
         };
         if !self.node_disabled(i) {
             let h = &n.handlers;
-            let explicit = if primary {
-                (!self.node_press_disabled(i) && h.on_press.is_some())
-                    || h.on_double_press.is_some()
-                    || h.on_drag.is_some()
-                    || h.drag_out.is_some()
-                    || h.app_drag.is_some()
-                    || self.link_at(i, x, y).is_some()
-            } else {
-                h.on_secondary_press.is_some()
+            let explicit = match button {
+                crate::PointerButton::Primary => {
+                    (!self.node_press_disabled(i) && h.on_press.is_some())
+                        || h.on_double_press.is_some()
+                        || h.on_drag.is_some()
+                        || h.drag_out.is_some()
+                        || h.app_drag.is_some()
+                        || self.link_at(i, x, y).is_some()
+                }
+                crate::PointerButton::Secondary => {
+                    h.on_secondary_press.is_some() || self.drags_with(i, button)
+                }
+                crate::PointerButton::Middle => {
+                    (self.takes_button(i, button) && (h.on_press.is_some() || h.on_drag.is_some()))
+                        || h.on_middle_press.is_some()
+                        || self.middle_link_at(i, x, y).is_some()
+                }
+                _ => self.takes_button(i, button) && (h.on_press.is_some() || h.on_drag.is_some()),
             };
             if explicit {
                 return PointerHandled::Handler;
             }
         }
-        if primary && (self.textbox_input(i).is_some() || self.is_selectable(i)) {
+        if button == crate::PointerButton::Primary
+            && (self.textbox_input(i).is_some() || self.is_selectable(i))
+        {
             return PointerHandled::BuiltIn;
         }
         PointerHandled::None
@@ -255,6 +284,7 @@ impl RuntimeCore {
     fn build_pointer_event(
         &self,
         kind: WindowPointerKind,
+        button: Option<crate::PointerButton>,
         x: f32,
         y: f32,
         node_idx: Option<usize>,
@@ -271,6 +301,7 @@ impl RuntimeCore {
             crate::input::time::current(),
             self.window_key_rc(),
             kind,
+            button,
             [x * k, y * k],
             node_id,
             role,
@@ -286,7 +317,7 @@ impl RuntimeCore {
         &mut self,
         x: f32,
         y: f32,
-        primary: bool,
+        button: Option<crate::PointerButton>,
         touch_id: Option<u64>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
@@ -295,7 +326,7 @@ impl RuntimeCore {
         }
         let mut f = Some(f);
         let mut out = None;
-        self.observe_pointer_down_slow(x, y, primary, touch_id, &mut |rt| {
+        self.observe_pointer_down_slow(x, y, button, touch_id, &mut |rt| {
             if let Some(func) = f.take() {
                 out = Some(func(rt));
             }
@@ -312,7 +343,7 @@ impl RuntimeCore {
         &mut self,
         x: f32,
         y: f32,
-        primary: bool,
+        button: Option<crate::PointerButton>,
         touch_id: Option<u64>,
         f: &mut dyn FnMut(&mut Self),
     ) {
@@ -320,26 +351,40 @@ impl RuntimeCore {
             f(self);
             return;
         };
+        let primary = matches!(button, Some(crate::PointerButton::Primary)) || touch_id.is_some();
+        let effective_button = button.unwrap_or(if touch_id.is_some() {
+            crate::PointerButton::Primary
+        } else {
+            crate::PointerButton::Secondary
+        });
         let pre_hit = self.top_hit(x, y);
         let q_start = self.frame.queue.len();
         let prev_sel = self.selection_obs_active();
+        let prev_paste = self.primary_paste_pending();
         let prev_arena = self.pointer.gesture_arena.has_mouse_contact();
+        let was_autoscroll = self.pointer.autoscroll_active();
+        let was_held = self.pointer.press.is_held();
         let was_touch_active = touch_id.is_some() && self.pointer.touching();
         f(self);
         let (mut handled, _, action_target) = self.classify_queued_actions(q_start);
-        let held_idx = if primary {
-            self.pointer
-                .press
-                .held()
-                .and_then(|h| self.live_index(&h.path))
-        } else {
-            None
-        };
+        let held_idx = self
+            .pointer
+            .press
+            .held()
+            .filter(|h| h.button == effective_button)
+            .and_then(|h| self.live_index(&h.path));
         let target_idx = action_target.or(held_idx).or(pre_hit);
-        if let Some(i) = target_idx {
-            handled = merge_handled(handled, self.node_down_handled(i, x, y, primary));
+        let extra_blocked_by_hold = was_held
+            && !matches!(
+                effective_button,
+                crate::PointerButton::Primary | crate::PointerButton::Secondary
+            );
+        if !extra_blocked_by_hold && let Some(i) = target_idx {
+            handled = merge_handled(handled, self.node_down_handled(i, x, y, effective_button));
         }
         if (!prev_sel && self.selection_obs_active())
+            || (!prev_paste && self.primary_paste_pending())
+            || was_autoscroll
             || self.pointer.autoscroll_active()
             || self.pointer.scroll_drag.is_active()
         {
@@ -368,7 +413,8 @@ impl RuntimeCore {
                 primary: true,
             });
         }
-        let event = self.build_pointer_event(WindowPointerKind::Down, x, y, target_idx, handled);
+        let event =
+            self.build_pointer_event(WindowPointerKind::Down, button, x, y, target_idx, handled);
         let hook = Rc::clone(&obs.hook);
         self.host.pointer_obs = Some(obs);
         emit_hook(&hook, &event);
@@ -381,7 +427,7 @@ impl RuntimeCore {
         &mut self,
         x: f32,
         y: f32,
-        primary: bool,
+        button: Option<crate::PointerButton>,
         touch_id: Option<u64>,
         cancelled: bool,
         f: impl FnOnce(&mut Self) -> R,
@@ -391,7 +437,7 @@ impl RuntimeCore {
         }
         let mut f = Some(f);
         let mut out = None;
-        self.observe_pointer_up_slow(x, y, primary, touch_id, cancelled, &mut |rt| {
+        self.observe_pointer_up_slow(x, y, button, touch_id, cancelled, &mut |rt| {
             if let Some(func) = f.take() {
                 out = Some(func(rt));
             }
@@ -409,7 +455,7 @@ impl RuntimeCore {
         &mut self,
         x: f32,
         y: f32,
-        primary: bool,
+        button: Option<crate::PointerButton>,
         touch_id: Option<u64>,
         cancelled: bool,
         f: &mut dyn FnMut(&mut Self),
@@ -418,6 +464,12 @@ impl RuntimeCore {
             f(self);
             return;
         };
+        let primary = matches!(button, Some(crate::PointerButton::Primary)) || touch_id.is_some();
+        let effective_button = button.unwrap_or(if touch_id.is_some() {
+            crate::PointerButton::Primary
+        } else {
+            crate::PointerButton::Secondary
+        });
         let pre_hit = self.top_hit(x, y);
         let q_start = self.frame.queue.len();
         let was_pan = self.touch_pan_active();
@@ -430,7 +482,7 @@ impl RuntimeCore {
                 h.inside(),
                 h.moved,
                 matches!(h.hit, capture::Hit::Cancelled),
-                h.button == crate::PointerButton::Primary,
+                h.button,
             )
         });
         f(self);
@@ -438,8 +490,10 @@ impl RuntimeCore {
         if was_pan || was_scroll_drag || was_selected_by_drag || was_autoscroll {
             handled = merge_handled(handled, PointerHandled::BuiltIn);
         }
-        let held_idx = held_snap.and_then(|(idx, inside, _, _, is_prim)| {
-            (primary && is_prim && inside).then_some(idx).flatten()
+        let held_idx = held_snap.and_then(|(idx, inside, _, _, held_btn)| {
+            (held_btn == effective_button && inside)
+                .then_some(idx)
+                .flatten()
         });
         let target_idx = action_target.or(held_idx).or(pre_hit);
         let touch = touch_id.is_some();
@@ -454,7 +508,8 @@ impl RuntimeCore {
         } else {
             None
         };
-        let up_event = self.build_pointer_event(WindowPointerKind::Up, x, y, target_idx, handled);
+        let up_event =
+            self.build_pointer_event(WindowPointerKind::Up, button, x, y, target_idx, handled);
         let click_event = if primary && !cancelled {
             let click_from_down = down.is_some_and(|d| {
                 let slop = if touch { TOUCH_SLOP } else { CLICK_SLOP };
@@ -464,8 +519,10 @@ impl RuntimeCore {
                 } else {
                     dx <= slop && dy <= slop
                 };
-                let (had_held, had_inside, had_moved, had_cancelled) =
-                    held_snap.map_or((false, false, false, false), |(_, i, m, c, p)| (p, i, m, c));
+                let (had_held, had_inside, had_moved, had_cancelled) = held_snap.map_or(
+                    (false, false, false, false),
+                    |(_, i, m, c, b)| (b == crate::PointerButton::Primary, i, m, c),
+                );
                 within
                     && !had_moved
                     && !had_cancelled
@@ -477,7 +534,14 @@ impl RuntimeCore {
             (queued_click || click_from_down).then(|| {
                 let click_handled =
                     merge_handled(handled, down.map_or(PointerHandled::None, |d| d.handled));
-                self.build_pointer_event(WindowPointerKind::Click, x, y, target_idx, click_handled)
+                self.build_pointer_event(
+                    WindowPointerKind::Click,
+                    button,
+                    x,
+                    y,
+                    target_idx,
+                    click_handled,
+                )
             })
         } else {
             None
@@ -528,7 +592,7 @@ impl RuntimeCore {
             handled = merge_handled(handled, PointerHandled::BuiltIn);
         }
         let target_idx = action_target.or_else(|| self.top_hit(x, y));
-        let event = self.build_pointer_event(WindowPointerKind::Move, x, y, target_idx, handled);
+        let event = self.build_pointer_event(WindowPointerKind::Move, None, x, y, target_idx, handled);
         let hook = Rc::clone(&obs.hook);
         self.host.pointer_obs = Some(obs);
         emit_hook(&hook, &event);
@@ -585,7 +649,7 @@ impl RuntimeCore {
             WindowPointerKind::Move
         };
         let target_idx = action_target.or_else(|| self.top_hit(x, y));
-        let event = self.build_pointer_event(kind, x, y, target_idx, handled);
+        let event = self.build_pointer_event(kind, None, x, y, target_idx, handled);
         let hook = Rc::clone(&obs.hook);
         self.host.pointer_obs = Some(obs);
         emit_hook(&hook, &event);
@@ -644,7 +708,7 @@ impl RuntimeCore {
             obs.last_down = None;
         }
         let target_idx = action_target.or_else(|| self.top_hit(x, y));
-        let event = self.build_pointer_event(WindowPointerKind::Scroll, x, y, target_idx, handled);
+        let event = self.build_pointer_event(WindowPointerKind::Scroll, None, x, y, target_idx, handled);
         let hook = Rc::clone(&obs.hook);
         self.host.pointer_obs = Some(obs);
         emit_hook(&hook, &event);

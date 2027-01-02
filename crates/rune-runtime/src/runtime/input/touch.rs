@@ -196,9 +196,9 @@ impl RuntimeCore {
         if phase != TouchPhase::Cancelled { self.sync_primary_pointer(pointer); }
         if self.enqueue_raw_touch(id, phase, x, y, time, pointer) { return; }
         match phase {
-            TouchPhase::Started => self.observe_pointer_down(x, y, true, Some(id), |rt| rt.touch_down(app, id, x, y, time)),
+            TouchPhase::Started => self.observe_pointer_down(x, y, None, Some(id), |rt| rt.touch_down(app, id, x, y, time)),
             TouchPhase::Moved => self.observe_pointer_touch_move(x, y, |rt| rt.touch_move(app, id, x, y, time)),
-            TouchPhase::Ended | TouchPhase::Cancelled => self.observe_pointer_up(x, y, true, Some(id), phase == TouchPhase::Cancelled, |rt| rt.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled)),
+            TouchPhase::Ended | TouchPhase::Cancelled => self.observe_pointer_up(x, y, None, Some(id), phase == TouchPhase::Cancelled, |rt| rt.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled)),
         }
     }
 
@@ -431,7 +431,7 @@ impl RuntimeCore {
                     if !self.cancel_drag() { self.drop_press(); }
                     self.pointer.touch.hold_selected_text = false;
                     self.secondary_down_touch(x, y);
-                    self.secondary_up(app, x, y);
+                    self.secondary_up_touch(app, x, y);
                 }
                 TouchEffect::BeginHoldSelectionDrag => self.begin_hold_selection_drag(),
                 TouchEffect::MoveHoldSelectionDrag((x, y)) => self.move_hold_selection_drag(x, y),

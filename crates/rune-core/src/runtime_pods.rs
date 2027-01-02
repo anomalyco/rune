@@ -448,6 +448,42 @@ pub mod frame_profile {
     }
 }
 
+/// Shared mouse button identity used across `rune-present`, `rune-el`, and `rune`.
+pub mod pointer {
+    /// A mouse button. Only `Primary` reaches `on_press` and `on_drag` unless an element opts in
+    /// to others with `El::pointer_buttons`. `Secondary` opens `on_secondary_press` on a click
+    /// within the 4 pt click slop, and also drives `on_drag` when opted in with
+    /// `El::pointer_buttons`. Non-primary, non-secondary buttons also bubble through
+    /// `El::on_button`.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum PointerButton {
+        #[default]
+        Primary,
+        Secondary,
+        Middle,
+        Back,
+        Forward,
+        /// Any other button, by the platform's number for it.
+        Other(u16),
+    }
+
+    impl PointerButton {
+        /// Its bit in `CanvasInput::buttons`; none for the primary button.
+        #[doc(hidden)]
+        pub fn bit(self) -> u8 {
+            match self {
+                Self::Primary => 0,
+                Self::Middle => 1,
+                Self::Back => 2,
+                Self::Forward => 4,
+                Self::Other(_) => 8,
+                Self::Secondary => 16,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::caret_blink::*;
