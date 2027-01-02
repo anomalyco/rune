@@ -217,11 +217,18 @@ impl MirroredTable {
 
 struct TableMirrorCache {
     tables: Budget<(u64, u64), Rc<MirroredTable>>,
+    next_epoch: u64,
 }
 
 impl TableMirrorCache {
     fn new() -> Self {
-        Self { tables: Budget::per_runtime_with_gauge(MIRROR_CACHE_BYTES, &super::super::cache::MARKDOWN_GAUGE) }
+        Self { tables: Budget::per_runtime_with_gauge(MIRROR_CACHE_BYTES, &super::super::cache::MARKDOWN_GAUGE), next_epoch: 1 }
+    }
+
+    fn alloc_epoch(&mut self) -> u64 {
+        let e = self.next_epoch;
+        self.next_epoch = e.wrapping_add(1).max(1);
+        e
     }
 
     fn rest(&mut self, commit_gen: u64) {
@@ -316,11 +323,12 @@ fn sync_mirrored_table(
     if let Some(p) = &prev
         && p.head_digest == head_digest
         && p.len == t.rows.len()
-        && p.open == t.open
+        && p.open == t.open && p.settled_rows == settled_rows
         && p.content_digest == content_digest
     {
         return Rc::clone(p);
     }
+    let next_epoch = |fb: u64| cache.as_ref().map_or(fb, |c| if verifying { c.borrow().next_epoch } else { c.borrow_mut().alloc_epoch() });
 
     // Fast path 2: O(delta) prefix-invariant streaming append / open-tail continuation.
     type ReusedMirror = (
@@ -355,8 +363,8 @@ fn sync_mirrored_table(
         for r in &tail {
             bytes += std::mem::size_of::<Rc<MirroredRow>>() + r.heap_bytes;
         }
-        let prefix_epoch = if t.rows.len() >= p.len { p.prefix_epoch } else { p.prefix_epoch.wrapping_add(1) };
-        let est_epoch = if full_prev_unchanged { p.est_epoch } else { p.est_epoch.wrapping_add(1) };
+        let prefix_epoch = if t.rows.len() >= p.len { p.prefix_epoch } else { next_epoch(p.prefix_epoch.wrapping_add(1)) };
+        let est_epoch = if full_prev_unchanged { p.est_epoch } else { next_epoch(p.est_epoch.wrapping_add(1)) };
         let est_cache = if settled_rows >= p.settled_rows {
             // `est_cache` holds only settled indices `< m.settled_rows`; monotonic `settled_rows`
             // plus a verified `0..p.settled_rows` prefix guarantees every snapshot sharing this
@@ -377,8 +385,8 @@ fn sync_mirrored_table(
         Some(r) => r,
         None => {
             let (pe, ee) = match &prev {
-                Some(p) => (p.prefix_epoch.wrapping_add(1), p.est_epoch.wrapping_add(1)),
-                None => (1, 1),
+                Some(p) => (next_epoch(p.prefix_epoch.wrapping_add(1)), next_epoch(p.est_epoch.wrapping_add(1))),
+                None => { let e = next_epoch(1); (e, e) }
             };
             (
                 0,
@@ -1060,5 +1068,54 @@ mod tests {
             assert_eq!(wv.estimate_row(1).unwrap().to_bits(), want1.to_bits());
             assert_eq!(estimate_computes(), 2);
         }
+    }
+
+    #[test]
+    fn mirror_cache_eviction_does_not_reuse_stale_epochs_and_refreshes_settled_rows() {
+        let slot = Some((0x7AB1_E0F8, 0x7AB1_E0F9));
+        let style = MarkdownStyle::neutral(true).table_full_width(true);
+        let geom = fixed_geom(&[80.0, 90.0, 50.0], &[80.0, 400.0, 50.0]);
+        let long_cell = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen";
+
+        let src1 = make_rows(40, None);
+        let (t1, p1, m1) = parse_table(&src1, false);
+        let mir1 = sync_mirrored_table(slot, &t1, Some(&p1), p1.table(), &m1, false);
+        let wt1 = make_windowed(Markdown::new(&src1), style.clone(), Rc::clone(&mir1), geom.clone());
+
+        // Evict the entry (as `rest` / `trim_unused` / budget cap does), then edit a row in place
+        // with identical row count and column widths: epochs must advance past `mir1`.
+        mirror_cache_slot().borrow_mut().tables.rest();
+        let src2 = src1.replacen("| row-35 | val-35 | 35 |", &format!("| row-35 | {long_cell} | 35 |"), 1);
+        let (t2, p2, m2) = parse_table(&src2, false);
+        let mir2 = sync_mirrored_table(slot, &t2, Some(&p2), p2.table(), &m2, false);
+        let wt2 = make_windowed(Markdown::new(&src2), style.clone(), Rc::clone(&mir2), geom.clone());
+        assert_ne!(mir2.prefix_epoch, mir1.prefix_epoch);
+        assert_ne!(mir2.est_epoch, mir1.est_epoch);
+        assert_ne!(wt2.estimates_version(), wt1.estimates_version());
+
+        // Bump in place once more, evict again, and confirm no collision with either prior epoch.
+        let src3 = src2.replacen("| row-12 | val-12 | 12 |", &format!("| row-12 | {long_cell} | 12 |"), 1);
+        let (t3, p3, m3) = parse_table(&src3, false);
+        let mir3 = sync_mirrored_table(slot, &t3, Some(&p3), p3.table(), &m3, false);
+        mirror_cache_slot().borrow_mut().tables.rest();
+        let mir4 = sync_mirrored_table(slot, &t1, Some(&p1), p1.table(), &m1, false);
+        for prior in [&mir1, &mir2, &mir3] {
+            assert_ne!(mir4.prefix_epoch, prior.prefix_epoch);
+            assert_ne!(mir4.est_epoch, prior.est_epoch);
+        }
+
+        // Flipping `streaming: true -> false` on an open table refreshes `settled_rows` without
+        // bumping epochs or dropping the shared `est_cache`.
+        let open_src = make_rows(39, Some("| row-39 | tail | 39 |"));
+        let (to, po, mo) = parse_table(&open_src, true);
+        assert!(to.open && to.rows.len() == 40);
+        let mir_open = sync_mirrored_table(slot, &to, Some(&po), po.table(), &mo, true);
+        assert_eq!(mir_open.settled_rows, 39);
+        let mir_done = sync_mirrored_table(slot, &to, Some(&po), po.table(), &mo, false);
+        assert_eq!(mir_done.settled_rows, 40);
+        assert_eq!(mir_done.prefix_epoch, mir_open.prefix_epoch);
+        assert_eq!(mir_done.est_epoch, mir_open.est_epoch);
+        assert!(Rc::ptr_eq(&mir_open.est_cache, &mir_done.est_cache));
+        mirror_cache_slot().borrow_mut().tables.rest();
     }
 }

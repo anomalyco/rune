@@ -642,6 +642,15 @@ impl Geometry {
         self.optimal.as_deref().map_or(0, |o| o.digest)
     }
 
+    /// Row-memo digest for `TableShrink::Optimal`, mixing the settled [`crate::MetricsKey`]
+    /// because `collect_no_wrap_ranges` measures tokens via `rune::text::measure` inside the
+    /// cached row. Returns `None` while font metrics are unsettled.
+    #[inline]
+    pub(super) fn row_memo_digest(&self) -> Option<u64> {
+        let Some(o) = self.optimal.as_deref() else { return Some(0) };
+        Some(hash_of((o.digest, o.metrics?)))
+    }
+
     #[inline]
     pub(super) fn live_cols(&self, r: &Renderer<'_>) -> bool {
         r.has_streaming_motion() || (self.optimal.is_some() && r.streaming_motion)
