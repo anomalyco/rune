@@ -3,7 +3,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::vulkan::command::{CommandPoolRecycler, VulkanCommandPool};
+use crate::vulkan::command::{CommandPoolRecycler, MAX_IDLE_COMMAND_POOLS, VulkanCommandPool};
 use crate::vulkan::pipeline::PoolTrimState;
 use crate::vulkan::{VulkanError, lock_unpoison, vk_ffi as vk};
 
@@ -253,6 +253,69 @@ fn command_pool_recycler_take_excess_trims_to_keep_and_releases_lock() {
     let rest_ids: Vec<u64> = rest.iter().map(|p| p.raw.as_raw()).collect();
     assert_eq!(rest_ids, vec![1]);
     drop(rest);
+}
+
+#[test]
+fn command_pool_recycler_retains_up_to_cap_and_destroys_overflow_without_reset() {
+    let recycler = CommandPoolRecycler::default();
+    let mut reset_ids = Vec::new();
+    let mut destroyed_ids = Vec::new();
+
+    // Multi-surface / batched in-flight submissions (>4, up to 16) recycle without destroying pools.
+    assert_eq!(MAX_IDLE_COMMAND_POOLS, 16);
+    for id in 1..=(MAX_IDLE_COMMAND_POOLS as u64) {
+        recycler.recycle_with(
+            dummy_command_pool(id),
+            |p| reset_ids.push(p.raw.as_raw()),
+            |p| destroyed_ids.push(p.raw.as_raw()),
+        );
+    }
+    assert_eq!(recycler.len(), MAX_IDLE_COMMAND_POOLS);
+    assert_eq!(reset_ids, (1..=(MAX_IDLE_COMMAND_POOLS as u64)).collect::<Vec<_>>());
+    assert!(destroyed_ids.is_empty());
+
+    // Overflow beyond `MAX_IDLE_COMMAND_POOLS` is destroyed directly without resetting it first.
+    let overflow_id = (MAX_IDLE_COMMAND_POOLS as u64) + 1;
+    recycler.recycle_with(
+        dummy_command_pool(overflow_id),
+        |p| reset_ids.push(p.raw.as_raw()),
+        |p| destroyed_ids.push(p.raw.as_raw()),
+    );
+    assert_eq!(recycler.len(), MAX_IDLE_COMMAND_POOLS);
+    assert_eq!(reset_ids.len(), MAX_IDLE_COMMAND_POOLS);
+    assert_eq!(destroyed_ids, vec![overflow_id]);
+
+    // Popping a pool LIFO drops below the cap so the next recycled pool is retained again.
+    let popped = recycler.pop_idle().expect("recycler should pop LIFO");
+    assert_eq!(popped.raw.as_raw(), MAX_IDLE_COMMAND_POOLS as u64);
+    assert_eq!(recycler.len(), MAX_IDLE_COMMAND_POOLS - 1);
+
+    let refill_id = overflow_id + 1;
+    recycler.recycle_with(
+        dummy_command_pool(refill_id),
+        |p| reset_ids.push(p.raw.as_raw()),
+        |p| destroyed_ids.push(p.raw.as_raw()),
+    );
+    assert_eq!(recycler.len(), MAX_IDLE_COMMAND_POOLS);
+    assert_eq!(reset_ids.last().copied(), Some(refill_id));
+    assert_eq!(destroyed_ids, vec![overflow_id]);
+
+    // Soft trim (`keep = 1`) and full rest (`keep = 0`) still drop excess pools and clear the cap latch.
+    let soft = recycler.take_excess(1);
+    assert_eq!(soft.len(), MAX_IDLE_COMMAND_POOLS - 1);
+    assert_eq!(recycler.len(), 1);
+    let after_trim_id = refill_id + 1;
+    recycler.recycle_with(
+        dummy_command_pool(after_trim_id),
+        |p| reset_ids.push(p.raw.as_raw()),
+        |p| destroyed_ids.push(p.raw.as_raw()),
+    );
+    assert_eq!(recycler.len(), 2);
+    assert_eq!(destroyed_ids, vec![overflow_id]);
+
+    let rest = recycler.take_excess(0);
+    assert_eq!(rest.len(), 2);
+    assert_eq!(recycler.len(), 0);
 }
 
 fn uniform_entry(binding: u32, has_dynamic_offset: bool) -> BindGroupLayoutEntry {

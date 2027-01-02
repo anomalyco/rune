@@ -3,6 +3,7 @@
 //! copy/barrier retention (P0-3), frame-bound swapchain transitions (P1-3), compressed texel
 //! pitch & copy bounds validation (P1-8), and attachment extent validation (P2-2).
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
 
@@ -30,7 +31,10 @@ pub(crate) mod scratch;
 pub(crate) use self::scratch::SubresourceTransition;
 use self::scratch::{EncoderUses, LocalImagesMap, LocalQueriesMap, LocalTransientMap, PostPassTransition, VulkanEncoderScratch};
 
-const MAX_IDLE_COMMAND_POOLS: usize = 4;
+/// Maximum idle `VkCommandPool` instances retained per device (mirrors DX12 `ALLOCATOR_POOL_CAP`,
+/// covering user encoders plus pending-write, lazy-init, and layout-fixup preambles across
+/// multiple surfaces / frames in flight; soft/rest trim still drops excess pools via `trim_to`).
+pub(crate) const MAX_IDLE_COMMAND_POOLS: usize = 16;
 
 pub struct VulkanCommandPool {
     pub(crate) raw: vk::CommandPool,
@@ -118,30 +122,61 @@ impl VulkanCommandPool {
 }
 
 #[derive(Default)]
-pub(crate) struct CommandPoolRecycler { pools: Mutex<Vec<VulkanCommandPool>> }
+pub(crate) struct CommandPoolRecycler {
+    pools: Mutex<Vec<VulkanCommandPool>>,
+    idle_len: AtomicUsize,
+}
 
 impl CommandPoolRecycler {
     pub(crate) fn acquire(&self, raw: &vk::Device, family: u32) -> Result<VulkanCommandPool, VulkanError> {
-        if let Some(pool) = lock_unpoison(&self.pools).pop() { return Ok(pool); }
+        if let Some(pool) = self.pop_idle() { return Ok(pool); }
         VulkanCommandPool::new(raw, family)
     }
 
-    pub(crate) fn recycle(&self, raw: &vk::Device, mut pool: VulkanCommandPool) {
-        pool.reset_after_completion(raw);
+    pub(crate) fn pop_idle(&self) -> Option<VulkanCommandPool> {
+        let mut guard = lock_unpoison(&self.pools);
+        let pool = guard.pop();
+        if pool.is_some() { self.idle_len.store(guard.len(), Ordering::Release); }
+        pool
+    }
+
+    pub(crate) fn recycle(&self, raw: &vk::Device, pool: VulkanCommandPool) {
+        self.recycle_with(pool, |p| p.reset_after_completion(raw), |p| p.destroy(raw));
+    }
+
+    pub(crate) fn recycle_with(
+        &self,
+        mut pool: VulkanCommandPool,
+        reset: impl FnOnce(&mut VulkanCommandPool),
+        destroy: impl FnOnce(VulkanCommandPool),
+    ) {
+        if self.idle_len.load(Ordering::Acquire) >= MAX_IDLE_COMMAND_POOLS {
+            destroy(pool);
+            return;
+        }
+        reset(&mut pool);
         let overflow = {
             let mut guard = lock_unpoison(&self.pools);
-            if guard.len() < MAX_IDLE_COMMAND_POOLS { guard.push(pool); None } else { Some(pool) }
+            let out = if guard.len() < MAX_IDLE_COMMAND_POOLS { guard.push(pool); None } else { Some(pool) };
+            self.idle_len.store(guard.len(), Ordering::Release);
+            out
         };
-        if let Some(excess) = overflow { excess.destroy(raw); }
+        if let Some(excess) = overflow { destroy(excess); }
     }
 
     pub(crate) fn take_excess(&self, keep: usize) -> Vec<VulkanCommandPool> {
         let mut guard = lock_unpoison(&self.pools);
-        if guard.len() <= keep { Vec::new() } else if keep == 0 { core::mem::take(&mut *guard) } else { guard.split_off(keep) }
+        let excess = if guard.len() <= keep { Vec::new() } else if keep == 0 { core::mem::take(&mut *guard) } else { guard.split_off(keep) };
+        self.idle_len.store(guard.len(), Ordering::Release);
+        excess
     }
     pub(crate) fn trim_to(&self, raw: &vk::Device, keep: usize) { for pool in self.take_excess(keep) { pool.destroy(raw); } }
     pub(crate) fn destroy_all(&self, raw: &vk::Device) { self.trim_to(raw, 0); }
-    #[cfg(test)] pub(crate) fn push_for_test(&self, pool: VulkanCommandPool) { lock_unpoison(&self.pools).push(pool); }
+    #[cfg(test)] pub(crate) fn push_for_test(&self, pool: VulkanCommandPool) {
+        let mut guard = lock_unpoison(&self.pools);
+        guard.push(pool);
+        self.idle_len.store(guard.len(), Ordering::Release);
+    }
     #[cfg(test)] pub(crate) fn len(&self) -> usize { lock_unpoison(&self.pools).len() }
 }
 
