@@ -206,22 +206,39 @@ fn normalize_lit(lit: &mut syn::Lit) {
     };
 }
 
+fn take_negated_numeric_lit(expr: &mut syn::Expr) -> bool {
+    let is_neg_lit = matches!(
+        expr,
+        syn::Expr::Unary(u)
+            if matches!(u.op, syn::UnOp::Neg(_))
+                && matches!(
+                    &*u.expr,
+                    syn::Expr::Lit(l) if matches!(l.lit, syn::Lit::Int(_) | syn::Lit::Float(_))
+                )
+    );
+    if !is_neg_lit {
+        return false;
+    }
+    let placeholder = syn::Expr::Verbatim(proc_macro2::TokenStream::new());
+    if let syn::Expr::Unary(u) = std::mem::replace(expr, placeholder) {
+        let mut inner = *u.expr;
+        if let syn::Expr::Lit(l) = &mut inner {
+            normalize_lit(&mut l.lit);
+        }
+        *expr = inner;
+    }
+    true
+}
+
 fn scrub_constructor_literals(expr: &mut syn::Expr) {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
+        if take_negated_numeric_lit(cur) {
+            continue;
+        }
         match cur {
             syn::Expr::Lit(l) => normalize_lit(&mut l.lit),
-            syn::Expr::Unary(u) => {
-                if matches!(u.op, syn::UnOp::Neg(_))
-                    && let syn::Expr::Lit(l) = &mut *u.expr
-                    && matches!(l.lit, syn::Lit::Int(_) | syn::Lit::Float(_))
-                {
-                    normalize_lit(&mut l.lit);
-                    *cur = syn::Expr::Lit(l.clone());
-                } else {
-                    stack.push(&mut u.expr);
-                }
-            }
+            syn::Expr::Unary(u) => stack.push(&mut u.expr),
             syn::Expr::Binary(b) => { stack.push(&mut b.right); stack.push(&mut b.left); }
             syn::Expr::Cast(c) => stack.push(&mut c.expr),
             syn::Expr::Paren(p) => stack.push(&mut p.expr),

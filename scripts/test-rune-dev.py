@@ -109,6 +109,62 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(collected, self.fresh())
 
 
+class WorkspaceMemberCoverageTests(unittest.TestCase):
+    def test_every_workspace_member_is_tracked_and_found_with_or_without_git(self):
+        manifest = dev.read_toml(dev.ROOT / "Cargo.toml")
+        members = manifest["workspace"]["members"]
+        self.assertIn("www/app", members)
+
+        git_files = set(dev.files())
+        for member in members:
+            cargo_toml = f"{member}/Cargo.toml"
+            self.assertTrue(dev.tracked(cargo_toml), f"tracked() must include workspace member {cargo_toml}")
+            self.assertIn(cargo_toml, git_files, f"files() must include workspace member {cargo_toml}")
+
+        # Non-member web assets under www/ must stay untracked, and secrets under www/app/ stay excluded.
+        for ignored in ("www/package.json", "www/index.html", "www/src/main.ts", "www/app/.env", "www/app/dev.key"):
+            self.assertFalse(dev.tracked(ignored), f"tracked() must exclude {ignored}")
+
+        # Non-Git fallback walk (used when a build queue syncs source without .git) must include www/app/
+        # and every other workspace directory while skipping non-member www/ files.
+        with tempfile.TemporaryDirectory() as temp:
+            copy_root = Path(temp)
+            for rel in (
+                "Cargo.toml",
+                "Cargo.lock",
+                "rust-toolchain.toml",
+                ".cargo/config.toml",
+                "crates/rune/Cargo.toml",
+                "examples/settings/Cargo.toml",
+                "themes/opencode/Cargo.toml",
+                "www/app/Cargo.toml",
+                "www/app/src/main.rs",
+                "www/package.json",
+                "www/app/target/debug/rune-www",
+                "tools/rune-dev-guard/Cargo.toml",
+                "scripts/rune-dev",
+            ):
+                dest = copy_root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text("x\n")
+            with patch.object(dev, "ROOT", copy_root), patch.object(dev, "EXTERNAL", None):
+                walked = set(dev.files())
+                collected = dev.inputs({})
+            for expected in (
+                "Cargo.toml",
+                "crates/rune/Cargo.toml",
+                "examples/settings/Cargo.toml",
+                "themes/opencode/Cargo.toml",
+                "www/app/Cargo.toml",
+                "www/app/src/main.rs",
+            ):
+                self.assertIn(expected, walked)
+                self.assertIn(expected, collected)
+            self.assertNotIn("www/package.json", walked)
+            self.assertNotIn("www/package.json", collected)
+            self.assertNotIn("www/app/target/debug/rune-www", walked)
+
+
 class SubmoduleGitlinkTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

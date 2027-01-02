@@ -121,6 +121,8 @@ fn value_only_const_edits_patch_for_primitives_strings_arrays_tuples_and_constru
         ("const ENABLED: bool = true; fn view() -> bool { ENABLED }", "const ENABLED: bool = false; fn view() -> bool { ENABLED }"),
         ("pub const ACCENT: Color = Color::hex(0x1264A3);", "pub const ACCENT: Color = Color::hex(0xFF5500);"),
         ("pub const RED: Color = Color { r: 0.92, g: 0.34, b: 0.34, a: 1.0 };", "pub const RED: Color = Color { r: 0.20, g: 0.80, b: 0.40, a: 1.0 };"),
+        ("pub const OFFSET: Vec2 = Vec2::new(12.0, -8.5);", "pub const OFFSET: Vec2 = Vec2::new(-4.0, 16.0);"),
+        ("pub const STEP: Offset = Offset::new(-1i32, !(true), -(1.0 + 2.0));", "pub const STEP: Offset = Offset::new(9i32, !(false), -(3.0 + 4.0));"),
         ("const STYLE: TextStyle = TextStyle::new(15.0, 640.0).lh(22.0);", "const STYLE: TextStyle = TextStyle::new(18.0, 700.0).lh(26.0);"),
         ("struct Theme; impl Theme { pub const ACCENT: &str = \"#1264A3\"; pub const PAD: f32 = 8.0; }", "struct Theme; impl Theme { pub const ACCENT: &str = \"#00AA88\"; pub const PAD: f32 = 12.0; }"),
         ("fn view() -> f32 { const PAD: f32 = 8.0; PAD }", "fn view() -> f32 { const PAD: f32 = 16.0; PAD }"),
