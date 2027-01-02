@@ -25,6 +25,7 @@ mod pending_init_tests;
 mod pending_writes;
 #[cfg(test)]
 mod pending_writes_tests;
+pub(crate) mod present_plan;
 mod submit;
 #[cfg(test)]
 mod tests;
@@ -37,7 +38,7 @@ pub(crate) use pending_writes::{
     PendingWritesSlot, discard_pending_writes_shared, flush_pending_writes_for_present,
     flush_pending_writes_shared, lock_submit_after_pending_flush, resolve_wait_target,
 };
-pub(crate) use submit::submit_empty_drain;
+pub(crate) use {present_plan::PresentSignalMode, submit::submit_empty_drain};
 pub use submit::{VkExternalSignal, VkExternalWait, VkSubmitError, VulkanQueue, VulkanQueueWait};
 
 /// Cycle-free raw GPU handle kept alive until its submission serial finishes on the GPU (P1-4).

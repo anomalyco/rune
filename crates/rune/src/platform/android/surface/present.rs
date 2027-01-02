@@ -123,6 +123,7 @@ impl AndroidSurface {
             {
                 let _submit = StageGuard::enter(FrameStage::Submit);
                 let mut encoder = prepared.encoder;
+                self.gpu.transition_for_present(encoder.encoder_mut(), &prepared.frame.texture);
                 renderer.before_submit(&mut encoder);
                 let submit_pins = renderer.note_plain_submit();
                 let queue = self.gpu.queue.clone();
@@ -149,7 +150,9 @@ impl AndroidSurface {
             self.last_submit_nanos.store(0, Ordering::Release);
             {
                 let _submit = StageGuard::enter(FrameStage::Submit);
-                renderer.core.submit_tracked(&self.gpu.queue, prepared.encoder);
+                let mut encoder = prepared.encoder;
+                self.gpu.transition_for_present(encoder.encoder_mut(), &prepared.frame.texture);
+                renderer.core.submit_tracked(&self.gpu.queue, encoder);
                 renderer.finish_gpu_timer_submit(&self.gpu.queue);
             }
             if let Some(batch) = prepared.capture {

@@ -360,7 +360,7 @@ pub(super) fn flush_pending_writes(
     if !shared.pending_writes.has_pending() {
         return Ok(None);
     }
-    let (res, callbacks) = submit_shared(shared, pw, &mut [], &mut [], false, true);
+    let (res, callbacks) = submit_shared(shared, pw, &mut [], &mut [], super::PresentSignalMode::Never, true);
     run_callbacks(callbacks);
     res
 }
@@ -581,14 +581,14 @@ fn submit_one_for_image(
             drop(cbs);
             return Err(err);
         }
-        let out = submit_shared(shared, pw, &mut cbs, &mut [st], false, false);
+        let out = submit_shared(shared, pw, &mut cbs, &mut [st], super::PresentSignalMode::Never, false);
         if out.0.is_err() {
             st.submit_failed = true;
         }
         drop(guard);
         out
     } else {
-        submit_shared(shared, pw, &mut cbs, &mut [], false, false)
+        submit_shared(shared, pw, &mut cbs, &mut [], super::PresentSignalMode::Never, false)
     };
     drop(cbs);
     run_callbacks(callbacks);

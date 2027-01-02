@@ -100,8 +100,8 @@ impl Queue {
         // touch that exact swapchain `VkImage` — intervening uploads or other windows' submits
         // never steal an acquired frame. Peek without removing so failed submits (such as mapped
         // buffers) can retry and multi-submit frames share the slot until `present`, `Drop`, or
-        // `invalidate_live_frame`; defer `PRESENT_SRC_KHR` and present-semaphore signaling to
-        // `SurfaceTexture::present`.
+        // `invalidate_live_frame`; signal each target's present semaphore here when the batch
+        // already ends in `PRESENT_SRC_KHR`, otherwise defer to `SurfaceTexture::present`.
         // Reject batches referencing ended swapchain acquisitions inside `submit_shared` (before
         // `pending_writes` and `vkQueueSubmit`) without locking or poisoning live surface slots.
         let has_stale = cbs.iter().any(super::super::sync::has_stale_swapchain_ref);
@@ -122,7 +122,7 @@ impl Queue {
                             Some(c) => { many = vec![a, b, c]; many.extend(it); &mut many }
                         },
                     };
-                    let out = self.0.submit_for_surfaces_with_mode(cbs, ts, false);
+                    let out = self.0.submit_for_surfaces_with_mode(cbs, ts, super::super::sync::PresentSignalMode::WhenReady);
                     if out.0.is_err() { for t in ts { t.submit_failed = true; } }
                     Ok(out)
                 } else { Err(cbs) }

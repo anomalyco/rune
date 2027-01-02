@@ -24,7 +24,7 @@ use crate::vulkan::{
 
 use super::pending_init::{self, InitTouch, SkippedPendingInits};
 use super::pending_writes::{self, ClearPendingSerialGuard, PendingSlot, PendingWrites, WorkDoneCallback};
-use super::{RetainedObject, SubmitSignal, fixup, has_stale_swapchain_ref, release_retained_one};
+use super::{PresentSignalMode, RetainedObject, SubmitSignal, fixup, has_stale_swapchain_ref, release_retained_one};
 
 #[path = "external.rs"]
 mod external;
@@ -125,7 +125,7 @@ impl VulkanQueue {
     /// After releasing `submit_lock`, opportunistically reclaims earlier GPU-completed work without
     /// waiting or running queued callbacks; callbacks (and batches behind them) run on `poll`/wait.
     pub fn submit(&self, mut cbs: Vec<VulkanCommandBuffer>) -> Result<u64, VulkanError> {
-        let (res, callbacks) = self.submit_inner(&mut cbs, &mut [], false);
+        let (res, callbacks) = self.submit_inner(&mut cbs, &mut [], PresentSignalMode::Never);
         drop(cbs);
         run_callbacks(callbacks);
         res
@@ -134,7 +134,7 @@ impl VulkanQueue {
     /// Single-command-buffer fast path for [`Self::submit`] avoiding a 1-element `Vec` allocation.
     pub fn submit_one(&self, cb: VulkanCommandBuffer) -> Result<u64, VulkanError> {
         let mut cbs = [cb];
-        let (res, callbacks) = self.submit_inner(&mut cbs, &mut [], false);
+        let (res, callbacks) = self.submit_inner(&mut cbs, &mut [], PresentSignalMode::Never);
         drop(cbs);
         run_callbacks(callbacks);
         res
@@ -158,24 +158,23 @@ impl VulkanQueue {
     pub(crate) fn submit_for_surfaces_deferred(
         &self, cbs: Vec<VulkanCommandBuffer>, targets: &mut [&mut VulkanSurfaceTexture],
     ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
-        self.submit_for_surfaces_with_mode(cbs, targets, true)
+        self.submit_for_surfaces_with_mode(cbs, targets, PresentSignalMode::Always)
     }
 
-    /// Like [`Self::submit_for_surfaces_deferred`], letting intermediate multi-submit batches
-    /// (`signal_present = false`) consume each target's acquire semaphore without signaling its
-    /// present semaphore until the frame is actually presented.
+    /// Like [`Self::submit_for_surfaces_deferred`], selecting per-target present-semaphore signaling
+    /// via `present_mode` (`WhenReady` signals targets whose batch ends in `PRESENT_SRC_KHR`).
     pub(crate) fn submit_for_surfaces_with_mode(
         &self,
         mut cbs: Vec<VulkanCommandBuffer>,
         targets: &mut [&mut VulkanSurfaceTexture],
-        signal_present: bool,
+        present_mode: PresentSignalMode,
     ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
         for t in targets.iter() {
             if let Err(err) = check_same_device(&self.shared, &t.generation.device) {
                 return (Err(err), fail_cbs(&mut cbs));
             }
         }
-        let result = self.submit_inner(&mut cbs, targets, signal_present);
+        let result = self.submit_inner(&mut cbs, targets, present_mode);
         drop(cbs);
         result
     }
@@ -184,10 +183,10 @@ impl VulkanQueue {
         &self,
         command_buffers: &mut [VulkanCommandBuffer],
         surface_targets: &mut [&mut VulkanSurfaceTexture],
-        signal_present: bool,
+        present_mode: PresentSignalMode,
     ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
         let (res, callbacks) = submit_shared(
-            &self.shared, self.pending(), command_buffers, surface_targets, signal_present, false,
+            &self.shared, self.pending(), command_buffers, surface_targets, present_mode, false,
         );
         (res.map(|opt| opt.unwrap_or_else(|| self.shared.sync.last_submitted_serial())), callbacks)
     }
@@ -202,11 +201,11 @@ pub(super) fn submit_shared(
     pending_writes: &PendingWrites,
     command_buffers: &mut [VulkanCommandBuffer],
     surface_targets: &mut [&mut VulkanSurfaceTexture],
-    signal_present: bool,
+    present_mode: PresentSignalMode,
     only_if_pending: bool,
 ) -> (Result<Option<u64>, VulkanError>, DeferredCallbacks) {
     let (res, callbacks) = submit_shared_with_sync(
-        shared, pending_writes, command_buffers, surface_targets, signal_present, only_if_pending, SyncSpec::PendingWaits,
+        shared, pending_writes, command_buffers, surface_targets, present_mode, only_if_pending, SyncSpec::PendingWaits,
     );
     (res.map_err(SubmitFailure::into_vulkan_error), callbacks)
 }
@@ -216,7 +215,7 @@ fn submit_shared_with_sync(
     pending_writes: &PendingWrites,
     command_buffers: &mut [VulkanCommandBuffer],
     surface_targets: &mut [&mut VulkanSurfaceTexture],
-    signal_present: bool,
+    present_mode: PresentSignalMode,
     only_if_pending: bool,
     sync_spec: SyncSpec<'_>,
 ) -> (Result<Option<u64>, SubmitFailure>, DeferredCallbacks) {
@@ -363,8 +362,9 @@ fn submit_shared_with_sync(
         retained.push(RetainedObject::UploadSlabPin(slab));
     }
 
+    let target_signals = external::plan_surface_signals(pending_cb.as_ref(), command_buffers, surface_targets, present_mode);
     let (staged_waits, submit_res) = external::execute_queue_submit(
-        shared, &raw_cbs, surface_targets, signal_present, &signal, sync_spec,
+        shared, &raw_cbs, surface_targets, &target_signals, &signal, sync_spec,
     );
 
     match submit_res {
@@ -405,8 +405,11 @@ fn submit_shared_with_sync(
                     for done in cb.uses.work_done.drain(..) { retained.push(RetainedObject::Callback(done)); }
                 }
             }
-            for target in surface_targets.iter_mut() {
-                target.record_submit_consumption(serial, signal_present);
+            for (target, &sig) in surface_targets.iter_mut().zip(target_signals.iter()) {
+                if sig && present_mode == PresentSignalMode::WhenReady {
+                    target.generation.set_image_layout(target.index, vk::ImageLayout::PRESENT_SRC_KHR);
+                }
+                target.record_submit_consumption(serial, sig);
             }
             if pending_reserved != 0 && serial > pending_reserved {
                 shared.pending_writes.record_remap(pending_reserved, serial, shared.sync.last_completed_serial());

@@ -76,17 +76,17 @@ impl Gpu {
         self.backend
     }
 
-    /// Folds a trailing `PRESENT` transition for a DX12 backbuffer onto `encoder` so
-    /// `SurfaceTexture::present` can call `Present1` without a second submission.
-    #[cfg(target_os = "windows")]
+    /// Folds a trailing `PRESENT` transition for a DX12 or Vulkan swapchain image onto `encoder`
+    /// so `SurfaceTexture::present` can present without a second queue submission.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
     #[inline]
     #[doc(hidden)]
-    pub fn transition_for_dx12_present(
+    pub fn transition_for_present(
         &self,
         encoder: &mut rune_gpu::CommandEncoder,
         texture: &rune_gpu::Texture,
     ) {
-        if self.backend == rune_gpu::Backend::Dx12 {
+        if matches!(self.backend, rune_gpu::Backend::Dx12 | rune_gpu::Backend::Vulkan) {
             encoder.transition_resources(
                 core::iter::empty(),
                 core::iter::once(rune_gpu::TextureTransition {
@@ -96,6 +96,18 @@ impl Gpu {
                 }),
             );
         }
+    }
+
+    /// Compatibility alias for [`Self::transition_for_present`] on Windows.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    #[doc(hidden)]
+    pub fn transition_for_dx12_present(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+        texture: &rune_gpu::Texture,
+    ) {
+        self.transition_for_present(encoder, texture);
     }
 
     /// Cached adapter PCI vendor ID for this device (avoids `adapter.get_info()` allocations).

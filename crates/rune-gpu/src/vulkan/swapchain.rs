@@ -238,14 +238,15 @@ impl VulkanSurfaceTexture {
 
     pub(crate) fn record_submit_consumption(&mut self, serial: u64, signal_present: bool) {
         if !self.acquire_consumed {
-            lock_unpoison(&self.generation.acquire_semaphores[self.acquire_sem_idx])
-                .previously_used_serial = serial;
+            lock_unpoison(&self.generation.acquire_semaphores[self.acquire_sem_idx]).previously_used_serial = serial;
             self.acquire_consumed = true;
         }
-        self.generation.mark_used(serial);
-        if signal_present {
-            self.present_signaled = true;
+        if self.present_signaled && !self.presented {
+            lock_unpoison(&self.generation.present_semaphores[self.index as usize]).previously_used_serial = serial;
+            self.present_signaled = false;
         }
+        self.generation.mark_used(serial);
+        if signal_present { self.present_signaled = true; }
     }
 
     fn poison_pending_semaphores(&self, acq: bool, pres: bool, defer_retire: bool) {

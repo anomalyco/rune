@@ -131,6 +131,10 @@ mod vulkan_command_pool;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 #[path = "vulkan/surface_cache.rs"]
 mod vulkan_surface_cache;
+#[cfg(test)]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[path = "vulkan/sync/present_plan.rs"]
+mod vulkan_sync_present_plan;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[doc(hidden)]
 pub use crate::vulkan::vk_ffi as vk;
