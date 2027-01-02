@@ -1,0 +1,1 @@
+- Raise the Vulkan backend's idle command pool retention cap from 4 to 16 (matching DX12) and skip resetting or recreating overflow pools before destroying them, avoiding repeated command pool allocation churn when more than 4 submissions are in flight while keeping soft-trim and idle-rest reclamation unchanged (#14045).
