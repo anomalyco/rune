@@ -22,6 +22,8 @@ mod accessibility;
 mod background_poll_tests;
 #[cfg(target_os = "ios")]
 mod browser;
+#[cfg(all(target_os = "ios", feature = "calendar"))]
+pub(crate) mod calendar;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod chrome;
 #[cfg(test)]

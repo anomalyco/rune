@@ -411,6 +411,13 @@ speech = ["dep:rune-speech"]
 # (`com.google.android.gms:play-services-wallet`) bridge on Android when bundled by the host app.
 # Off by default so default builds never link PassKit or bundle Google Play Services AARs.
 pay = ["full-runtime"]
+# Opt-in, read-only system calendar access (`rune::calendar`): links `EventKit.framework`
+# (`EKEventStore`) on iOS and activates the `CalendarContract.Instances` bridge (`RuneCalendar`)
+# on Android. Off by default so default builds never link EventKit or touch calendar APIs; apps
+# that opt in must declare `NSCalendarsFullAccessUsageDescription` (and
+# `NSCalendarsUsageDescription` for iOS 15–16) in `Info.plist` and
+# `android.permission.READ_CALENDAR` in `AndroidManifest.xml`.
+calendar = ["full-runtime"]
 # Opt-in `#[rune::split]` attribute proc-macro (`rune-split-macro`) for lazy WebAssembly
 # code-splitting boundaries. Off by default so default builds compile zero proc-macros;
 # `rune::split::{SplitError, SplitLoader, hook, loader}` stays available without this feature.

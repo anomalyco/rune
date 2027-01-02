@@ -22,7 +22,7 @@ use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::{
-    a11y, auth, document, incoming_share, links, logcat, notify, pay_jni, presence_jni, selection_jni, share,
+    a11y, auth, calendar_jni, document, incoming_share, links, logcat, notify, pay_jni, presence_jni, selection_jni, share,
     spell_jni,
 };
 use crate::Key;
@@ -115,6 +115,7 @@ pub unsafe fn jni_on_load_with_options(
         methods.extend(share::jni::native_methods());
         methods.extend(auth::jni::native_methods());
         methods.extend(pay_jni::native_methods());
+        methods.extend(calendar_jni::native_methods());
 
         // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
         if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {

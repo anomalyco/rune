@@ -77,7 +77,7 @@ jobs:
         run: >-
           cargo check --target aarch64-apple-ios
           -p rune -p rune-core -p rune-paint -p rune-present -p rune-render-core -p rune-render-fx -p rune-gpu -p rune-image -p rune-speech -p rune-text -p rune-transfer -p ios-hello
-          --features rune/speech,rune/pay
+          --features rune/speech,rune/pay,rune/calendar
       - name: Test ios/RuneView Swift package (host unit tests)
         working-directory: ios/RuneView
         run: |

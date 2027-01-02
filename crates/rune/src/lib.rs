@@ -84,6 +84,8 @@ pub mod app_drag;
 #[cfg(feature = "full-runtime")]
 pub mod auth_session;
 #[cfg(feature = "full-runtime")]
+pub mod calendar;
+#[cfg(feature = "full-runtime")]
 pub mod clipboard;
 #[cfg(feature = "full-runtime")]
 pub mod clock;

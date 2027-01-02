@@ -644,7 +644,8 @@ open class RuneActivity : Activity() {
         permissions: Array<out String>,
         grantResults: IntArray,
     ) {
-        if (requestCode == REQUEST_CODE_POST_NOTIFICATIONS &&
+        if ((requestCode == REQUEST_CODE_POST_NOTIFICATIONS ||
+                requestCode == REQUEST_CODE_READ_CALENDAR) &&
             ::runeView.isInitialized &&
             runeView.handleRequestPermissionsResult(requestCode, permissions, grantResults)
         ) {
@@ -903,6 +904,7 @@ open class RuneActivity : Activity() {
         private const val REQUEST_CODE_PHOTO_PICK: Int = 0x5260
         private const val REQUEST_CODE_PHOTO_PICK_COUNT: Int = 8
         private const val REQUEST_CODE_PAYMENT: Int = 0x5268
+        const val REQUEST_CODE_READ_CALENDAR: Int = 0x5269
         private const val ERROR_DARK_BG_COLOR: Int = 0xFF121212.toInt()
         private const val ERROR_LIGHT_BG_COLOR: Int = 0xFFFFFFFF.toInt()
         private const val ERROR_DARK_TEXT_COLOR: Int = 0xFFEAEAEA.toInt()

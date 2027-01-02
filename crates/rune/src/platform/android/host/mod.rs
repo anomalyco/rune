@@ -150,6 +150,8 @@ impl ViewBridge {
             let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
             let get_credentials = get_method(c"getCredentials", c"()Ldev/rune/RuneCredentials;");
             let get_app_widget = get_method(c"getAppWidget", c"()Ldev/rune/RuneAppWidget;");
+            #[cfg(feature = "calendar")]
+            let get_calendar = get_method(c"getCalendar", c"()Ldev/rune/RuneCalendar;");
             let request_spell_check = get_method(c"requestSpellCheck", c"(JLjava/lang/String;I)Z");
             let update_selection_ui = get_method(c"updateSelectionUi", super::selection_jni::UPDATE_SELECTION_UI_SIG);
             let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
@@ -174,6 +176,8 @@ impl ViewBridge {
             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
             if !get_credentials.is_null() { super::credentials_jni::init_credentials(env, view, get_credentials); }
             if !get_app_widget.is_null() { super::widget::init_app_widget(env, view, get_app_widget); }
+            #[cfg(feature = "calendar")]
+            if !get_calendar.is_null() { super::calendar_jni::init_calendar(env, view, get_calendar); }
             if !request_spell_check.is_null() {
                 super::spell_jni::set_spell_target(env, view, request_spell_check);
             }

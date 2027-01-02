@@ -166,6 +166,7 @@ open class RuneView @JvmOverloads constructor(
     private val clipboardBridge: RuneClipboard by lazy { RuneClipboard.getOrCreate(context) }
     private val credentialsBridge: RuneCredentials by lazy { RuneCredentials.getOrCreate(context) }
     private val appWidgetBridge: RuneAppWidget by lazy { RuneAppWidget.getOrCreate(context) }
+    private val calendarBridge: RuneCalendar by lazy { RuneCalendar.getOrCreate(context) }
     private var spellChecker: RuneSpellChecker? = null
     private var pendingSpellLocale: String = ""
     private var selectionOverlay: RuneSelectionOverlay? = null
@@ -2499,6 +2500,9 @@ open class RuneView @JvmOverloads constructor(
     /** Called by Rust during [nativeInit] to bind the process-wide AppWidget refresh bridge. */
     fun getAppWidget(): RuneAppWidget = appWidgetBridge
 
+    /** Called by Rust during [nativeInit] (only with `feature = "calendar"`) to bind [RuneCalendar]. */
+    fun getCalendar(): RuneCalendar = calendarBridge
+
     /**
      * Called by Rust (`rune-spell` Android backend) to dispatch an asynchronous
      * `SpellCheckerSession.getSentenceSuggestions` check. Returns `false` when detached or when
@@ -2749,7 +2753,8 @@ open class RuneView @JvmOverloads constructor(
 
     /**
      * Forwards `Activity.onRequestPermissionsResult` for `POST_NOTIFICATIONS`
-     * ([REQUEST_CODE_POST_NOTIFICATIONS]) to `rune-notify`. Unrelated request codes are ignored
+     * ([REQUEST_CODE_POST_NOTIFICATIONS]) to `rune-notify` and `READ_CALENDAR`
+     * ([REQUEST_CODE_READ_CALENDAR]) to `rune::calendar`. Unrelated request codes are ignored
      * and return `false`.
      */
     fun handleRequestPermissionsResult(
@@ -2757,8 +2762,14 @@ open class RuneView @JvmOverloads constructor(
         permissions: Array<out String>,
         grantResults: IntArray,
     ): Boolean {
-        if (requestCode != REQUEST_CODE_POST_NOTIFICATIONS) return false
-        return nativeNotifyPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_CODE_POST_NOTIFICATIONS) {
+            return nativeNotifyPermissionsResult(requestCode, permissions, grantResults)
+        }
+        if (requestCode == REQUEST_CODE_READ_CALENDAR) {
+            val granted = RuneCalendar.isReadCalendarGranted(permissions, grantResults)
+            return nativeCalendarPermissionsResult(requestCode, granted)
+        }
+        return false
     }
 
     /**
@@ -3854,6 +3865,7 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeUserPresenceResult(requestId: Long, status: Int, message: String?)
     private external fun nativeAuthSessionResult(requestId: Long, status: Int, value: String?)
     private external fun nativePaymentResult(requestId: Long, status: Int, value: String?)
+    private external fun nativeCalendarPermissionsResult(requestCode: Int, granted: Boolean): Boolean
     private external fun nativeOpenUrl(url: String): Boolean
     private external fun nativeReceiveShare(
         text: String?,
@@ -4067,6 +4079,9 @@ open class RuneView @JvmOverloads constructor(
 
         /** `Activity.requestPermissions` code matching `rune-notify`'s `REQUEST_CODE_POST_NOTIFICATIONS`. */
         const val REQUEST_CODE_POST_NOTIFICATIONS: Int = 0x5257
+
+        /** `Activity.requestPermissions` code matching `rune::calendar`'s `REQUEST_CODE_READ_CALENDAR`. */
+        const val REQUEST_CODE_READ_CALENDAR: Int = 0x5269
 
         @Volatile
         private var stagedNotificationLaunchRecreated: Boolean = false
