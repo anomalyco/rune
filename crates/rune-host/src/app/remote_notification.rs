@@ -4,7 +4,8 @@
 //! Apps attach hooks with [`crate::App::on_remote_notification_token`] and
 //! [`crate::App::on_remote_notification`], and request an APNs device token via
 //! [`crate::Tx::register_remote_notifications`] (or `rune::ios::register_remote_notifications` on
-//! iOS). Both hooks compile on every target as safe no-ops off iOS and macOS, matching
+//! iOS), and unregister via [`crate::Tx::unregister_remote_notifications`] (or
+//! `rune::ios::unregister_remote_notifications` on iOS). Both hooks compile on every target as safe no-ops off iOS and macOS, matching
 //! [`crate::App::on_open_url`] and [`crate::App::on_memory_warning`].
 //!
 //! Deliveries before the app starts listening are buffered in FIFO order in a per-kind [`Channel`]

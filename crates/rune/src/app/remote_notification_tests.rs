@@ -439,16 +439,63 @@ fn non_ios_noop_parity_and_el_tx_size_invariants() {
     rt.update(|_, tx| {
         tx.register_remote_notifications();
     });
+    rt.update(|_, tx| {
+        tx.unregister_remote_notifications();
+    });
     assert!(rt.state.tokens.is_empty());
     assert!(rt.state.payloads.is_empty());
+}
 
-    // Calling merge across two `Tx` values preserves `register_remote_notifications` via `or`.
+#[test]
+fn remote_notification_requests_last_call_wins_and_merges() {
+    use crate::el::RemoteNotificationRequest;
+
+    // Within a single `Tx`, the last call wins.
+    let mut tx = Tx::default();
+    tx.register_remote_notifications();
+    tx.unregister_remote_notifications();
+    assert!(!tx.cold().is_some_and(|cold| cold.is_clean_for_text_coalesce()));
+    assert_eq!(
+        tx.take_cold(|cold| &mut cold.remote_notifications),
+        Some(RemoteNotificationRequest::Unregister),
+    );
+    assert_eq!(tx.take_cold(|cold| &mut cold.remote_notifications), None);
+    assert!(tx.cold().is_none_or(|cold| cold.is_clean_for_text_coalesce()));
+
+    tx.unregister_remote_notifications();
+    tx.register_remote_notifications();
+    assert_eq!(
+        tx.take_cold(|cold| &mut cold.remote_notifications),
+        Some(RemoteNotificationRequest::Register),
+    );
+
+    // Across merged `Tx` values, a later request overrides an earlier one; `None` keeps it.
     let mut a = Tx::default();
     let mut b = Tx::default();
     b.register_remote_notifications();
     crate::runtime::action::merge(&mut a, b);
-    assert!(a.take_cold(|cold| &mut cold.register_remote_notifications));
-    assert!(!a.take_cold(|cold| &mut cold.register_remote_notifications));
+    crate::runtime::action::merge(&mut a, Tx::default());
+    assert_eq!(
+        a.cold().and_then(|cold| cold.remote_notifications),
+        Some(RemoteNotificationRequest::Register),
+    );
+
+    let mut c = Tx::default();
+    c.unregister_remote_notifications();
+    crate::runtime::action::merge(&mut a, c);
+    assert_eq!(
+        a.cold().and_then(|cold| cold.remote_notifications),
+        Some(RemoteNotificationRequest::Unregister),
+    );
+
+    let mut d = Tx::default();
+    d.register_remote_notifications();
+    crate::runtime::action::merge(&mut a, d);
+    assert_eq!(
+        a.take_cold(|cold| &mut cold.remote_notifications),
+        Some(RemoteNotificationRequest::Register),
+    );
+    assert_eq!(a.take_cold(|cold| &mut cold.remote_notifications), None);
 }
 
 /// Verifies `TypedWindowApp` integration using injected test `Channel`s (bypassing native

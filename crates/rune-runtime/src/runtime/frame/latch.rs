@@ -341,12 +341,17 @@ impl RuntimeCore {
         if !look_ups.is_empty() { self.queue_look_ups(look_ups); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
         if !url_schemes.is_empty() { self.host.handle_url_scheme_requests(url_schemes); }
-        if tx.take_cold(|cold| &mut cold.register_remote_notifications) {
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
-            if self.host.open_urls_natively {
-                crate::runtime::host_hooks::ios_register_remote_notifications();
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        if let Some(req) = tx.take_cold(|cold| &mut cold.remote_notifications)
+            && self.host.open_urls_natively
+        {
+            match req {
+                crate::el::RemoteNotificationRequest::Register => crate::runtime::host_hooks::ios_register_remote_notifications(),
+                crate::el::RemoteNotificationRequest::Unregister => crate::runtime::host_hooks::ios_unregister_remote_notifications(),
             }
         }
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        let _ = tx.take_cold(|cold| &mut cold.remote_notifications);
         let shared_windows = tx.take_cold(|cold| &mut cold.shared_windows);
         if !shared_windows.is_empty() { self.host.pending_shared_windows.extend(shared_windows); }
         let in_window = tx.take_cold(|cold| &mut cold.in_window);

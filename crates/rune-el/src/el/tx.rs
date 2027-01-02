@@ -28,6 +28,7 @@ mod keys;
 mod press;
 mod quit;
 #[doc(hidden)] pub mod rects;
+mod remote_notification;
 mod scoped_pointer;
 mod scroll;
 #[cfg(any(test, feature = "test-support"))]
@@ -62,6 +63,7 @@ pub use scroll::{ScrollAlign, ScrollFling, ScrollGlide, WheelForward};
 pub use undo::{StandardUndoItem, StandardUndoState};
 pub use wake::WakeKey;
 #[doc(hidden)] pub use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
+#[doc(hidden)] pub use remote_notification::RemoteNotificationRequest;
 pub use window::FullScreenRequest;
 #[cfg(any(any(test, feature = "test-helpers"), feature = "test-support"))]
 pub use test_support::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
