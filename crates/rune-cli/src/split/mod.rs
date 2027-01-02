@@ -81,7 +81,7 @@ Options:
   --out <file>                Output .wasm file for --instrument
   --instrument                Instrument a pre-wasm-bindgen .wasm to record executed functions (no Binaryen needed)
   --profile <path>            Keep functions recorded in a startup profile in main (repeatable; RPROF v1 or text)
-  --keep <glob>               Extra function-name glob (*, ?) to keep in main with --profile (repeatable)
+  --keep <glob>               Extra function-name glob (*, ?) to keep in main with --profile (repeatable; skips #[rune::split]-only funcs)
   --no-default-keep           Disable default idle/cleanup keep rules (shrink_*, compact_*, rest) with --profile
   --max-chunk-bytes <n>       Target max bytes (code + constants) per cold chunk with --profile (default: 6291456)
   --previous-layout <path>    Keep cold functions in their prior cold-N chunk when they still fit (with --profile)
