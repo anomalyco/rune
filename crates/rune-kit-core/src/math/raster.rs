@@ -264,13 +264,14 @@ fn prepare_fallbacks(dl: &DisplayList<'_>, faces: &FontFaces<'_>) -> Option<Prep
     )
 }
 
-/// Pre-populates `FontStore`'s CJK fallback cache for `dl` when it contains any CJK glyph.
+/// Pre-populates the inflated KaTeX `FontStore` and, when `dl` contains any CJK glyph, its OS
+/// fallback font cache so one-time cold font setup is excluded from the per-formula deadline.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(super) fn warm_fallback_fonts(dl: &DisplayList<'_>) {
-    if !super::fallback::has_cjk_glyph(dl) {
+pub(super) fn warm_fonts(dl: &DisplayList<'_>) {
+    let Some(store) = font_store() else {
         return;
-    }
-    if let Some(store) = font_store() {
+    };
+    if super::fallback::has_cjk_glyph(dl) {
         let _ = prepare_fallbacks(dl, &FontFaces::new(&store));
     }
 }

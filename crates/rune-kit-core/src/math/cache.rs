@@ -38,10 +38,15 @@ const FINISHED_OVERHEAD: usize = 64;
 const MAX_ROWS: usize = 4096;
 /// Maximum automatic retry attempts after a transient GPU-only reload failure (`None`).
 pub(super) const MAX_RELOAD_RETRIES: u8 = 2;
+/// Maximum automatic retry attempts after a transient render deadline timeout.
+pub(super) const MAX_TIMEOUT_RETRIES: u8 = 2;
 
 pub(super) enum CacheEntry {
     Pending,
+    /// Deterministic failure (invalid TeX, trap, OOM, fuel/cap breach): retained across `rest()`.
     Failed,
+    /// Exhausted transient deadline retries: suppresses re-enqueue while active, cleared on `rest()`.
+    TimedOut,
     Ready(RenderedMath),
 }
 
@@ -53,12 +58,13 @@ pub(super) struct Cached {
     slot: u32,
 }
 
-/// A render the worker queue had no room for, sent when it has.
+/// A render the worker queue had no room for, or a timed-out render waiting to retry, sent when it has.
 pub(super) struct Waiting {
     pub(super) key: MathKey,
     pub(super) em_pt: f32,
     pub(super) ink: Color,
     pub(super) scale: f32,
+    pub(super) retries: u8,
 }
 
 /// A deferred GPU-only reload parked during rest, queue saturation, or transient failure retry.
@@ -279,7 +285,7 @@ impl MathCache {
         let status = match &c.entry {
             CacheEntry::Ready(r) => MathStatus::Ready(r.clone()),
             CacheEntry::Pending => MathStatus::Pending,
-            CacheEntry::Failed => MathStatus::Failed,
+            CacheEntry::Failed | CacheEntry::TimedOut => MathStatus::Failed,
         };
         if matches!(status, MathStatus::Ready(_)) {
             order.touch(c.slot);
@@ -360,12 +366,14 @@ impl MathCache {
         evicted
     }
 
-    pub(super) fn take_bitmaps(&mut self) -> Vec<RenderedMath> {
-        let mut dropped = Vec::new();
+    pub(super) fn take_bitmaps(&mut self) -> (Vec<RenderedMath>, bool) {
+        let (mut dropped, mut cleared_timed_out) = (Vec::new(), false);
         let MathCache { entries, order, rendered_srcs, total_bytes, gauge, .. } = self;
         entries.retain(|k, v| {
-            if !matches!(v.entry, CacheEntry::Ready(_)) {
-                return true;
+            match &v.entry {
+                CacheEntry::Pending | CacheEntry::Failed => return true,
+                CacheEntry::TimedOut => { order.remove(v.slot); cleared_timed_out = true; return false; }
+                CacheEntry::Ready(_) => {}
             }
             order.remove(v.slot);
             if let CacheEntry::Ready(r) = std::mem::replace(&mut v.entry, CacheEntry::Failed) {
@@ -373,9 +381,7 @@ impl MathCache {
                 let lookup = (k.src.as_ref(), k.display);
                 if let Some(count) = rendered_srcs.get_mut(&lookup as &dyn MathSrcRef) {
                     *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        rendered_srcs.remove(&lookup as &dyn MathSrcRef);
-                    }
+                    if *count == 0 { rendered_srcs.remove(&lookup as &dyn MathSrcRef); }
                 }
                 dropped.push(r);
             }
@@ -383,41 +389,31 @@ impl MathCache {
         });
         gauge.set(*total_bytes);
         let cap = (self.entries.len().saturating_mul(2)).max(8);
-        if self.entries.capacity() > cap {
-            self.entries.shrink_to(cap);
-        }
+        if self.entries.capacity() > cap { self.entries.shrink_to(cap); }
         let src_cap = (self.rendered_srcs.len().saturating_mul(2)).max(8);
-        if self.rendered_srcs.capacity() > src_cap {
-            self.rendered_srcs.shrink_to(src_cap);
-        }
-        if self.order.is_empty() {
-            self.order.clear_and_shrink();
-        }
-        dropped
+        if self.rendered_srcs.capacity() > src_cap { self.rendered_srcs.shrink_to(src_cap); }
+        if self.order.is_empty() { self.order.clear_and_shrink(); }
+        (dropped, cleared_timed_out)
     }
 
-    /// Drops negatively cached `Failed` entries so equations can retry after the web math asset
-    /// base URL changes. Returns `true` if any entry was removed.
+    /// Drops negatively cached `Failed` and `TimedOut` entries so equations can retry after the
+    /// web math asset base URL changes. Returns `true` if any entry was removed.
     #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
     pub(super) fn clear_failed(&mut self) -> bool {
         let MathCache { entries, order, .. } = self;
         let before = entries.len();
         entries.retain(|_, v| {
-            if !matches!(v.entry, CacheEntry::Failed) {
-                return true;
-            }
+            if !matches!(v.entry, CacheEntry::Failed | CacheEntry::TimedOut) { return true; }
             order.remove(v.slot);
             false
         });
-        if order.is_empty() {
-            order.clear_and_shrink();
-        }
+        if order.is_empty() { order.clear_and_shrink(); }
         entries.len() != before
     }
 
     #[cfg(test)]
     pub(super) fn clear_bitmaps(&mut self) {
-        drop(self.take_bitmaps());
+        drop(self.take_bitmaps().0);
     }
 
     #[cfg(test)]
@@ -595,9 +591,9 @@ pub(super) fn pump_waiting_reloads() {
 }
 
 /// Drains deferred reloads from the native worker thread after a regular render completes.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[inline]
 pub(super) fn drain_waiting_reloads_native() {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if HAS_WAITING_RELOADS.load(Ordering::Acquire) { pump_waiting_reloads(); }
 }
 

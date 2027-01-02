@@ -58,6 +58,17 @@ pub(super) enum Event<J> {
     Due { attempt: Attempt, now: f64 },
 }
 
+/// Outcome reported by [`Effect::Finish`].
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum FinishOutcome {
+    /// Worker returned raw `RM01` wire bytes.
+    Bytes(Vec<u8>),
+    /// Deterministic failure (invalid TeX, worker crash, init failure, or post failure).
+    Failed,
+    /// In-flight render exceeded [`DEADLINE_MS`]; worth retrying up to a bounded cap.
+    TimedOut,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Effect<J> {
     /// Make `worker` and send it the module; on failure answer [`Event::SpawnFailed`].
@@ -68,8 +79,8 @@ pub(super) enum Effect<J> {
     Post { worker: Attempt, attempt: Attempt, job: J },
     /// Answer [`Event::Due`] with `attempt` once the clock reaches `due`.
     Timer { attempt: Attempt, due: f64 },
-    /// The render of `job` is over: the worker's bytes, or `None` when it failed.
-    Finish { job: J, bytes: Option<Vec<u8>> },
+    /// The render of `job` is over.
+    Finish { job: J, outcome: FinishOutcome },
 }
 
 #[derive(Clone, Debug)]
@@ -160,7 +171,8 @@ impl<J: Clone> Machine<J> {
                 self.restart(now, &mut fx);
             }
             (State::Busy { worker, job, attempt, .. }, Event::Answer { attempt: a, bytes, now }) if a == attempt => {
-                fx.push(Effect::Finish { job, bytes });
+                let outcome = bytes.map_or(FinishOutcome::Failed, FinishOutcome::Bytes);
+                fx.push(Effect::Finish { job, outcome });
                 self.dispatch(worker, now, &mut fx);
             }
             (State::Busy { worker, job, attempt, due }, Event::Due { attempt: a, now }) if a == attempt => {
@@ -168,14 +180,14 @@ impl<J: Clone> Machine<J> {
                     self.state = State::Busy { worker, job, attempt, due };
                     fx.push(Effect::Timer { attempt, due });
                 } else {
-                    self.crash_busy(worker, job, now, &mut fx);
+                    self.crash_busy(worker, job, FinishOutcome::TimedOut, now, &mut fx);
                 }
             }
             (State::Busy { worker, job, .. }, Event::Crashed { worker: w, now }) if w == worker => {
-                self.crash_busy(worker, job, now, &mut fx);
+                self.crash_busy(worker, job, FinishOutcome::Failed, now, &mut fx);
             }
             (State::Busy { worker, job, attempt, .. }, Event::PostFailed { attempt: a, now }) if a == attempt => {
-                self.crash_busy(worker, job, now, &mut fx);
+                self.crash_busy(worker, job, FinishOutcome::Failed, now, &mut fx);
             }
             (State::Backoff { attempt, due }, Event::Due { attempt: a, now }) if a == attempt => {
                 if now < due {
@@ -212,15 +224,15 @@ impl<J: Clone> Machine<J> {
         self.state = State::Busy { worker, job, attempt, due };
     }
 
-    fn crash_busy(&mut self, worker: Attempt, job: J, now: f64, fx: &mut Effects<Effect<J>>) {
+    fn crash_busy(&mut self, worker: Attempt, job: J, outcome: FinishOutcome, now: f64, fx: &mut Effects<Effect<J>>) {
         fx.push(Effect::Kill { worker });
-        fx.push(Effect::Finish { job, bytes: None });
+        fx.push(Effect::Finish { job, outcome });
         self.restart(now, fx);
     }
 
     fn fail_queue(&mut self, fx: &mut Effects<Effect<J>>) {
         for job in self.queue.drain(..) {
-            fx.push(Effect::Finish { job, bytes: None });
+            fx.push(Effect::Finish { job, outcome: FinishOutcome::Failed });
         }
     }
 

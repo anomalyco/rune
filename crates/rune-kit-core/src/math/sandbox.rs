@@ -7,10 +7,12 @@
 //!   the worker drops `Sandbox`, clears the inflated KaTeX `FontStore`, and exits cleanly,
 //!   respawning lazily on the next uncached equation without losing queued jobs.
 //! - Hard host-enforced limits: 16 KiB input cap, 40M instruction fuel cap, 16 MiB linear-memory
-//!   cap (`StoreLimitsBuilder`), bounded recursion/value stack, 250 ms wall-clock deadline, and
-//!   full `RM01` wire validation before host rasterisation.
-//! - Any trap, OOM, fuel exhaustion, deadline breach, or wire error drops the guest `Store` and
-//!   recovers cleanly on the next formula while caching the failed formula as `Failed`.
+//!   cap (`StoreLimitsBuilder`), bounded recursion/value stack, 250 ms thread-CPU deadline (with
+//!   wall-clock fallback where thread CPU time is unavailable), and full `RM01` wire validation
+//!   before host rasterisation.
+//! - Deterministic failures (invalid TeX, trap, OOM, fuel exhaustion, wire/cap error) drop the
+//!   guest `Store` when needed and cache `Failed`; transient deadline misses retry up to
+//!   `MAX_TIMEOUT_RETRIES` before caching `TimedOut` (which clears on `Client::rest`).
 
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
@@ -22,7 +24,7 @@ use wasmi::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreL
 use super::cache::{self, MATH_GAUGE};
 use super::raster::{self, Rasterized};
 use super::wire::{self, MAX_WIRE_BYTES};
-use super::{MathKey, finish_job};
+use super::{MathKey, RenderOutcome, finish_job_outcome};
 
 /// Maximum TeX input bytes accepted by the host before invoking the guest.
 pub(super) const MAX_INPUT_BYTES: usize = 16 * 1024;
@@ -32,8 +34,9 @@ const FUEL_BUDGET: u64 = 40_000_000;
 const MAX_LINEAR_MEMORY: usize = 16 * 1024 * 1024;
 /// Reset the healthy guest instance if its linear memory grew past 8 MiB to keep worker RSS tight.
 const RECYCLE_MEMORY_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum wall-clock duration allowed for one formula (parse + layout + decode + raster).
-const WALL_DEADLINE: Duration = Duration::from_millis(250);
+/// Maximum thread CPU duration (or wall-clock fallback) allowed for one formula (parse + layout +
+/// decode + raster), excluding one-time cold instance creation and font setup.
+const FORMULA_DEADLINE: Duration = Duration::from_millis(250);
 /// Hard ceiling when inflating `ratex-math.wasm.deflate` (actual `.wasm` is ~810 KiB).
 const MAX_WASM_INFLATE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum queued background jobs so rapid scrolling over adversarial messages never backs up RAM.
@@ -54,6 +57,67 @@ struct Job {
     em_pt: f32,
     ink: Color,
     scale: f32,
+    retries: u8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum EvalOutcome<T> {
+    Ok(T),
+    Failed,
+    TimedOut,
+}
+
+struct PhaseStart {
+    wall: rune::time::Instant,
+    cpu: Option<rune::ThreadCpuMark>,
+}
+
+/// Per-formula time budget measured in calling-thread CPU time (`rune::thread_cpu_mark` /
+/// `thread_cpu_since`) so OS scheduling contention never charges wait time against a formula,
+/// falling back to wall-clock time when a thread CPU clock is unavailable.
+struct FormulaBudget {
+    deadline: Duration,
+    wall_elapsed: Duration,
+    cpu_elapsed_ns: f64,
+    cpu_valid: bool,
+}
+
+impl FormulaBudget {
+    fn start(deadline: Duration) -> Self {
+        Self { deadline, wall_elapsed: Duration::ZERO, cpu_elapsed_ns: 0.0, cpu_valid: true }
+    }
+
+    fn begin_phase(&self) -> PhaseStart {
+        PhaseStart { wall: rune::time::now(), cpu: self.cpu_valid.then(rune::thread_cpu_mark).flatten() }
+    }
+
+    fn phase_exceeded(&self, phase: &PhaseStart) -> bool {
+        if self.cpu_valid
+            && let Some(cpu_ns) = phase.cpu.and_then(rune::thread_cpu_since)
+        {
+            return self.cpu_elapsed_ns + cpu_ns > self.deadline.as_secs_f64() * 1e9;
+        }
+        self.wall_elapsed.saturating_add(phase.wall.elapsed()) > self.deadline
+    }
+
+    fn end_phase(&mut self, phase: PhaseStart) {
+        self.wall_elapsed = self.wall_elapsed.saturating_add(phase.wall.elapsed());
+        if self.cpu_valid {
+            if let Some(cpu_ns) = phase.cpu.and_then(rune::thread_cpu_since) {
+                self.cpu_elapsed_ns += cpu_ns;
+            } else {
+                self.cpu_valid = false;
+            }
+        }
+    }
+
+    fn exceeded(&self) -> bool {
+        if self.cpu_valid {
+            self.cpu_elapsed_ns > self.deadline.as_secs_f64() * 1e9
+        } else {
+            self.wall_elapsed > self.deadline
+        }
+    }
 }
 
 struct ReloadJob {
@@ -203,38 +267,67 @@ impl Sandbox {
         Some(out)
     }
 
-    fn eval_and_decode<T>(
+    fn ensure_instance(&mut self) -> bool {
+        if self.slot.is_none() {
+            self.slot = self.fresh_instance();
+            self.sync_gauge();
+        }
+        self.slot.is_some()
+    }
+
+    fn eval_and_decode_with_deadline<T>(
         &mut self,
         tex: &str,
+        deadline: Duration,
         rasterize: impl FnOnce(&wire::DisplayList<'_>) -> Option<T>,
-    ) -> Option<T> {
-        let started = rune::time::now();
-        let bytes = self.eval_wire(tex)?;
-        if started.elapsed() > WALL_DEADLINE {
-            return None;
+    ) -> EvalOutcome<T> {
+        if tex.is_empty() || tex.len() > MAX_INPUT_BYTES {
+            return EvalOutcome::Failed;
         }
-        let dl = wire::decode(&bytes)?;
-        let before_fonts = rune::time::now();
-        if before_fonts.saturating_duration_since(started) > WALL_DEADLINE {
-            return None;
+        // Exclude one-time cold guest `Store`/`Instance` creation from the per-formula budget.
+        if !self.ensure_instance() {
+            return EvalOutcome::Failed;
         }
-        // Exclude one-time cold OS fallback-font discovery (fontconfig / CoreText / DirectWrite)
-        // from the per-formula deadline so the first CJK equation is not negatively cached.
-        raster::warm_fallback_fonts(&dl);
-        let font_wait = before_fonts.elapsed();
-        let rast = rasterize(&dl)?;
-        if started.elapsed().saturating_sub(font_wait) > WALL_DEADLINE {
-            return None;
+        let mut budget = FormulaBudget::start(deadline);
+        let phase1 = budget.begin_phase();
+        let Some(bytes) = self.eval_wire(tex) else {
+            return EvalOutcome::Failed;
+        };
+        if budget.phase_exceeded(&phase1) {
+            return EvalOutcome::TimedOut;
         }
-        Some(rast)
+        let Some(dl) = wire::decode(&bytes) else {
+            return EvalOutcome::Failed;
+        };
+        budget.end_phase(phase1);
+        if budget.exceeded() {
+            return EvalOutcome::TimedOut;
+        }
+        // Exclude one-time cold KaTeX font pack inflation and OS fallback-font discovery
+        // (fontconfig / CoreText / DirectWrite) from the per-formula deadline so the first
+        // equation is not negatively cached.
+        raster::warm_fonts(&dl);
+        let phase2 = budget.begin_phase();
+        let Some(rast) = rasterize(&dl) else {
+            return EvalOutcome::Failed;
+        };
+        budget.end_phase(phase2);
+        if budget.exceeded() {
+            return EvalOutcome::TimedOut;
+        }
+        EvalOutcome::Ok(rast)
     }
 
-    pub(super) fn render_one(&mut self, key: &MathKey, em_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
-        self.eval_and_decode(&key.ratex_tex(), |dl| raster::rasterize_with_reload(dl, em_pt, ink, scale, key))
+    pub(super) fn render_one(&mut self, key: &MathKey, em_pt: f32, ink: Color, scale: f32) -> EvalOutcome<Rasterized> {
+        self.eval_and_decode_with_deadline(&key.ratex_tex(), FORMULA_DEADLINE, |dl| {
+            raster::rasterize_with_reload(dl, em_pt, ink, scale, key)
+        })
     }
 
-    fn render_reload(&mut self, key: &MathKey) -> Option<(u32, u32, Vec<u8>)> {
-        self.eval_and_decode(&key.ratex_tex(), |dl| raster::rasterize_bytes_for_key(dl, key))
+    fn render_reload(&mut self, key: &MathKey) -> EvalOutcome<(u32, u32, Vec<u8>)> {
+        self.eval_and_decode_with_deadline(&key.ratex_tex(), FORMULA_DEADLINE, |dl| {
+            raster::rasterize_bytes_for_key(dl, key)
+        })
     }
 }
 
@@ -390,9 +483,9 @@ fn spawn_and_send(guard: &mut WorkerSlot, slot: &'static Mutex<WorkerSlot>, msg:
     let worker_id = guard.next_id;
     let policy = guard.policy;
     #[cfg(test)]
-    let on_finish = guard.on_finish.unwrap_or(finish_job);
+    let on_finish = guard.on_finish;
     #[cfg(not(test))]
-    let on_finish = finish_job;
+    let on_finish: Option<fn(MathKey, Option<Rasterized>)> = None;
     let spawned = std::thread::Builder::new()
         .name("rune-math".into())
         .spawn(move || worker_loop(slot, worker_id, policy, rx, on_finish));
@@ -473,32 +566,40 @@ fn run_job(
     worker_id: u64,
     sandbox: &mut Option<Sandbox>,
     job: Job,
-    on_finish: fn(MathKey, Option<Rasterized>),
+    on_finish: Option<fn(MathKey, Option<Rasterized>)>,
 ) {
-    let Job {
-        key,
-        em_pt,
-        ink,
-        scale,
-    } = job;
-    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let Job { key, em_pt, ink, scale, retries } = job;
+    let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         sandbox
             .as_mut()
-            .and_then(|sb| sb.render_one(&key, em_pt, ink, scale))
+            .map_or(EvalOutcome::Failed, |sb| sb.render_one(&key, em_pt, ink, scale))
     })) {
         Ok(r) => r,
         Err(_) => {
             if let Some(sb) = sandbox.as_mut() {
                 sb.release_instance();
             }
-            None
+            EvalOutcome::Failed
         }
     };
     #[cfg(test)]
     record_sandbox_bytes(slot, worker_id, sandbox.as_ref().map_or(0, Sandbox::live_bytes));
     #[cfg(not(test))]
     let _ = (slot, worker_id);
-    on_finish(key, res);
+    if let Some(cb) = on_finish {
+        let rendered = match outcome {
+            EvalOutcome::Ok(r) => Some(r),
+            EvalOutcome::Failed | EvalOutcome::TimedOut => None,
+        };
+        cb(key, rendered);
+        return;
+    }
+    let render_outcome = match outcome {
+        EvalOutcome::Ok(r) => RenderOutcome::Ready(r),
+        EvalOutcome::Failed => RenderOutcome::Failed,
+        EvalOutcome::TimedOut => RenderOutcome::TimedOut,
+    };
+    finish_job_outcome(key, em_pt, ink, scale, render_outcome, retries);
 }
 
 fn run_reload(
@@ -516,9 +617,12 @@ fn run_reload(
         return;
     };
     let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        sandbox.as_mut().and_then(|sb| sb.render_reload(&key))
+        sandbox
+            .as_mut()
+            .map_or(EvalOutcome::Failed, |sb| sb.render_reload(&key))
     })) {
-        Ok(r) => r,
+        Ok(EvalOutcome::Ok(r)) => Some(r),
+        Ok(EvalOutcome::Failed | EvalOutcome::TimedOut) => None,
         Err(_) => {
             if let Some(sb) = sandbox.as_mut() {
                 sb.release_instance();
@@ -538,7 +642,7 @@ fn worker_loop(
     worker_id: u64,
     policy: IdlePolicy,
     rx: mpsc::Receiver<WorkerMsg>,
-    on_finish: fn(MathKey, Option<Rasterized>),
+    on_finish: Option<fn(MathKey, Option<Rasterized>)>,
 ) {
     let mut sandbox = Sandbox::new();
     #[cfg(test)]
@@ -662,8 +766,8 @@ fn worker_loop(
     }
 }
 
-pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
-    enqueue_with(&WORKER, Job { key, em_pt, ink, scale })
+pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32, retries: u8) -> bool {
+    enqueue_with(&WORKER, Job { key, em_pt, ink, scale, retries })
 }
 
 pub(super) fn enqueue_reload(key: MathKey, target: Pixels, retries: u8) -> bool {

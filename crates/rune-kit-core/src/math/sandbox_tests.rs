@@ -194,7 +194,7 @@ fn worker_hibernates_releases_instance_then_exits_and_respawns_lazily() {
     let key1 = MathKey::new("e^{i\\pi} + 1 = 0", 14.0, Color::WHITE, 2.0);
     assert!(enqueue_with(
         &HIB_SLOT,
-        Job { key: key1, em_pt: 14.0, ink: Color::WHITE, scale: 2.0 }
+        Job { key: key1, em_pt: 14.0, ink: Color::WHITE, scale: 2.0, retries: 0 }
     ));
     wait_done(1);
     let active_bytes = HIB_LAST_ACTIVE.load(Ordering::Relaxed);
@@ -219,7 +219,7 @@ fn worker_hibernates_releases_instance_then_exits_and_respawns_lazily() {
     let key2 = MathKey::new("\\frac{1}{2}", 14.0, Color::WHITE, 2.0);
     assert!(enqueue_with(
         &HIB_SLOT,
-        Job { key: key2, em_pt: 14.0, ink: Color::WHITE, scale: 2.0 }
+        Job { key: key2, em_pt: 14.0, ink: Color::WHITE, scale: 2.0, retries: 0 }
     ));
     wait_done(2);
     assert_eq!(
@@ -248,7 +248,7 @@ fn worker_hibernates_releases_instance_then_exits_and_respawns_lazily() {
     let key3 = MathKey::new("\\sum_{k=1}^{n} k", 14.0, Color::WHITE, 2.0);
     assert!(enqueue_with(
         &HIB_SLOT,
-        Job { key: key3, em_pt: 14.0, ink: Color::WHITE, scale: 2.0 }
+        Job { key: key3, em_pt: 14.0, ink: Color::WHITE, scale: 2.0, retries: 0 }
     ));
     wait_done(3);
     assert_eq!(
@@ -299,7 +299,7 @@ fn worker_hibernate_and_respawn_never_drops_enqueued_jobs() {
                 let key = MathKey::new(&src, 14.0, Color::WHITE, 1.0);
                 if enqueue_with(
                     &RACE_SLOT,
-                    Job { key, em_pt: 14.0, ink: Color::WHITE, scale: 1.0 },
+                    Job { key, em_pt: 14.0, ink: Color::WHITE, scale: 1.0, retries: 0 },
                 ) {
                     accepted.fetch_add(1, Ordering::Relaxed);
                 }
@@ -371,7 +371,7 @@ fn pending_rest_is_preserved_when_job_queue_is_full() {
         let key = MathKey::new(&src, 14.0, Color::WHITE, 1.0);
         if enqueue_with(
             &FULL_SLOT,
-            Job { key, em_pt: 14.0, ink: Color::WHITE, scale: 1.0 },
+            Job { key, em_pt: 14.0, ink: Color::WHITE, scale: 1.0, retries: 0 },
         ) {
             accepted += 1;
         }
@@ -404,4 +404,46 @@ fn pending_rest_is_preserved_when_job_queue_is_full() {
         "pending rest sent while queue was full must hibernate worker as soon as queue drains"
     );
     assert_eq!(raster::font_store_bytes(), 0);
+}
+
+#[test]
+fn eval_and_decode_distinguishes_timeout_from_invalid_tex_and_uses_thread_cpu_budget() {
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    raster::clear_font_store();
+    let mut sb = Sandbox::new().expect("sandbox initializes");
+
+    // Invalid TeX returns deterministic Failed even with a zero deadline.
+    let invalid = sb.eval_and_decode_with_deadline(r"\notacommand{x}", Duration::ZERO, |dl| {
+        raster::rasterize(dl, 14.0, Color::WHITE, 2.0)
+    });
+    assert!(matches!(invalid, EvalOutcome::Failed));
+
+    // Valid TeX that exceeds the formula deadline returns TimedOut (not Failed).
+    let timed_out = sb.eval_and_decode_with_deadline("x^2 + 1", Duration::ZERO, |dl| {
+        raster::rasterize(dl, 14.0, Color::WHITE, 2.0)
+    });
+    assert!(matches!(timed_out, EvalOutcome::TimedOut));
+
+    // Cold instance + cold KaTeX FontStore inflation are excluded from the formula budget.
+    sb.release_instance();
+    raster::clear_font_store();
+    let ok = sb.eval_and_decode_with_deadline("x^2 + 1", FORMULA_DEADLINE, |dl| {
+        raster::rasterize(dl, 14.0, Color::WHITE, 2.0)
+    });
+    assert!(matches!(ok, EvalOutcome::Ok(_)));
+    assert!(raster::font_store_bytes() > 0);
+
+    // When the platform exposes a thread CPU clock, OS scheduling sleep/wait time does not count
+    // against FormulaBudget even when wall-clock duration far exceeds the deadline.
+    if rune::thread_cpu_mark().and_then(rune::thread_cpu_since).is_some() {
+        let mut budget = FormulaBudget::start(Duration::from_millis(10));
+        let phase = budget.begin_phase();
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(!budget.phase_exceeded(&phase), "thread sleep must not trip thread-CPU budget");
+        budget.end_phase(phase);
+        assert!(!budget.exceeded(), "accumulated thread-CPU budget must ignore sleep time");
+    }
+
+    drop(sb);
+    raster::clear_font_store();
 }

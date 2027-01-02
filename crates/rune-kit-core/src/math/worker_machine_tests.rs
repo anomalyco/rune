@@ -218,7 +218,9 @@ impl Sim {
                         }
                     }
                     Effect::Timer { attempt, due } => self.timers.push((attempt, due)),
-                    Effect::Finish { job, bytes } => self.out.push(Out::Finish(job, bytes.is_some())),
+                    Effect::Finish { job, outcome } => {
+                        self.out.push(Out::Finish(job, matches!(outcome, FinishOutcome::Bytes(_))));
+                    }
                 }
             }
         }
@@ -421,4 +423,40 @@ fn reset_returns_live_worker_and_fifo_jobs_and_fences_prior_attempts() {
     let _ = m.step(Event::Enqueue { job: 4, now: 3.0 });
     let State::Starting { worker: new_worker, .. } = *m.state() else { panic!() };
     assert!(new_worker > old_attempt);
+}
+
+#[test]
+fn render_deadline_emits_timed_out_while_null_answer_and_crash_emit_failed() {
+    let mut m = Machine::<u32>::default();
+    let _ = m.step(Event::Enqueue { job: 1, now: 0.0 });
+    let State::Starting { worker, .. } = *m.state() else { panic!() };
+    let _ = m.step(Event::Ready { worker, now: 1.0 });
+    let State::Busy { attempt, due, .. } = *m.state() else { panic!() };
+
+    // Busy render deadline emits FinishOutcome::TimedOut (distinct from deterministic Failed).
+    let fx: Vec<_> = m.step(Event::Due { attempt, now: due }).into_iter().collect();
+    assert!(
+        fx.contains(&Effect::Finish { job: 1, outcome: FinishOutcome::TimedOut }),
+        "expected TimedOut finish on Busy Due, got {fx:?}",
+    );
+
+    // Null Answer (invalid TeX) emits FinishOutcome::Failed.
+    let _ = m.step(Event::Enqueue { job: 2, now: due + 1.0 });
+    let State::Starting { worker: w2, .. } = *m.state() else { panic!() };
+    let _ = m.step(Event::Ready { worker: w2, now: due + 2.0 });
+    let State::Busy { attempt: a2, .. } = *m.state() else { panic!() };
+    let fx: Vec<_> = m.step(Event::Answer { attempt: a2, bytes: None, now: due + 3.0 }).into_iter().collect();
+    assert!(
+        fx.contains(&Effect::Finish { job: 2, outcome: FinishOutcome::Failed }),
+        "expected Failed finish on null Answer, got {fx:?}",
+    );
+
+    // Worker crash while busy emits FinishOutcome::Failed.
+    let _ = m.step(Event::Enqueue { job: 3, now: due + 4.0 });
+    let State::Busy { worker: w3, .. } = *m.state() else { panic!() };
+    let fx: Vec<_> = m.step(Event::Crashed { worker: w3, now: due + 5.0 }).into_iter().collect();
+    assert!(
+        fx.contains(&Effect::Finish { job: 3, outcome: FinishOutcome::Failed }),
+        "expected Failed finish on Crash, got {fx:?}",
+    );
 }

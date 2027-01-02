@@ -668,3 +668,126 @@ fn gpu_only_math_transient_reload_failure_retries_then_evicts_matching_entry_whe
     hibernate_worker_for_test();
     assert_eq!(raster::font_store_bytes(), 0);
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn deadline_timeout_retries_with_bounded_cap_and_clears_on_rest() {
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = Client::default();
+    let _ = client.changed();
+
+    // 1. Transient deadline timeout keeps entry Pending, queues retry (retries = 1), and wakes
+    //    clients; next `changed()` pumps the retry and resolves to Ready.
+    const RETRY_TEX: &str = "t_1^2 + 7";
+    const ROW_RETRY: &str = "__test_timeout_retry_row__";
+    let retry_key = MathKey::new(RETRY_TEX, 14.0, Color::WHITE, 2.0);
+    {
+        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove_entry(&retry_key);
+        guard.insert(retry_key.clone(), CacheEntry::Pending);
+    }
+    assert!(matches!(
+        collect(ROW_RETRY, || poll_or_enqueue(RETRY_TEX, 14.0, Color::WHITE, 2.0)),
+        MathStatus::Pending,
+    ));
+    let retry_v0 = version(ROW_RETRY);
+
+    finish_job_outcome(retry_key.clone(), 14.0, Color::WHITE, 2.0, RenderOutcome::TimedOut, 0);
+    {
+        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            matches!(guard.entries.get(&retry_key).map(|c| &c.entry), Some(CacheEntry::Pending)),
+            "timed-out render below retry cap must stay Pending instead of caching Failed",
+        );
+        let queued = guard
+            .waiting
+            .iter()
+            .find(|w| w.key == retry_key)
+            .expect("timed-out render must queue retry in waiting");
+        assert_eq!(queued.retries, 1);
+    }
+    assert_eq!(version(ROW_RETRY), retry_v0, "queuing a retry must not spuriously advance memo row version");
+    assert!(client.changed(), "queuing a retry must wake clients so changed() pumps it");
+    let deadline = rune::time::now() + std::time::Duration::from_secs(5);
+    while !is_rendered(RETRY_TEX) && rune::time::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(is_rendered(RETRY_TEX), "pumped timeout retry must render valid formula");
+    assert_ne!(version(ROW_RETRY), retry_v0, "completed retry must advance row version");
+    assert!(matches!(poll_or_enqueue(RETRY_TEX, 14.0, Color::WHITE, 2.0), MathStatus::Ready(_)));
+
+    // 2. Exhausting MAX_TIMEOUT_RETRIES caches TimedOut (returns Failed while active without
+    //    spinning), clears on Client::rest() (advancing settled memo rows), while deterministic
+    //    CacheEntry::Failed stays cached across rest().
+    const EXHAUST_TEX: &str = "t_2^2 + 11";
+    const DET_FAIL_TEX: &str = r"\notacommand{rest_sticky}";
+    const ROW_EXHAUST: &str = "__test_timeout_exhaust_row__";
+    let exhaust_key = MathKey::new(EXHAUST_TEX, 14.0, Color::WHITE, 2.0);
+    let det_fail_key = MathKey::new(DET_FAIL_TEX, 14.0, Color::WHITE, 2.0);
+    {
+        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove_entry(&exhaust_key);
+        guard.insert(exhaust_key.clone(), CacheEntry::Pending);
+        guard.insert(det_fail_key.clone(), CacheEntry::Failed);
+    }
+    finish_job_outcome(
+        exhaust_key.clone(),
+        14.0,
+        Color::WHITE,
+        2.0,
+        RenderOutcome::TimedOut,
+        cache::MAX_TIMEOUT_RETRIES,
+    );
+    {
+        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(matches!(guard.entries.get(&exhaust_key).map(|c| &c.entry), Some(CacheEntry::TimedOut)));
+        assert!(!guard.waiting.iter().any(|w| w.key == exhaust_key), "exhausted retry must not re-queue");
+    }
+    assert!(matches!(
+        collect(ROW_EXHAUST, || poll_or_enqueue(EXHAUST_TEX, 14.0, Color::WHITE, 2.0)),
+        MathStatus::Failed,
+    ));
+    let exhaust_v0 = version(ROW_EXHAUST);
+
+    client.rest();
+    hibernate_worker_for_test();
+    {
+        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.entries.contains_key(&exhaust_key), "Client::rest() must clear CacheEntry::TimedOut");
+        assert!(
+            matches!(guard.entries.get(&det_fail_key).map(|c| &c.entry), Some(CacheEntry::Failed)),
+            "Client::rest() must retain deterministic CacheEntry::Failed",
+        );
+    }
+    assert_ne!(
+        version(ROW_EXHAUST),
+        exhaust_v0,
+        "clearing TimedOut on rest() must invalidate settled fallback row so resume retries",
+    );
+
+    // 3. A TimedOut finish arriving while resting removes Pending without caching or queueing.
+    const REST_TO_TEX: &str = "t_3^2 + 13";
+    let rest_to_key = MathKey::new(REST_TO_TEX, 14.0, Color::WHITE, 2.0);
+    cache().lock().unwrap_or_else(|e| e.into_inner()).insert(rest_to_key.clone(), CacheEntry::Pending);
+    finish_job_outcome(rest_to_key.clone(), 14.0, Color::WHITE, 2.0, RenderOutcome::TimedOut, 0);
+    {
+        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.entries.contains_key(&rest_to_key), "timeout while resting must not stay cached");
+        assert!(!guard.waiting.iter().any(|w| w.key == rest_to_key), "timeout while resting must not queue work");
+    }
+
+    // Resume via hold(): previously exhausted formula now renders cleanly!
+    client.hold();
+    assert!(matches!(poll_or_enqueue(EXHAUST_TEX, 14.0, Color::WHITE, 2.0), MathStatus::Pending));
+    let deadline = rune::time::now() + std::time::Duration::from_secs(5);
+    while !is_rendered(EXHAUST_TEX) && rune::time::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(is_rendered(EXHAUST_TEX), "previously timed-out formula must typeset after rest() + hold()");
+    assert!(matches!(poll_or_enqueue(DET_FAIL_TEX, 14.0, Color::WHITE, 2.0), MathStatus::Failed));
+
+    cache().lock().unwrap_or_else(|e| e.into_inner()).remove_entry(&det_fail_key);
+    drop(client);
+    hibernate_worker_for_test();
+    assert_eq!(raster::font_store_bytes(), 0);
+}
