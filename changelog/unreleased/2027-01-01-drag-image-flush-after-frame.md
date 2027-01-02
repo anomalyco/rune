@@ -1,0 +1,1 @@
+- Apply and flush queued `Tx::set_drag_image` updates immediately after a window frame, shell sync, or event-loop turn finishes (including from `El::on_drag_action` while the pointer is over another app's window, and when starting a layer-shell overlay drag), without waiting for the source window's next host event (#14040).

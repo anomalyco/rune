@@ -1,7 +1,9 @@
 //! Starting an OS drag from a window's or an overlay's pointer move.
 
 #[doc(hidden)] pub use crate::overlay::runtime_hooks::shell_presenters::SnapshotSource;
-#[doc(hidden)] pub use crate::render::offscreen::{resolve_drag_image, resolve_drag_item_image};
+#[doc(hidden)] pub use crate::render::offscreen::{
+    resolve_drag_image, resolve_drag_item_image, take_resolved_drag_image,
+};
 
 use super::{DragImage, DragItem, DragOutStart};
 

@@ -502,3 +502,157 @@ fn on_drag_action_and_tx_set_drag_image_track_active_session_lifecycle() {
     rt.frame(0.0);
     assert!(rt.take_drag_image_request().is_none());
 }
+
+#[test]
+fn take_resolved_drag_image_drains_action_and_async_updates_without_source_events() {
+    use crate::{Env, Runtime, el::{el, row, text}};
+
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            el().w_full().h_full().child(
+                el().key("item")
+                    .size(120.0, 24.0)
+                    .drag_out(|_: &()| Some(DragItem::new().text("delta.txt").allow_move()))
+                    .on_drag_action(|_: &mut (), op, tx| match op {
+                        Some(DragOperation::Move) => {
+                            tx.set_drag_image(DragImage::el(
+                                row()
+                                    .w(80.0)
+                                    .h(16.0)
+                                    .fill(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
+                                    .child(text("Move").color(Color::WHITE)),
+                            ));
+                        }
+                        Some(DragOperation::Copy) => {
+                            let green = [0u8, 255, 0, 255].repeat(4);
+                            tx.set_drag_image(DragImage::rgba(2, 2, &green).unwrap());
+                        }
+                        _ => {}
+                    }),
+            )
+        },
+        (320.0, 240.0),
+        Env::new(true, 2.0),
+    );
+    rt.core_mut().set_os_drag(true);
+    rt.frame(0.0);
+
+    // Arm drag_out and queue a replacement before the host calls take_drag_out:
+    // take_resolved_drag_image must leave it queued until the OS session starts.
+    rt.pointer_down(16.0, 12.0);
+    rt.pointer_move(16.0 + DRAG_THRESHOLD + 2.0, 12.0);
+    let yellow = [255u8, 255, 0, 255].repeat(4);
+    rt.update(|_, tx| tx.set_drag_image(DragImage::rgba(2, 2, &yellow).unwrap()));
+    assert!(start::take_resolved_drag_image(rt.core_mut(), 2.0, None).is_none());
+    let start = rt.take_drag_out().expect("drag_out started");
+    let path = start.path.clone();
+    let initial = start::take_resolved_drag_image(rt.core_mut(), 2.0, None)
+        .expect("queued image released once drag_out is taken");
+    let dec_initial = crate::tooling::test_png::load_from_memory(initial.png_data()).expect("png");
+    assert_eq!(dec_initial.get_pixel(0, 0).0, [255, 255, 0, 255]);
+    rt.frame(0.0);
+
+    // Peer selects Move while the source window receives no pointer or key events.
+    rt.drag_action_sink().borrow_mut().push((path.clone(), Some(DragOperation::Move)));
+    rt.frame(0.0);
+    let moved = start::take_resolved_drag_image(rt.core_mut(), 2.0, None)
+        .expect("Move DragImage::el resolved immediately after frame");
+    assert!(!moved.is_deferred());
+    let dec_move = crate::tooling::test_png::load_from_memory(moved.png_data()).expect("png");
+    assert_eq!(dec_move.dimensions(), (160, 32));
+    assert_eq!(dec_move.get_pixel(150, 16).0, [255, 0, 0, 255]);
+    assert!(start::take_resolved_drag_image(rt.core_mut(), 2.0, None).is_none());
+
+    // Peer selects Copy while the source window is covered/stalled (covered_wake, no input).
+    rt.drag_action_sink().borrow_mut().push((path.clone(), Some(DragOperation::Copy)));
+    rt.covered_wake();
+    let copied = start::take_resolved_drag_image(rt.core_mut(), 2.0, None)
+        .expect("Copy raw DragImage resolved immediately after covered_wake");
+    let dec_copy = crate::tooling::test_png::load_from_memory(copied.png_data()).expect("png");
+    assert_eq!(dec_copy.dimensions(), (2, 2));
+    assert_eq!(dec_copy.get_pixel(0, 0).0, [0, 255, 0, 255]);
+
+    // Async update (AppHandle::update) queues a raw DragImage without a frame or input event.
+    let blue = [0u8, 0, 255, 255].repeat(4);
+    rt.update(|_, tx| tx.set_drag_image(DragImage::rgba(2, 2, &blue).unwrap()));
+    let async_img = start::take_resolved_drag_image(rt.core_mut(), 2.0, None)
+        .expect("async set_drag_image resolved immediately");
+    let dec_async = crate::tooling::test_png::load_from_memory(async_img.png_data()).expect("png");
+    assert_eq!(dec_async.get_pixel(0, 0).0, [0, 0, 255, 255]);
+
+    // Cleanly finish the session.
+    rt.drag_end_sink().borrow_mut().push((path, DragOutcome::Copied));
+    rt.frame(0.0);
+    assert!(start::take_resolved_drag_image(rt.core_mut(), 2.0, None).is_none());
+}
+
+#[test]
+fn host_flushes_pending_drag_image_after_frame_shell_and_turn() {
+    let host_src = |rel: &str| {
+        std::fs::read_to_string(format!("{}/../rune-host/src/{rel}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|e| panic!("read rune-host/src/{rel}: {e}"))
+    };
+
+    let draw_rs = host_src("window/host/draw.rs");
+    let draw_with = draw_rs
+        .split("fn draw_with(")
+        .nth(1)
+        .and_then(|s| s.split("fn draw_inner(").next())
+        .expect("Host::draw_with");
+    assert_eq!(
+        draw_with.matches("guard.host.apply_pending_drag_image();").count(),
+        2,
+        "both macOS and non-macOS draw_with branches must flush pending drag images after draw_inner",
+    );
+
+    let lifecycle_rs = host_src("window/host/lifecycle.rs");
+    let shell_fn = lifecycle_rs
+        .split("pub fn shell_with_native_dialogs(")
+        .nth(1)
+        .and_then(|s| s.split("pub fn set_cover(").next())
+        .expect("Host::shell_with_native_dialogs");
+    assert!(
+        shell_fn.contains("self.apply_pending_drag_image();"),
+        "shell_with_native_dialogs must flush pending drag images for async/covered/hidden updates",
+    );
+
+    let turn_rs = host_src("window/host/any_host/turn.rs");
+    let about_to_wait = turn_rs
+        .split("pub fn about_to_wait_in_turn(")
+        .nth(1)
+        .expect("Host::about_to_wait_in_turn");
+    let hidden_pos = about_to_wait.find("self.hidden_input(event_loop);").expect("hidden_input");
+    let apply_pos = about_to_wait.find("self.apply_pending_drag_image();").expect("apply_pending_drag_image");
+    assert!(apply_pos > hidden_pos, "about_to_wait_in_turn must flush pending drag images after hidden_input");
+
+    let paint_rs = host_src("window/host/events/paint.rs");
+    assert_eq!(
+        paint_rs.matches("!rt.drag_ends_pending()").count(),
+        2,
+        "macOS and Windows satisfied-paint skips must not drop pending drag actions or ends",
+    );
+
+    let overlay_rs = host_src("overlay/input/native.rs");
+    let begin = overlay_rs
+        .split("pub fn begin_drag_out(")
+        .nth(1)
+        .and_then(|s| s.split("fn apply_pending_drag_image(").next())
+        .expect("overlay begin_drag_out");
+    assert_eq!(
+        begin.matches("self.apply_pending_drag_image(rt);").count(),
+        3,
+        "overlay begin_drag_out must flush pending drag images on no-start, layer-shell, and window paths",
+    );
+
+    let wl_wire = host_src("platform/wayland/drop/wire.rs");
+    let wl_set = wl_wire
+        .split("pub fn set_drag_image(")
+        .nth(1)
+        .and_then(|s| s.split("pub fn has_active_drag(").next())
+        .expect("wayland set_drag_image");
+    assert!(
+        wl_set.contains("c.flush_queue()"),
+        "wayland set_drag_image must flush via flush_queue so WouldBlock keeps needs_flush set",
+    );
+}

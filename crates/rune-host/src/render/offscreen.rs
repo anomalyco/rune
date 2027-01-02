@@ -535,6 +535,23 @@ pub fn resolve_drag_image(
     Some(image.with_rendered_png(png, (w as f32 / scale, h as f32 / scale)))
 }
 
+/// Takes a queued `Tx::set_drag_image` replacement and resolves any deferred `DragImage::el` into
+/// a raster PNG `DragImage`. Leaves the request queued while an armed `drag_out_request` has not
+/// yet started its OS session so `start_pending_drag_out` applies it after creating the session.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn take_resolved_drag_image(
+    rt: &mut crate::runtime::RuntimeCore,
+    scale: f32,
+    gpu: Option<(&super::Gpu, &mut super::Renderer)>,
+) -> Option<rune_transfer::drag_out::DragImage> {
+    if rt.pointer.drag_out_request.is_some() {
+        return None;
+    }
+    let (image, bounds) = rt.take_drag_image_request()?;
+    resolve_drag_image(&image, rt, bounds, scale, gpu)
+}
+
 /// Resolves a deferred `DragImage::el` attached to `item` in place, clearing it if rendering
 /// yields `None` (such as a zero-sized `El`) so the host falls back to the element snapshot.
 #[cfg(not(target_arch = "wasm32"))]
