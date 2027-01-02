@@ -192,11 +192,11 @@ impl RuntimeCore {
 
     #[inline]
     fn primary_paste_pending(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
         {
-            self.primary_paste_pending()
+            self.edit.primary.paste.is_some()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", any(test, feature = "test-helpers"))))]
         {
             false
         }
@@ -379,11 +379,12 @@ impl RuntimeCore {
                 effective_button,
                 crate::PointerButton::Primary | crate::PointerButton::Secondary
             );
-        if !extra_blocked_by_hold && let Some(i) = target_idx {
+        let primary_pasted = !prev_paste && self.primary_paste_pending();
+        if !extra_blocked_by_hold && !primary_pasted && let Some(i) = target_idx {
             handled = merge_handled(handled, self.node_down_handled(i, x, y, effective_button));
         }
         if (!prev_sel && self.selection_obs_active())
-            || (!prev_paste && self.primary_paste_pending())
+            || primary_pasted
             || was_autoscroll
             || self.pointer.autoscroll_active()
             || self.pointer.scroll_drag.is_active()

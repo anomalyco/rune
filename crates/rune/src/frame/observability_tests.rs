@@ -890,3 +890,92 @@ fn pointer_hook_classifies_extra_button_targets_and_handled_state() {
     assert_eq!(events.borrow()[0].handled(), PointerHandled::Handler);
     assert_eq!(events.borrow()[1].handled(), PointerHandled::Handler);
 }
+
+#[test]
+fn pointer_hook_classifies_primary_selection_middle_paste_as_builtin() {
+    use crate::{ClipboardContent, PointerButton, TextEdit, TextStyle, text_input};
+
+    struct PasteState {
+        edit: TextEdit,
+        middle: u32,
+    }
+
+    fn view(s: &PasteState, _cx: &mut Cx<PasteState>) -> El {
+        col()
+            .size(220.0, 80.0)
+            .child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0).lh(20.0))
+                    .single_line()
+                    .label("Paste field")
+                    .trace_name("paste_field")
+                    .size(200.0, 40.0)
+                    .on_middle_press(|s: &mut PasteState| s.middle += 1)
+                    .on_edit(|s: &mut PasteState| &mut s.edit),
+            )
+    }
+
+    let events = Rc::new(RefCell::new(Vec::<WindowPointerEvent>::new()));
+    let sink = Rc::clone(&events);
+    let app = App::new(AppSpec::new(
+        "primary-paste-obs",
+        (220.0, 80.0),
+        || PasteState { edit: TextEdit::new("world"), middle: 0 },
+        view,
+    ))
+    .on_window_pointer(move |ev| sink.borrow_mut().push(ev.clone()));
+    let (spec, state, _, runtime) = app.into_parts(None);
+    let mut rt = crate::app::runtime_for_configured(
+        &spec,
+        state,
+        spec.size,
+        Env::new(false, 1.0),
+        Arc::new(|| {}),
+        Some(runtime),
+    );
+    rt.frame(1.0 / 60.0);
+
+    // Primary-selection middle click pastes into the field as BuiltIn and suppresses on_middle_press.
+    {
+        let (core, mut app) = rt.split_mut();
+        core.button_down_with_primary(&mut app, 2.0, 20.0, PointerButton::Middle, true);
+    }
+    rt.button_up(2.0, 20.0, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.middle, 0);
+    let queued = rt.core_mut().edit.primary.paste.take();
+    assert!(queued.is_some(), "expected primary paste to be queued");
+    {
+        let log = events.borrow();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].kind(), WindowPointerKind::Down);
+        assert_eq!(log[0].button(), Some(PointerButton::Middle));
+        assert_eq!(log[0].trace_name(), Some("paste_field"));
+        assert_eq!(log[0].handled(), PointerHandled::BuiltIn);
+        assert_eq!(log[1].kind(), WindowPointerKind::Up);
+        assert_eq!(log[1].button(), Some(PointerButton::Middle));
+    }
+    rt.paste_result(queued, ClipboardContent::new("hello "));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.edit.text, "hello world");
+    events.borrow_mut().clear();
+
+    // Without primary paste enabled, the same middle click runs on_middle_press as Handler.
+    {
+        let (core, mut app) = rt.split_mut();
+        core.button_down_with_primary(&mut app, 2.0, 20.0, PointerButton::Middle, false);
+    }
+    rt.button_up(2.0, 20.0, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.middle, 1);
+    assert!(rt.core().edit.primary.paste.is_none());
+    {
+        let log = events.borrow();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].kind(), WindowPointerKind::Down);
+        assert_eq!(log[0].button(), Some(PointerButton::Middle));
+        assert_eq!(log[0].handled(), PointerHandled::Handler);
+        assert_eq!(log[1].kind(), WindowPointerKind::Up);
+        assert_eq!(log[1].button(), Some(PointerButton::Middle));
+        assert_eq!(log[1].handled(), PointerHandled::Handler);
+    }
+}
