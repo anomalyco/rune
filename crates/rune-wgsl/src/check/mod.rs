@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast::*;
 use super::lexer::Span;
+mod bindings;
 mod body;
 mod enable;
 #[cfg(test)]
@@ -194,6 +195,7 @@ pub struct ValidatedModule {
     pub(crate) consts: BTreeMap<String, ConstValue>,
     pub(crate) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(crate) entry_points: Vec<EntryPointInfo>,
+    pub(crate) entry_point_globals: Vec<Box<[u32]>>,
     pub(crate) globals: Vec<GlobalBindingInfo>,
     #[cfg_attr(not(any(feature = "hlsl", feature = "msl", feature = "spv")), allow(dead_code))]
     pub(crate) aliases: HashMap<String, Type>,
@@ -468,7 +470,7 @@ pub fn validate_module(
     }
 
     // 6. Validate function bodies (undefined identifiers, immutability, return types, arity).
-    body::validate_all_bodies(&ast, &ctx, &globals)?;
+    let entry_point_globals = body::validate_all_bodies(&ast, &ctx, &globals)?;
     for (name, (_, default)) in &ctx.overrides {
         if let Some(v) = default { ctx.consts.entry(name.clone()).or_insert(*v); }
     }
@@ -480,6 +482,7 @@ pub fn validate_module(
         consts: ctx.consts,
         overrides: ctx.overrides,
         entry_points,
+        entry_point_globals,
         globals,
         aliases: ctx.aliases,
     })

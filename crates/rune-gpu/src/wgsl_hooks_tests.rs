@@ -155,6 +155,8 @@ fn emit_spv_stage_hook(parsed: &ParsedWgsl, req: &SpvStageEmitRequest<'_>) -> Re
 }
 
 pub(crate) fn install_test_wgsl_hooks() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _bindings = crate::layout_check_tests::install_test_binding_hooks();
     install_wgsl_hooks(WgslHookTable {
         parse_msl: parse_msl_hook,
         emit_msl: emit_msl_hook,

@@ -184,6 +184,62 @@ fn install_wires_active_target_backend_and_rejects_inactive_hooks() {
     }
 }
 
+#[test]
+fn install_registers_binding_reflection_hooks() {
+    use rune_gpu::wgsl_hooks::{HookBinding, HookBindingKind, HookTextureDimension, HookTextureSampleType};
+
+    super::install();
+    let hooks = rune_gpu::wgsl_hooks::binding_hooks()
+        .expect("rune_wgsl_gpu::install must register binding reflection hooks");
+
+    let wgsl = r#"
+@group(0) @binding(0) var<uniform> u: vec4<f32>;
+@group(0) @binding(1) var t: texture_2d<f32>;
+@group(1) @binding(0) var<storage, read_write> unused: array<u32, 4>;
+
+fn sample_dim() -> u32 { return textureDimensions(t).x; }
+
+@fragment fn fs() -> @location(0) vec4<f32> {
+    let unused = 1.0;
+    return u + vec4<f32>(f32(sample_dim()) + unused);
+}
+"#;
+    let expected = vec![
+        HookBinding { group: 0, binding: 0, kind: HookBindingKind::UniformBuffer, array_len: None },
+        HookBinding {
+            group: 0,
+            binding: 1,
+            kind: HookBindingKind::SampledTexture {
+                sample_type: HookTextureSampleType::Float,
+                dimension: HookTextureDimension::D2,
+            },
+            array_len: None,
+        },
+    ];
+    let reflected = (hooks.reflect_source)(wgsl, HookShaderStage::Fragment, Some("fs"))
+        .expect("reflect_source");
+    assert_eq!(reflected, expected);
+
+    #[cfg(target_vendor = "apple")]
+    {
+        let table = rune_gpu::wgsl_hooks::get().expect("wgsl hooks");
+        let parsed = (table.parse_msl)("reflect", wgsl).expect("parse_msl");
+        assert_eq!(
+            (hooks.reflect_parsed)(&parsed, HookShaderStage::Fragment, None).expect("reflect_parsed"),
+            expected,
+        );
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+    {
+        let table = rune_gpu::wgsl_hooks::get().expect("wgsl hooks");
+        let parsed = (table.parse_spv)("reflect", wgsl, false).expect("parse_spv");
+        assert_eq!(
+            (hooks.reflect_parsed)(&parsed, HookShaderStage::Fragment, None).expect("reflect_parsed"),
+            expected,
+        );
+    }
+}
+
 #[cfg(any(not(target_vendor = "apple"), feature = "metal-wgsl-compiler"))]
 #[test]
 fn install_enables_standalone_create_shader_module_without_render_core() {

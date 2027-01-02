@@ -612,33 +612,28 @@ impl Device {
                 .report_validation("RenderPipeline requires an explicit layout");
             return RenderPipeline::new(None, saved_layouts);
         };
+        let label = desc.label.unwrap_or("RenderPipeline");
         let Some((vs_arc, vs_entry)) = self.resolve_stage_module(
+            label,
+            &saved_layouts,
             desc.vertex.module,
             HookShaderStage::Vertex,
             desc.vertex.entry_point,
             desc.vertex.compilation_options.constants,
         ) else {
-            self.0
-                .shared
-                .error_hub
-                .report_validation("RenderPipeline requires a valid vertex shader module");
             return RenderPipeline::new(None, saved_layouts);
         };
         let fs_resolved = match &desc.fragment {
             Some(f) => match self.resolve_stage_module(
+                label,
+                &saved_layouts,
                 f.module,
                 HookShaderStage::Fragment,
                 f.entry_point,
                 f.compilation_options.constants,
             ) {
                 Some(pair) => Some(pair),
-                None => {
-                    self.0
-                        .shared
-                        .error_hub
-                        .report_validation("RenderPipeline requires a valid fragment shader module");
-                    return RenderPipeline::new(None, saved_layouts);
-                }
+                None => return RenderPipeline::new(None, saved_layouts),
             },
             None => None,
         };
@@ -707,16 +702,15 @@ impl Device {
                 .report_validation("ComputePipeline requires an explicit layout");
             return ComputePipeline { raw: None, layouts: saved_layouts };
         };
+        let label = desc.label.unwrap_or("ComputePipeline");
         let Some((module_arc, cs_entry)) = self.resolve_stage_module(
+            label,
+            &saved_layouts,
             desc.module,
             HookShaderStage::Compute,
             desc.entry_point,
             desc.compilation_options.constants,
         ) else {
-            self.0
-                .shared
-                .error_hub
-                .report_validation("ComputePipeline requires a valid compute shader module");
             return ComputePipeline { raw: None, layouts: saved_layouts };
         };
         let module = module_arc.as_ref();

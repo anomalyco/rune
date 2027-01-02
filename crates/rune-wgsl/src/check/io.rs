@@ -9,13 +9,11 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{
-    AccessMode, AttrArg, Attribute, Expr, FnDecl, Module, TemplateArg, TypeExpr, is_entry_point_fn,
-};
+use crate::ast::{AccessMode, AttrArg, Attribute, Expr, FnDecl, Module, TemplateArg, TypeExpr};
 use crate::lexer::Span;
 use crate::{WgslError, WgslStage};
 
-use super::{CheckCtx, EntryPointInfo, FieldBinding, GlobalBindingInfo, Scalar, Type};
+use super::{CheckCtx, EntryPointInfo, FieldBinding, Scalar, Type};
 
 /// WGSL `@interpolate(...)` interpolation type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -491,23 +489,23 @@ impl<'a> FnUsageCsr<'a> {
     }
 
     #[inline]
-    fn fn_count(&self) -> usize {
+    pub(super) fn fn_count(&self) -> usize {
         self.global_offsets.len().saturating_sub(1)
     }
 
     #[inline]
-    fn index_of(&self, name: &str) -> Option<u32> {
+    pub(super) fn index_of(&self, name: &str) -> Option<u32> {
         self.fn_index.get(name).copied()
     }
 
     #[inline]
-    fn globals(&self, idx: u32) -> &[usize] {
+    pub(super) fn globals(&self, idx: u32) -> &[usize] {
         let i = idx as usize;
         &self.used_globals[self.global_offsets[i] as usize..self.global_offsets[i + 1] as usize]
     }
 
     #[inline]
-    fn callees(&self, idx: u32) -> &[u32] {
+    pub(super) fn callees(&self, idx: u32) -> &[u32] {
         let i = idx as usize;
         &self.callees[self.callee_offsets[i] as usize..self.callee_offsets[i + 1] as usize]
     }
@@ -515,7 +513,7 @@ impl<'a> FnUsageCsr<'a> {
 
 /// Marks bit `idx` in `visited` and returns `true` when it transitions from unset to set.
 #[inline]
-fn mark_visited(visited: &mut [u64], idx: u32) -> bool {
+pub(super) fn mark_visited(visited: &mut [u64], idx: u32) -> bool {
     let i = idx as usize;
     let word = &mut visited[i >> 6];
     let bit = 1u64 << (i & 63);
@@ -524,67 +522,6 @@ fn mark_visited(visited: &mut [u64], idx: u32) -> bool {
     }
     *word |= bit;
     true
-}
-
-/// Validates that no entry point statically references two distinct globals with the same
-/// `(@group, @binding)` coordinates, per WGSL's entry-point resource interface rules.
-pub(super) fn validate_entry_point_bindings(
-    ast: &Module,
-    globals: &[GlobalBindingInfo],
-    fn_usage: &FnUsageCsr<'_>,
-) -> Result<(), WgslError> {
-    if globals.len() < 2 {
-        return Ok(());
-    }
-    let mut visited = vec![0u64; fn_usage.fn_count().div_ceil(64)];
-    let mut stack: Vec<u32> = Vec::new();
-    let mut reachable_globals = vec![false; globals.len()];
-    let mut seen_bindings: HashMap<(u32, u32), usize> = HashMap::new();
-
-    for ep in &ast.functions {
-        if !is_entry_point_fn(ep) {
-            continue;
-        }
-        let Some(start) = fn_usage.index_of(ep.name.as_str()) else {
-            continue;
-        };
-        visited.fill(0);
-        stack.clear();
-        reachable_globals.fill(false);
-        seen_bindings.clear();
-
-        if mark_visited(&mut visited, start) {
-            stack.push(start);
-        }
-        while let Some(fn_idx) = stack.pop() {
-            for &g_idx in fn_usage.globals(fn_idx) {
-                reachable_globals[g_idx] = true;
-            }
-            for &callee in fn_usage.callees(fn_idx) {
-                if mark_visited(&mut visited, callee) {
-                    stack.push(callee);
-                }
-            }
-        }
-
-        for (g_idx, g) in globals.iter().enumerate() {
-            if !reachable_globals[g_idx] {
-                continue;
-            }
-            if let (Some(gr), Some(bi)) = (g.group, g.binding)
-                && let Some(prev_idx) = seen_bindings.insert((gr, bi), g_idx)
-            {
-                return Err(WgslError::at(
-                    ast.globals[g_idx].span,
-                    format!(
-                        "duplicate @group({gr}) @binding({bi}) on '{}' (also used by '{}' in entry point '{}')",
-                        g.name, globals[prev_idx].name, ep.name
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Validates that no `@vertex` entry point statically reaches a helper calling a subgroup builtin.

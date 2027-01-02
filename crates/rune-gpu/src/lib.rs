@@ -143,6 +143,8 @@ pub mod webgpu;
 #[cfg(test)]
 mod spv_stage_tests;
 pub mod wgsl_hooks;
+#[cfg(all(test, feature = "wgsl-compiler", not(target_arch = "wasm32")))]
+mod layout_check_tests;
 #[cfg(all(test, feature = "wgsl-compiler"))]
 mod wgsl_hooks_tests;
 

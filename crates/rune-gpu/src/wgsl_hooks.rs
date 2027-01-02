@@ -148,6 +148,320 @@ pub fn wgsl_hooks() -> Option<WgslHookTable> {
     get()
 }
 
+/// Sampled texture scalar class reflected from a WGSL shader binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HookTextureSampleType {
+    Float,
+    Depth,
+    Sint,
+    Uint,
+}
+
+/// Sampled texture view-dimension class reflected from a WGSL shader binding.
+///
+/// Mirrors the granularity of `rune-wgsl`'s resolved texture types so collapsed forms
+/// (`texture_cube_array`, `texture_depth_*`, `texture_multisampled_2d`) are never falsely rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HookTextureDimension {
+    D2,
+    D2Array,
+    D3,
+    CubeOrArray,
+    AnyDepth,
+}
+
+/// Storage texture access mode reflected from a WGSL shader binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HookStorageAccess {
+    ReadOnly,
+    WriteOnly,
+    ReadWrite,
+}
+
+/// Pure-data resource kind of one `@group/@binding` global statically used by a WGSL entry point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HookBindingKind {
+    UniformBuffer,
+    StorageBuffer { read_only: bool },
+    Sampler,
+    ComparisonSampler,
+    SampledTexture {
+        sample_type: HookTextureSampleType,
+        dimension: HookTextureDimension,
+    },
+    StorageTexture {
+        access: HookStorageAccess,
+    },
+    ExternalTexture,
+}
+
+/// One `@group(group) @binding(binding)` resource statically used by a WGSL entry point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HookBinding {
+    pub group: u32,
+    pub binding: u32,
+    pub kind: HookBindingKind,
+    /// Fixed element count for `binding_array<T, N>`, or `None` for a single resource.
+    pub array_len: Option<u32>,
+}
+
+/// Optional pure-data hook table reflecting the `@group/@binding` resources statically used by a
+/// single WGSL entry point (including transitive helper calls).
+///
+/// Registered alongside [`WgslHookTable`] via [`install_wgsl_binding_hooks`] so existing
+/// [`WgslHookTable`] and response structs stay source-compatible.
+#[derive(Clone, Copy)]
+pub struct WgslBindingHookTable {
+    /// Reflects bindings from an already-parsed module (`parse_msl` / `parse_spv`).
+    pub reflect_parsed: fn(
+        parsed: &ParsedWgsl,
+        stage: HookShaderStage,
+        entry_point: Option<&str>,
+    ) -> Result<Vec<HookBinding>, String>,
+    /// Reflects bindings from raw WGSL source.
+    pub reflect_source: fn(
+        source: &str,
+        stage: HookShaderStage,
+        entry_point: Option<&str>,
+    ) -> Result<Vec<HookBinding>, String>,
+}
+
+static WGSL_BINDING_HOOKS: OnceLock<WgslBindingHookTable> = OnceLock::new();
+
+/// Installs the process-wide runtime WGSL binding-reflection hook table.
+///
+/// Publication is atomic via [`OnceLock`]; first registration wins and subsequent calls return
+/// `false`.
+#[inline]
+pub fn install_wgsl_binding_hooks(table: WgslBindingHookTable) -> bool {
+    WGSL_BINDING_HOOKS.set(table).is_ok()
+}
+
+/// Returns the currently installed runtime WGSL binding-reflection hook table, if registered.
+#[inline]
+pub fn binding_hooks() -> Option<WgslBindingHookTable> {
+    WGSL_BINDING_HOOKS.get().copied()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
+mod layout_validation {
+    use crate::types::{
+        BindGroupLayoutEntry, BindingType, BufferBindingType, SamplerBindingType, ShaderStages,
+        StorageTextureAccess, TextureSampleType, TextureViewDimension,
+    };
+
+    use super::{
+        HookBinding, HookBindingKind, HookShaderStage, HookStorageAccess, HookTextureDimension,
+        HookTextureSampleType, ParsedWgsl, binding_hooks,
+    };
+
+    const fn stage_info(stage: HookShaderStage) -> (ShaderStages, &'static str) {
+        match stage {
+            HookShaderStage::Vertex => (ShaderStages::VERTEX, "vertex"),
+            HookShaderStage::Fragment => (ShaderStages::FRAGMENT, "fragment"),
+            HookShaderStage::Compute => (ShaderStages::COMPUTE, "compute"),
+        }
+    }
+
+    const fn binding_kind_label(kind: HookBindingKind) -> &'static str {
+        match kind {
+            HookBindingKind::UniformBuffer => "uniform buffer",
+            HookBindingKind::StorageBuffer { read_only: true } => "read-only storage buffer",
+            HookBindingKind::StorageBuffer { read_only: false } => "read-write storage buffer",
+            HookBindingKind::Sampler => "sampler",
+            HookBindingKind::ComparisonSampler => "comparison sampler",
+            HookBindingKind::SampledTexture { sample_type: HookTextureSampleType::Depth, .. } => {
+                "depth texture"
+            }
+            HookBindingKind::SampledTexture { .. } => "sampled texture",
+            HookBindingKind::StorageTexture { access: HookStorageAccess::ReadOnly } => {
+                "read-only storage texture"
+            }
+            HookBindingKind::StorageTexture { access: HookStorageAccess::WriteOnly } => {
+                "write-only storage texture"
+            }
+            HookBindingKind::StorageTexture { access: HookStorageAccess::ReadWrite } => {
+                "read-write storage texture"
+            }
+            HookBindingKind::ExternalTexture => "external texture",
+        }
+    }
+
+    fn binding_kind_matches(kind: HookBindingKind, layout_ty: &BindingType) -> bool {
+        match (kind, layout_ty) {
+            (
+                HookBindingKind::UniformBuffer,
+                BindingType::Buffer { ty: BufferBindingType::Uniform, .. },
+            ) => true,
+            (
+                HookBindingKind::StorageBuffer { read_only },
+                BindingType::Buffer { ty: BufferBindingType::Storage { read_only: layout_ro }, .. },
+            ) => read_only == *layout_ro,
+            (
+                HookBindingKind::Sampler,
+                BindingType::Sampler(
+                    SamplerBindingType::Filtering | SamplerBindingType::NonFiltering,
+                ),
+            ) => true,
+            (
+                HookBindingKind::ComparisonSampler,
+                BindingType::Sampler(SamplerBindingType::Comparison),
+            ) => true,
+            (
+                HookBindingKind::SampledTexture { sample_type, dimension },
+                BindingType::Texture { sample_type: layout_st, view_dimension, .. },
+            ) => {
+                let sample_ok = matches!(
+                    (sample_type, layout_st),
+                    (HookTextureSampleType::Float, TextureSampleType::Float { .. })
+                        | (HookTextureSampleType::Depth, TextureSampleType::Depth)
+                        | (HookTextureSampleType::Sint, TextureSampleType::Sint)
+                        | (HookTextureSampleType::Uint, TextureSampleType::Uint)
+                );
+                let dim_ok = matches!(
+                    (dimension, view_dimension),
+                    (HookTextureDimension::D2, TextureViewDimension::D2)
+                        | (HookTextureDimension::D2Array, TextureViewDimension::D2Array)
+                        | (HookTextureDimension::D3, TextureViewDimension::D3)
+                        | (
+                            HookTextureDimension::CubeOrArray,
+                            TextureViewDimension::Cube | TextureViewDimension::CubeArray,
+                        )
+                        | (
+                            HookTextureDimension::AnyDepth,
+                            TextureViewDimension::D2
+                                | TextureViewDimension::D2Array
+                                | TextureViewDimension::Cube
+                                | TextureViewDimension::CubeArray,
+                        )
+                );
+                sample_ok && dim_ok
+            }
+            (
+                HookBindingKind::StorageTexture { access },
+                BindingType::StorageTexture { access: layout_access, .. },
+            ) => matches!(
+                (access, layout_access),
+                (HookStorageAccess::ReadOnly, StorageTextureAccess::ReadOnly)
+                    | (HookStorageAccess::WriteOnly, StorageTextureAccess::WriteOnly)
+                    | (HookStorageAccess::ReadWrite, StorageTextureAccess::ReadWrite)
+            ),
+            (HookBindingKind::ExternalTexture, BindingType::ExternalTexture) => true,
+            _ => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid(args: std::fmt::Arguments<'_>) -> String {
+        std::fmt::format(args)
+    }
+
+    /// Validates that every `@group/@binding` in `bindings` exists in the pipeline layout, is
+    /// visible to `stage`, and has a compatible resource type and binding-array count.
+    pub(crate) fn validate_stage_bindings<'a>(
+        stage: HookShaderStage,
+        bindings: &[HookBinding],
+        mut group_entries: impl FnMut(u32) -> Option<&'a [BindGroupLayoutEntry]>,
+    ) -> Result<(), String> {
+        let (stage_flag, stage_name) = stage_info(stage);
+        for b in bindings {
+            let Some(entries) = group_entries(b.group) else {
+                return Err(invalid(format_args!(
+                    "{stage_name} stage uses @group({}) @binding({}), but bind group {} is missing from the pipeline layout",
+                    b.group, b.binding, b.group
+                )));
+            };
+            let Some(entry) = entries.iter().find(|e| e.binding == b.binding) else {
+                return Err(invalid(format_args!(
+                    "{stage_name} stage uses @group({}) @binding({}), which is missing from the pipeline layout",
+                    b.group, b.binding
+                )));
+            };
+            if !entry.visibility.contains(stage_flag) {
+                return Err(invalid(format_args!(
+                    "{stage_name} stage uses @group({}) @binding({}), which is not visible to the {stage_name} stage (layout visibility: {:?})",
+                    b.group, b.binding, entry.visibility
+                )));
+            }
+            match (b.array_len, entry.count) {
+                (None, Some(count)) => {
+                    return Err(invalid(format_args!(
+                        "{stage_name} stage uses @group({}) @binding({}) as a single resource, but the pipeline layout declares a binding array of count {count}",
+                        b.group, b.binding
+                    )));
+                }
+                (Some(len), None) => {
+                    return Err(invalid(format_args!(
+                        "{stage_name} stage uses @group({}) @binding({}) as a binding_array of length {len}, but the pipeline layout declares a single resource",
+                        b.group, b.binding
+                    )));
+                }
+                (Some(len), Some(count)) if count.get() < len => {
+                    return Err(invalid(format_args!(
+                        "{stage_name} stage uses @group({}) @binding({}) as a binding_array of length {len}, but the pipeline layout only declares count {count}",
+                        b.group, b.binding
+                    )));
+                }
+                (None, None) | (Some(_), Some(_)) => {}
+            }
+            if !binding_kind_matches(b.kind, &entry.ty) {
+                return Err(invalid(format_args!(
+                    "{stage_name} stage uses @group({}) @binding({}) as {}, which is incompatible with pipeline layout binding {:?}",
+                    b.group,
+                    b.binding,
+                    binding_kind_label(b.kind),
+                    entry.ty
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reflects `parsed` for `(stage, entry_point)` and validates its bindings against
+    /// `group_entries`. When no binding hook is installed or reflection cannot resolve the entry
+    /// point, returns `Ok(())` so the backend's own compile path reports entry-point errors.
+    pub(crate) fn validate_parsed_stage_bindings<'a>(
+        parsed: &ParsedWgsl,
+        stage: HookShaderStage,
+        entry_point: Option<&str>,
+        group_entries: impl FnMut(u32) -> Option<&'a [BindGroupLayoutEntry]>,
+    ) -> Result<(), String> {
+        let Some(hooks) = binding_hooks() else {
+            return Ok(());
+        };
+        let Ok(bindings) = (hooks.reflect_parsed)(parsed, stage, entry_point) else {
+            return Ok(());
+        };
+        validate_stage_bindings(stage, &bindings, group_entries)
+    }
+
+    /// Reflects raw WGSL `source` for `(stage, entry_point)` and validates its bindings against
+    /// `group_entries`. When no binding hook is installed or `source` fails to parse/resolve,
+    /// returns `Ok(())` so the backend's own compile path reports parse/entry-point errors.
+    pub(crate) fn validate_source_stage_bindings<'a>(
+        source: &str,
+        stage: HookShaderStage,
+        entry_point: Option<&str>,
+        group_entries: impl FnMut(u32) -> Option<&'a [BindGroupLayoutEntry]>,
+    ) -> Result<(), String> {
+        let Some(hooks) = binding_hooks() else {
+            return Ok(());
+        };
+        let Ok(bindings) = (hooks.reflect_source)(source, stage, entry_point) else {
+            return Ok(());
+        };
+        validate_stage_bindings(stage, &bindings, group_entries)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unused_imports)]
+pub(crate) use layout_validation::{
+    validate_parsed_stage_bindings, validate_source_stage_bindings, validate_stage_bindings,
+};
+
 #[cfg_attr(
     not(any(
         all(target_vendor = "apple", feature = "metal-backend"),

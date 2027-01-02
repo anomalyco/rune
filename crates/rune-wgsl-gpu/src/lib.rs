@@ -37,34 +37,158 @@ pub use native::install;
 mod native {
     use std::sync::Once;
 
-    #[cfg(not(target_os = "windows"))]
-    use rune_gpu::wgsl_hooks::HookShaderStage;
     use rune_gpu::wgsl_hooks::{
-        HlslEmitRequest, HlslEmitResponse, MslEmitRequest, MslEmitResponse, ParsedWgsl,
-        SpvEmitRequest, SpvEmitResponse, SpvStageEmitRequest, SpvStageEmitResponse, WgslHookTable,
+        HlslEmitRequest, HlslEmitResponse, HookBinding, HookBindingKind, HookShaderStage,
+        HookStorageAccess, HookTextureDimension, HookTextureSampleType, MslEmitRequest,
+        MslEmitResponse, ParsedWgsl, SpvEmitRequest, SpvEmitResponse, SpvStageEmitRequest,
+        SpvStageEmitResponse, WgslBindingHookTable, WgslHookTable, install_wgsl_binding_hooks,
         install_wgsl_hooks,
     };
+    use rune_wgsl::ast::{AccessMode, AddressSpace};
+    use rune_wgsl::{
+        Scalar, Type, ValidatedModule, WgslCapabilities, WgslStage, parse_and_validate_with_caps,
+    };
     #[cfg(target_os = "windows")]
-    use rune_wgsl::{HlslOptions, WgslCapabilities, hlsl, parse_and_validate_with_caps};
+    use rune_wgsl::{HlslOptions, hlsl};
     #[cfg(target_vendor = "apple")]
-    use rune_wgsl::{
-        MslBindTarget, MslOptions, ValidatedModule, WgslCapabilities, WgslStage, msl,
-        parse_and_validate_with_caps,
-    };
+    use rune_wgsl::{MslBindTarget, MslOptions, msl};
     #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
-    use rune_wgsl::{
-        SpvOptions, ValidatedModule, WgslCapabilities, WgslStage, parse_and_validate_with_caps, spv,
-    };
+    use rune_wgsl::{SpvOptions, spv};
 
     static INSTALLED: Once = Once::new();
 
-    #[cfg(not(target_os = "windows"))]
     const fn map_stage(stage: HookShaderStage) -> WgslStage {
         match stage {
             HookShaderStage::Vertex => WgslStage::Vertex,
             HookShaderStage::Fragment => WgslStage::Fragment,
             HookShaderStage::Compute => WgslStage::Compute,
         }
+    }
+
+    const fn map_sample_type(scalar: Scalar) -> Option<HookTextureSampleType> {
+        match scalar {
+            Scalar::F32 | Scalar::F16 => Some(HookTextureSampleType::Float),
+            Scalar::I32 => Some(HookTextureSampleType::Sint),
+            Scalar::U32 => Some(HookTextureSampleType::Uint),
+            Scalar::Bool => None,
+        }
+    }
+
+    fn map_binding_kind(
+        space: AddressSpace,
+        access: Option<AccessMode>,
+        ty: &Type,
+    ) -> Option<(HookBindingKind, Option<u32>)> {
+        match space {
+            AddressSpace::Uniform => Some((HookBindingKind::UniformBuffer, None)),
+            AddressSpace::Storage => {
+                let read_only = !matches!(access, Some(AccessMode::Write | AccessMode::ReadWrite));
+                Some((HookBindingKind::StorageBuffer { read_only }, None))
+            }
+            AddressSpace::Handle => {
+                let (inner, array_len) = match ty {
+                    Type::BindingArray { elem, len } => (elem.as_ref(), Some(*len)),
+                    other => (other, None),
+                };
+                let kind = match inner {
+                    Type::Sampler => HookBindingKind::Sampler,
+                    Type::SamplerComparison => HookBindingKind::ComparisonSampler,
+                    Type::Texture2d(s) => HookBindingKind::SampledTexture {
+                        sample_type: map_sample_type(*s)?,
+                        dimension: HookTextureDimension::D2,
+                    },
+                    Type::Texture2dArray(s) => HookBindingKind::SampledTexture {
+                        sample_type: map_sample_type(*s)?,
+                        dimension: HookTextureDimension::D2Array,
+                    },
+                    Type::Texture3d(s) => HookBindingKind::SampledTexture {
+                        sample_type: map_sample_type(*s)?,
+                        dimension: HookTextureDimension::D3,
+                    },
+                    Type::TextureCube(s) => HookBindingKind::SampledTexture {
+                        sample_type: map_sample_type(*s)?,
+                        dimension: HookTextureDimension::CubeOrArray,
+                    },
+                    Type::TextureDepth2d => HookBindingKind::SampledTexture {
+                        sample_type: HookTextureSampleType::Depth,
+                        dimension: HookTextureDimension::AnyDepth,
+                    },
+                    Type::TextureStorage2d { access, .. } => HookBindingKind::StorageTexture {
+                        access: match access {
+                            AccessMode::Read => HookStorageAccess::ReadOnly,
+                            AccessMode::Write => HookStorageAccess::WriteOnly,
+                            AccessMode::ReadWrite => HookStorageAccess::ReadWrite,
+                        },
+                    },
+                    Type::TextureExternal => HookBindingKind::ExternalTexture,
+                    _ => return None,
+                };
+                Some((kind, array_len))
+            }
+            _ => None,
+        }
+    }
+
+    fn reflect_module_bindings(
+        module: &ValidatedModule,
+        stage: HookShaderStage,
+        entry_point: Option<&str>,
+    ) -> Result<Vec<HookBinding>, String> {
+        let wgsl_stage = map_stage(stage);
+        let name = match entry_point {
+            Some(name) => {
+                let Some(ep) = module.entry_point(name) else {
+                    return Err(format!("entry point '{name}' not found"));
+                };
+                if ep.stage != wgsl_stage {
+                    return Err(format!(
+                        "entry point '{name}' is {:?}, expected {stage:?}",
+                        ep.stage
+                    ));
+                }
+                name
+            }
+            None => {
+                let mut eps = module.entry_points().iter().filter(|e| e.stage == wgsl_stage);
+                match (eps.next(), eps.next()) {
+                    (Some(ep), None) => ep.name.as_str(),
+                    _ => return Err(format!("no single {stage:?} entry point")),
+                }
+            }
+        };
+        let Some(globals) = module.entry_point_bindings(name) else {
+            return Err(format!("entry point '{name}' not found"));
+        };
+        let mut out = Vec::with_capacity(globals.len());
+        for g in globals {
+            if let (Some(group), Some(binding)) = (g.group, g.binding)
+                && let Some((kind, array_len)) = map_binding_kind(g.space, g.access, &g.ty)
+            {
+                out.push(HookBinding { group, binding, kind, array_len });
+            }
+        }
+        Ok(out)
+    }
+
+    fn reflect_parsed(
+        parsed: &ParsedWgsl,
+        stage: HookShaderStage,
+        entry_point: Option<&str>,
+    ) -> Result<Vec<HookBinding>, String> {
+        let module = parsed
+            .downcast_ref::<ValidatedModule>()
+            .ok_or_else(|| "unexpected shader IR representation".to_owned())?;
+        reflect_module_bindings(module, stage, entry_point)
+    }
+
+    fn reflect_source(
+        source: &str,
+        stage: HookShaderStage,
+        entry_point: Option<&str>,
+    ) -> Result<Vec<HookBinding>, String> {
+        let module = parse_and_validate_with_caps(source, WgslCapabilities::all())
+            .map_err(|e| e.to_string())?;
+        reflect_module_bindings(&module, stage, entry_point)
     }
 
     #[cfg(target_vendor = "apple")]
@@ -293,6 +417,10 @@ mod native {
                 emit_spv,
                 parse_spv,
                 emit_spv_stage,
+            });
+            let _bindings_installed = install_wgsl_binding_hooks(WgslBindingHookTable {
+                reflect_parsed,
+                reflect_source,
             });
             rune_gpu::register_wgsl_compiler();
         });
