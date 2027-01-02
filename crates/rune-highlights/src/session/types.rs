@@ -10,7 +10,7 @@ use crate::{Lang, Token};
 pub const LEXER_DIGEST: &str = "522209e3b15305ec34483a671a7b6771f3597460aff473048b64dd7377f0c4d4";
 
 /// Distinct digest tag returned by [`super::HighlightSession::stamp`] when a dedicated language
-/// (`lang != Lang::AUTO && lang != Lang::PLAIN`) is temporarily running the [`Lang::AUTO`]
+/// (`lang != Lang::AUTO && lang != Lang::BLOOD && lang != Lang::PLAIN`) is temporarily running the [`Lang::AUTO`]
 /// fallback engine on browser `wasm32` while `highlights.wasm` finishes loading.
 pub(super) const FALLBACK_AUTO_DIGEST: &str =
     "522209e3b15305ec34483a671a7b6771f3597460aff473048b64dd7377f0c4d4:auto-fallback";

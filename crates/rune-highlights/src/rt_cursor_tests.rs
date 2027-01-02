@@ -316,6 +316,9 @@ fn native_rt_traps_on_overflowing_offsets_and_invalid_lang_ids() {
         let _ = wasm.highlight_records(Lang::PLAIN, "let x = 1;");
     });
     assert_traps(|| {
+        let _ = wasm.highlight_records(Lang::BLOOD, "let x = 1;");
+    });
+    assert_traps(|| {
         let _ = wasm.highlight_records(Lang::AUTO, "let x = 1;");
     });
     assert_traps(|| {

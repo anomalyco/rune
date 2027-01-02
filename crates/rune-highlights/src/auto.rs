@@ -1,6 +1,6 @@
 //! Universal zero-dependency lexical fallback highlighter (`Lang::AUTO`).
 //!
-//! Tokenizes unrecognized programming, shader, query, and schema languages (`.blood`, `.capnp`,
+//! Tokenizes unrecognized programming, shader, query, and schema languages (`.capnp`,
 //! `.purs`, `.jison`, `.soy`, and unknown Markdown code fences) in linear `O(n)` time using
 //! compact 2-byte per-line state so
 //! both one-shot [`crate::Highlighter`] and incremental [`crate::HighlightSession`] (including

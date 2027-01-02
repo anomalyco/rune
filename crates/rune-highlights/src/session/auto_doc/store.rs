@@ -1,6 +1,8 @@
 //! Flat backing storage, pooled token runs, and 64-line byte checkpoints for [`super::AutoDoc`].
 
-use crate::auto::{AutoRun, LineState, next_line_span};
+use crate::auto::{AutoRun, next_line_span};
+
+use super::DocLineState;
 
 use super::super::edit::{ByteLoc, ResolvedEdit, check_byte_in_line};
 use super::super::{EditError, LineEnding};
@@ -30,8 +32,8 @@ pub(super) struct AutoLine {
     pub(super) run_off: u32,
     pub(super) run_len: u32,
     pub(super) ending: LineEnding,
-    pub(super) in_state: LineState,
-    pub(super) out_state: LineState,
+    pub(super) in_state: DocLineState,
+    pub(super) out_state: DocLineState,
     ascii: bool,
     pub(super) tokenized: bool,
     pub(super) dirty: bool,
@@ -55,23 +57,23 @@ impl AutoLine {
             run_off: 0,
             run_len: 0,
             ending,
-            in_state: LineState::Normal,
-            out_state: LineState::Normal,
+            in_state: DocLineState::default(),
+            out_state: DocLineState::default(),
             ascii,
             tokenized: false,
             dirty: true,
         }
     }
 
-    pub(super) fn new_settled_empty(ending: LineEnding) -> Self {
+    pub(super) fn new_settled_empty(ending: LineEnding, in_state: DocLineState, out_state: DocLineState) -> Self {
         Self {
             text: LineText::Owned("".into()),
             utf16_len: 0,
             run_off: 0,
             run_len: 0,
             ending,
-            in_state: LineState::Normal,
-            out_state: LineState::Normal,
+            in_state,
+            out_state,
             ascii: true,
             tokenized: true,
             dirty: false,

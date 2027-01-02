@@ -44,9 +44,9 @@ fn coloured<'a>(code: &'a str, spans: &[Span], c: Color) -> Vec<&'a str> {
 #[test]
 fn known_and_auto_languages_are_coloured_and_plain_fences_stay_plain() {
     let style = MarkdownStyle::neutral(true);
-    let src = "```ts\nconst a = 1\n```\n\n```text\nlet plain = 1\n```\n\n    indented\n\n```\nnone\n```\n\n- ```rust,ignore\n  fn f() {}\n  ```\n\n> ```SQL\n> select 1\n> ```\n\n```blood\npub fn greet(x: u32) { perform Log.info(1) }\n```";
+    let src = "```ts\nconst a = 1\n```\n\n```text\nlet plain = 1\n```\n\n    indented\n\n```\nnone\n```\n\n- ```rust,ignore\n  fn f() {}\n  ```\n\n> ```SQL\n> select 1\n> ```\n\n```capnp\npub fn greet(x: u32) { perform Log.info(1) }\n```\n\n```blood\npub fn greet(x: u32) -> Option<u32> { .Some(Log.info(x)) }\n```";
     let got = spans(src, &style);
-    assert_eq!(got.len(), 7);
+    assert_eq!(got.len(), 8);
     let (ts, s) = &got[0];
     assert_eq!(coloured(ts, s, style.syntax.color(Syntax::Keyword)), ["const "]);
     assert_eq!(coloured(ts, s, style.syntax.color(Syntax::Number)), ["1"]);
@@ -62,6 +62,10 @@ fn known_and_auto_languages_are_coloured_and_plain_fences_stay_plain() {
     );
     assert_eq!(coloured(&got[6].0, &got[6].1, style.syntax.color(Syntax::Function)), ["greet", "info"]);
     assert_eq!(coloured(&got[6].0, &got[6].1, style.syntax.color(Syntax::Type)), ["u32", "Log"]);
+    assert_eq!(coloured(&got[7].0, &got[7].1, style.syntax.color(Syntax::Keyword)), ["pub", "fn"]);
+    assert_eq!(coloured(&got[7].0, &got[7].1, style.syntax.color(Syntax::Function)), ["greet", "info"]);
+    assert_eq!(coloured(&got[7].0, &got[7].1, style.syntax.color(Syntax::Type)), ["u32", "Option", "u32", "Log"]);
+    assert_eq!(coloured(&got[7].0, &got[7].1, style.syntax.color(Syntax::Number)), [".Some"]);
 }
 
 #[cfg(feature = "syntax")]

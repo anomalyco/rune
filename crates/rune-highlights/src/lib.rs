@@ -36,6 +36,9 @@
 #![forbid(unsafe_code)]
 
 mod auto;
+mod blood;
+#[cfg(test)]
+mod blood_tests;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod bridge;
 mod env;
@@ -100,11 +103,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use rt::PAGE;
 
-/// A language Highlights lexes, [`Lang::AUTO`], or [`Lang::PLAIN`].
+/// A language Highlights lexes, [`Lang::BLOOD`], [`Lang::AUTO`], or [`Lang::PLAIN`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Lang(u8);
 
+const BLOOD_ID: u8 = u8::MAX - 1;
 const AUTO_ID: u8 = u8::MAX;
+
+const _: () = {
+    assert!(langs::NAME_COUNT <= BLOOD_ID as usize);
+    assert!(BLOOD_ID != 0 && BLOOD_ID != AUTO_ID);
+};
 
 /// Language IDs disabled because their upstream lexer never returns on some inputs: `asciidoc`
 /// (`9`) and `rst` (`143`) on lines starting with VT (`\x0b`) or FF (`\x0c`), `imba` (`80`) on
@@ -219,11 +228,11 @@ pub(crate) const fn is_disabled_lang_id(id: u8) -> bool {
 impl Lang {
     /// Text without a lexer: no tokens.
     pub const PLAIN: Lang = Lang(0);
+    /// Dedicated pure-Rust lexer for Blood (`blood`), running with zero WebAssembly memory.
+    pub const BLOOD: Lang = Lang(BLOOD_ID);
     /// Universal lexical fallback for unrecognized programming languages.
     pub const AUTO: Lang = Lang(AUTO_ID);
 
-    /// The language `name` names, ignoring ASCII case: Highlights' names and aliases (`ts`,
-    /// `typescript`, `c++`, `dockerfile`, `text`), as its `isSupportedLanguage` accepts them.
     #[inline]
     pub(crate) const fn is_disabled(self) -> bool {
         is_disabled_lang_id(self.0)
@@ -234,18 +243,24 @@ impl Lang {
         if self.is_disabled() { Self::PLAIN } else { self }
     }
 
+    /// The language `name` names, ignoring ASCII case: `blood` ([`Self::BLOOD`]) plus Highlights'
+    /// names and aliases (`ts`, `typescript`, `c++`, `dockerfile`, `text`), as its
+    /// `isSupportedLanguage` accepts them.
     pub fn from_name(name: &str) -> Option<Lang> {
+        if name.eq_ignore_ascii_case("blood") {
+            return Some(Self::BLOOD);
+        }
         langs::lookup_alias_ignore_ascii_case(name)
             .filter(|&id| !is_disabled_lang_id(id))
             .map(Lang)
     }
 
     /// Resolves a code language tag or alias, ignoring ASCII case and surrounding ASCII
-    /// whitespace: returns Highlights' dedicated lexer when [`Self::from_name`] matches one,
-    /// [`Self::PLAIN`] for empty or explicitly plain/non-code tags (`plain`, `text`, `txt`,
-    /// `plaintext`, `log`, `csv`, `tsv`, `raw`, `none`, `output`, `ansi`, ...), and
-    /// [`Self::AUTO`] for any other non-empty language tag (`blood`, `mojo`, `odin`, `lean`,
-    /// `prisma`, `cue`, `nu`, `v`, `kdl`, `ron`, `wit`, `capnp`, ...).
+    /// whitespace: returns the dedicated lexer when [`Self::from_name`] matches one (including
+    /// [`Self::BLOOD`]), [`Self::PLAIN`] for empty or explicitly plain/non-code tags (`plain`,
+    /// `text`, `txt`, `plaintext`, `log`, `csv`, `tsv`, `raw`, `none`, `output`, `ansi`,
+    /// ...), and [`Self::AUTO`] for any other non-empty language tag (`capnp`, `purs`, `jison`,
+    /// `soy`, ...).
     pub fn from_name_or_auto(name: &str) -> Lang {
         let name = name.trim_ascii();
         if name.is_empty() || auto::is_plain_tag(name) {
@@ -257,21 +272,25 @@ impl Lang {
         Self::AUTO
     }
 
-    /// The language's main name (`typescript`, `cpp`, `auto`, `plain`).
+    /// The language's main name (`typescript`, `cpp`, `blood`, `auto`, `plain`).
     pub fn name(self) -> &'static str {
-        if self == Self::AUTO {
-            "auto"
-        } else {
-            langs::name(usize::from(self.0))
+        match self {
+            Self::AUTO => "auto",
+            Self::BLOOD => "blood",
+            _ => langs::name(usize::from(self.0)),
         }
     }
 
-    /// Every language with a lexer, in Highlights' order.
+    /// Every active upstream Highlights (WebAssembly) lexer, in Highlights' order.
+    ///
+    /// Excludes the pure-Rust [`Self::BLOOD`] and [`Self::AUTO`] lexers as well as
+    /// [`Self::PLAIN`].
     pub fn all() -> impl Iterator<Item = Lang> {
         (1..langs::NAME_COUNT as u8).filter(|&id| !is_disabled_lang_id(id)).map(Lang)
     }
 
-    /// Every name and alias of a language with a lexer, with its language.
+    /// Every name and alias of an active upstream Highlights (WebAssembly) lexer, with its
+    /// language. Excludes [`Self::BLOOD`], [`Self::AUTO`], and [`Self::PLAIN`].
     pub fn aliases() -> impl Iterator<Item = (&'static str, Lang)> {
         langs::aliases()
             .filter(|&(_, l)| l != 0 && !is_disabled_lang_id(l))
@@ -389,6 +408,10 @@ impl Highlighter {
         }
         if lang == Lang::AUTO {
             auto::highlight_into(src, out);
+            return false;
+        }
+        if lang == Lang::BLOOD {
+            blood::highlight_into(src, out);
             return false;
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

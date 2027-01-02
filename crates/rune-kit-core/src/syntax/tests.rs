@@ -82,11 +82,12 @@ fn builtin_knows_its_languages_and_leaves_the_rest_plain() {
         ("twig", "{% if x %}{{ x }}{% endif %}"),
         ("bsl", "Процедура Тест() КонецПроцедуры"),
         ("1c", "Процедура Тест() КонецПроцедуры"),
+        ("blood", "pub fn greet(x: u32) -> Option<u32> { .Some(x) }"),
     ] {
         assert!(known(name), "{name}");
         assert!(!uncached(Some(name), code).is_empty(), "{name}");
     }
-    for lang in ["blood", "capnp", "purs", "jison", "soy", "auto"] {
+    for lang in ["capnp", "purs", "jison", "soy", "auto"] {
         assert!(known(lang), "{lang}");
         assert!(!uncached(Some(lang), "pub fn greet(x: u32) -> bool { true }").is_empty(), "{lang}");
     }
@@ -165,8 +166,12 @@ const STREAM_SAMPLES: &[(&str, &str)] = &[
     ("html", "<p class=\"a\">hé</p>\n<script>\nconst x = `a\n${1}`; /* c\n */\n</script>\n<style>\np { color: red; }\n</style>\n"),
     ("markdown", "# Title ✨\n\nSome *em* and `code`.\n\n```rust\nlet a = \"b\nc\";\n```\n\n> quote\n"),
     (
+        "capnp",
+        "/// Auto doc\n/* outer /* nested 🎉 */ end */\n@derive(Clone)\npub fn run<'a>(s: &'a str) -> Option<u32> {\n    handle { perform Io.log(\"hi\\n\"); Some(0xFF) }\n}\n",
+    ),
+    (
         "blood",
-        "/// Blood doc\n/* outer /* nested 🎉 */ end */\n@derive(Clone)\npub fn run<'a>(s: &'a str) -> Option<u32> {\n    handle { perform Io.log(\"hi\\n\"); Some(0xFF) }\n}\n",
+        "#!/usr/bin/env blood\n/// Blood doc 🎉\n@derive(Clone)\npub fn run(s: str) -> Option<u32> {\n    let r = r#\"raw\n$s\"#;\n    let b = \"\"\"\n      hi $s ${1 + 2} $$\n      \"\"\"\n    /* not comment */ .Some(0xFFu32)\n}\n",
     ),
 ];
 

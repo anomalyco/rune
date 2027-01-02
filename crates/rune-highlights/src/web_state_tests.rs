@@ -351,11 +351,13 @@ fn fallback_auto_stamp_differs_from_live_and_explicit_auto_sessions() {
     let rust = Lang::from_name("rust").unwrap();
     let fallback = HighlightSession::with_fallback_auto_for_test(rust, "fn main() {}");
     let explicit_auto = HighlightSession::new(Lang::AUTO, "fn main() {}");
+    let blood = HighlightSession::new(Lang::BLOOD, "fn main() {}");
     let plain = HighlightSession::new(Lang::PLAIN, "fn main() {}");
 
     assert_ne!(fallback.stamp().lexer_digest, LEXER_DIGEST);
     assert_eq!(fallback.stamp().lang, rust);
     assert_eq!(explicit_auto.stamp().lexer_digest, LEXER_DIGEST);
+    assert_eq!(blood.stamp().lexer_digest, LEXER_DIGEST);
     assert_eq!(plain.stamp().lexer_digest, LEXER_DIGEST);
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -516,11 +518,11 @@ fn rw01_framing_and_highlight_payload_codecs_validate_boundaries() {
     assert_eq!(u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]), 12);
     assert_eq!(&payload[8..], b"fn main() {}");
 
-    // Plain (0) and Auto (255) are rejected from Worker payloads.
-    assert_eq!(encode_highlight_payload(0, "x"), None);
-    assert_eq!(encode_highlight_payload(u8::MAX, "x"), None);
-    assert_eq!(encode_highlight_lines_payload(0, "x"), None);
-    assert_eq!(encode_highlight_lines_payload(u8::MAX, "x"), None);
+    // Plain (0), out-of-range, Blood (254), and Auto (255) are rejected from Worker payloads.
+    for bad in [0, crate::langs::NAME_COUNT as u8, Lang::BLOOD.0, u8::MAX] {
+        assert_eq!(encode_highlight_payload(bad, "x"), None, "lang_id={bad}");
+        assert_eq!(encode_highlight_lines_payload(bad, "x"), None, "lang_id={bad}");
+    }
     let lines_payload = encode_highlight_lines_payload(62, "let x = 1;\n").unwrap();
     assert_eq!(lines_payload[0], OP_HIGHLIGHT_LINES);
 

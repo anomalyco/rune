@@ -149,7 +149,8 @@ fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
     assert_eq!(Lang::all().count(), 186, "Lang::all() lists only the 186 active Highlights lexers");
     assert!(!Lang::all().any(|l| l == Lang::AUTO), "Lang::all() lists only the 186 active Highlights lexers");
     assert!(!Lang::aliases().any(|(_, l)| l == Lang::AUTO));
-    assert_eq!(Lang::from_name("blood"), None);
+    assert_eq!(Lang::from_name("blood"), Some(Lang::BLOOD));
+    assert_eq!(Lang::from_name("capnp"), None);
     assert_eq!(Lang::from_name("auto"), None);
 
     // Dedicated Pierre wasm lexers take priority over Lang::AUTO.
@@ -157,7 +158,7 @@ fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
         "rust", "RS", "typescript", "ts", "python", "c++", "wgsl", "jl", "sol",
         "twig", "bsl", "1c", "jinja", "liquid", "blade", "hbs", "haml", "pug",
         "mojo", "odin", "lean", "prisma", "cue", "nu", "v", "kdl", "ron", "wit",
-        "luau", "move", "raku", "templ", "log", "csv", "tsv", "org",
+        "luau", "move", "raku", "templ", "log", "csv", "tsv", "org", "blood", "BLOOD",
     ] {
         let expected = Lang::from_name(dedicated).unwrap();
         assert_ne!(expected, Lang::PLAIN);
@@ -178,7 +179,7 @@ fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
 
     // Any other non-empty code tag resolves to Lang::AUTO.
     for code_tag in [
-        "blood", "BLOOD", " blood ", "capnp", "purs", "jison", "soy", "wy", "auto", "AUTO",
+        "capnp", "CAPNP", " capnp ", "purs", "jison", "soy", "wy", "auto", "AUTO",
     ] {
         assert_eq!(Lang::from_name_or_auto(code_tag), Lang::AUTO, "{code_tag:?} must resolve to AUTO");
     }

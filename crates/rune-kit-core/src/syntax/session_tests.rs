@@ -59,12 +59,15 @@ fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
 
     // Unrecognized code paths and language tags resolve to `Lang::AUTO` (`"auto"`).
     for auto_path in [
-        "src/effect.blood", "rpc.capnp", "src/Main.purs", "src/grammar.jison", "views/page.soy",
-        "src/app.wy",
+        "rpc.capnp", "src/Main.purs", "src/grammar.jison", "views/page.soy", "src/app.wy",
     ] {
         assert_eq!(lang_for_path(auto_path), Some("auto"), "{auto_path}");
     }
     for (dedicated_path, expected_lang) in [
+        ("src/main.blood", "blood"),
+        ("SRC/MAIN.BLOOD", "blood"),
+        ("package.blood", "blood"),
+        ("workspace.blood", "blood"),
         ("templates/home.twig", "twig"),
         ("Templates/HOME.TWIG", "twig"),
         ("src/Module.bsl", "bsl"),
@@ -137,11 +140,27 @@ fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
         assert_eq!(lang_for_path(plain_path), None, "{plain_path}");
     }
 
-    let mut blood = SyntaxSession::for_path(
-        "src/effect.blood",
+    let mut auto_sess = SyntaxSession::for_path(
+        "rpc.capnp",
         "@derive(Debug)\npub fn greet<'a>(s: &'a str) -> Option<u32> { Some(0x2A) }\n",
     );
-    assert_eq!(blood.lang_name(), "auto");
+    assert_eq!(auto_sess.lang_name(), "auto");
+    auto_sess.flush();
+    let al0 = auto_sess.line_highlights(0).unwrap();
+    let al1 = auto_sess.line_highlights(1).unwrap();
+    assert_eq!(al0.status, LineStatus::Ready);
+    assert_eq!(al0.highlights[0], (0..7, Paint::Kind(Syntax::Attribute)));
+    assert!(al1.highlights.iter().any(|(_, p)| *p == Paint::Kind(Syntax::Keyword)));
+    assert!(al1.highlights.iter().any(|(_, p)| *p == Paint::Kind(Syntax::Function)));
+    assert!(al1.highlights.iter().any(|(_, p)| *p == Paint::Kind(Syntax::Type)));
+    assert!(al1.highlights.iter().any(|(_, p)| *p == Paint::Kind(Syntax::Number)));
+
+    let mut blood = SyntaxSession::for_path(
+        "src/main.blood",
+        "@derive(Debug)\npub fn greet(s: str) -> Option<u32> { .Some(0x2A) }\n",
+    );
+    assert_eq!(blood.lang_name(), "blood");
+    assert_eq!(blood.stamp().lexer_digest, crate::syntax::LEXER_DIGEST);
     blood.flush();
     let l0 = blood.line_highlights(0).unwrap();
     let l1 = blood.line_highlights(1).unwrap();

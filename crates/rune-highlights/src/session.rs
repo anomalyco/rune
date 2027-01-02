@@ -97,7 +97,8 @@ enum CompactFloor {
 enum Engine {
     /// [`Lang::PLAIN`] keeps lightweight line spans with zero lexer memory overhead.
     Plain(PlainDoc),
-    /// [`Lang::AUTO`] universal incremental lexical fallback engine (zero Wasm linear memory).
+    /// Pure-Rust incremental lexical engine for [`Lang::AUTO`] and [`Lang::BLOOD`] (zero Wasm
+    /// linear memory).
     Auto(AutoDoc),
     /// Active translated `@pierre/highlights` live tokenizer instance.
     Live {
@@ -404,6 +405,7 @@ impl HighlightSession {
     fn is_fallback_auto(&self) -> bool {
         matches!(self.engine, Engine::Auto(_))
             && self.lang != Lang::AUTO
+            && self.lang != Lang::BLOOD
             && self.lang != Lang::PLAIN
     }
 
@@ -626,6 +628,9 @@ fn init_engine(lang: Lang, src: &str) -> Engine {
     }
     if lang == Lang::AUTO {
         return Engine::Auto(AutoDoc::new(src));
+    }
+    if lang == Lang::BLOOD {
+        return Engine::Auto(AutoDoc::new_blood(src));
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     let Some(wasm) = Wasm::try_new() else {
