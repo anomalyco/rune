@@ -649,7 +649,7 @@ fn final_reorder_syllable(
 
     if has_rphf && cfg.reph_pos != RephPos::None && syl[0].indic_pos == POS_REPH {
         let reph_count = syl.iter().take_while(|g| g.indic_pos == POS_REPH).count();
-        if reph_count == 1 && syl[0].lig_id != 0 {
+        if reph_count == 1 && syl[0].ligated {
             let max_pos = match cfg.reph_pos {
                 RephPos::None => POS_REPH,
                 RephPos::AfterMain => POS_AFTER_MAIN,

@@ -382,7 +382,7 @@ pub(crate) fn normalize_missing_glyphs(
 
 #[inline]
 fn is_unsubstituted_default_ignorable(g: &GlyphInfo, cmap: &Cmap<'_>) -> bool {
-    if !is_default_ignorable(g.codepoint) || g.substituted || (g.lig_id != 0 && g.lig_comp == 0) {
+    if !is_default_ignorable(g.codepoint) || g.substituted || g.ligated {
         return false;
     }
     g.gid == cmap.map(g.codepoint).unwrap_or(GlyphId::NOTDEF)

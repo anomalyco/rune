@@ -582,3 +582,119 @@ impl GsubRunState {
             .then_some((&self.lo, self.has_high, &self.hi_digest))
     }
 }
+
+/// Updates `lig_id`, `lig_comp`, and `lig_num_comps` after a `LigatureSubst` match, matching
+/// HarfBuzz `ligate_input`.
+///
+/// - Mark ligatures (all components `GlyphClass::Mark`) keep the first mark's existing ligature
+///   properties and leave skipped intervening and trailing marks untouched, so they stay attached
+///   to any enclosing base ligature component and later `MarkMarkPos` lookups (such as Bengali
+///   `blwm` for `স্ক্র`) can still attach skipped marks onto the ligated mark.
+/// - Base ligatures (`GlyphClass::Base` followed solely by `GlyphClass::Mark` components) stay
+///   bases rather than multi-component ligatures: they keep existing ligature properties, leave
+///   skipped intervening marks untagged, and detach trailing marks that shared the last
+///   component's `lig_id`.
+pub(super) fn update_lig_props(
+    glyphs: &mut [GlyphInfo],
+    matched: &[usize],
+    gdef: Option<&Gdef<'_>>,
+    next_lig_id: &mut u16,
+) {
+    let comp_count = matched.len();
+    let pos = matched[0];
+    let span_last = matched[comp_count - 1];
+    let (is_base_lig, is_mark_lig) = match gdef {
+        Some(gd) => {
+            let first = gd.glyph_class(glyphs[pos].gid);
+            let mut base = first == GlyphClass::Base;
+            let mut mark = first == GlyphClass::Mark;
+            if base || mark {
+                for &idx in &matched[1..] {
+                    if gd.glyph_class(glyphs[idx].gid) != GlyphClass::Mark {
+                        base = false;
+                        mark = false;
+                        break;
+                    }
+                }
+            }
+            (base, mark)
+        }
+        None => (false, false),
+    };
+    if is_mark_lig {
+        return;
+    }
+    if is_base_lig {
+        let last_lig_id = glyphs[span_last].lig_id;
+        if last_lig_id != 0 {
+            let new_comp = comp_count.min(u8::MAX as usize) as u8;
+            for g in &mut glyphs[span_last + 1..] {
+                if g.lig_id != last_lig_id || g.lig_comp == 0 {
+                    break;
+                }
+                g.lig_id = 0;
+                g.lig_comp = new_comp;
+            }
+        }
+        return;
+    }
+
+    let lig_id = *next_lig_id;
+    *next_lig_id = next_lig_id.wrapping_add(1).max(1);
+    // Track cumulative leaf-component offsets and any consumed existing ligatures.
+    let mut comp_ends = [0usize; MAX_CONTEXT_LENGTH];
+    let mut consumed = [(0u16, 0usize); MAX_CONTEXT_LENGTH];
+    let mut num_consumed = 0usize;
+    let mut total_comps = 0usize;
+    for (c, &idx) in matched.iter().enumerate() {
+        let g = glyphs[idx];
+        let is_lig = g.lig_id != 0 && g.lig_comp == 0;
+        if is_lig {
+            consumed[num_consumed] = (g.lig_id, total_comps);
+            num_consumed += 1;
+        }
+        let count = if is_lig {
+            g.lig_num_comps.max(1) as usize
+        } else {
+            1
+        };
+        total_comps = total_comps.saturating_add(count);
+        comp_ends[c] = total_comps;
+    }
+    let consumed_slice = &consumed[..num_consumed];
+    // Tag intervening skipped glyphs (marks) and remap marks belonging to consumed ligatures.
+    for c in 0..comp_count - 1 {
+        let comp_tag = comp_ends[c].min(u8::MAX as usize) as u8;
+        for g in &mut glyphs[matched[c] + 1..matched[c + 1]] {
+            if !remap_lig_mark(g, consumed_slice, lig_id) && g.lig_id == 0 {
+                (g.lig_id, g.lig_comp) = (lig_id, comp_tag);
+            }
+        }
+    }
+    // Remap trailing marks immediately following `span_last` that belonged to a consumed ligature.
+    if !consumed_slice.is_empty() {
+        for g in &mut glyphs[span_last + 1..] {
+            if !remap_lig_mark(g, consumed_slice, lig_id)
+                && gdef.is_none_or(|gd| !gd.is_mark(g.gid))
+            {
+                break;
+            }
+        }
+    }
+    glyphs[pos].lig_id = lig_id;
+    glyphs[pos].lig_comp = 0;
+    glyphs[pos].lig_num_comps = total_comps.min(u8::MAX as usize) as u8;
+}
+
+fn remap_lig_mark(g: &mut GlyphInfo, consumed: &[(u16, usize)], lig_id: u16) -> bool {
+    let Some(&(_, off)) = consumed.iter().find(|&&(id, _)| id == g.lig_id) else {
+        return false;
+    };
+    g.lig_id = lig_id;
+    if g.lig_comp > 0 {
+        g.lig_comp = off
+            .saturating_add(g.lig_comp as usize)
+            .min(u8::MAX as usize) as u8;
+    }
+    true
+}

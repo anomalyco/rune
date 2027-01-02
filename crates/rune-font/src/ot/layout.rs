@@ -51,6 +51,7 @@ pub(crate) struct GlyphInfo {
     pub indic_pos: u8,
     pub allow_rtlm: bool,
     pub substituted: bool,
+    pub ligated: bool,
     pub hidden_ignorable: bool,
     pub attach_type: u8,
     pub gdef_class: u8,
