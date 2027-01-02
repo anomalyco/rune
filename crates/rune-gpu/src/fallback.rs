@@ -329,11 +329,16 @@ impl Candidate {
     }
 
     /// Whether two candidates refer to the same adapter.
+    ///
+    /// On DX12, zero-device enumeration classifies hardware adapters with a `DedicatedVideoMemory`
+    /// heuristic while a probed adapter resolves `IntegratedGpu` vs `DiscreteGpu` from
+    /// `D3D12_FEATURE_DATA_ARCHITECTURE::UMA`, so those two hardware variants match when the rest
+    /// of the identity matches (`Cpu` and other variants stay distinct).
     pub fn same_adapter(&self, other: &Self) -> bool {
         self.backend == other.backend
             && self.vendor == other.vendor
             && self.device == other.device
-            && self.device_type == other.device_type
+            && same_candidate_device_type(self.backend, self.device_type, other.device_type)
             && self.name == other.name
             && self.pci.eq_ignore_ascii_case(&other.pci)
     }
@@ -343,6 +348,20 @@ impl Candidate {
     pub fn is_software(&self) -> bool {
         is_software_adapter_fields(self.backend, self.device_type, &self.name)
     }
+}
+
+fn same_candidate_device_type(
+    backend: crate::Backend,
+    a: crate::DeviceType,
+    b: crate::DeviceType,
+) -> bool {
+    a == b
+        || (backend == crate::Backend::Dx12
+            && matches!(
+                (a, b),
+                (crate::DeviceType::IntegratedGpu, crate::DeviceType::DiscreteGpu)
+                    | (crate::DeviceType::DiscreteGpu, crate::DeviceType::IntegratedGpu)
+            ))
 }
 
 pub(crate) fn same_pci(a: &str, b: &str) -> bool {

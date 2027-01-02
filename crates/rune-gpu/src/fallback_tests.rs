@@ -591,3 +591,32 @@ fn pick_with_lazy_gl_never_probes_gl_on_hardware_vulkan_and_preserves_full_ranki
     assert_eq!(err, Err("no adapter"));
     assert_eq!(gl_probes, 8, "allow_gl = false must never probe GL");
 }
+
+#[test]
+fn dx12_same_adapter_deduplicates_uma_resolved_igpu_against_heuristic_dgpu() {
+    use crate::Backend::{Dx12, Vulkan};
+    use crate::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+
+    let resolved = candidate(0, "AMD Radeon(TM) 780M", Dx12, IntegratedGpu, 0x1002, 0x15bf, "", true, false);
+    let heuristic = candidate(0, "AMD Radeon(TM) 780M", Dx12, DiscreteGpu, 0x1002, 0x15bf, "", true, false);
+    let warp = candidate(1, "Microsoft Basic Render Driver", Dx12, Cpu, 0x1414, 0x008c, "", true, false);
+    let same_id_cpu = candidate(2, "AMD Radeon(TM) 780M", Dx12, Cpu, 0x1002, 0x15bf, "", true, false);
+    let same_id_virt = candidate(3, "AMD Radeon(TM) 780M", Dx12, VirtualGpu, 0x1002, 0x15bf, "", true, false);
+    let other_dev = candidate(4, "AMD Radeon(TM) 780M", Dx12, DiscreteGpu, 0x1002, 0x7480, "", true, false);
+
+    assert!(resolved.same_adapter(&heuristic));
+    assert!(heuristic.same_adapter(&resolved));
+    assert!(!resolved.same_adapter(&same_id_cpu));
+    assert!(!heuristic.same_adapter(&same_id_cpu));
+    assert!(!resolved.same_adapter(&same_id_virt));
+    assert!(!resolved.same_adapter(&other_dev));
+
+    // Other backends keep exact device_type matching.
+    let vk_igpu = candidate(0, "AMD Radeon(TM) 780M", Vulkan, IntegratedGpu, 0x1002, 0x15bf, "", true, false);
+    let vk_dgpu = candidate(0, "AMD Radeon(TM) 780M", Vulkan, DiscreteGpu, 0x1002, 0x15bf, "", true, false);
+    assert!(!vk_igpu.same_adapter(&vk_dgpu));
+
+    // Fallback ordering skips the already-tried UMA-resolved adapter and proceeds to WARP.
+    let enumerated = [heuristic, warp];
+    assert_eq!(order_fallbacks(&[resolved], &enumerated, &[], None, false), vec![1]);
+}
