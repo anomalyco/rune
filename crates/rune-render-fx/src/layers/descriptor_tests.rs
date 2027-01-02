@@ -245,3 +245,356 @@ fn tracked_descriptor_registry_compacts_inline_holes_preserving_insertion_order(
     assert!(guards.next().is_none());
     drop((arc_b, arc_c));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod replay_and_unconfirmed_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use bytemuck::Zeroable;
+    use rune_render_core::draw::replay::ReplayLayerEntry;
+
+    use crate::RendererFxAccessExt as _;
+    use crate::{
+        Instance, KIND_GLYPH, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
+        SpatialNode,
+    };
+
+    #[derive(Default)]
+    struct TestHostHooks {
+        lost: AtomicBool,
+        error_gen: AtomicU64,
+    }
+
+    impl crate::HostDeviceHooks for TestHostHooks {
+        fn is_lost(&self) -> bool {
+            self.lost.load(Ordering::Acquire)
+        }
+        fn error_gen(&self) -> u64 {
+            self.error_gen.load(Ordering::Acquire)
+        }
+        fn is_lost_or_terminal_failed(&self) -> bool {
+            self.is_lost()
+        }
+        fn with_live_device_for_trim(&self, _f: &mut dyn FnMut(&rune_gpu::Device)) {}
+    }
+
+    fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+        let instance =
+            rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+        if let Ok(adapter) = rune_core::task::block_on(
+            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+        ) && let Ok(pair) = rune_core::task::block_on(
+            adapter.request_device(&rune_gpu::DeviceDescriptor::default()),
+        ) {
+            return Some(pair);
+        }
+        #[cfg(feature = "test-gpu-noop")]
+        {
+            let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = rune_gpu::Backends::NOOP;
+            descriptor.backend_options.noop.enable = true;
+            let instance = rune_gpu::Instance::new(descriptor);
+            let adapter = rune_core::task::block_on(
+                instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+            )
+            .ok()?;
+            rune_core::task::block_on(
+                adapter.request_device(&rune_gpu::DeviceDescriptor::default()),
+            )
+            .ok()
+        }
+        #[cfg(not(feature = "test-gpu-noop"))]
+        {
+            None
+        }
+    }
+
+    fn rect_inst(rect: [f32; 4], fill: [f32; 4]) -> Instance {
+        Instance {
+            rect,
+            fill,
+            params: [0.0, KIND_RECT, 0.0, 0.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        }
+    }
+
+    fn glyph_inst(rect: [f32; 4]) -> Instance {
+        Instance {
+            rect,
+            fill: [1.0; 4],
+            params: [0.0, KIND_GLYPH, 0.0, 0.0],
+            uv: [0.0, 0.0, 0.05, 0.05],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        }
+    }
+
+    fn submit_frame(
+        renderer: &mut Renderer,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        target: &Offscreen,
+    ) {
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0; 4]);
+        renderer.submit(queue, enc);
+    }
+
+    #[test]
+    fn capture_replay_layers_fails_closed_on_unconfirmed_missing_or_stale_targets() {
+        crate::install_fx_bootstrap();
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let size = (128u32, 64u32);
+        let hooks = Arc::new(TestHostHooks::default());
+        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+        renderer.set_host_hooks(Some(hooks.clone()));
+        let target = Offscreen::new(&device, size.0, size.1);
+        let mut atlas = rune_text::Atlas::new();
+
+        let scene = vec![
+            Instance::begin_layer(
+                [8.0, 8.0, 40.0, 40.0],
+                NO_CLIP,
+                LayerSpec { opacity: 0.5, ..Default::default() },
+            ),
+            glyph_inst([12.0, 12.0, 16.0, 16.0]),
+            Instance::end_layer(),
+        ];
+
+        // Prepared but not yet encoded/submitted -> must fail closed.
+        renderer.prepare(&device, &queue, &mut atlas, &scene, size);
+        assert!(
+            super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_none(),
+            "unencoded layer target must not be captured for stall replay"
+        );
+
+        // Encoded on an unsubmitted encoder -> still unconfirmed.
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0; 4]);
+        assert!(
+            super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_none(),
+            "unsubmitted layer target must not be captured for stall replay"
+        );
+        renderer.submit(&queue, enc);
+
+        // Confirmed after submit -> eligible with exact empty spatial mask.
+        let entries = super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT)
+            .expect("confirmed layer target must capture");
+        assert!(matches!(
+            entries.as_slice(),
+            [ReplayLayerEntry::Composite { spatial_mask: [0, 0, 0, 0], .. }]
+        ));
+
+        // Unsubmitted staging flush -> fail closed.
+        renderer.uploads.unsubmitted_flush.store(true, Ordering::Release);
+        assert!(super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_none());
+        renderer.uploads.unsubmitted_flush.store(false, Ordering::Release);
+
+        // Degraded descendant mip -> fail closed.
+        renderer.layers_fx().targets[0]
+            .as_ref()
+            .unwrap()
+            .child_mip_degraded
+            .store(true, Ordering::Release);
+        assert!(super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_none());
+        renderer.layers_fx().targets[0]
+            .as_ref()
+            .unwrap()
+            .child_mip_degraded
+            .store(false, Ordering::Release);
+
+        // Uncaptured GPU error or device loss -> fail closed.
+        hooks.error_gen.store(1, Ordering::Release);
+        assert!(super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_none());
+        hooks.error_gen.store(0, Ordering::Release);
+        hooks.lost.store(true, Ordering::Release);
+        assert!(super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_none());
+        hooks.lost.store(false, Ordering::Release);
+
+        // Detached host hooks -> fail closed.
+        renderer.set_host_hooks(None);
+        assert!(super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_none());
+        renderer.set_host_hooks(Some(hooks));
+
+        // Forgotten projection descriptor -> fail closed until re-submitted.
+        renderer.layers_fx_mut().forget_descriptors();
+        assert!(super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_none());
+        renderer.prepare(&device, &queue, &mut atlas, &scene, size);
+        submit_frame(&mut renderer, &device, &queue, &target);
+        assert!(super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_some());
+
+        // Invalidated `encode_sync` (e.g. skipped by partial-damage layer culling) -> fail closed.
+        renderer.layers_fx_mut().targets[0].as_mut().unwrap().encode_sync.invalidate();
+        assert!(super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_none());
+
+        // Released `None` target on `Disposition::Render` -> `None`, never `ReplayLayerEntry::Skip`.
+        let taken = renderer.layers_fx_mut().targets[0].take();
+        assert!(taken.is_some());
+        assert!(
+            super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_none(),
+            "missing target on Disposition::Render must fail closed instead of skipping"
+        );
+        renderer.layers_fx_mut().targets[0] = taken;
+    }
+
+    #[test]
+    fn capture_replay_layers_marks_unknown_spatial_mask_when_rendered_sig_is_none() {
+        crate::install_fx_bootstrap();
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let size = (128u32, 64u32);
+        let hooks = Arc::new(TestHostHooks::default());
+        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+        renderer.set_host_hooks(Some(hooks));
+        renderer.set_cache_budget(16 * 1024 * 1024);
+        let target = Offscreen::new(&device, size.0, size.1);
+        let mut atlas = rune_text::Atlas::new();
+
+        // Outer uncached layer wrapping a nested cached layer: `compute_layer_render_sig` returns
+        // `None` and leaves `rendered_spatial_mask == [0; 4]`.
+        let mut inner_cached =
+            Instance::begin_layer([12.0, 12.0, 24.0, 24.0], NO_CLIP, LayerSpec::default());
+        inner_cached.params[3] = 1.0;
+        inner_cached.radii = crate::pack_u64_f32(7);
+        inner_cached.uv = crate::pack_u64_f32(1);
+        let nested = vec![
+            Instance::begin_layer(
+                [8.0, 8.0, 40.0, 40.0],
+                NO_CLIP,
+                LayerSpec { opacity: 0.5, ..Default::default() },
+            ),
+            inner_cached,
+            rect_inst([14.0, 14.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0]),
+            Instance::end_layer(),
+            Instance::end_layer(),
+        ];
+        renderer.prepare(&device, &queue, &mut atlas, &nested, size);
+        submit_frame(&mut renderer, &device, &queue, &target);
+        assert!(renderer.layers_fx().targets[0].as_ref().unwrap().rendered_sig.is_none());
+        let entries = super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT)
+            .expect("confirmed outer layer captures");
+        assert!(
+            matches!(
+                entries.as_slice(),
+                [ReplayLayerEntry::Composite { spatial_mask, .. }] if *spatial_mask == [u64::MAX; 4]
+            ),
+            "layer without rendered_sig must report conservative all-slots spatial_mask"
+        );
+
+        // Top-level `Disposition::Cached` also clears `rendered_sig` and must report `[u64::MAX; 4]`.
+        let mut top_cached =
+            Instance::begin_layer([8.0, 8.0, 40.0, 40.0], NO_CLIP, LayerSpec::default());
+        top_cached.params[3] = 1.0;
+        top_cached.radii = crate::pack_u64_f32(42);
+        top_cached.uv = crate::pack_u64_f32(1);
+        let cached_scene = vec![
+            top_cached,
+            rect_inst([10.0, 10.0, 20.0, 20.0], [0.0, 1.0, 0.0, 1.0]),
+            Instance::end_layer(),
+        ];
+        renderer.prepare(&device, &queue, &mut atlas, &cached_scene, size);
+        submit_frame(&mut renderer, &device, &queue, &target);
+        let cached_ref = vec![top_cached, Instance::end_layer()];
+        renderer.prepare(&device, &queue, &mut atlas, &cached_ref, size);
+        submit_frame(&mut renderer, &device, &queue, &target);
+        let entries = super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT)
+            .expect("confirmed cached layer captures");
+        assert!(matches!(
+            entries.as_slice(),
+            [ReplayLayerEntry::Composite { spatial_mask, .. }] if *spatial_mask == [u64::MAX; 4]
+        ));
+
+        // Uncached layer with a known spatial dependency fails closed once that slot moves.
+        let mut nodes = [SpatialNode::IDENTITY; 2];
+        nodes[1].offset = [0.0, 4.0];
+        renderer.set_spatial_nodes(&nodes);
+        let child = rect_inst([12.0, 12.0, 16.0, 16.0], [0.0, 0.0, 1.0, 1.0]).with_spatial_id(1);
+        let sp_scene = vec![
+            Instance::begin_layer(
+                [8.0, 8.0, 40.0, 40.0],
+                NO_CLIP,
+                LayerSpec { opacity: 0.5, ..Default::default() },
+            ),
+            child,
+            Instance::end_layer(),
+        ];
+        renderer.prepare(&device, &queue, &mut atlas, &sp_scene, size);
+        submit_frame(&mut renderer, &device, &queue, &target);
+        let entries = super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT)
+            .expect("confirmed spatial layer captures");
+        assert!(matches!(
+            entries.as_slice(),
+            [ReplayLayerEntry::Composite { spatial_mask: [2, 0, 0, 0], .. }]
+        ));
+        nodes[1].offset = [0.0, 12.0];
+        renderer.set_spatial_nodes(&nodes);
+        assert!(
+            super::super::capture_replay_layers(&renderer, OFFSCREEN_FORMAT).is_none(),
+            "stale spatial-node layer must fail closed before re-encode"
+        );
+    }
+
+    #[test]
+    fn unconfirmed_extra_passes_rechecks_skip_render_targets() {
+        crate::install_fx_bootstrap();
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let size = (128u32, 64u32);
+        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+        renderer.set_host_hooks(Some(Arc::new(TestHostHooks::default())));
+        let target = Offscreen::new(&device, size.0, size.1);
+        let mut atlas = rune_text::Atlas::new();
+
+        let scene = vec![
+            Instance::begin_layer(
+                [8.0, 8.0, 40.0, 40.0],
+                NO_CLIP,
+                LayerSpec { opacity: 0.5, ..Default::default() },
+            ),
+            glyph_inst([12.0, 12.0, 16.0, 16.0]),
+            Instance::end_layer(),
+        ];
+        let promote_skip = |r: &mut Renderer, a: &mut rune_text::Atlas| {
+            r.prepare(&device, &queue, a, &scene, size);
+            submit_frame(r, &device, &queue, &target);
+            r.prepare(&device, &queue, a, &scene, size);
+            submit_frame(r, &device, &queue, &target);
+            assert!(r.layers_fx().targets[0].as_ref().unwrap().skip_render);
+            assert_eq!(r.layer_stats().extra_passes, 0);
+            assert_eq!(crate::layers::rest::unconfirmed_extra_passes(r), 0);
+        };
+
+        promote_skip(&mut renderer, &mut atlas);
+        renderer.layers.bump_atlas_content_gen();
+        assert_eq!(renderer.layer_stats().extra_passes, 0);
+        assert_eq!(
+            crate::layers::rest::unconfirmed_extra_passes(&renderer),
+            1,
+            "atlas bump must fail closed even while skip_render is true"
+        );
+
+        promote_skip(&mut renderer, &mut atlas);
+        renderer.layers_fx_mut().targets[0].as_mut().unwrap().encode_sync.invalidate();
+        assert_eq!(renderer.layer_stats().extra_passes, 0);
+        assert_eq!(
+            crate::layers::rest::unconfirmed_extra_passes(&renderer),
+            1,
+            "invalidated encode_sync must fail closed even while skip_render is true"
+        );
+
+        promote_skip(&mut renderer, &mut atlas);
+        renderer.layers_fx_mut().forget_descriptors();
+        assert_eq!(renderer.layer_stats().extra_passes, 0);
+        assert_eq!(
+            crate::layers::rest::unconfirmed_extra_passes(&renderer),
+            1,
+            "forgotten descriptors must fail closed even while skip_render is true"
+        );
+    }
+}
