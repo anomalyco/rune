@@ -31,7 +31,7 @@ impl Rows<'_> {
             true,
             || {
                 let wire_extra = renderer.table_header_digest_extra()?;
-                let opt_d = geom.row_digest();
+                let opt_d = geom.row_memo_digest()?;
                 let extra = if card {
                     hash_of((1u8, clip, radius.to_bits(), live, wire_extra, opt_d))
                 } else {
@@ -157,7 +157,7 @@ impl Renderer<'_> {
         self.memoized_table_row(
             !self.streaming || !open || !last,
             || {
-                let opt_d = geom.row_digest();
+                let opt_d = geom.row_memo_digest()?;
                 let extra = if card {
                     hash_of((2u8, card_rule, top_card_rule, live, opt_d))
                 } else if rounded {

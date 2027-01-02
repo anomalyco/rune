@@ -366,3 +366,115 @@ fn table_plan_and_windowed_rows_keep_row_index_and_reuse_memo() {
     assert_eq!(find_a11y(&win_tree, "r0").expect("win r0")["rowIndex"], 2);
     assert_eq!(find_a11y(&win_tree, "r1").expect("win r1")["rowIndex"], 3);
 }
+
+#[test]
+fn optimal_table_row_memo_invalidates_on_metrics_key_change() {
+    let src = "| Key | Metric |\n| --- | --- |\n| R0 | `foo-bar-baz` |\n| R1 | `12 ms` |\n";
+    let (blocks, _, _, _, _, maps) = parse_doc(src, false);
+    let pre = memo::precompute_block(&blocks[0], maps.first());
+    let Block::Table(t) = &blocks[0] else { panic!("expected table") };
+    let (head_maps, row_maps) = match &maps[0] {
+        BlockMap::Table(tm) => (tm.head.as_slice(), tm.rows.as_slice()),
+        _ => (&[][..], &[][..]),
+    };
+    let style = MarkdownStyle::neutral(true).table_shrink(TableShrink::Optimal).text_width(260.0);
+    let md = Markdown::new(src).scroll_wide(true);
+    let data = rows::Rows { t, pre_block: Some(&pre), pre: pre.table(), head_maps, row_maps };
+
+    let mk_before = crate::metrics_key().expect("settled metrics key");
+    let r_before = md.renderer(&style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+    let mut geom_before = r_before.table_geometry(data, true);
+    assert!(geom_before.optimal.is_some());
+    let d_before = geom_before.row_memo_digest().expect("settled optimal row digest");
+
+    // Unsettled font metrics must bypass row memoization instead of caching placeholder ranges.
+    let saved = geom_before.optimal.as_mut().unwrap().metrics.take();
+    assert_eq!(geom_before.row_memo_digest(), None);
+    geom_before.optimal.as_mut().unwrap().metrics = saved;
+
+    // Changing font metrics invalidates the optimal row memo digest even when geometry matches.
+    let _fonts = rune::text::with_families("Inter", "IBM Plex Mono");
+    let mk_after = crate::metrics_key().expect("settled metrics key");
+    assert_ne!(mk_after, mk_before);
+    let mut geom_same_widths = geom_before.clone();
+    geom_same_widths.optimal.as_mut().unwrap().metrics = Some(mk_after);
+    assert_ne!(geom_same_widths.row_memo_digest(), Some(d_before));
+
+    let r_after = md.renderer(&style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+    let geom_after = r_after.table_geometry(data, true);
+    assert_ne!(geom_after.row_memo_digest(), Some(d_before));
+}
+
+#[test]
+fn settled_table_row_digest_hashes_inline_image_ranges_without_pre() {
+    let style = MarkdownStyle::neutral(true).text_width(400.0);
+    let img_src = "| Col |\n| --- |\n| ![foo](https://example.com/a.png) |\n| tail |";
+    let plain_src = "| Col |\n| --- |\n| foo |\n| tail |";
+
+    let digest_for = |src: &str, use_pre: bool| {
+        let (blocks, _, _, _, _, maps) = parse_streaming_with(src, Dialect::default());
+        let pre = memo::precompute_block(&blocks[0], maps.first());
+        let Block::Table(t) = &blocks[0] else { panic!("expected table") };
+        let row_maps = match &maps[0] {
+            BlockMap::Table(tm) => tm.rows[0].as_slice(),
+            _ => &[][..],
+        };
+        let md = Markdown::new(src)
+            .streaming(true)
+            .emoji(|_| None)
+            .on_inline_text(|ctx, content| {
+                let mut out = InlineDecorations::new();
+                if !content.is_empty() && !ctx.is_plain(0..content.len()) {
+                    out.push_span(Span::new(0, content.len()).color(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }));
+                }
+                out
+            });
+        let r = md.renderer(&style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+        let pre_row = use_pre.then(|| &pre.table().unwrap().rows[0]);
+        r.settled_table_row_digest(
+            &t.rows[0],
+            pre_row,
+            row_maps,
+            &t.align,
+            None,
+            &[80.0],
+            &[20.0],
+            Some(&[80.0]),
+            style.body,
+            style.text,
+            style.table_pad,
+            "cell",
+            "r0",
+            0,
+        )
+        .expect("memoizable row digest")
+    };
+
+    // Both `pre == None` and `can_use_pre == false` (due to `emoji`) must distinguish image alt
+    // text from identical plain text.
+    assert_ne!(digest_for(img_src, false), digest_for(plain_src, false));
+    assert_ne!(digest_for(img_src, true), digest_for(plain_src, true));
+
+    // Also verify end-to-end under `MemoVerifyMode::Warn` when swapping `![foo](...)` -> `foo`.
+    fn view(src: &String, _: &mut rune::Cx<String>) -> El {
+        let style = MarkdownStyle::neutral(true).text_width(400.0);
+        Markdown::new(src.as_str())
+            .streaming(true)
+            .emoji(|_| None)
+            .on_inline_text(|ctx, content| {
+                let mut out = InlineDecorations::new();
+                if !content.is_empty() && !ctx.is_plain(0..content.len()) {
+                    out.push_span(Span::new(0, content.len()).color(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }));
+                }
+                out
+            })
+            .render(&style)
+            .key("md")
+    }
+    let mut rt = Runtime::new(img_src.to_owned(), view, (440.0, 200.0), Env::new(true, 1.0));
+    rt.verify_memos(MemoVerifyMode::Warn { every: 1 });
+    settle(&mut rt);
+    rt.update(|s, _| *s = plain_src.to_owned());
+    settle(&mut rt);
+    assert!(rt.stale_memo_reuses().is_empty(), "stale memo reuse: {:?}", rt.stale_memo_reuses());
+}

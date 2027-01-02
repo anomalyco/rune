@@ -75,6 +75,9 @@ pub(super) struct OptimalGeom {
     /// Compact digest covering `sticky_first`, `compact`, `over`, `pad_l`, and `pad_r` for row memo
     /// and windowed height-estimate invalidation.
     pub(super) digest: u64,
+    /// Settled font/metrics key captured when this geometry was solved; `None` while font fallbacks
+    /// are unresolved so `collect_no_wrap_ranges` measurements are never memoized on stale metrics.
+    pub(super) metrics: Option<crate::MetricsKey>,
 }
 
 /// Result of [`Renderer::solve_optimal`].
@@ -623,6 +626,7 @@ impl Renderer<'_> {
                 sticky_body_fill,
                 snap_mount,
                 digest,
+                metrics: crate::metrics_key(),
             }),
         }
     }

@@ -487,7 +487,10 @@ impl Renderer<'_> {
             }
             None => {
                 cells.len().hash(&mut h);
-                for c in cells { if !self.hash_inline_direct(c, &mut h) { return None; } }
+                for (j, c) in cells.iter().enumerate() {
+                    if !self.hash_inline_direct(c, &mut h) { return None; }
+                    maps.get(j).map_or(&[][..], |m| &*m.1).hash(&mut h);
+                }
             }
         }
         align.len().hash(&mut h);
