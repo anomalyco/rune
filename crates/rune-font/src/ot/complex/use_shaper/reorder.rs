@@ -231,7 +231,7 @@ fn insert_dotted_circles(
 
 #[inline]
 const fn is_halant_use(g: GlyphInfo) -> bool {
-    matches!(g.indic_cat, cat::H | cat::HVM | cat::IS) && !(g.lig_id != 0 && g.lig_comp == 0)
+    matches!(g.indic_cat, cat::H | cat::HVM | cat::IS) && !g.ligated
 }
 
 #[inline]

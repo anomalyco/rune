@@ -12,7 +12,7 @@ use crate::ot::digest::{DigestKind, FirstGlyphDigest, NO_DIGEST};
 use crate::ot::features::MASK_FRAC_ALL;
 use crate::ot::gdef::Gdef;
 use crate::ot::gpos::{next_glyph_opt, should_skip_opt};
-use crate::ot::gsub_lig::{GsubLigLuts, GsubRunState, LigLookupLut};
+use crate::ot::gsub_lig::{GsubLigLuts, GsubRunState, LigLookupLut, update_lig_props};
 use crate::ot::layout::{GlyphInfo, LayoutTable, LookupEntry, LookupHeader, coverage_index};
 
 /// Maximum nesting depth for contextual `GSUB`/`GPOS` lookup invocations.
@@ -637,52 +637,10 @@ fn apply_ligature(
             continue;
         }
 
-        let lig_id = *next_lig_id;
-        *next_lig_id = next_lig_id.wrapping_add(1).max(1);
         let span_last = matched_indices[comp_count - 1];
         merge_cluster_range(glyphs, pos, span_last + 1);
         let min_cluster = glyphs[pos].cluster;
-        // Track cumulative leaf-component offsets and any consumed existing ligatures.
-        let mut comp_ends = [0usize; 64];
-        let mut consumed = [(0u16, 0usize); 64];
-        let mut num_consumed = 0usize;
-        let mut total_comps = 0usize;
-        for c in 0..comp_count {
-            let g = glyphs[matched_indices[c]];
-            let is_lig = g.lig_id != 0 && g.lig_comp == 0;
-            if is_lig {
-                consumed[num_consumed] = (g.lig_id, total_comps);
-                num_consumed += 1;
-            }
-            let count = if is_lig {
-                g.lig_num_comps.max(1) as usize
-            } else {
-                1
-            };
-            total_comps = total_comps.saturating_add(count);
-            comp_ends[c] = total_comps;
-        }
-        let consumed_slice = &consumed[..num_consumed];
-        // Tag intervening skipped glyphs (marks) and remap marks belonging to consumed ligatures.
-        for c in 0..comp_count - 1 {
-            let comp_tag = comp_ends[c].min(u8::MAX as usize) as u8;
-            for g in &mut glyphs[matched_indices[c] + 1..matched_indices[c + 1]] {
-                if !remap_lig_mark(g, consumed_slice, lig_id) && g.lig_id == 0 {
-                    (g.lig_id, g.lig_comp) = (lig_id, comp_tag);
-                }
-                g.cluster = min_cluster;
-            }
-        }
-        // Remap trailing marks immediately following `span_last` that belonged to a consumed ligature.
-        if !consumed_slice.is_empty() {
-            for g in &mut glyphs[span_last + 1..] {
-                if !remap_lig_mark(g, consumed_slice, lig_id)
-                    && gdef.is_none_or(|gd| !gd.is_mark(g.gid))
-                {
-                    break;
-                }
-            }
-        }
+        update_lig_props(glyphs, &matched_indices[..comp_count], gdef, next_lig_id);
         if glyphs[pos].indic_pos == indic::POS_PRE_C
             && let Some(&base_idx) = matched_indices[1..comp_count]
                 .iter()
@@ -693,10 +651,8 @@ fn apply_ligature(
         }
         glyphs[pos].gid = GlyphId(lig_gid);
         glyphs[pos].cluster = min_cluster;
-        glyphs[pos].lig_id = lig_id;
-        glyphs[pos].lig_comp = 0;
-        glyphs[pos].lig_num_comps = total_comps.min(u8::MAX as usize) as u8;
         glyphs[pos].substituted = true;
+        glyphs[pos].ligated = true;
 
         if let Some(edits) = edits {
             edits
@@ -757,18 +713,6 @@ fn apply_reverse_chain(
     Some(pos)
 }
 
-fn remap_lig_mark(g: &mut GlyphInfo, consumed: &[(u16, usize)], lig_id: u16) -> bool {
-    let Some(&(_, off)) = consumed.iter().find(|&&(id, _)| id == g.lig_id) else {
-        return false;
-    };
-    g.lig_id = lig_id;
-    if g.lig_comp > 0 {
-        g.lig_comp = off
-            .saturating_add(g.lig_comp as usize)
-            .min(u8::MAX as usize) as u8;
-    }
-    true
-}
 
 #[inline]
 fn try_charge_lig_run_miss(
