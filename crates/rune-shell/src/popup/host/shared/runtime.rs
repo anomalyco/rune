@@ -712,6 +712,11 @@ impl PopupContent {
                         queued = true;
                         return;
                     }
+                    let pressed = matches!(event, PhysicalInput::Key { pressed: true, .. });
+                    let keep_logical = pressed || core.wants_key_up();
+                    let key = key.filter(|ev| {
+                        keep_logical && (core.media_keys() || !matches!(ev.key, Key::Media(_)))
+                    });
                     let is_plain_escape = matches!(
                         event,
                         PhysicalInput::Key { pressed: true, repeat: false, .. }

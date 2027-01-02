@@ -109,7 +109,7 @@ fn window_view(_: &State, _: &mut Cx<State>) -> El {
     el().w_full().h_full().child(focus_item("win-field", 0.0))
 }
 
-fn settle(rt: &mut Runtime<State>) {
+fn settle<S: 'static>(rt: &mut Runtime<S>) {
     for _ in 0..6 {
         rt.frame(1.0 / 60.0);
     }
@@ -428,4 +428,219 @@ fn on_modifiers_receives_popup_backend_modifier_events() {
     }
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.mods_seen, vec![shift, none, shift, none]);
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn send_window_key<S: 'static>(
+    rt: &mut Runtime<S>,
+    physical: winit::keyboard::PhysicalKey,
+    logical: winit::keyboard::Key,
+    pressed: bool,
+) -> bool {
+    use winit::event::ElementState;
+    use winit::keyboard::{KeyLocation, ModifiersState};
+
+    let event = winit::event::KeyEvent {
+        physical_key: physical,
+        logical_key: logical.clone(),
+        text: None,
+        location: KeyLocation::Standard,
+        state: if pressed { ElementState::Pressed } else { ElementState::Released },
+        repeat: false,
+        text_with_all_modifiers: None,
+        key_without_modifiers: logical,
+    };
+    let mods = ModifiersState::empty();
+    let mapped_mods = Mods::default();
+    let pre_mapped_logical = pressed
+        .then(|| crate::window::map_key_event_with_mods(&event, mods, mapped_mods));
+    rt.with_scoped_driver(|core, app| {
+        crate::input::host_events::keyboard_with_pre_mapped(
+            core,
+            app,
+            &event,
+            mods,
+            mapped_mods,
+            pre_mapped_logical,
+            None,
+            false,
+            crate::edit::KeyCommands::default(),
+        )
+    })
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[test]
+fn focused_shared_popup_hears_window_key_releases_without_window_key_up_handler() {
+    use winit::keyboard::{Key as WKey, KeyCode, NamedKey, NativeKeyCode, PhysicalKey};
+
+    #[derive(Default)]
+    struct ReleaseState {
+        host: PopupHost,
+        second_host: PopupHost,
+        keys: Vec<(&'static str, Key)>,
+        space_presses: u32,
+        second_keys: Vec<(&'static str, Key)>,
+    }
+
+    fn plain_window(_: &ReleaseState, _: &mut Cx<ReleaseState>) -> El {
+        el().w_full().h_full().child(
+            el().key("win-item")
+                .role("button")
+                .label("win-item")
+                .size(100.0, 32.0)
+                .focusable(true),
+        )
+    }
+
+    fn key_up_popup(_: &ReleaseState, _: &mut Cx<ReleaseState>) -> El {
+        el().w_full()
+            .h_full()
+            .child(
+                el().key("item")
+                    .role("button")
+                    .label("item")
+                    .absolute(0.0, 0.0)
+                    .size(100.0, 32.0)
+                    .focusable(true)
+                    .on_key(|s: &mut ReleaseState, k: &KeyEvent, _| {
+                        s.keys.push(("down", k.key.clone()));
+                        true
+                    })
+                    .on_key_up(|s: &mut ReleaseState, k: &KeyEvent, _| {
+                        s.keys.push(("up", k.key.clone()));
+                        true
+                    }),
+            )
+            .child(
+                el().key("space-btn")
+                    .role("button")
+                    .label("space-btn")
+                    .absolute(0.0, 40.0)
+                    .size(100.0, 32.0)
+                    .focusable(true)
+                    .space_activates_on_release(true)
+                    .on_press(|s: &mut ReleaseState| s.space_presses += 1),
+            )
+    }
+
+    fn second_key_up_popup(_: &ReleaseState, _: &mut Cx<ReleaseState>) -> El {
+        el().w_full().h_full().child(
+            el().key("second-item")
+                .role("button")
+                .label("second-item")
+                .size(100.0, 32.0)
+                .focusable(true)
+                .on_key(|s: &mut ReleaseState, k: &KeyEvent, _| {
+                    s.second_keys.push(("down", k.key.clone()));
+                    true
+                })
+                .on_key_up(|s: &mut ReleaseState, k: &KeyEvent, _| {
+                    s.second_keys.push(("up", k.key.clone()));
+                    true
+                }),
+        )
+    }
+
+    let mut app = App::new(AppSpec::new(
+        "shared-popup-key-up",
+        (320.0, 200.0),
+        ReleaseState::default,
+        plain_window,
+    ))
+    .popup_host(|s| &mut s.host);
+    let _second = app.shared_window(
+        crate::SharedWindowSpec::new("second", "Second", (320.0, 200.0), plain_window)
+            .popup_host(|s| &mut s.second_host),
+    );
+    let mut rt = app.headless_runtime((320.0, 200.0), Env::default());
+    settle(&mut rt);
+    rt.with_window("second", settle).expect("second window");
+
+    // Default when window owns focus and has no on_key_up: wants_key_up stays false.
+    rt.update(|_, tx| tx.focus("win-item", true));
+    settle(&mut rt);
+    assert!(!rt.core().shared_popup_owns_focus());
+    assert!(!rt.wants_key_up(), "plain window without focused shared popup must not opt into wants_key_up");
+
+    // Open a non-grabbing shared popup on the primary window and focus its item.
+    rt.update(|s, _| {
+        let _ = s.host.open_shared(&popup_spec(40.0), key_up_popup);
+    });
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("item", true));
+    settle(&mut rt);
+    assert!(rt.core().shared_popup_owns_focus());
+    assert!(rt.wants_key_up(), "focused shared popup must opt its window into wants_key_up");
+
+    // Enter press and release on separate frames (window is at rest before release).
+    let enter_phys = PhysicalKey::Code(KeyCode::Enter);
+    let enter_log = WKey::Named(NamedKey::Enter);
+    assert!(send_window_key(&mut rt, enter_phys, enter_log.clone(), true));
+    rt.frame(1.0 / 60.0);
+    assert!(send_window_key(&mut rt, enter_phys, enter_log, false));
+    rt.frame(1.0 / 60.0);
+
+    // Space press and release on separate frames.
+    let space_phys = PhysicalKey::Code(KeyCode::Space);
+    let space_log = WKey::Named(NamedKey::Space);
+    assert!(send_window_key(&mut rt, space_phys, space_log.clone(), true));
+    rt.frame(1.0 / 60.0);
+    assert!(send_window_key(&mut rt, space_phys, space_log.clone(), false));
+    rt.frame(1.0 / 60.0);
+
+    // Release without a physical code routes through RuntimeCore::key_up (gated on wants_key_up).
+    let unid = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
+    assert!(send_window_key(&mut rt, unid, WKey::Named(NamedKey::Enter), false));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.key_up(KeyEvent { key: Key::Escape, mods: Mods::default() }));
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(
+        rt.state.keys,
+        vec![
+            ("down", Key::Enter),
+            ("up", Key::Enter),
+            ("down", Key::Text(" ".into())),
+            ("up", Key::Text(" ".into())),
+            ("up", Key::Enter),
+            ("up", Key::Escape),
+        ]
+    );
+
+    // Opt-in Space-release button inside the focused shared popup activates on release.
+    rt.update(|_, tx| tx.focus("space-btn", true));
+    settle(&mut rt);
+    assert!(send_window_key(&mut rt, space_phys, space_log.clone(), true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.space_presses, 0, "Space-release button must wait for release");
+    assert!(send_window_key(&mut rt, space_phys, space_log, false));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.space_presses, 1, "Space-release button must activate on window key release");
+
+    // Moving focus back to the plain parent window restores wants_key_up() == false.
+    rt.update(|_, tx| tx.focus("win-item", true));
+    settle(&mut rt);
+    assert!(!rt.core().shared_popup_owns_focus());
+    assert!(!rt.wants_key_up(), "wants_key_up must clear once focus returns to plain window");
+
+    // Secondary shared window with its own PopupHost behaves identically.
+    rt.update(|s, _| {
+        let _ = s.second_host.open_shared(&popup_spec(40.0), second_key_up_popup);
+    });
+    rt.with_window("second", settle).expect("second window");
+    rt.with_window("second", |w| {
+        w.update(|_, tx| tx.focus("second-item", true));
+        settle(w);
+        assert!(w.core().shared_popup_owns_focus());
+        assert!(w.wants_key_up());
+        let enter_phys = PhysicalKey::Code(KeyCode::Enter);
+        let enter_log = WKey::Named(NamedKey::Enter);
+        assert!(send_window_key(w, enter_phys, enter_log.clone(), true));
+        w.frame(1.0 / 60.0);
+        assert!(send_window_key(w, enter_phys, enter_log, false));
+        w.frame(1.0 / 60.0);
+    })
+    .expect("second window");
+    assert_eq!(rt.state.second_keys, vec![("down", Key::Enter), ("up", Key::Enter)]);
 }
