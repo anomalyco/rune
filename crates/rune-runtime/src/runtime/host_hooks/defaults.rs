@@ -103,6 +103,8 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     wayland_primary_needs_wake: || false,
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     ios_register_remote_notifications: || {},
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    ios_unregister_remote_notifications: || {},
     take_foreground_requests: rune_el::runtime_pods::foreground::take_requests,
     live_page_url_gen: || 0,
     live_page_url: || None,

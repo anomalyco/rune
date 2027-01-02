@@ -439,16 +439,113 @@ fn non_ios_noop_parity_and_el_tx_size_invariants() {
     rt.update(|_, tx| {
         tx.register_remote_notifications();
     });
+    rt.update(|_, tx| {
+        tx.unregister_remote_notifications();
+    });
     assert!(rt.state.tokens.is_empty());
     assert!(rt.state.payloads.is_empty());
 
-    // Calling merge across two `Tx` values preserves `register_remote_notifications` via `or`.
+    // Calling merge across two `Tx` values preserves `remote_notifications` via `replace`.
     let mut a = Tx::default();
     let mut b = Tx::default();
     b.register_remote_notifications();
     crate::runtime::action::merge(&mut a, b);
-    assert!(a.take_cold(|cold| &mut cold.register_remote_notifications));
-    assert!(!a.take_cold(|cold| &mut cold.register_remote_notifications));
+    assert_eq!(
+        a.take_cold(|cold| &mut cold.remote_notifications),
+        Some(crate::el::RemoteNotificationsRequest::Register)
+    );
+    assert_eq!(a.take_cold(|cold| &mut cold.remote_notifications), None);
+}
+
+#[test]
+fn register_and_unregister_remote_notifications_last_call_wins() {
+    use crate::el::RemoteNotificationsRequest;
+
+    // Within a single `Tx`, the last call wins and marks `TxCold` non-clean for text coalesce.
+    let mut tx = Tx::default();
+    tx.register_remote_notifications();
+    assert!(!tx.cold().unwrap().is_clean_for_text_coalesce());
+    assert_eq!(
+        tx.cold().and_then(|cold| cold.remote_notifications),
+        Some(RemoteNotificationsRequest::Register)
+    );
+    tx.unregister_remote_notifications();
+    assert!(!tx.cold().unwrap().is_clean_for_text_coalesce());
+    assert_eq!(
+        tx.cold().and_then(|cold| cold.remote_notifications),
+        Some(RemoteNotificationsRequest::Unregister)
+    );
+    tx.register_remote_notifications();
+    assert_eq!(
+        tx.take_cold(|cold| &mut cold.remote_notifications),
+        Some(RemoteNotificationsRequest::Register)
+    );
+    assert_eq!(tx.take_cold(|cold| &mut cold.remote_notifications), None);
+
+    // Across merged `Tx` values, a later request overwrites an earlier one, while an empty `Tx`
+    // preserves the earlier request.
+    let mut a = Tx::default();
+    a.register_remote_notifications();
+    let mut b = Tx::default();
+    b.unregister_remote_notifications();
+    crate::runtime::action::merge(&mut a, b);
+    assert_eq!(
+        a.cold().and_then(|cold| cold.remote_notifications),
+        Some(RemoteNotificationsRequest::Unregister)
+    );
+
+    // Empty `Tx` merged after `Unregister` keeps `Unregister`.
+    crate::runtime::action::merge(&mut a, Tx::default());
+    assert_eq!(
+        a.cold().and_then(|cold| cold.remote_notifications),
+        Some(RemoteNotificationsRequest::Unregister)
+    );
+
+    // Later `Register` merged after `Unregister` wins.
+    let mut c = Tx::default();
+    c.register_remote_notifications();
+    crate::runtime::action::merge(&mut a, c);
+    assert_eq!(
+        a.take_cold(|cold| &mut cold.remote_notifications),
+        Some(RemoteNotificationsRequest::Register)
+    );
+    assert_eq!(a.take_cold(|cold| &mut cold.remote_notifications), None);
+}
+
+#[test]
+fn shared_popup_forwarding_preserves_last_remote_notifications_request() {
+    use crate::el::RemoteNotificationsRequest;
+
+    let mut popup = App::new(push_spec()).headless_runtime((240.0, 180.0), Env::default());
+    popup.core_mut().enable_shared_popup_request_forwarding(false);
+
+    popup.update(|_, tx| {
+        tx.register_remote_notifications();
+    });
+    let mut first = popup
+        .core_mut()
+        .take_shared_popup_requests()
+        .expect("register request captured from shared popup");
+
+    popup.update(|_, tx| {
+        tx.unregister_remote_notifications();
+    });
+    let second = popup
+        .core_mut()
+        .take_shared_popup_requests()
+        .expect("unregister request captured from shared popup");
+
+    first.extend(*second);
+
+    // Replaying onto a parent `Tx` that had `Register` overwrites it with the popup's later
+    // `Unregister`.
+    let mut parent = Tx::default();
+    parent.register_remote_notifications();
+    first.push_into_tx(&mut parent);
+    assert_eq!(
+        parent.take_cold(|cold| &mut cold.remote_notifications),
+        Some(RemoteNotificationsRequest::Unregister)
+    );
 }
 
 /// Verifies `TypedWindowApp` integration using injected test `Channel`s (bypassing native

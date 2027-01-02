@@ -30,7 +30,7 @@ pub struct SharedPopupRequests {
     trash_paths: Vec<crate::open_path::TrashCall>,
     quick_look_paths: Vec<PathBuf>,
     url_schemes: Vec<crate::open_url::scheme::Request>,
-    register_remote_notifications: bool,
+    remote_notifications: Option<crate::el::RemoteNotificationsRequest>,
     file_dialogs: Vec<rune_el::file_dialog::Call>,
     shares: Vec<rune_el::share::Call>,
     auth_sessions: Vec<rune_el::auth_session::Call>,
@@ -86,7 +86,9 @@ impl SharedPopupRequests {
         self.trash_paths.extend(other.trash_paths);
         self.quick_look_paths.extend(other.quick_look_paths);
         self.url_schemes.extend(other.url_schemes);
-        self.register_remote_notifications |= other.register_remote_notifications;
+        if other.remote_notifications.is_some() {
+            self.remote_notifications = other.remote_notifications;
+        }
         self.file_dialogs.extend(other.file_dialogs);
         self.shares.extend(other.shares);
         self.auth_sessions.extend(other.auth_sessions);
@@ -110,7 +112,9 @@ impl SharedPopupRequests {
         cold.trash_paths.extend(self.trash_paths);
         cold.quick_look_paths.extend(self.quick_look_paths);
         cold.url_schemes.extend(self.url_schemes);
-        cold.register_remote_notifications |= self.register_remote_notifications;
+        if self.remote_notifications.is_some() {
+            cold.remote_notifications = self.remote_notifications;
+        }
         cold.file_dialogs.extend(self.file_dialogs);
         cold.shares.extend(self.shares);
         cold.auth_sessions.extend(self.auth_sessions);
@@ -180,7 +184,7 @@ impl RuntimeCore {
             || !cold.trash_paths.is_empty()
             || !cold.quick_look_paths.is_empty()
             || !cold.url_schemes.is_empty()
-            || cold.register_remote_notifications
+            || cold.remote_notifications.is_some()
             || !cold.file_dialogs.is_empty()
             || !cold.shares.is_empty()
             || !cold.auth_sessions.is_empty()
@@ -206,7 +210,9 @@ impl RuntimeCore {
         dst.trash_paths.extend(std::mem::take(&mut cold.trash_paths));
         dst.quick_look_paths.extend(std::mem::take(&mut cold.quick_look_paths));
         dst.url_schemes.extend(std::mem::take(&mut cold.url_schemes));
-        dst.register_remote_notifications |= std::mem::take(&mut cold.register_remote_notifications);
+        if let Some(req) = cold.remote_notifications.take() {
+            dst.remote_notifications = Some(req);
+        }
         dst.file_dialogs.extend(std::mem::take(&mut cold.file_dialogs));
         dst.shares.extend(std::mem::take(&mut cold.shares));
         dst.auth_sessions.extend(std::mem::take(&mut cold.auth_sessions));

@@ -1,6 +1,7 @@
-//! iOS APNs remote-notification registration (`registerForRemoteNotifications`) and
-//! `UIApplicationDelegate` callback bridges for device tokens, registration failures, and
-//! background / silent push payloads (`application:didReceiveRemoteNotification:fetchCompletionHandler:`).
+//! iOS APNs remote-notification registration (`registerForRemoteNotifications` /
+//! `unregisterForRemoteNotifications`) and `UIApplicationDelegate` callback bridges for device
+//! tokens, registration failures, and background / silent push payloads
+//! (`application:didReceiveRemoteNotification:fetchCompletionHandler:`).
 //!
 //! `UNUserNotificationCenter.delegate` is intentionally left untouched so apps (or a separate
 //! `rune-notify` iOS backend) own it freely.
@@ -66,6 +67,35 @@ mod native {
                 return;
             }
             let _: () = msg_send![app, registerForRemoteNotifications];
+        });
+    }
+
+    /// Unregisters from APNs remote notifications via
+    /// `UIApplication.sharedApplication.unregisterForRemoteNotifications`.
+    ///
+    /// Safe to call from any thread: if called off UIKit's main thread, dispatches to the main
+    /// queue automatically.
+    pub fn unregister_remote_notifications() {
+        if NSThread::is_main_thread() {
+            unregister_remote_notifications_on_main();
+        } else {
+            main_queue::on_main(unregister_remote_notifications_on_main);
+        }
+    }
+
+    fn unregister_remote_notifications_on_main() {
+        // SAFETY: called on UIKit's main thread inside an autorelease pool;
+        // `UIApplication.sharedApplication.unregisterForRemoteNotifications` takes no arguments and
+        // returns void.
+        autoreleasepool(|| unsafe {
+            let Some(app_cls) = lookup_class(c"UIApplication") else {
+                return;
+            };
+            let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+            if app.is_null() {
+                return;
+            }
+            let _: () = msg_send![app, unregisterForRemoteNotifications];
         });
     }
 
@@ -173,4 +203,5 @@ pub(super) use native::{
 #[cfg(target_os = "ios")]
 pub use native::{
     handle_remote_notification, handle_remote_notification_token, register_remote_notifications,
+    unregister_remote_notifications,
 };

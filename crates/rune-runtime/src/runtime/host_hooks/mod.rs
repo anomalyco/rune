@@ -97,6 +97,8 @@ mod defaults;
     #[doc(hidden)] pub wayland_primary_needs_wake: fn() -> bool,
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     #[doc(hidden)] pub ios_register_remote_notifications: fn(),
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    #[doc(hidden)] pub ios_unregister_remote_notifications: fn(),
     #[doc(hidden)] pub take_foreground_requests: fn() -> Vec<crate::ForegroundRequest>,
     #[doc(hidden)] pub live_page_url_gen: fn() -> u64,
     #[doc(hidden)] pub live_page_url: fn() -> Option<Rc<str>>,
@@ -527,11 +529,12 @@ pub fn wayland_primary_needs_wake() -> bool {
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
-#[inline]
-#[doc(hidden)]
-pub fn ios_register_remote_notifications() {
-    (platform().ios_register_remote_notifications)();
-}
+#[inline] #[doc(hidden)]
+pub fn ios_register_remote_notifications() { (platform().ios_register_remote_notifications)(); }
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[inline] #[doc(hidden)]
+pub fn ios_unregister_remote_notifications() { (platform().ios_unregister_remote_notifications)(); }
 
 #[inline]
 #[doc(hidden)]

@@ -28,6 +28,7 @@ mod keys;
 mod press;
 mod quit;
 #[doc(hidden)] pub mod rects;
+mod remote_notifications;
 mod scoped_pointer;
 mod scroll;
 #[cfg(any(test, feature = "test-support"))]
@@ -58,6 +59,7 @@ pub use keymap::{KeymapSnapshot, KeymapTxOp};
 pub use keys::InputCause;
 #[doc(hidden)] pub use keys::{InputVisualGuard, InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
+#[doc(hidden)] pub use remote_notifications::RemoteNotificationsRequest;
 pub use scroll::{ScrollAlign, ScrollFling, ScrollGlide, WheelForward};
 pub use undo::{StandardUndoItem, StandardUndoState};
 pub use wake::WakeKey;
