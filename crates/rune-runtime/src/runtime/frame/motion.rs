@@ -479,10 +479,7 @@ impl RuntimeCore {
         let scroll_moved = scroll_anim || scroll_clamped || snap_moved || told_scroll || instant_scroll || observer_snaps || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
         let pre_obs_dirty = scroll_moved
             && self.sync_scroll_observers_before_build(app, completions_queued, observer_snaps, &mut sources, &mut waits, &mut animating);
-        if !reveals && self.motion.has_fading_reveals(&self.scene) {
-            reveals = true;
-            if self.reveal_fps() <= 0.0 { animating = true; non_text_fill = true; sources |= AnimSource::REVEAL; }
-        }
+        self.note_fading_reveals(&mut reveals, &mut animating, &mut non_text_fill, &mut sources);
         if self.paint.repaint_pending { self.paint.spatial.pure_scroll_stamp = None; self.paint.repaint_pending = false; }
         self.paint.begin_frame();
         self.begin_exit_mask();
@@ -511,6 +508,7 @@ impl RuntimeCore {
                 &mut sources, &mut waits, &mut animating, &mut build_anim, &mut post_anim, &mut chrome_projected,
             );
         }
+        self.note_fading_reveals(&mut reveals, &mut animating, &mut non_text_fill, &mut sources);
         post_anim |= edge.queued;
         let drag_edge_queued = self.laid_drag_edge_scroll();
         post_anim |= drag_edge_queued;

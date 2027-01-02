@@ -1,0 +1,1 @@
+- Re-check fading `El::reveal` tracks after `follow_keeps` and selection edge-scroll repaints in `step_motion`, clearing any stale `pure_scroll_stamp` and ensuring `AnimSource::REVEAL` or the `reveal_fps` wake timer is armed when a scroll-driven virtual commit starts a reveal.

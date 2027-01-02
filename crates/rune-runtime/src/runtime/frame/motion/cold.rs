@@ -186,6 +186,28 @@ impl RuntimeCore {
         *post_anim |= repaint_anim;
     }
 
+    /// Folds any fading `El::reveal` started by a post-`reveals_active` recommit or scroll-driven
+    /// repaint into `reveals`, `animating`, `non_text_fill`, and `sources`, and drops any stale
+    /// `pure_scroll_stamp` captured before the reveal began.
+    #[inline]
+    pub(super) fn note_fading_reveals(
+        &mut self,
+        reveals: &mut bool,
+        animating: &mut bool,
+        non_text_fill: &mut bool,
+        sources: &mut u16,
+    ) {
+        if !*reveals && self.motion.has_fading_reveals(&self.scene) {
+            *reveals = true;
+            self.paint.spatial.pure_scroll_stamp = None;
+            if self.reveal_fps() <= 0.0 {
+                *animating = true;
+                *non_text_fill = true;
+                *sources |= AnimSource::REVEAL;
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
