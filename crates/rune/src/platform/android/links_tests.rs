@@ -410,3 +410,19 @@ fn secondary_window_receives_buffered_cold_launch_and_listener_teardown_stops_ol
     assert_eq!(*seen_b.lock().unwrap(), vec!["myapp://next".to_owned()]);
     assert!(!stack_b.pump());
 }
+
+#[test]
+fn android_open_app_settings_kotlin_and_jni_contract_match() {
+    let kt = include_str!("../../../android/src/main/java/dev/rune/RuneView.kt");
+    let start = kt
+        .find("fun openAppSettings(): String?")
+        .expect("RuneView.openAppSettings must exist");
+    let body = &kt[start..kt[start..].find("fun handleOpenUrl").map_or(kt.len(), |i| start + i)];
+    assert!(body.contains("Settings.ACTION_APPLICATION_DETAILS_SETTINGS"));
+    assert!(body.contains(r#"Uri.fromParts("package", pkg, null)"#));
+    assert!(body.contains("Intent.FLAG_ACTIVITY_NEW_TASK"));
+    assert!(body.contains("ActivityNotFoundException"));
+
+    let host = include_str!("host/mod.rs");
+    assert!(host.contains(r#"get_method(c"openAppSettings", c"()Ljava/lang/String;")"#));
+}

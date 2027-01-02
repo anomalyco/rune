@@ -142,5 +142,6 @@ pub(crate) fn ensure_target_host_hooks() {
         ios_unregister_remote_notifications: remote_notification::unregister_remote_notifications,
         ios_open_url: links::open_url,
         ios_open_in_app_browser: browser::open_in_app_browser,
+        ios_open_app_settings: links::open_app_settings,
     });
 }

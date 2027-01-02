@@ -203,3 +203,18 @@ fn ios_open_failure_log_redacts_sensitive_parts_and_omits_url_when_requested() {
     assert!(!redacted_log.contains("auth.example.com"));
     assert!(!redacted_log.contains("https"));
 }
+
+#[test]
+fn ios_open_app_settings_uses_public_uikit_constant_without_relaxing_open_url() {
+    assert_eq!(
+        prepare_outgoing_url("app-settings:"),
+        Err(OpenUrlError::UnsupportedScheme("app-settings".into())),
+    );
+    let src = include_str!("links.rs");
+    assert!(src.contains("static UIApplicationOpenSettingsURLString: *const AnyObject;"));
+    assert!(src.contains("openURL: ns_url.as_ptr()"));
+    assert!(src.contains("NSThread::is_main_thread()"));
+    assert!(src.contains("main_queue::on_main"));
+    let forbidden = concat!("App-", "Prefs:");
+    assert!(!src.contains(forbidden));
+}

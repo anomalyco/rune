@@ -5,9 +5,9 @@ use super::macos::{
 };
 use super::{
     Permission, PermissionStatus, PrivacyError, SystemSettingsPane, clear_headless_state,
-    clear_headless_status, macos_settings_uri, open_privacy_settings, open_settings_supported,
-    open_system_settings, request, set_headless_request_result, set_headless_status, status,
-    take_open_settings_requests, windows_settings_uri,
+    clear_headless_status, macos_settings_uri, open_app_settings, open_privacy_settings,
+    open_settings_supported, open_system_settings, request, set_headless_request_result,
+    set_headless_status, status, take_open_settings_requests, windows_settings_uri,
 };
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -37,28 +37,29 @@ fn settings_uris_and_permission_conversion_match_platform_contracts() {
 
     assert_eq!(
         macos_settings_uri(SystemSettingsPane::Accessibility),
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
     );
     assert_eq!(
         macos_settings_uri(SystemSettingsPane::ScreenRecording),
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
     );
     assert_eq!(
         macos_settings_uri(SystemSettingsPane::InputMonitoring),
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
     );
     assert_eq!(
         macos_settings_uri(SystemSettingsPane::Microphone),
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
     );
     assert_eq!(
         macos_settings_uri(SystemSettingsPane::Camera),
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
     );
     assert_eq!(
         macos_settings_uri(SystemSettingsPane::Storage),
-        "x-apple.systempreferences:com.apple.settings.Storage"
+        Some("x-apple.systempreferences:com.apple.settings.Storage")
     );
+    assert_eq!(macos_settings_uri(SystemSettingsPane::App), None);
 
     assert_eq!(
         windows_settings_uri(SystemSettingsPane::Microphone),
@@ -84,6 +85,7 @@ fn settings_uris_and_permission_conversion_match_platform_contracts() {
         windows_settings_uri(SystemSettingsPane::InputMonitoring),
         None
     );
+    assert_eq!(windows_settings_uri(SystemSettingsPane::App), None);
 
     for pane in [
         SystemSettingsPane::Accessibility,
@@ -92,15 +94,29 @@ fn settings_uris_and_permission_conversion_match_platform_contracts() {
         SystemSettingsPane::Microphone,
         SystemSettingsPane::Camera,
         SystemSettingsPane::Storage,
+        SystemSettingsPane::App,
     ] {
         #[cfg(target_os = "macos")]
-        assert!(open_settings_supported(pane));
+        assert_eq!(
+            open_settings_supported(pane),
+            macos_settings_uri(pane).is_some()
+        );
         #[cfg(target_os = "windows")]
         assert_eq!(
             open_settings_supported(pane),
             windows_settings_uri(pane).is_some()
         );
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        assert_eq!(
+            open_settings_supported(pane),
+            matches!(pane, SystemSettingsPane::App)
+        );
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "ios",
+            target_os = "android",
+        )))]
         assert!(!open_settings_supported(pane));
     }
 }
@@ -193,16 +209,29 @@ fn headless_overrides_request_and_settings_recording() {
 
     assert_eq!(open_system_settings(SystemSettingsPane::Storage), Ok(()));
     assert_eq!(open_privacy_settings(Permission::Accessibility), Ok(()));
+    assert_eq!(open_system_settings(SystemSettingsPane::App), Ok(()));
+    assert_eq!(open_app_settings(), Ok(()));
     assert_eq!(
         take_open_settings_requests(),
         vec![
             SystemSettingsPane::Storage,
             SystemSettingsPane::Accessibility,
+            SystemSettingsPane::App,
+            SystemSettingsPane::App,
         ]
     );
     assert!(take_open_settings_requests().is_empty());
 
     clear_headless_state();
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[test]
+fn app_settings_pane_reports_unsupported_live_off_mobile() {
+    assert!(!open_settings_supported(SystemSettingsPane::App));
+    let err = super::open_system_settings_live(SystemSettingsPane::App)
+        .expect_err("App settings pane is only supported on iOS and Android");
+    assert!(matches!(err, PrivacyError::Unsupported(ref msg) if msg.contains("App")));
 }
 
 #[test]

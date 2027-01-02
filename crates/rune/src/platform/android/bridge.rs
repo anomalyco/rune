@@ -14,7 +14,9 @@ use std::sync::{Mutex, OnceLock};
 
 mod attach;
 mod context;
+mod settings;
 pub use context::{application_context, java_vm};
+pub(crate) use settings::open_app_settings;
 pub(super) use context::capture_application_context;
 #[cfg(test)]
 pub(super) mod thread_name;
@@ -33,6 +35,7 @@ struct LinkTarget {
     obj: jobject,
     open_url: jmethodID,
     open_in_app_browser: jmethodID,
+    open_app_settings: jmethodID,
 }
 
 // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to share across threads
@@ -526,6 +529,7 @@ pub(super) unsafe fn set_link_target(
     view: jobject,
     open_url: jmethodID,
     open_in_app_browser: jmethodID,
+    open_app_settings: jmethodID,
 ) {
     if open_url.is_null() { return; }
     // SAFETY: `env` and `view` are valid JNI handles on the UI thread.
@@ -536,7 +540,7 @@ pub(super) unsafe fn set_link_target(
         g
     };
     // SAFETY: `env` is valid on this thread and `global` is a live global ref.
-    unsafe { replace_link_target(env, Some(LinkTarget { obj: global, open_url, open_in_app_browser })) };
+    unsafe { replace_link_target(env, Some(LinkTarget { obj: global, open_url, open_in_app_browser, open_app_settings })) };
 }
 
 pub(super) unsafe fn clear_link_target(env: *mut JNIEnv) {
