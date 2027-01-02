@@ -109,6 +109,39 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(collected, self.fresh())
 
 
+class WorkspaceTrackingTests(unittest.TestCase):
+    def test_every_workspace_member_is_tracked(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        manifest = dev.tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
+        members = manifest["workspace"]["members"]
+        self.assertIn("www/app", members)
+        for member in members:
+            with self.subTest(member=member):
+                self.assertTrue(dev.tracked(f"{member}/Cargo.toml"), f"{member}/Cargo.toml must be tracked")
+
+    def test_gitless_walk_includes_www_app_and_excludes_unrelated_www_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for rel in (
+                "Cargo.toml",
+                "www/app/Cargo.toml",
+                "www/app/src/main.rs",
+                "www/app/target/debug/stamp",
+                "www/index.html",
+            ):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"x")
+            with patch.object(dev, "ROOT", root), patch.object(dev, "EXTERNAL", None):
+                found = set(dev.files())
+                collected = dev.inputs({})
+            self.assertIn("www/app/Cargo.toml", found)
+            self.assertIn("www/app/src/main.rs", found)
+            self.assertNotIn("www/app/target/debug/stamp", found)
+            self.assertNotIn("www/index.html", found)
+            self.assertEqual(set(collected), {"Cargo.toml", "www/app/Cargo.toml", "www/app/src/main.rs"})
+
+
 class SubmoduleGitlinkTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

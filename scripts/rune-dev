@@ -104,7 +104,7 @@ def files():
     if not (ROOT / ".git").exists():
         # The build queue syncs source without Git metadata.
         result = []
-        for directory in ("crates", "examples", "themes", "tools", "scripts", ".cargo"):
+        for directory in ("crates", "examples", "themes", "www/app", "tools", "scripts", ".cargo"):
             for parent, dirs, names in os.walk(ROOT / directory):
                 dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
                 result.extend(str((Path(parent) / n).relative_to(ROOT)) for n in names)
@@ -123,7 +123,7 @@ def source(p):
 def tracked(p):
     if not p or Path(p).name.startswith(".env") or Path(p).suffix in (".pem", ".key"):
         return False
-    return p.startswith(("crates/", "examples/", "themes/", "external/")) or p in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
+    return p.startswith(("crates/", "examples/", "themes/", "www/app/", "external/")) or p in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
 
 
 def inputs(cache):

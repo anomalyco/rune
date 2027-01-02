@@ -122,6 +122,10 @@ fn value_only_const_edits_patch_for_primitives_strings_arrays_tuples_and_constru
         ("pub const ACCENT: Color = Color::hex(0x1264A3);", "pub const ACCENT: Color = Color::hex(0xFF5500);"),
         ("pub const RED: Color = Color { r: 0.92, g: 0.34, b: 0.34, a: 1.0 };", "pub const RED: Color = Color { r: 0.20, g: 0.80, b: 0.40, a: 1.0 };"),
         ("const STYLE: TextStyle = TextStyle::new(15.0, 640.0).lh(22.0);", "const STYLE: TextStyle = TextStyle::new(18.0, 700.0).lh(26.0);"),
+        ("pub const SHIFT: Vec2 = Vec2::new(12.0, -4.0);", "pub const SHIFT: Vec2 = Vec2::new(-8.5, 6.0);"),
+        ("pub const PT: Pt = Pt { x: -1, y: 2 };", "pub const PT: Pt = Pt { x: 3, y: -4 };"),
+        ("pub const EXPR: Vec2 = Vec2::new(-(1.0 + 2.0), 0.0);", "pub const EXPR: Vec2 = Vec2::new(-(3.0 + 4.0), 1.0);"),
+        ("pub const MASK: Flags = Flags(!0x01);", "pub const MASK: Flags = Flags(!0x02);"),
         ("struct Theme; impl Theme { pub const ACCENT: &str = \"#1264A3\"; pub const PAD: f32 = 8.0; }", "struct Theme; impl Theme { pub const ACCENT: &str = \"#00AA88\"; pub const PAD: f32 = 12.0; }"),
         ("fn view() -> f32 { const PAD: f32 = 8.0; PAD }", "fn view() -> f32 { const PAD: f32 = 16.0; PAD }"),
         ("#[doc = \"spacing\"] #[allow(dead_code)] pub const GAP: f32 = 4.0;", "#[doc = \"spacing\"] #[allow(dead_code)] pub const GAP: f32 = 8.0;"),
@@ -165,6 +169,7 @@ fn const_type_visibility_signature_and_layout_changes_still_restart() {
         // Constructor call changed (not just literal leaf) or repeat length changed
         ("pub const ACCENT: Color = Color::hex(0x1264A3);", "pub const ACCENT: Color = Color::rgb(1.0, 0.0, 0.0);"),
         ("pub const S: Holder = Holder { buf: [0u8; 4] };", "pub const S: Holder = Holder { buf: [0u8; 8] };"),
+        ("pub const MASK: Flags = Flags(!0x01);", "pub const MASK: Flags = Flags(0x01);"),
         // Visible const-generic scalar in single-file mode (could be used in [T; N] in another file)
         ("pub const MAX_ITEMS: usize = 8;", "pub const MAX_ITEMS: usize = 16;"),
         ("pub const TAG: u8 = 1;", "pub const TAG: u8 = 2;"),
