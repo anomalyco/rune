@@ -449,6 +449,15 @@ pub(crate) trait SinkDevice: Send {
     /// Frames already accepted by [`write`](Self::write) that have not yet reached the speakers.
     fn latency_frames(&mut self) -> Result<u64, SinkError>;
 
+    /// Monotonic presentation timestamp for the first frame of the next [`write`](Self::write),
+    /// together with any downstream hardware latency included in it.
+    ///
+    /// Backends without a shared-clock hardware timestamp (or before playback has started) return
+    /// `presentation_time: None`.
+    fn next_presentation_timing(&mut self) -> super::timestamp::OutputTiming {
+        super::timestamp::OutputTiming::default()
+    }
+
     /// Discards all buffered unheard audio inside the device immediately.
     fn flush(&mut self) -> Result<(), SinkError>;
 

@@ -299,6 +299,7 @@ impl DriverState {
             Err(SinkError::Lost(reason)) => return record_lost(shared, reason),
         };
 
+        let output_timing = dev.next_presentation_timing();
         let sample_rate = shared.sample_rate();
         let channels = shared.channels();
         let frame_bytes = shared.frame_bytes();
@@ -332,7 +333,7 @@ impl DriverState {
             }
             let latency = g.phase.latency_at(now, sample_rate);
             (
-                g.render.info(sample_rate, channels, latency),
+                g.render.info(sample_rate, channels, latency).with_timing(output_timing),
                 g.volume,
                 g.muted,
                 started,

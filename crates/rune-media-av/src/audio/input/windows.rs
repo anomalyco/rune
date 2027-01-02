@@ -4,6 +4,7 @@
 
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
+use crate::audio::timestamp::{sample_qpc_anchor, wasapi_capture_timing};
 use crate::audio::wasapi::{
     CaptureBufferGuard, ComGuard, OwnedEvent, SHARED_STREAM_FLAGS, WasapiSampleFormat,
     checked_f32_buffer_layout, wave_format_ex,
@@ -309,13 +310,21 @@ impl CaptureSession {
             let mut data_ptr = std::ptr::null_mut();
             let mut frames_available = 0u32;
             let mut flags = 0u32;
+            let mut qpc_100ns = 0u64;
             // SAFETY: Acquires the next WASAPI capture packet; paired with `buf_guard` below.
             unsafe {
                 self.capture
-                    .GetBuffer(&mut data_ptr, &mut frames_available, &mut flags, None, None)
+                    .GetBuffer(
+                        &mut data_ptr,
+                        &mut frames_available,
+                        &mut flags,
+                        None,
+                        Some(&mut qpc_100ns),
+                    )
                     .map_err(hr_message)?;
             }
             let buf_guard = CaptureBufferGuard::new(&self.capture, frames_available);
+            let timing = wasapi_capture_timing(flags, qpc_100ns, sample_qpc_anchor());
             let sample_count = if frames_available > 0 {
                 let layout = checked_f32_buffer_layout(frames_available as usize, channels)
                     .map_err(|_| "WASAPI capture packet size overflow".to_owned())?;
@@ -336,8 +345,15 @@ impl CaptureSession {
                 0
             };
             let release_res = buf_guard.release();
-            if sample_count > 0 && !shared.is_stopped() {
-                shared.push_captured(&scratch[..sample_count.min(scratch.len())]);
+            if !shared.is_stopped() {
+                if sample_count > 0 {
+                    shared.push_captured_with_timing(
+                        &scratch[..sample_count.min(scratch.len())],
+                        timing,
+                    );
+                } else if timing.discontinuity {
+                    shared.push_captured_with_timing(&[], timing);
+                }
             }
             release_res.map_err(hr_message)?;
         }

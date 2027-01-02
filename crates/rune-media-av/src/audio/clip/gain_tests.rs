@@ -16,6 +16,8 @@ fn render_info(frame_index: u64, sample_rate: u32, channels: u16) -> AudioRender
         latency_frames: 0,
         last_accepted_frames: 0,
         discontinuity: false,
+        presentation_time: None,
+        hardware_latency: None,
     }
 }
 

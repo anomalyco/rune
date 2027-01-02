@@ -238,11 +238,8 @@ fn read_device_buffer_frame_size(device: u32) -> u32 {
     .unwrap_or(0)
 }
 
-fn read_first_output_stream_latency(device: u32) -> u32 {
-    let address = AudioObjectPropertyAddress::scoped(
-        K_AUDIO_DEVICE_PROPERTY_STREAMS,
-        K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
-    );
+fn read_first_stream_latency(device: u32, scope: u32) -> u32 {
+    let address = AudioObjectPropertyAddress::scoped(K_AUDIO_DEVICE_PROPERTY_STREAMS, scope);
     let mut size = 0u32;
     // SAFETY: Queries byte size of the device's output `AudioStreamID` array.
     let status = unsafe {
@@ -301,8 +298,28 @@ pub(crate) fn read_output_device_timing(device: u32) -> CoreAudioOutputTiming {
             K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
         )
         .unwrap_or(0),
-        stream_latency_frames: read_first_output_stream_latency(device),
+        stream_latency_frames: read_first_stream_latency(
+            device,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+        ),
     }
+}
+
+/// Queries the combined CoreAudio HAL input device and first-stream latency for `device`.
+pub(crate) fn read_input_hardware_latency(device: u32) -> Option<std::time::Duration> {
+    let nominal_sample_rate = read_nominal_sample_rate(device);
+    let device_latency = read_u32_property(
+        device,
+        K_AUDIO_DEVICE_PROPERTY_LATENCY,
+        K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT,
+    )
+    .unwrap_or(0);
+    let stream_latency = read_first_stream_latency(device, K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT);
+    super::timestamp::coreaudio_hardware_latency(
+        device_latency,
+        stream_latency,
+        nominal_sample_rate,
+    )
 }
 
 unsafe extern "C" fn default_output_device_listener(

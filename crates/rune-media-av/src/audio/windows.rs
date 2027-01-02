@@ -20,9 +20,10 @@ use super::{
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use super::timestamp::{OutputTiming, sample_qpc_anchor, wasapi_presentation_time};
 use crate::win_com::wasapi::{
-    IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, IMMEndpoint, IMMNotificationClient,
-    NotificationHandler, notification_client,
+    IAudioClient, IAudioClock, IAudioRenderClient, IMMDeviceEnumerator, IMMEndpoint,
+    IMMNotificationClient, NotificationHandler, notification_client,
 };
 use crate::win_com::{DxWrapper, Guid, HResult, hr_message, wide_nul};
 use rune_win32::Win32::Media::Audio::{
@@ -207,6 +208,9 @@ struct WasapiSink {
     notifier: Option<IMMNotificationClient>,
     client: IAudioClient,
     render: IAudioRenderClient,
+    clock: Option<(IAudioClock, u64)>,
+    sample_rate: u32,
+    written_frames: u64,
     buffer_frames: u32,
     frame_bytes: usize,
     started: bool,
@@ -348,6 +352,7 @@ impl SinkDevice for WasapiSink {
             |err| SinkError::Lost(format!("WASAPI render buffer rejected: {err:?}")),
         )?;
         buf_guard.release(to_write_u32, 0).map_err(map_wasapi_error)?;
+        self.written_frames = self.written_frames.saturating_add(to_write as u64);
         if !self.started {
             // SAFETY: Starts playback on this MTA worker thread's initialized WASAPI client.
             unsafe { self.client.Start() }.map_err(map_wasapi_error)?;
@@ -361,6 +366,37 @@ impl SinkDevice for WasapiSink {
         Ok(u64::from(self.current_padding()?))
     }
 
+    fn next_presentation_timing(&mut self) -> OutputTiming {
+        if !self.started {
+            return OutputTiming::default();
+        }
+        let Some((clock, clock_freq)) = &self.clock else {
+            return OutputTiming::default();
+        };
+        let (mut pos, mut qpc_100ns) = (0u64, 0u64);
+        // SAFETY: `clock` belongs to this MTA worker thread's initialized WASAPI client and writes
+        // into local `u64` out-parameters.
+        if unsafe { clock.GetPosition(&mut pos, Some(&mut qpc_100ns)) }.is_err() {
+            return OutputTiming::default();
+        }
+        let Some((now_qpc, qpc_freq, now)) = sample_qpc_anchor() else {
+            return OutputTiming::default();
+        };
+        OutputTiming {
+            presentation_time: wasapi_presentation_time(
+                self.written_frames,
+                self.sample_rate,
+                pos,
+                *clock_freq,
+                qpc_100ns,
+                now_qpc,
+                qpc_freq,
+                now,
+            ),
+            hardware_latency: None,
+        }
+    }
+
     fn flush(&mut self) -> Result<(), SinkError> {
         self.check_status()?;
         // SAFETY: Stops playback (if started) and discards all buffered frames in `self.client`.
@@ -371,6 +407,7 @@ impl SinkDevice for WasapiSink {
             }
             self.client.Reset().map_err(map_wasapi_error)?;
         }
+        self.written_frames = 0;
         self.last_full = false;
         Ok(())
     }
@@ -551,6 +588,10 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
         let render: IAudioRenderClient = client
             .GetService()
             .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
+        let clock = client
+            .GetService::<IAudioClock>()
+            .ok()
+            .and_then(|c| c.GetFrequency().ok().filter(|&f| f > 0).map(|f| (c, f)));
         let buffer_frames = client
             .GetBufferSize()
             .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
@@ -585,6 +626,9 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
             notifier,
             client,
             render,
+            clock,
+            sample_rate: rate,
+            written_frames: 0,
             buffer_frames,
             frame_bytes,
             started: false,
