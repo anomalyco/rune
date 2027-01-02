@@ -375,6 +375,7 @@ impl PaintIsolatedNodeWith for RuntimeCore {
             surface_start,
             own_round,
             layer_round,
+            ring_clip,
             ..
         } = self.open_node_layers(layers::NodeLayers {
             i, s, now: pass.now, p: &p, pinh: &pinh, pinh_clips, pcold_buf: Some(pcold_ref), r, r_exact, radii, w, h, sc,
@@ -408,7 +409,7 @@ impl PaintIsolatedNodeWith for RuntimeCore {
                 o: o * hairline_alpha,
                 base_own: 1.0, hairline_alpha, effective_opacity, base_opacity,
                 draw: p.draw,
-                m, clip, hit_clip, fade, fade_origin, rounded, vp, pressed, press_to, loop_value, blur_hole,
+                m, clip, ring_clip, hit_clip, fade, fade_origin, rounded, vp, pressed, press_to, loop_value, blur_hole,
                 effect_emitted, cover, scale_motion, scale_lands_at_one: false,
                 snap_rest: None,
                 next, default_ring: pass.default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer: true,

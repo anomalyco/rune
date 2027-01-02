@@ -33,6 +33,7 @@ use super::*;
     #[doc(hidden)] pub draw: f32,
     #[doc(hidden)] pub m: f32,
     #[doc(hidden)] pub clip: [f32; 4],
+    #[doc(hidden)] pub ring_clip: [f32; 4],
     #[doc(hidden)] pub hit_clip: [f32; 4],
     #[doc(hidden)] pub fade: [f32; 4],
     #[doc(hidden)] pub fade_origin: [f32; 4],
@@ -95,7 +96,7 @@ impl PaintNodeBoxInner for RuntimeCore {
     fn paint_node_box_inner(&mut self, node: NodePaint<'_>, sel_ranges: crate::runtime::paint::content::SelRanges<'_>) -> (Option<usize>, Option<usize>, [f32; 4]) {
         let NodePaint {
             i, s, now, pinh, pinh_clip, pcold_buf, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
-            radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin, rounded,
+            radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, ring_clip, hit_clip, fade, fade_origin, rounded,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer,
             loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges: _, mark_ranges,
@@ -348,7 +349,7 @@ impl PaintNodeBoxInner for RuntimeCore {
         let focus_ring = self.node_focus_ring(i, default_ring);
         if let Some(ol) = focus_ring.or_else(|| self.tree.node(i).vis.cold.rare_extra_get().and_then(|e| e.outline)) {
             self.paint_focus_ring_or_outline_cold(
-                i, focus_ring.is_some(), ol, r, w, h, radii, s, sc, target_s, stroke_user_sc, o, srgb, slant, clip, fade,
+                i, focus_ring.is_some(), ol, r, w, h, radii, s, sc, target_s, stroke_user_sc, o, srgb, slant, ring_clip, fade,
             );
         }
         let n = self.tree.node(i);
