@@ -192,11 +192,11 @@ impl RuntimeCore {
 
     #[inline]
     fn primary_paste_pending(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
         {
-            self.primary_paste_pending()
+            self.edit.primary.paste.is_some()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", any(test, feature = "test-helpers"))))]
         {
             false
         }

@@ -890,3 +890,78 @@ fn pointer_hook_classifies_extra_button_targets_and_handled_state() {
     assert_eq!(events.borrow()[0].handled(), PointerHandled::Handler);
     assert_eq!(events.borrow()[1].handled(), PointerHandled::Handler);
 }
+
+#[test]
+fn pointer_hook_handles_primary_paste_middle_click_without_recursion() {
+    use crate::{PointerButton, TextEdit, TextStyle, text_input};
+
+    struct PasteState {
+        edit: TextEdit,
+    }
+    fn view(s: &PasteState, _cx: &mut Cx<PasteState>) -> El {
+        col()
+            .size(200.0, 120.0)
+            .child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0).lh(20.0))
+                    .single_line()
+                    .trace_name("field")
+                    .size(200.0, 40.0)
+                    .on_edit(|s: &mut PasteState| &mut s.edit),
+            )
+            .child(el().trace_name("plain").size(200.0, 40.0))
+    }
+
+    let events = Rc::new(RefCell::new(Vec::<WindowPointerEvent>::new()));
+    let sink = Rc::clone(&events);
+    let app = App::new(AppSpec::new(
+        "primary-paste-obs",
+        (200.0, 120.0),
+        || PasteState { edit: TextEdit::new("hello") },
+        view,
+    ))
+    .on_window_pointer(move |ev| sink.borrow_mut().push(ev.clone()));
+    let (spec, state, _, runtime) = app.into_parts(None);
+    let mut rt = crate::app::runtime_for_configured(
+        &spec, state, spec.size, Env::new(false, 1.0), Arc::new(|| {}), Some(runtime),
+    );
+    rt.frame(1.0 / 60.0);
+
+    // Primary press and release complete without recursing in primary_paste_pending.
+    rt.pointer_down(20.0, 60.0);
+    rt.pointer_up(20.0, 60.0);
+    rt.frame(1.0 / 60.0);
+    let seen: Vec<_> = events.borrow().iter().map(|e| (e.kind(), e.button())).collect();
+    assert_eq!(seen, vec![
+        (WindowPointerKind::Down, Some(PointerButton::Primary)),
+        (WindowPointerKind::Up, Some(PointerButton::Primary)),
+        (WindowPointerKind::Click, Some(PointerButton::Primary)),
+    ]);
+    events.borrow_mut().clear();
+
+    // Linux middle-click on an editable field queues primary paste and reports BuiltIn.
+    {
+        let (core, mut app) = rt.split_mut();
+        core.button_down_with_primary(&mut app, 20.0, 20.0, PointerButton::Middle, true);
+    }
+    rt.button_up(20.0, 20.0, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core_mut().edit.primary.paste.take().is_some());
+    {
+        let log = events.borrow();
+        assert_eq!(log.len(), 2);
+        assert_eq!((log[0].kind(), log[0].button(), log[0].handled()), (WindowPointerKind::Down, Some(PointerButton::Middle), PointerHandled::BuiltIn));
+        assert_eq!((log[1].kind(), log[1].button()), (WindowPointerKind::Up, Some(PointerButton::Middle)));
+    }
+    events.borrow_mut().clear();
+
+    // Linux middle-click outside a text field queues no paste and reports None.
+    {
+        let (core, mut app) = rt.split_mut();
+        core.button_down_with_primary(&mut app, 20.0, 60.0, PointerButton::Middle, true);
+    }
+    rt.button_up(20.0, 60.0, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().edit.primary.paste.is_none());
+    assert_eq!(events.borrow()[0].handled(), PointerHandled::None);
+    assert_eq!(events.borrow()[1].handled(), PointerHandled::None);
+}
