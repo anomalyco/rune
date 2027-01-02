@@ -4,11 +4,18 @@
 
 use crate::geometry::{Affine, Rect};
 use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
-use crate::roles::{Action, Role};
+use crate::roles::{
+    Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, Role,
+};
 use crate::tree::A11yTree;
 
+use super::action::PlatformAction;
+use super::adapter::Adapter;
 use super::node::{BOOL_PROP_METHODS, NodeInfoSnapshot, NodeWrapper};
-use super::util::{NodeIdMap, is_android_exposed};
+use super::util::{
+    ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, ACTION_SET_TEXT, HOST_VIEW_ID, NodeIdMap,
+    is_android_exposed,
+};
 
 fn bool_prop(snap: &NodeInfoSnapshot, method: &core::ffi::CStr) -> Option<bool> {
     BOOL_PROP_METHODS
@@ -355,4 +362,153 @@ fn snapshot_clips_nested_clipping_ancestors_and_root_bounds() {
         Some((Rect::new(400.0, 550.0, 500.0, 600.0), Some([400, 550, 500, 600]))),
     );
     assert_eq!(bool_prop(&over_snap, c"setVisibleToUser"), Some(true));
+}
+
+struct StaticActivation(Option<TreeUpdate>);
+impl ActivationHandler for StaticActivation {
+    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        self.0.take()
+    }
+}
+
+#[derive(Default)]
+struct RecordingActions(Vec<ActionRequest>);
+impl ActionHandler for RecordingActions {
+    fn do_action(&mut self, request: ActionRequest) {
+        self.0.push(request);
+    }
+}
+
+fn set_text_fixture() -> TreeUpdate {
+    let mut root = Node::new(Role::Window);
+    root.set_children((1..=13).map(NodeId).collect::<Vec<_>>());
+
+    let editable = |role: Role| {
+        let mut n = Node::new(role);
+        n.add_action(Action::SetValue);
+        n
+    };
+
+    let mut read_only = editable(Role::TextInput);
+    read_only.set_read_only();
+
+    let mut disabled = editable(Role::TextInput);
+    disabled.set_disabled();
+
+    let unbound = Node::new(Role::TextInput);
+
+    let mut slider = Node::new(Role::Slider);
+    slider.set_numeric_value(50.0);
+    slider.set_min_numeric_value(0.0);
+    slider.set_max_numeric_value(100.0);
+    slider.add_action(Action::SetValue);
+
+    let mut label = Node::new(Role::Label);
+    label.set_label("Static");
+
+    let mut button = Node::new(Role::Button);
+    button.add_action(Action::Click);
+
+    let mut hidden = editable(Role::TextInput);
+    hidden.set_hidden();
+
+    TreeUpdate {
+        nodes: vec![
+            (NodeId(0), root),
+            (NodeId(1), editable(Role::TextInput)),
+            (NodeId(2), editable(Role::MultilineTextInput)),
+            (NodeId(3), editable(Role::PasswordInput)),
+            (NodeId(4), editable(Role::SearchInput)),
+            (NodeId(5), editable(Role::EditableComboBox)),
+            (NodeId(6), editable(Role::SpinButton)),
+            (NodeId(7), read_only),
+            (NodeId(8), disabled),
+            (NodeId(9), unbound),
+            (NodeId(10), slider),
+            (NodeId(11), label),
+            (NodeId(12), button),
+            (NodeId(13), hidden),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+        kind: UpdateKind::Full,
+    }
+}
+
+#[test]
+fn snapshot_advertises_set_text_only_on_editable_enabled_fields() {
+    assert_eq!(ACTION_SET_TEXT, 0x0020_0000);
+    assert_eq!(
+        ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+        "ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE"
+    );
+
+    let tree = A11yTree::new(set_text_fixture(), true);
+    let mut id_map = NodeIdMap::default();
+    let cases = [
+        (NodeId(1), true, true, true, "enabled editable TextInput"),
+        (NodeId(2), true, true, true, "enabled editable MultilineTextInput"),
+        (NodeId(3), true, true, true, "enabled editable PasswordInput"),
+        (NodeId(4), true, true, true, "enabled editable SearchInput"),
+        (NodeId(5), true, true, true, "enabled editable EditableComboBox"),
+        (NodeId(6), true, true, true, "enabled editable SpinButton"),
+        (NodeId(7), false, false, true, "read-only TextInput"),
+        (NodeId(8), false, true, false, "disabled TextInput"),
+        (NodeId(9), false, true, true, "TextInput without Action::SetValue"),
+        (NodeId(10), false, false, true, "Slider with numeric SetValue"),
+        (NodeId(11), false, false, true, "static Label"),
+        (NodeId(12), false, false, true, "Button"),
+    ];
+    for (id, want_set_text, want_editable, want_enabled, desc) in cases {
+        let node = tree.node_by_id(id).expect("node present");
+        let snap = NodeWrapper(&node).snapshot_node_info(&mut id_map);
+        assert_eq!(snap.supports_set_text, want_set_text, "{desc}: supports_set_text");
+        assert_eq!(bool_prop(&snap, c"setEditable"), Some(want_editable), "{desc}: setEditable");
+        assert_eq!(bool_prop(&snap, c"setEnabled"), Some(want_enabled), "{desc}: setEnabled");
+    }
+}
+
+#[test]
+fn adapter_set_text_dispatches_and_rejects_non_editable() {
+    let mut adapter = Adapter::default();
+    adapter.activate_for_test(&mut StaticActivation(Some(set_text_fixture())));
+    let mut actions = RecordingActions::default();
+
+    let input_vvid = adapter.register_virtual_view_for_test(NodeId(1));
+    let payloads: [(Option<&str>, &str); 4] = [
+        (Some("abc"), "abc"),
+        (Some(""), ""),
+        (None, ""),
+        (Some("héllo 🚀\0世界"), "héllo 🚀\0世界"),
+    ];
+    for (raw, expected) in payloads {
+        let action = PlatformAction::set_text_from_opt(raw.map(Box::from));
+        let events = adapter
+            .perform_action(&mut actions, input_vvid, &action)
+            .expect("editable field accepts ACTION_SET_TEXT");
+        assert!(events.0.is_empty(), "SetValue stays async until runtime updates the tree");
+        assert_eq!(
+            actions.0.last(),
+            Some(&ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(1),
+                data: Some(ActionData::Value(Box::from(expected))),
+            })
+        );
+    }
+    assert_eq!(actions.0.len(), payloads.len());
+
+    let set_abc = PlatformAction::set_text_from_opt(Some(Box::from("abc")));
+    for id in [7, 8, 9, 10, 11, 12, 13] {
+        let vvid = adapter.register_virtual_view_for_test(NodeId(id));
+        assert!(
+            adapter.perform_action(&mut actions, vvid, &set_abc).is_none(),
+            "NodeId({id}) must reject ACTION_SET_TEXT"
+        );
+    }
+    assert!(adapter.perform_action(&mut actions, HOST_VIEW_ID, &set_abc).is_none());
+    assert!(adapter.perform_action(&mut actions, 999_999, &set_abc).is_none());
+    assert_eq!(actions.0.len(), payloads.len());
 }

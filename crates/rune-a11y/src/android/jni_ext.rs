@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use rune_core::android_ffi::{
     JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jclass, jfieldID, jfloat, jint, jintArray, jmethodID,
-    jobject, jsize, jvalue,
+    jobject, jsize, jstring, jvalue,
 };
 
 use super::util::Range;
@@ -429,6 +429,46 @@ impl<'a> Jni<'a> {
         }
     }
 
+    /// Decodes a non-null Java `String` into UTF-8 via UTF-16 (`GetStringLength` /
+    /// `GetStringChars`), preserving supplementary-plane characters and interior NULs without
+    /// Modified UTF-8 conversion hazards. Unpaired surrogates become `U+FFFD`.
+    pub(crate) fn get_utf16_string(self, jstr: jstring) -> Option<String> {
+        if jstr.is_null() {
+            return None;
+        }
+        // SAFETY: `self.env` is valid and `jstr` is a non-null `java.lang.String` reference;
+        // `GetStringChars` is paired with `ReleaseStringChars` on every non-null return.
+        unsafe {
+            let get_len = (**self.env).GetStringLength?;
+            let len = get_len(self.env, jstr);
+            if self.check_and_clear_exception() || len < 0 {
+                return None;
+            }
+            if len == 0 {
+                return Some(String::new());
+            }
+            let len_usize = usize::try_from(len).ok()?;
+            let get_chars = (**self.env).GetStringChars?;
+            let chars = get_chars(self.env, jstr, ptr::null_mut());
+            if chars.is_null() {
+                self.check_and_clear_exception();
+                return None;
+            }
+            if self.check_and_clear_exception() {
+                if let Some(release) = (**self.env).ReleaseStringChars {
+                    release(self.env, jstr, chars);
+                }
+                return None;
+            }
+            let slice = core::slice::from_raw_parts(chars, len_usize);
+            let decoded = String::from_utf16_lossy(slice);
+            if let Some(release) = (**self.env).ReleaseStringChars {
+                release(self.env, jstr, chars);
+            }
+            Some(decoded)
+        }
+    }
+
     pub(crate) fn new_int_array(self, len: jsize) -> Option<Local<'a>> {
         // SAFETY: `self.env` is valid and `len` is the requested Java `int[]` length.
         unsafe {
@@ -497,6 +537,31 @@ pub(crate) fn bundle_get_bool(jni: Jni<'_>, bundle: jobject, key: &str) -> Optio
         c"(Ljava/lang/String;)Z",
         &[jvalue { l: key.raw() }],
     )
+}
+
+/// Reads `Bundle.getCharSequence(key)` as UTF-8, returning `Some(None)` when the key is absent or
+/// mapped to `null` (or `toString()` returns `null`), and `None` if a JNI call fails or throws.
+pub(crate) fn bundle_get_char_sequence(
+    jni: Jni<'_>,
+    bundle: jobject,
+    key: &str,
+) -> Option<Option<Box<str>>> {
+    let key = jni.new_utf16_string(key)?;
+    let seq = jni.call_obj(
+        bundle,
+        c"getCharSequence",
+        c"(Ljava/lang/String;)Ljava/lang/CharSequence;",
+        &[jvalue { l: key.raw() }],
+    )?;
+    if seq.is_null() {
+        return Some(None);
+    }
+    let jstr = jni.call_obj(seq.raw(), c"toString", c"()Ljava/lang/String;", &[])?;
+    if jstr.is_null() {
+        return Some(None);
+    }
+    jni.get_utf16_string(jstr.raw())
+        .map(|s| Some(s.into_boxed_str()))
 }
 
 pub(crate) fn get_package_name<'a>(jni: Jni<'a>, view: jobject) -> Option<Local<'a>> {

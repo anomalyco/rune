@@ -30,6 +30,8 @@ pub(crate) const ACTION_SCROLL_BACKWARD: i32 = 1 << 13;
 #[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
 pub(crate) const ACTION_SET_SELECTION: i32 = 1 << 17;
 #[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
+pub(crate) const ACTION_SET_TEXT: i32 = 1 << 21;
+#[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
 pub(crate) const ACTION_SET_PROGRESS: i32 = 0x0102_003d;
 
 #[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
@@ -43,6 +45,9 @@ pub(crate) const ACTION_ARGUMENT_SELECTION_START_INT: &str =
     "ACTION_ARGUMENT_SELECTION_START_INT";
 #[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
 pub(crate) const ACTION_ARGUMENT_SELECTION_END_INT: &str = "ACTION_ARGUMENT_SELECTION_END_INT";
+#[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
+pub(crate) const ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE: &str =
+    "ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE";
 #[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
 pub(crate) const ACTION_ARGUMENT_PROGRESS_VALUE: &str =
     "android.view.accessibility.action.ARGUMENT_PROGRESS_VALUE";
