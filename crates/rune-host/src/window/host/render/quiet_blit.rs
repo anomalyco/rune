@@ -122,8 +122,7 @@ fn unconfirmed_extra_layer_passes(renderer: &crate::render::Renderer) -> usize {
         && has_no_effects(rt)
         && !renderer.has_gpu_timer()
         && {
-            let extra_passes = renderer.layer_stats().extra_passes;
-            (extra_passes == 0 || unconfirmed_extra_layer_passes(renderer) == 0)
+            unconfirmed_extra_layer_passes(renderer) == 0
                 && l.presented
                     .as_ref()
                     .is_some_and(|p| p.exact_shown_surface(rt, &l.config, surface))
@@ -135,7 +134,7 @@ fn unconfirmed_extra_layer_passes(renderer: &crate::render::Renderer) -> usize {
                     size,
                     clear,
                     crate::time::now(),
-                ) || (extra_passes == 0
+                ) || (renderer.layer_stats().extra_passes == 0
                     && ui_baseline_ready_for_unchanged_draw(rt, renderer, target_format)))
         }
 }

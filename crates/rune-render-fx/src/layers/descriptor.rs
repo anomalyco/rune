@@ -175,6 +175,11 @@ pub(super) fn capture_replay_layers(
     use super::plan::Disposition;
 
     let fx = renderer.layers.fx.layers_ref()?;
+    let staging = renderer.uploads.staging.as_ref()?;
+    let ctx = DescriptorCtx::from_renderer(renderer, staging);
+    if ctx.device_lost || renderer.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     let float_layer = !crate::layers_core::policy::is_sdr_8bit(renderer.layer_format());
     let plan = &fx.plan;
     let mut out = Vec::new();
@@ -200,17 +205,19 @@ pub(super) fn capture_replay_layers(
                 begin: l.begin,
                 end: l.end,
             }),
-            Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } => {
-                let Some(t) = fx.targets.get(index).and_then(Option::as_ref) else {
-                    out.push(ReplayLayerEntry::Skip {
-                        begin: l.begin,
-                        end: l.end,
-                    });
-                    cursor = l.end + 1;
-                    index += 1;
-                    continue;
-                };
-                if t.stands_for.is_some()
+            Disposition::Render { rect, cache } | Disposition::Cached { rect, cache } => {
+                // Fail closed when a target was released or skipped by partial-damage culling so
+                // full-frame stall replay never omits a layer or composites blank/stale pixels.
+                let t = fx.targets.get(index).and_then(Option::as_ref)?;
+                if !t.encode_sync.is_confirmed()
+                    || !super::filter::target_cache_ready(t)
+                    || t.image_invalidated
+                    || t.encoded_lost_gen != ctx.lost_gen
+                    || t.encoded_error_gen != ctx.error_gen
+                    || (cache.is_none()
+                        && (!fx.slabs.projection_is_submitted(t.slab_slot.index(), ctx)
+                            || super::scan::reuse::target_spatial_stale(renderer, t)))
+                    || t.stands_for.is_some()
                     || t.composite_globals_state == CompositeGlobalsState::Stale
                     || !l.blend_mode.is_normal()
                     || l.blend != crate::Blend::SourceOver
@@ -272,7 +279,14 @@ pub(super) fn capture_replay_layers(
                     rect,
                     is_affine,
                     hw_bilinear: l.hw_bilinear,
-                    spatial_mask: t.rendered_spatial_mask,
+                    // Targets without a `rendered_sig` (e.g. nested cached/effect children or
+                    // `Disposition::Cached`) leave `rendered_spatial_mask` zeroed; treat their
+                    // dependencies as all slots so replay fails closed if any spatial node moves.
+                    spatial_mask: if t.rendered_sig.is_some() {
+                        t.rendered_spatial_mask
+                    } else {
+                        [u64::MAX; 4]
+                    },
                 });
             }
             _ => return None,

@@ -332,6 +332,8 @@ impl LayersScanReuseFxExt for crate::Renderer {
                     _ => {
                         if let Some(t) = fx.targets.get_mut(index).and_then(Option::as_mut) {
                             t.invalidate_render_reuse();
+                            t.encoded_lost_gen = ctx.lost_gen;
+                            t.encoded_error_gen = ctx.error_gen;
                         }
                         states.push(REUSE_OTHER);
                         sigs.push(None);
