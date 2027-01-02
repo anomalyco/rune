@@ -1095,11 +1095,31 @@ export function createSplitLoader(options = {}) {
             && mainExports.__indirect_function_table instanceof WebAssembly.Table
         ) {
             const slot = mainExports[LOADER_SLOT_EXPORT]() >>> 0;
+            const table = mainExports.__indirect_function_table;
             const bridge = new WebAssembly.Instance(
                 new WebAssembly.Module(LOADER_BRIDGE_WASM),
-                { e: { l: (chunkIndex, tableSlot) => { loadSync(chunkIndex >>> 0, { slot: tableSlot >>> 0 }); } } },
+                {
+                    e: {
+                        l: (chunkIndex, tableSlot) => {
+                            const idx = chunkIndex >>> 0;
+                            const targetSlot = tableSlot >>> 0;
+                            const before = targetSlot < table.length ? table.get(targetSlot) : undefined;
+                            loadSync(idx, { slot: targetSlot });
+                            const after = targetSlot < table.length ? table.get(targetSlot) : undefined;
+                            if (after === before || after == null) {
+                                const chunkName = Array.isArray(manifestValue?.chunks) && manifestValue.chunks[idx]?.name
+                                    ? manifestValue.chunks[idx].name
+                                    : String(idx);
+                                throw new SplitLoadError(
+                                    'COMPILE',
+                                    `Split chunk ${chunkName} (index ${idx}) did not populate Table(0)[${targetSlot}]`,
+                                );
+                            }
+                        },
+                    },
+                },
             );
-            mainExports.__indirect_function_table.set(slot, bridge.exports.l);
+            table.set(slot, bridge.exports.l);
         }
         maybePublishVerifiedBuildId();
         resolveMainReady(mainImportObj);
@@ -1662,6 +1682,14 @@ export function createSplitLoader(options = {}) {
             importObject[SHARED_IMPORT_MODULE] = sharedLoaded.exports;
         }
 
+        const liveTable = mainImportObj.__indirect_function_table;
+        const checkSlot = triggerSlot !== null
+            && typeof WebAssembly?.Table === 'function'
+            && liveTable instanceof WebAssembly.Table;
+        const slotBefore = checkSlot && triggerSlot < liveTable.length
+            ? liveTable.get(triggerSlot)
+            : undefined;
+
         let instance;
         try {
             instance = new WebAssembly.Instance(wasmModule, importObject);
@@ -1678,6 +1706,18 @@ export function createSplitLoader(options = {}) {
             chunkDataRanges.set(canonicalName, readActiveDataRangesFromBytes(rawChunkBytes));
         }
         compiled.delete(canonicalName);
+        if (checkSlot) {
+            const slotAfter = triggerSlot < liveTable.length ? liveTable.get(triggerSlot) : undefined;
+            if (slotAfter === slotBefore || slotAfter == null) {
+                const chunkDesc = typeof chunkNameOrIndex === 'number'
+                    ? `${canonicalName} (index ${chunkNameOrIndex})`
+                    : canonicalName;
+                throw new SplitLoadError(
+                    'COMPILE',
+                    `Split chunk ${chunkDesc} did not populate Table(0)[${triggerSlot}]`,
+                );
+            }
+        }
         const loadEnd = nowMs();
         const triggerFunction = (rawChunkBytes && triggerSlot !== null)
             ? readSlotFunctionNameFromBytes(rawChunkBytes, triggerSlot)
