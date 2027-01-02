@@ -21,7 +21,7 @@ use crate::split::plan::{
     build_main_plan, plan_cross_module_exports,
 };
 use crate::split::profile::pack::pack_cold_chunks;
-use crate::split::profile::{PlaceholderStub, ProfileSplitPlan};
+use crate::split::profile::{PlaceholderStub, ProfileSplitPlan, SlotMapEntry};
 use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule};
 use crate::split::shared_guard::collect_shared_indirect_guard;
 
@@ -268,7 +268,7 @@ pub fn build_profile_split_plan_with_options(
         sort_data_canonical(module, &mut chunk_data[data_off[c]..data_off[c + 1]]);
     }
 
-    let (dispatch_slots, all_table_slots, table_type, stubs, loader_slot) =
+    let (dispatch_slots, all_table_slots, table_type, stubs, slot_map, loader_slot) =
         assign_profile_table_slots(
             module,
             &split_func_set,
@@ -276,6 +276,7 @@ pub fn build_profile_split_plan_with_options(
             &existing_slots,
             &func_slots,
             &data_slots,
+            &chunk_names,
             cold_start_idx as u32,
         )?;
 
@@ -373,6 +374,7 @@ pub fn build_profile_split_plan_with_options(
         stubs,
         loader_slot,
         cold_layout,
+        slot_map,
     })
 }
 
@@ -545,7 +547,16 @@ fn assign_profile_data_slots(
     }
 }
 
-#[allow(clippy::type_complexity)]
+fn stub_symbol_name(module: &ParsedModule, func_idx: u32) -> String {
+    module
+        .func_names
+        .get(func_idx)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("func#{func_idx}"))
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn assign_profile_table_slots(
     module: &ParsedModule,
     split_func_set: &DenseBitSet,
@@ -553,13 +564,15 @@ fn assign_profile_table_slots(
     existing_slots: &SlotMap,
     func_slots: &[OwnerSlot],
     data_slots: &[OwnerSlot],
+    chunk_names: &[String],
     cold_start_idx: u32,
-) -> Result<(DenseMap, Arc<DenseMap>, TableType, Vec<PlaceholderStub>, Option<u32>), CliError> {
+) -> Result<(DenseMap, Arc<DenseMap>, TableType, Vec<PlaceholderStub>, Vec<SlotMapEntry>, Option<u32>), CliError> {
     let total_funcs = module.total_funcs() as usize;
     let imported = module.num_imported_funcs;
     let mut all_table_slots = DenseMap::with_capacity(total_funcs);
     let mut max_existing = existing_slots.max_end.max(1);
     let mut stubs = Vec::new();
+    let mut slot_map = Vec::new();
     let mut stub_slots = DenseBitSet::new();
 
     for (slot, func_idx) in existing_slots.iter() {
@@ -578,6 +591,11 @@ fn assign_profile_table_slots(
                 slot,
                 chunk_idx: c,
                 input_type_idx: module.func_type_index(func_idx)?,
+            });
+            slot_map.push(SlotMapEntry {
+                slot,
+                chunk: chunk_names[c as usize].clone(),
+                symbol: stub_symbol_name(module, func_idx),
             });
         }
     }
@@ -672,10 +690,16 @@ fn assign_profile_table_slots(
                 chunk_idx: c,
                 input_type_idx: module.func_type_index(func_idx)?,
             });
+            slot_map.push(SlotMapEntry {
+                slot,
+                chunk: chunk_names[c as usize].clone(),
+                symbol: stub_symbol_name(module, func_idx),
+            });
         }
     }
 
     stubs.sort_unstable_by_key(|s| s.slot);
+    slot_map.sort_unstable_by_key(|e| e.slot);
     let loader_slot = if stubs.is_empty() {
         None
     } else {
@@ -698,5 +722,5 @@ fn assign_profile_table_slots(
             shared: false,
         },
     };
-    Ok((dispatch_slots, Arc::new(all_table_slots), table_type, stubs, loader_slot))
+    Ok((dispatch_slots, Arc::new(all_table_slots), table_type, stubs, slot_map, loader_slot))
 }

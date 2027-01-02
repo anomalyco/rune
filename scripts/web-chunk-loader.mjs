@@ -176,6 +176,40 @@ function validateRelativeFile(file) {
     return file;
 }
 
+function resolveSlotMapUrl(rawUrl, { baseUrl, cacheBust } = {}) {
+    if (rawUrl instanceof URL) {
+        return rawUrl.href;
+    }
+    if (typeof rawUrl !== 'string') {
+        return null;
+    }
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+        return null;
+    }
+    if (trimmed.startsWith('/') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+        return trimmed;
+    }
+    let url;
+    if (baseUrl !== undefined && baseUrl !== null && baseUrl !== '') {
+        const baseStr = String(baseUrl);
+        const normalizedBase = baseStr.endsWith('/') ? baseStr : `${baseStr}/`;
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(normalizedBase)) {
+            url = new URL(trimmed, normalizedBase).href;
+        } else {
+            const rel = trimmed.replace(/^\.\//, '');
+            url = `${normalizedBase}${rel}`;
+        }
+    } else {
+        url = new URL(trimmed, import.meta.url).href;
+    }
+    if (cacheBust !== undefined && cacheBust !== null && cacheBust !== '' && !/[?&]v=/.test(url)) {
+        const sep = url.includes('?') ? '&' : '?';
+        url = `${url}${sep}v=${encodeURIComponent(String(cacheBust))}`;
+    }
+    return url;
+}
+
 function resolveAssetUrl(file, { baseUrl, cacheBust } = {}) {
     validateRelativeFile(file);
     let url;
@@ -611,17 +645,162 @@ export function planChunkHotSwap(prevManifest, nextManifest) {
 }
 
 /**
+ * Parses a placeholder-stub slot map into `Map<number, { chunk: string | null, symbol: string }>`.
+ *
+ * Accepts:
+ * - TSV text written by `rune split --slots-out` (`<slot>\t<chunk>\t<symbol>`, `#` comments ignored)
+ * - JSON object text (`{ "42": "sym" }` or `{ "42": { "chunk": "cold-0", "symbol": "sym" } }`)
+ * - A `Map` or plain object mapping slot numbers to a symbol string or `{ chunk?, symbol | function }`
+ */
+export function parseSlotMap(input) {
+    const out = new Map();
+    if (input === null || input === undefined) {
+        return out;
+    }
+    const addEntry = (rawSlot, rawVal, context) => {
+        const slot = typeof rawSlot === 'number'
+            ? rawSlot
+            : (typeof rawSlot === 'string' && /^\d+$/.test(rawSlot) ? Number(rawSlot) : NaN);
+        if (!Number.isSafeInteger(slot) || slot < 0 || slot > 0xFFFFFFFF) {
+            throw new Error(`Invalid table slot ${JSON.stringify(rawSlot)}${context}`);
+        }
+        let chunk = null;
+        let symbol = null;
+        if (typeof rawVal === 'string') {
+            symbol = rawVal;
+        } else if (rawVal && typeof rawVal === 'object') {
+            if (typeof rawVal.chunk === 'string' && rawVal.chunk) {
+                chunk = rawVal.chunk;
+            }
+            if (typeof rawVal.symbol === 'string') {
+                symbol = rawVal.symbol;
+            } else if (typeof rawVal.function === 'string') {
+                symbol = rawVal.function;
+            }
+        }
+        if (!symbol) {
+            throw new Error(`Missing symbol name for slot ${slot}${context}`);
+        }
+        out.set(slot, { chunk, symbol });
+    };
+
+    if (input instanceof Map) {
+        for (const [k, v] of input.entries()) {
+            addEntry(k, v, '');
+        }
+        return out;
+    }
+    if (typeof input === 'string') {
+        const trimmedStart = input.trimStart();
+        if (!trimmedStart) {
+            return out;
+        }
+        if (trimmedStart.startsWith('{')) {
+            const parsed = JSON.parse(trimmedStart);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new Error('Invalid JSON slot map: expected an object');
+            }
+            for (const [k, v] of Object.entries(parsed)) {
+                addEntry(k, v, '');
+            }
+            return out;
+        }
+        const lines = input.split('\n');
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i].replace(/\r$/, '');
+            if (!line || line.startsWith('#')) {
+                continue;
+            }
+            const firstTab = line.indexOf('\t');
+            const secondTab = firstTab >= 0 ? line.indexOf('\t', firstTab + 1) : -1;
+            if (firstTab < 0 || secondTab < 0) {
+                throw new Error(
+                    `Invalid split slot map line ${i + 1}: expected "<slot>\\t<chunk>\\t<symbol>"`,
+                );
+            }
+            const rawSlot = line.slice(0, firstTab);
+            const chunk = line.slice(firstTab + 1, secondTab);
+            const symbol = line.slice(secondTab + 1);
+            if (!chunk || chunk.includes('/') || chunk.includes('\\') || chunk === '.' || chunk === '..' || chunk.includes('..') || /\s/.test(chunk)) {
+                throw new Error(`Invalid chunk name ${JSON.stringify(chunk)} on split slot map line ${i + 1}`);
+            }
+            addEntry(rawSlot, { chunk, symbol }, ` on split slot map line ${i + 1}`);
+        }
+        return out;
+    }
+    if (typeof input === 'object' && !Array.isArray(input)) {
+        for (const [k, v] of Object.entries(input)) {
+            addEntry(k, v, '');
+        }
+        return out;
+    }
+    throw new TypeError('Slot map must be a TSV/JSON string, Map, or plain object');
+}
+
+function isSlotMapUrl(value) {
+    if (value instanceof URL) {
+        return true;
+    }
+    if (typeof value !== 'string') {
+        return false;
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return false;
+    }
+    return !(
+        trimmed.includes('\n')
+        || trimmed.includes('\r')
+        || trimmed.includes('\t')
+        || trimmed.startsWith('#')
+        || trimmed.startsWith('{')
+    );
+}
+
+function lookupSlotFunction(slotMap, slot, chunk) {
+    if (!slotMap || typeof slot !== 'number' || !Number.isInteger(slot) || slot < 0) {
+        return null;
+    }
+    const entry = slotMap.get(slot);
+    if (!entry || !entry.symbol) {
+        return null;
+    }
+    if (entry.chunk && chunk && entry.chunk !== chunk) {
+        return null;
+    }
+    return entry.symbol;
+}
+
+function extractSlotMapOption(options) {
+    if (options === null || options === undefined) {
+        return null;
+    }
+    if (typeof options === 'string' || options instanceof Map) {
+        return parseSlotMap(options);
+    }
+    if (typeof options === 'object' && !Array.isArray(options) && options.slotMap !== undefined && options.slotMap !== null) {
+        return parseSlotMap(options.slotMap);
+    }
+    return null;
+}
+
+/**
  * Formats synchronous early-call load records from `window.__runeSplitSyncLoads()` into a
  * human-readable summary suitable for CI failures and logs.
+ *
+ * Optionally accepts `{ slotMap }` (or a `slotMap` TSV/JSON string or `Map` directly)
+ * to resolve `function: null` entries on stripped builds.
  */
-export function formatSyncLoadReport(records) {
+export function formatSyncLoadReport(records, options = {}) {
     if (!Array.isArray(records) || records.length === 0) {
         return '0 synchronous split-chunk loads';
     }
+    const slotMap = extractSlotMapOption(options);
     const lines = records.map((rec) => {
         const chunk = rec?.chunk ?? '<unknown>';
-        const who = rec?.function
-            ? rec.function
+        const fnName = rec?.function || lookupSlotFunction(slotMap, rec?.slot, rec?.chunk);
+        const who = fnName
+            ? fnName
             : (typeof rec?.slot === 'number' ? `<table slot ${rec.slot}>` : '<direct>');
         const bytes = typeof rec?.bytes === 'number' ? rec.bytes : 0;
         const fetchMs = typeof rec?.fetchMs === 'number' ? rec.fetchMs.toFixed(1) : '0.0';
@@ -642,8 +821,9 @@ export function assertNoSyncLoads(records, options = {}) {
     const label = options.label ?? 'startup';
     const list = Array.isArray(records) ? records : [];
     if (list.length > maxSyncLoads) {
+        const reportOpts = options.slotMap !== undefined ? { slotMap: options.slotMap } : undefined;
         throw new Error(
-            `${label} triggered ${formatSyncLoadReport(list)} (allowed: ${maxSyncLoads}). `
+            `${label} triggered ${formatSyncLoadReport(list, reportOpts)} (allowed: ${maxSyncLoads}). `
             + 'Re-record the startup profile or add a --keep rule for the listed function(s).',
         );
     }
@@ -975,6 +1155,19 @@ export function createSplitLoader(options = {}) {
     const manifestFile = options.manifestFile ?? 'split-manifest.json';
     const manifestUrlOpt = options.manifestUrl;
     const mainWasmUrlOpt = options.mainWasmUrl;
+    let slotMapValue = null;
+    let slotMapUrl = resolveSlotMapUrl(options.slotMapUrl, assetOptions);
+    if (options.slotMap !== undefined && options.slotMap !== null) {
+        if (isSlotMapUrl(options.slotMap)) {
+            if (!slotMapUrl) {
+                slotMapUrl = resolveSlotMapUrl(options.slotMap, assetOptions);
+            }
+        } else {
+            slotMapValue = parseSlotMap(options.slotMap);
+        }
+    }
+    let slotMapPromise = null;
+    let slotMapSyncAttempted = false;
     const defaultExtraMainImports = options.extraMainImports;
     const defaultExtraImports = options.extraImports;
     const initialMainBuildId = options.mainBuildId !== undefined ? (options.mainBuildId || null) : undefined;
@@ -1156,7 +1349,49 @@ export function createSplitLoader(options = {}) {
         }
     }
 
+    function prefetchSlotMap() {
+        if (destroyed || !slotMapUrl || slotMapValue !== null || slotMapPromise || typeof fetchImpl !== 'function') {
+            return;
+        }
+        slotMapPromise = Promise.resolve()
+            .then(() => fetchImpl(slotMapUrl))
+            .then((res) => {
+                if (!res || !res.ok) return null;
+                if (typeof res.text === 'function') return res.text();
+                if (typeof res.arrayBuffer === 'function') {
+                    return res.arrayBuffer().then((buf) => utf8Decoder.decode(new Uint8Array(buf)));
+                }
+                return null;
+            })
+            .then((text) => {
+                if (!destroyed && text && slotMapValue === null) {
+                    slotMapValue = parseSlotMap(text);
+                }
+            })
+            .catch(() => {});
+    }
+
+    function lookupRuntimeSlotFunction(slot, chunk) {
+        if (slot === null) {
+            return null;
+        }
+        if (slotMapValue === null && slotMapUrl && !slotMapSyncAttempted) {
+            slotMapSyncAttempted = true;
+            try {
+                const res = syncFetchImpl(slotMapUrl);
+                if (res && res.ok && res.bytes) {
+                    const bytes = res.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(res.bytes);
+                    slotMapValue = parseSlotMap(utf8Decoder.decode(bytes));
+                }
+            } catch {
+                // Optional slot map lookup is best-effort and must never fail chunk loading.
+            }
+        }
+        return lookupSlotFunction(slotMapValue, slot, chunk);
+    }
+
     async function getManifest(deadlineOrOptions) {
+        prefetchSlotMap();
         if (manifestValue) {
             maybePublishVerifiedBuildId();
             return manifestValue;
@@ -1719,9 +1954,12 @@ export function createSplitLoader(options = {}) {
             }
         }
         const loadEnd = nowMs();
-        const triggerFunction = (rawChunkBytes && triggerSlot !== null)
+        let triggerFunction = (rawChunkBytes && triggerSlot !== null)
             ? readSlotFunctionNameFromBytes(rawChunkBytes, triggerSlot)
             : null;
+        if (!triggerFunction && triggerSlot !== null) {
+            triggerFunction = lookupRuntimeSlotFunction(triggerSlot, canonicalName);
+        }
         const record = Object.freeze({
             chunk: canonicalName,
             bytes: fetchedBytes,

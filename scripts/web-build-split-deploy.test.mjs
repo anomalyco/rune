@@ -130,7 +130,7 @@ while (($#)); do
         --out-dir) out_dir=$2; shift 2 ;;
         -o|--out) out_file=$2; shift 2 ;;
         --profile) profiles+=("$2"); shift 2 ;;
-        --keep|--max-chunk-bytes|--chunk-tag|--manifest) shift 2 ;;
+        --keep|--max-chunk-bytes|--slots-out|--chunk-tag|--manifest) shift 2 ;;
         --pre-opt|--no-default-keep) shift ;;
         *) in_wasm=$1; shift ;;
     esac
@@ -213,7 +213,7 @@ function runBuild(ws, args) {
 
 test('--help documents new flags and invalid combinations fail fast', () => {
     const help = execFileSync('bash', [SCRIPT, '--help'], { encoding: 'utf8' });
-    for (const flag of ['--fast', '--instrument', '--profile', '--keep', '--no-default-keep', '--max-chunk-bytes', '--precompress', '--sw']) {
+    for (const flag of ['--fast', '--instrument', '--profile', '--keep', '--no-default-keep', '--max-chunk-bytes', '--slots-out', '--precompress', '--sw']) {
         assert.ok(help.includes(flag), `--help missing ${flag}`);
     }
 
@@ -230,6 +230,9 @@ test('--help documents new flags and invalid combinations fail fast', () => {
             [['--split', '--keep', '*foo*'], /require --profile/],
             [['--split', '--no-default-keep'], /require --profile/],
             [['--split', '--max-chunk-bytes', '4096'], /require --profile/],
+            [['--split', '--slots-out', join(ws.dir, 'slots.tsv')], /require --profile/],
+            [['--slots-out', join(ws.dir, 'slots.tsv')], /require --split/],
+            [['--split', '--profile', prof, '--slots-out='], /--slots-out needs a non-empty file path/],
             [['--split', '--instrument', '--profile', prof], /--instrument cannot be combined with --profile/],
             [['--split', '--instrument', '--dual-gpu'], /--instrument cannot be combined with --dual-gpu/],
             [['--split', '--profile', prof, '--max-chunk-bytes', '0'], /invalid --max-chunk-bytes: 0/],
@@ -257,6 +260,7 @@ test('--split --profile forwards repeatable profile/keep/no-default-keep/max-chu
         writeFileSync(p1, 'def:0\n');
         writeFileSync(p2, 'def:1\n');
 
+        const slotsOut = join(ws.dir, 'sidecars', 'split slots.tsv');
         runBuild(ws, [
             '--split',
             '--opt-level', 'none',
@@ -266,6 +270,7 @@ test('--split --profile forwards repeatable profile/keep/no-default-keep/max-chu
             '--keep=my_app::init*',
             '--no-default-keep',
             '--max-chunk-bytes', '2097152',
+            '--slots-out', slotsOut,
         ]);
 
         const firstCall = readFileSync(join(ws.dir, 'rune-args'), 'utf8').split('---\n')[0].trim().split('\n');
@@ -277,6 +282,8 @@ test('--split --profile forwards repeatable profile/keep/no-default-keep/max-chu
         assert.ok(firstCall.includes('--no-default-keep'));
         const maxIdx = firstCall.indexOf('--max-chunk-bytes');
         assert.ok(maxIdx !== -1 && firstCall[maxIdx + 1] === '2097152');
+        const slotsIdx = firstCall.indexOf('--slots-out');
+        assert.ok(slotsIdx !== -1 && firstCall[slotsIdx + 1] === slotsOut);
 
         const bad = join(ws.dir, 'stale.prof');
         writeFileSync(bad, 'BAD_HASH\n');
@@ -284,6 +291,39 @@ test('--split --profile forwards repeatable profile/keep/no-default-keep/max-chu
             () => runBuild(ws, ['--split', '--opt-level', 'none', '--profile', bad]),
             /does not match input wasm/,
         );
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--split --dual-gpu --profile --slots-out renames the WebGL slot map to <name>-webgl.<ext> (#14101)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const prof = join(ws.dir, 'start.prof');
+        writeFileSync(prof, 'def:0\n');
+        const slotsOut = join(ws.dir, 'sidecars', 'slots.tsv');
+        runBuild(ws, [
+            '--split',
+            '--dual-gpu',
+            '--webgl-feature', 'webgl',
+            '--opt-level', 'none',
+            '--profile', prof,
+            '--slots-out', slotsOut,
+        ]);
+
+        const splitCalls = readFileSync(join(ws.dir, 'rune-args'), 'utf8')
+            .split('---\n')
+            .map((block) => block.trim().split('\n'))
+            .filter((args) => args.includes('--pre-opt'));
+        assert.equal(splitCalls.length, 2, `expected 2 split invocations, got ${splitCalls.length}`);
+        const slotsTargets = splitCalls.map((args) => {
+            const idx = args.indexOf('--slots-out');
+            return idx !== -1 ? args[idx + 1] : null;
+        });
+        assert.deepEqual(slotsTargets, [
+            slotsOut,
+            join(ws.dir, 'sidecars', 'slots-webgl.tsv'),
+        ]);
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }

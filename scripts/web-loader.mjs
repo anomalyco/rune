@@ -506,6 +506,83 @@ function resolveWasmUrl(wasmPath) {
     return new URL(wasmPath, import.meta.url).href;
 }
 
+function isSlotMapUrlValue(value) {
+    if (value instanceof URL) {
+        return true;
+    }
+    if (typeof value !== 'string') {
+        return false;
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return false;
+    }
+    return !(
+        trimmed.includes('\n')
+        || trimmed.includes('\r')
+        || trimmed.includes('\t')
+        || trimmed.startsWith('#')
+        || trimmed.startsWith('{')
+    );
+}
+
+function isPerVariantSlotOption(value) {
+    return Boolean(
+        value
+        && typeof value === 'object'
+        && !(value instanceof Map)
+        && !(value instanceof URL)
+        && !Array.isArray(value)
+        && ('webgpu' in value || 'webgl' in value),
+    );
+}
+
+function suffixWebglSlotMapUrl(rawUrl) {
+    const urlStr = rawUrl instanceof URL ? rawUrl.href : String(rawUrl);
+    const hashIdx = urlStr.indexOf('#');
+    const hash = hashIdx >= 0 ? urlStr.slice(hashIdx) : '';
+    const beforeHash = hashIdx >= 0 ? urlStr.slice(0, hashIdx) : urlStr;
+    const queryIdx = beforeHash.indexOf('?');
+    const query = queryIdx >= 0 ? beforeHash.slice(queryIdx) : '';
+    const pathname = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash;
+    const slashIdx = pathname.lastIndexOf('/');
+    const dir = slashIdx >= 0 ? pathname.slice(0, slashIdx + 1) : '';
+    const base = slashIdx >= 0 ? pathname.slice(slashIdx + 1) : pathname;
+    if (!base || /-webgl(?:\.[^.]+)?$/.test(base)) {
+        return urlStr;
+    }
+    const dotIdx = base.lastIndexOf('.');
+    const renamed = dotIdx > 0
+        ? `${base.slice(0, dotIdx)}-webgl${base.slice(dotIdx)}`
+        : `${base}-webgl`;
+    return `${dir}${renamed}${query}${hash}`;
+}
+
+function resolveVariantSlotMapUrl(value, variant) {
+    if (value === undefined || value === null) {
+        return undefined;
+    }
+    if (isPerVariantSlotOption(value)) {
+        return value[variant];
+    }
+    return variant === 'webgl' ? suffixWebglSlotMapUrl(value) : value;
+}
+
+function resolveVariantSlotMap(value, variant) {
+    if (value === undefined || value === null) {
+        return undefined;
+    }
+    if (isPerVariantSlotOption(value)) {
+        return value[variant];
+    }
+    if (isSlotMapUrlValue(value)) {
+        return variant === 'webgl' ? suffixWebglSlotMapUrl(value) : value;
+    }
+    // An untagged inline slot map only matches one binary's Table(0) slots; avoid misattributing
+    // WebGPU slots on the WebGL fallback binary unless keyed by `{ webgpu, webgl }`.
+    return variant === 'webgpu' ? value : undefined;
+}
+
 function requestUrlKey(input) {
     if (typeof input === 'string') return input;
     if (input instanceof URL) return input.href;
@@ -546,6 +623,20 @@ async function loadVariant(variant, options, internal = {}) {
         };
         if (Array.isArray(options.prefetchChunks) && splitOpts.prefetchChunks === undefined) {
             splitOpts.prefetchChunks = options.prefetchChunks;
+        }
+        const rawSlotMap = splitOpts.slotMap !== undefined ? splitOpts.slotMap : options.slotMap;
+        const rawSlotMapUrl = splitOpts.slotMapUrl !== undefined ? splitOpts.slotMapUrl : options.slotMapUrl;
+        const variantSlotMap = resolveVariantSlotMap(rawSlotMap, paths.variant);
+        const variantSlotMapUrl = resolveVariantSlotMapUrl(rawSlotMapUrl, paths.variant);
+        if (variantSlotMap !== undefined) {
+            splitOpts.slotMap = variantSlotMap;
+        } else {
+            delete splitOpts.slotMap;
+        }
+        if (variantSlotMapUrl !== undefined) {
+            splitOpts.slotMapUrl = variantSlotMapUrl;
+        } else {
+            delete splitOpts.slotMapUrl;
         }
         const splitLoader = createSplitLoader(splitOpts);
         try {

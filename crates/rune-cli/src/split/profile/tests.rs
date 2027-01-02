@@ -398,6 +398,23 @@ fn profile_split_moves_cold_funcs_and_data_and_installs_table_stubs() {
     assert!(main_names.contains("shrink_cache"));
     assert!(!main_names.contains("cold_a"));
     assert!(!main_names.contains("cold_vtable_cb"));
+
+    // Plan slot_map matches every placeholder stub (existing Table(0)[1] vtable slot + dispatch slot).
+    let parsed_in = parse_wasm_module_owned(wasm).unwrap();
+    let hot = resolve_hot_funcs(&parsed_in, hash, &spec).unwrap();
+    let plan = super::build_profile_split_plan(&parsed_in, &hot, spec.max_chunk_bytes).unwrap();
+    let stub_slots: BTreeSet<u32> = plan.stubs.iter().map(|s| s.slot).collect();
+    let mapped_slots: BTreeSet<u32> = plan.slot_map.iter().map(|e| e.slot).collect();
+    assert_eq!(mapped_slots, stub_slots);
+    assert_eq!(mapped_slots, cold_slots);
+    let slot_to_entry: std::collections::BTreeMap<u32, (&str, &str)> = plan
+        .slot_map
+        .iter()
+        .map(|e| (e.slot, (e.chunk.as_str(), e.symbol.as_str())))
+        .collect();
+    assert_eq!(slot_to_entry.get(&1), Some(&("cold-0", "cold_vtable_cb")));
+    assert!(slot_to_entry.values().any(|&(c, s)| c == "cold-0" && s == "cold_a"));
+    assert!(!slot_to_entry.values().any(|&(_, s)| s == "cold_b" || s == "hot_helper"));
 }
 
 #[test]
@@ -869,6 +886,7 @@ fn parse_split_cli_flags_for_instrument_and_profile() {
                     max_chunk_bytes: 4096,
                     previous_layout: None,
                     layout_out: None,
+                    slots_out: None,
                 },
             },
             manifest: None,

@@ -490,14 +490,27 @@ scripts/web-build.sh my-app --split --profile start.prof --out target/web
   asynchronously after the first frame with `rune::split::prefetch_idle()`.
 - **Reporting and gating synchronous early calls:** Each placeholder stub passes
   `(chunk_idx, table_slot)` to `loadSync`, which records `{ chunk, bytes, fetchMs, compileMs, slot, function }`
-  (resolving `function` from the chunk's `name` section when present, or `null` on stripped builds)
+  (resolving `function` from the chunk's `name` section when present, or from an optional
+  `slotMap` / `slotMapUrl` passed to `createSplitLoader`, else `null` on stripped builds)
   and emits a `performance.measure` entry named `rune:split:sync-load:<chunk>[:<function>]`. Read the
   list from `window.__runeSplitSyncLoads()` or `rune::split::sync_loads()`; `chunk_state` and
   `is_chunk_loaded` automatically reconcile sync-loaded chunks as `ChunkState::Loaded`, and
   `rune::split::is_chunk_loaded_sync(name)` reports whether a chunk took the synchronous fallback.
-  In CI, pass `--no-sync-loads` (or `WEB_NO_SYNC_LOADS=1`) to `scripts/web-smoke.mjs`, or run
-  `node scripts/check-web-split.mjs --check-sync-loads sync-loads.json [--names-dir named-out]` to
-  fail on unexpected synchronous loads (resolving stripped `slot` entries against a `--names` build).
+  Pass `--slots-out <path>` to `rune split --profile` (or `scripts/web-build.sh --split --profile`;
+  under `--dual-gpu`, the WebGL build writes `<name>-webgl.<ext>` or `<path>-webgl`)
+  to write a build-only `<slot>\t<chunk>\t<symbol>` sidecar (`# rune-split-slots-v1`) for every
+  placeholder stub without shipping symbols in deployed builds unless an app passes `slotMap` or
+  `slotMapUrl` to `createSplitLoader` (relative URLs resolve against `baseUrl` or `import.meta.url`
+  like chunk assets; `slotMapUrl` is prefetched asynchronously alongside `getManifest()`, and if a
+  stripped sync load fires before that prefetch lands, `loadSync` fetches the map synchronously
+  once after `loadEnd` so reported chunk timings stay unaffected). In dual-GPU builds using
+  `bootRune` (`scripts/web-loader.mjs`), pass per-variant `{ webgpu, webgl }` maps/URLs or a single
+  `slotMapUrl` (which derives `<name>-webgl.<ext>` / `<path>-webgl` for the WebGL variant; an
+  untagged inline `slotMap` object applies only to the WebGPU variant). In CI, pass `--no-sync-loads`
+  (or `WEB_NO_SYNC_LOADS=1`) to `scripts/web-smoke.mjs`, pass `{ slotMap }` to
+  `formatSyncLoadReport` / `assertNoSyncLoads`, or run
+  `node scripts/check-web-split.mjs --check-sync-loads sync-loads.json [--slots slots.tsv] [--names-dir named-out]`
+  to fail on unexpected synchronous loads and resolve stripped `slot` entries with no unstripped copy.
 - **Keeping unchanged chunks stable across redeploys:** Pass `--stable-names` to `rune split` (or
   `scripts/web-build.sh --split --stable-names`) to name cross-module bridge exports from a short
   BLAKE3 base-62 hash of each symbol (lengthened on collision; unnamed defined functions hash their

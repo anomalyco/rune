@@ -16,6 +16,7 @@ import {
     assertNoSyncLoads,
     createSplitLoader,
     formatSyncLoadReport,
+    parseSlotMap,
     readSlotFunctionNameFromBytes,
 } from './web-chunk-loader.mjs';
 
@@ -2213,4 +2214,140 @@ test('loadSync and stub loader bridge throw SplitLoadError instead of recursing 
             loader.destroy();
         }
     }
+});
+
+test('parseSlotMap, formatSyncLoadReport, and createSplitLoader resolve stripped sync loads from a slot map or URL (#14101)', async () => {
+    const tsv = '# rune-split-slots-v1\n2\tcold-0\tweb_split::stripped_fn\n5\tcold-1\tweb_split::other_fn\n';
+    const parsed = parseSlotMap(tsv);
+    assert.deepEqual(parsed.get(2), { chunk: 'cold-0', symbol: 'web_split::stripped_fn' });
+    assert.deepEqual(parsed.get(5), { chunk: 'cold-1', symbol: 'web_split::other_fn' });
+    assert.deepEqual(parseSlotMap('{"2":"web_split::from_json"}').get(2), { chunk: null, symbol: 'web_split::from_json' });
+    assert.throws(() => parseSlotMap('2\tmissing_symbol\n'), /Invalid split slot map line 1/);
+    assert.throws(() => parseSlotMap('2\t../evil\tfoo\n'), /Invalid chunk name/);
+
+    const strippedRecords = [
+        { chunk: 'cold-0', bytes: 64, fetchMs: 1.0, compileMs: 2.0, slot: 2, function: null },
+    ];
+    assert.match(formatSyncLoadReport(strippedRecords), /cold-0: <table slot 2>/);
+    assert.match(formatSyncLoadReport(strippedRecords, { verbose: true }), /cold-0: <table slot 2>/);
+    assert.match(formatSyncLoadReport(strippedRecords, { slotMap: tsv }), /cold-0: web_split::stripped_fn/);
+    assert.match(formatSyncLoadReport(strippedRecords, parsed), /cold-0: web_split::stripped_fn/);
+    assert.match(formatSyncLoadReport(strippedRecords, { slotMap: { 2: 'web_split::plain_obj' } }), /cold-0: web_split::plain_obj/);
+    // Mismatched chunk in a stale slot map must not misattribute the symbol.
+    assert.match(
+        formatSyncLoadReport(
+            [{ chunk: 'cold-9', bytes: 64, fetchMs: 1.0, compileMs: 2.0, slot: 2, function: null }],
+            { slotMap: tsv },
+        ),
+        /cold-9: <table slot 2>/,
+    );
+    assert.throws(() => assertNoSyncLoads(strippedRecords, { slotMap: tsv }), /web_split::stripped_fn/);
+
+    // Stripped chunk (NO `name` custom section) placed at Table(0)[2].
+    const strippedColdWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [
+            1,
+            ...encodeStr(MAIN_IMPORT_MODULE), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 3,
+        ]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(9, [1, 0x00, 0x41, 2, 0x0b, 1, 0]),
+        ...encodeSec(10, [1, 4, 0, 0x41, 55, 0x0b]),
+    ]);
+    assert.equal(readSlotFunctionNameFromBytes(strippedColdWasm, 2), null);
+    const coldHash = sha256Hex(strippedColdWasm);
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm', hash: '0'.repeat(64), raw_bytes: 8, brotli_bytes: null },
+        shared: null,
+        chunks: [{
+            name: 'cold-0',
+            file: 'cold-0.bbbbbbbbbbbb.wasm',
+            hash: 'b'.repeat(64),
+            sha256: coldHash,
+            raw_bytes: strippedColdWasm.length,
+            brotli_bytes: null,
+            imports: ['main'],
+            split_points: [],
+        }],
+    };
+    const runSyncCase = async (extraOpts) => {
+        const fakeGlobal = {};
+        const measures = [];
+        const syncFetched = [];
+        const table = new WebAssembly.Table({ initial: 4, element: 'anyfunc' });
+        const loader = createSplitLoader({
+            global: fakeGlobal,
+            manifest,
+            mainBuildId: MAIN_BUILD_ID,
+            baseUrl: 'https://example.test/app',
+            performance: { now: () => 10, measure: (name, opts) => measures.push({ name, opts }) },
+            syncFetch: (url) => {
+                syncFetched.push(url);
+                const cleanUrl = url.split('?')[0];
+                if (cleanUrl.endsWith('cold-0.bbbbbbbbbbbb.wasm')) {
+                    return { ok: true, status: 200, bytes: strippedColdWasm };
+                }
+                if (cleanUrl.endsWith('slots.tsv')) {
+                    return { ok: true, status: 200, bytes: new TextEncoder().encode(tsv) };
+                }
+                return { ok: false, status: 404, bytes: null };
+            },
+            ...extraOpts,
+        });
+        try {
+            if (extraOpts.callGetManifest) {
+                await loader.getManifest();
+                await new Promise((r) => setTimeout(r, 0));
+            }
+            loader.bindMain({ __indirect_function_table: table, __rune_split_loader_slot: () => 3 });
+            table.get(3)(0, 2);
+            assert.equal(table.get(2)(), 55);
+            return { records: fakeGlobal.__runeSplitSyncLoads(), measures, syncFetched };
+        } finally {
+            loader.destroy();
+        }
+    };
+
+    // 1. Default (no slotMap): stripped chunk stays null and does not fetch any slot map.
+    const defaultCase = await runSyncCase({});
+    assert.equal(defaultCase.records[0].function, null);
+    assert.equal(defaultCase.measures[0].name, 'rune:split:sync-load:cold-0');
+    assert.equal(defaultCase.syncFetched.length, 1);
+
+    // 2. Inline object slotMap resolves record + performance.measure with zero extra fetches.
+    const objCase = await runSyncCase({ slotMap: { 2: 'web_split::stripped_fn' } });
+    assert.equal(objCase.records[0].function, 'web_split::stripped_fn');
+    assert.equal(objCase.measures[0].name, 'rune:split:sync-load:cold-0:web_split::stripped_fn');
+    assert.equal(objCase.syncFetched.length, 1);
+
+    // 3. Relative slotMap URL resolves against baseUrl (and cacheBust) and falls back to syncFetch when not preloaded.
+    const syncUrlCase = await runSyncCase({ slotMap: 'slots.tsv', cacheBust: 'abc' });
+    assert.equal(syncUrlCase.records[0].function, 'web_split::stripped_fn');
+    assert.equal(syncUrlCase.measures[0].name, 'rune:split:sync-load:cold-0:web_split::stripped_fn');
+    assert.deepEqual(syncUrlCase.syncFetched, [
+        'https://example.test/app/cold-0.bbbbbbbbbbbb.wasm?v=abc',
+        'https://example.test/app/slots.tsv?v=abc',
+    ]);
+
+    // 4. Async preload of relative slotMapUrl via getManifest resolves against baseUrl and avoids synchronous slot-map fetch.
+    const asyncFetched = [];
+    const asyncUrlCase = await runSyncCase({
+        slotMapUrl: './sidecars/slots.tsv',
+        callGetManifest: true,
+        fetch: async (url) => {
+            asyncFetched.push(url);
+            return { ok: true, status: 200, text: async () => tsv };
+        },
+    });
+    assert.deepEqual(asyncFetched, ['https://example.test/app/sidecars/slots.tsv']);
+    assert.equal(asyncUrlCase.records[0].function, 'web_split::stripped_fn');
+    assert.equal(asyncUrlCase.measures[0].name, 'rune:split:sync-load:cold-0:web_split::stripped_fn');
+    assert.equal(asyncUrlCase.syncFetched.length, 1);
+
+    // 5. Missing/404 slotMapUrl degrades cleanly to null without breaking the sync load.
+    const missingUrlCase = await runSyncCase({ slotMapUrl: 'https://example.test/app/missing.tsv' });
+    assert.equal(missingUrlCase.records[0].function, null);
+    assert.equal(missingUrlCase.measures[0].name, 'rune:split:sync-load:cold-0');
 });

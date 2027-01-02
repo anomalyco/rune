@@ -15,6 +15,7 @@ import {
     MAIN_IMPORT_MODULE,
     SHARED_IMPORT_MODULE,
     formatSyncLoadReport,
+    parseSlotMap,
     readSlotFunctionNameFromBytes,
 } from './web-chunk-loader.mjs';
 
@@ -605,16 +606,21 @@ export function verifyChunkStability(dirA, dirB, options = {}) {
 
 /**
  * Verifies that a recorded `window.__runeSplitSyncLoads()` array contains at most `maxSyncLoads`
- * entries (default `0`). When `namesDir` is provided, fills in missing `function` names for
- * stripped builds from the matching chunk's active element segment and `name` section.
+ * entries (default `0`). When `slotsFile`, `slotMap`, or `namesDir` is provided, fills in missing
+ * `function` names for stripped builds (preferring the `--slots-out` slot map, then falling back
+ * to a named build's chunk `name` section when `namesDir` is also set).
  */
 export function verifyNoSyncLoads(records, options = {}) {
     const maxSyncLoads = Number.isInteger(options.maxSyncLoads) && options.maxSyncLoads >= 0
         ? options.maxSyncLoads
         : 0;
     const manifestFile = options.manifestFile ?? 'split-manifest.json';
+    const slotsFile = options.slotsFile ?? null;
     const namesDir = options.namesDir ?? null;
     const list = Array.isArray(records) ? records : [];
+    const slotMap = options.slotMap !== undefined && options.slotMap !== null
+        ? parseSlotMap(options.slotMap)
+        : (slotsFile ? parseSlotMap(readFileSync(slotsFile, 'utf8')) : null);
     let chunkFiles = null;
     const byteCache = new Map();
 
@@ -631,7 +637,16 @@ export function verifyNoSyncLoads(records, options = {}) {
     }
 
     const resolved = list.map((rec) => {
-        if (!rec || rec.function || typeof rec.slot !== 'number' || !chunkFiles) {
+        if (!rec || rec.function || typeof rec.slot !== 'number') {
+            return rec;
+        }
+        if (slotMap) {
+            const entry = slotMap.get(rec.slot);
+            if (entry?.symbol && (!entry.chunk || !rec.chunk || entry.chunk === rec.chunk)) {
+                return { ...rec, function: entry.symbol };
+            }
+        }
+        if (!chunkFiles) {
             return rec;
         }
         const file = chunkFiles.get(rec.chunk);
@@ -678,6 +693,7 @@ function parseCliArgs(argv) {
         maxMainRawBytes: DEFAULT_BUDGETS.maxMainRawBytes,
         maxMainBrotliBytes: DEFAULT_BUDGETS.maxMainBrotliBytes,
         checkSyncLoads: null,
+        slotsFile: null,
         namesDir: null,
         maxSyncLoads: 0,
         checkStability: null,
@@ -696,6 +712,7 @@ function parseCliArgs(argv) {
         else if (a === '--max-main-raw') opts.maxMainRawBytes = Number(argv[++i]);
         else if (a === '--max-main-brotli') opts.maxMainBrotliBytes = Number(argv[++i]);
         else if (a === '--check-sync-loads') opts.checkSyncLoads = argv[++i];
+        else if (a === '--slots') opts.slotsFile = argv[++i];
         else if (a === '--names-dir') opts.namesDir = argv[++i];
         else if (a === '--max-sync-loads') opts.maxSyncLoads = Number(argv[++i]);
         else if (a === '--check-stability') opts.checkStability = [argv[++i], argv[++i]];
@@ -709,13 +726,14 @@ function runCli() {
     const opts = parseCliArgs(process.argv.slice(2));
     if (opts.help) {
         console.log('Usage: node scripts/check-web-split.mjs [--package web-split] [--dual-gpu] [--out-root DIR] [--skip-fast] [--skip-regression] [--keep-tmp] [--max-main-raw BYTES] [--max-main-brotli BYTES]');
-        console.log('       node scripts/check-web-split.mjs --check-sync-loads <sync-loads.json> [--names-dir DIR] [--max-sync-loads N]');
+        console.log('       node scripts/check-web-split.mjs --check-sync-loads <sync-loads.json> [--slots FILE] [--names-dir DIR] [--max-sync-loads N]');
         console.log('       node scripts/check-web-split.mjs --check-stability <dirA> <dirB> [--changed CHUNK...]');
         return;
     }
     if (opts.checkSyncLoads) {
         const records = JSON.parse(readFileSync(resolve(opts.checkSyncLoads), 'utf8'));
         const res = verifyNoSyncLoads(records, {
+            slotsFile: opts.slotsFile ? resolve(opts.slotsFile) : null,
             namesDir: opts.namesDir ? resolve(opts.namesDir) : null,
             maxSyncLoads: opts.maxSyncLoads,
         });

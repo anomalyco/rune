@@ -2011,7 +2011,7 @@ test('bootRune forwards top-level prefetchChunks to createSplitLoader unless spl
     res.splitLoader.destroy();
 
     // Explicit splitLoaderOptions.prefetchChunks takes precedence over top-level prefetchChunks.
-    let seenPrefetch = null;
+    let seenOpts = null;
     const overrideRes = await bootRune({
         navigator: { gpu: { async requestAdapter() { return {}; } } },
         search: '',
@@ -2021,17 +2021,74 @@ test('bootRune forwards top-level prefetchChunks to createSplitLoader unless spl
         eventTarget: makeEventTarget(),
         versions: splitVersions,
         prefetchChunks: ['route'],
-        splitLoaderOptions: { prefetchChunks: ['other'] },
+        slotMap: { 2: 'top_fn' },
+        slotMapUrl: 'https://example.test/app/top-slots.tsv',
+        splitLoaderOptions: { prefetchChunks: ['other'], slotMapUrl: 'https://example.test/app/override-slots.tsv' },
         fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
         importModule: async (spec) => (spec.includes('chunk-loader.js')
             ? {
                 createSplitLoader(opts) {
-                    seenPrefetch = opts.prefetchChunks;
+                    seenOpts = opts;
                     return { compileMain: async () => ({}), getManifest: async () => ({}), bindMain() {}, destroy() {} };
                 },
             }
             : { default: async () => ({}) }),
     });
-    assert.deepEqual(seenPrefetch, ['other']);
+    assert.deepEqual(seenOpts.prefetchChunks, ['other']);
+    assert.deepEqual(seenOpts.slotMap, { 2: 'top_fn' });
+    assert.equal(seenOpts.slotMapUrl, 'https://example.test/app/override-slots.tsv');
     assert.equal(overrideRes.variant, 'webgpu');
+});
+
+test('bootRune resolves per-variant slotMap and slotMapUrl for WebGL fallback builds (#14101)', async () => {
+    const splitVersions = {
+        chunkLoader: 'cl10',
+        webgpu: { js: 'gj', wasm: 'gw', manifest: 'gm' },
+        webgl: { js: 'lj', wasm: 'lw', manifest: 'lm' },
+    };
+    const captureWebglOpts = async (extra) => {
+        let seen = null;
+        const res = await bootRune({
+            navigator: {},
+            search: '',
+            baseUrl: 'https://example.test/app',
+            storage: makeMemoryStorage(),
+            localStorage: makeMemoryStorage(),
+            eventTarget: makeEventTarget(),
+            versions: splitVersions,
+            fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+            importModule: async (spec) => (spec.includes('chunk-loader.js')
+                ? {
+                    createSplitLoader(opts) {
+                        seen = opts;
+                        return { compileMain: async () => ({}), getManifest: async () => ({}), bindMain() {}, destroy() {} };
+                    },
+                }
+                : { default: async () => ({}) }),
+            ...extra,
+        });
+        assert.equal(res.variant, 'webgl');
+        return seen;
+    };
+
+    // Single URL derives the `-webgl` filename matching `web-build.sh --dual-gpu --slots-out`, preserving query/hash.
+    const derived = await captureWebglOpts({
+        slotMapUrl: 'https://example.test/app/slots.tsv?v=abc#frag',
+    });
+    assert.equal(derived.slotMapUrl, 'https://example.test/app/slots-webgl.tsv?v=abc#frag');
+    assert.equal('slotMap' in derived, false);
+
+    // Explicit `{ webgpu, webgl }` objects select only the matching variant's map/URL.
+    const explicit = await captureWebglOpts({
+        slotMapUrl: { webgpu: 'slots.tsv', webgl: 'custom-gl-slots.tsv' },
+        slotMap: { webgpu: { 2: 'gpu_fn' }, webgl: { 7: 'gl_fn' } },
+    });
+    assert.equal(explicit.slotMapUrl, 'custom-gl-slots.tsv');
+    assert.deepEqual(explicit.slotMap, { 7: 'gl_fn' });
+
+    // An untagged inline slot map (WebGPU table slots) is not reused on the WebGL binary.
+    const untaggedInline = await captureWebglOpts({
+        slotMap: { 2: 'gpu_only_fn' },
+    });
+    assert.equal('slotMap' in untaggedInline, false);
 });

@@ -435,6 +435,7 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
     let mut max_chunk_bytes: Option<u64> = None;
     let mut previous_layout: Option<PathBuf> = None;
     let mut layout_out: Option<PathBuf> = None;
+    let mut slots_out: Option<PathBuf> = None;
     let mut manifest: Option<PathBuf> = None;
     let mut chunk_tag: Option<String> = None;
     let mut finalize_dir: Option<PathBuf> = None;
@@ -488,6 +489,11 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
                     args, &mut i, "--layout-out", inline,
                 )?));
             }
+            "--slots-out" => {
+                slots_out = Some(PathBuf::from(value_or_next(
+                    args, &mut i, "--slots-out", inline,
+                )?));
+            }
             "--stable-names" => {
                 if inline.is_some() {
                     return Err(CliError::usage("--stable-names does not take a value"));
@@ -536,7 +542,8 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
         || no_default_keep
         || max_chunk_bytes.is_some()
         || previous_layout.is_some()
-        || layout_out.is_some();
+        || layout_out.is_some()
+        || slots_out.is_some();
 
     if let Some(dir) = finalize_dir {
         if input.is_some()
@@ -583,7 +590,7 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
     }
     if profiles.is_empty() && has_profile_opts {
         return Err(CliError::usage(
-            "--keep, --no-default-keep, --max-chunk-bytes, --previous-layout, and --layout-out require --profile <path>",
+            "--keep, --no-default-keep, --max-chunk-bytes, --previous-layout, --layout-out, and --slots-out require --profile <path>",
         ));
     }
 
@@ -607,6 +614,7 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
                     .unwrap_or(crate::split::profile::DEFAULT_MAX_CHUNK_BYTES),
                 previous_layout,
                 layout_out,
+                slots_out,
             },
         }
     } else {

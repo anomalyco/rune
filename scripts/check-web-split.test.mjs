@@ -561,3 +561,49 @@ test('verifyNoSyncLoads fails on unexpected loads and resolves stripped slots fr
         assert.match(res.errors[0], /web_split::settings::cold_init/);
     });
 });
+
+test('verifyNoSyncLoads and CLI --check-sync-loads resolve stripped slots from --slots sidecar (#14101)', () => {
+    withTempDir((dir) => {
+        const slotsFile = join(dir, 'slots.tsv');
+        const syncLoadsFile = join(dir, 'sync-loads.json');
+        writeFileSync(
+            slotsFile,
+            '# rune-split-slots-v1\n5\tcold-0\tweb_split::settings::cold_init\n9\tcold-1\tweb_split::other\n',
+        );
+        const records = [
+            { chunk: 'cold-0', bytes: 128, fetchMs: 1.2, compileMs: 3.4, slot: 5, function: null },
+        ];
+        writeFileSync(syncLoadsFile, JSON.stringify(records));
+
+        const res = verifyNoSyncLoads(records, { slotsFile });
+        assert.equal(res.ok, false);
+        assert.equal(res.records[0].function, 'web_split::settings::cold_init');
+        assert.match(res.errors[0], /web_split::settings::cold_init/);
+
+        const fromObj = verifyNoSyncLoads(records, { slotMap: { 5: 'web_split::inline_fn' } });
+        assert.equal(fromObj.ok, false);
+        assert.equal(fromObj.records[0].function, 'web_split::inline_fn');
+
+        // Stale slot map pointing at a different chunk must not misattribute.
+        const mismatched = verifyNoSyncLoads(
+            [{ chunk: 'cold-9', bytes: 128, fetchMs: 1.0, compileMs: 1.0, slot: 5, function: null }],
+            { slotsFile },
+        );
+        assert.equal(mismatched.ok, false);
+        assert.equal(mismatched.records[0].function, null);
+        assert.match(mismatched.errors[0], /<table slot 5>/);
+
+        // CLI end-to-end: fails with resolved function name and no --names-dir.
+        assert.throws(
+            () => execFileSync(process.execPath, [CLI, '--check-sync-loads', syncLoadsFile, '--slots', slotsFile], {
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'pipe'],
+            }),
+            (err) => {
+                const out = `${err.stdout ?? ''}${err.stderr ?? ''}`;
+                assert.match(out, /web_split::settings::cold_init/);
+                return true;
+            },
+        );
+    });
+});
