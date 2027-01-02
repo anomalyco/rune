@@ -14,8 +14,8 @@ use rune_render_core::draw::replay::SpatialFrameReplay;
 use super::hit::{StallHitHistory, StallPresentedPose};
 use super::snapshot::{CommittedSpatialSnapshot, capture_pending_snapshot};
 use super::{
-    StallFrameRecord, StallGate, StallLeaseCore, TIMEOUT_RETRY, TurnOutcome, WorkerWake,
-    off_thread_redraw_enabled, stall_grace,
+    StallFrameRecord, StallGate, StallHandoff, StallLeaseCore, TIMEOUT_RETRY, TurnOutcome,
+    WorkerWake, advance_due, off_thread_redraw_enabled, stall_grace, stall_sample_time,
 };
 use crate::frame::present_time::metal::Log as PresentLog;
 use crate::frame::present_time::slot::{self as present_slot, PresentedTimeSlot};
@@ -36,6 +36,9 @@ struct ArmedFrame {
     /// Lead between main-thread submit time and its display-link target (`anchor`), keeping
     /// worker samples on the same phase as `FrameClock`.
     lead: Duration,
+    /// Initial wake-up deadline (`submitted + period + stall_grace(period)`) anchoring the
+    /// worker's pacing phase across overrun turns and `TIMEOUT_RETRY` backoffs.
+    first_due: Instant,
 }
 
 /// Per-window lazy helper thread holding an exclusive, revocable [`MetalSurfaceLease`].
@@ -44,7 +47,7 @@ pub(crate) struct StallPresent {
     core: Option<Arc<StallLeaseCore<ArmedFrame>>>,
     thread: Option<JoinHandle<()>>,
     lease_active: bool,
-    last_lead: Duration,
+    last_handoff: Option<StallHandoff>,
     last_revoke_drew: bool,
     revision: u64,
     drain_scratch: Vec<StallFrameRecord>,
@@ -82,6 +85,7 @@ impl StallPresent {
 
     fn shutdown(&mut self) -> super::RevokeOutcome {
         self.lease_active = false;
+        self.last_handoff = None;
         self.hit_history = None;
         let outcome = self
             .core
@@ -100,10 +104,29 @@ impl Drop for StallPresent {
     }
 }
 
+#[derive(Default)]
+struct WorkerScratch {
+    nodes: Vec<SpatialNode>,
+    quads: Vec<Instance>,
+    quad_buf: Option<(rune_gpu::Buffer, usize)>,
+    last_sample_at: Option<Instant>,
+    retry_pending: bool,
+}
+
+impl WorkerScratch {
+    fn reset_epoch(&mut self) {
+        self.nodes.clear();
+        self.quads.clear();
+        self.last_sample_at = None;
+        self.retry_pending = false;
+    }
+}
+
 fn worker_loop(core: Arc<StallLeaseCore<ArmedFrame>>) {
-    let mut nodes: Vec<SpatialNode> = Vec::new();
-    let mut quads: Vec<Instance> = Vec::new();
-    let mut quad_buf: Option<(rune_gpu::Buffer, usize)> = None;
+    // Match the main thread and `present_worker` QoS so `wait_timeout` is not pushed late by
+    // default-QoS timer coalescing or efficiency-core scheduling while covering an active stall.
+    crate::platform::macos::launch::interactive();
+    let mut scratch = WorkerScratch::default();
     let mut last_gpu_ptr = 0usize;
     let mut last_epoch = 0u64;
     loop {
@@ -116,17 +139,16 @@ fn worker_loop(core: Arc<StallLeaseCore<ArmedFrame>>) {
             WorkerWake::Shutdown => break,
         };
         if epoch != last_epoch {
-            nodes.clear();
-            quads.clear();
+            scratch.reset_epoch();
             last_epoch = epoch;
         }
-        let gpu_ptr = Arc::as_ptr(&armed.gpu) as usize;
+        let gpu_ptr = Arc::as_ptr(&armed.gpu).addr();
         if gpu_ptr != last_gpu_ptr {
-            quad_buf = None;
+            scratch.quad_buf = None;
             last_gpu_ptr = gpu_ptr;
         }
         let outcome = rune_objc::autoreleasepool(|| {
-            run_one_frame(&core, epoch, due, &armed, &mut nodes, &mut quads, &mut quad_buf)
+            run_one_frame(&core, epoch, due, &armed, &mut scratch)
         });
         // Drop the worker's `Arc<ArmedFrame>` before finishing the turn so the main thread is
         // guaranteed no lingering `MetalSurfaceLease` clone remains once `revoke()` returns.
@@ -140,9 +162,7 @@ fn run_one_frame(
     epoch: u64,
     due: Instant,
     armed: &ArmedFrame,
-    nodes: &mut Vec<SpatialNode>,
-    quads: &mut Vec<Instance>,
-    quad_buf: &mut Option<(rune_gpu::Buffer, usize)>,
+    scratch: &mut WorkerScratch,
 ) -> TurnOutcome {
     if core.epoch() != epoch || armed.gpu.is_lost() {
         return TurnOutcome::Disarm {
@@ -151,15 +171,24 @@ fn run_one_frame(
         };
     }
     let started = crate::time::now();
-    let sample_at = (started + armed.lead).max(armed.snapshot.anchor);
-    let Some(flat) = armed.snapshot.flatten_with_quads_at(sample_at, nodes, quads) else {
+    let sample_at = stall_sample_time(
+        armed.snapshot.anchor,
+        armed.period,
+        started,
+        armed.lead,
+        scratch.last_sample_at,
+    );
+    let Some(flat) = armed
+        .snapshot
+        .flatten_with_quads_at(sample_at, &mut scratch.nodes, &mut scratch.quads)
+    else {
         return TurnOutcome::Disarm {
             wrote_gpu: false,
             record: None,
         };
     };
     let done = flat.all_settled || flat.at_horizon;
-    if !flat.changed {
+    if !flat.changed && !scratch.retry_pending {
         return if done {
             TurnOutcome::Disarm {
                 wrote_gpu: false,
@@ -167,7 +196,7 @@ fn run_one_frame(
             }
         } else {
             TurnOutcome::Continue {
-                next_due: advance_due(due, armed.period, started),
+                next_due: advance_due(armed.first_due, armed.period, started.max(due)),
                 wrote_gpu: false,
                 record: None,
             }
@@ -177,6 +206,9 @@ fn run_one_frame(
     let frame = match armed.lease.get_current_texture() {
         CurrentSurfaceTexture::Success(tex) | CurrentSurfaceTexture::Suboptimal(tex) => tex,
         CurrentSurfaceTexture::Timeout => {
+            // `flatten_with_quads_at` already replaced `scratch.nodes`/`quads`, so keep retrying
+            // this pose even when the next wake-up snaps to the same refresh-grid instant.
+            scratch.retry_pending = true;
             return TurnOutcome::Continue {
                 next_due: crate::time::now() + TIMEOUT_RETRY,
                 wrote_gpu: false,
@@ -193,6 +225,7 @@ fn run_one_frame(
             };
         }
     };
+    scratch.retry_pending = false;
 
     // Claim the swizzled `nextDrawable` sequence immediately so it never leaks to the next
     // main-thread frame if we abort or discard below.
@@ -228,9 +261,9 @@ fn run_one_frame(
         &armed.gpu.device,
         &armed.gpu.queue,
         &view,
-        nodes,
-        quads,
-        quad_buf,
+        &scratch.nodes,
+        &scratch.quads,
+        &mut scratch.quad_buf,
     );
     drop(view);
     let _ = armed.gpu.queue.submit([cb]);
@@ -248,6 +281,9 @@ fn run_one_frame(
     }).flatten();
     let presented = armed.lease.present_scheduled(frame);
     let present_returned = crate::time::now();
+    if presented {
+        scratch.last_sample_at = Some(sample_at);
+    }
     let record = presented.then_some(StallFrameRecord {
         drawable_seq,
         started,
@@ -264,20 +300,10 @@ fn run_one_frame(
         }
     } else {
         TurnOutcome::Continue {
-            next_due: advance_due(due, armed.period, present_returned),
+            next_due: advance_due(armed.first_due, armed.period, present_returned.max(due)),
             wrote_gpu: true,
             record,
         }
-    }
-}
-
-#[inline]
-fn advance_due(prev_due: Instant, period: Duration, now: Instant) -> Instant {
-    let next = prev_due + period;
-    if next > now {
-        next
-    } else {
-        now + period
     }
 }
 
@@ -377,7 +403,12 @@ impl Host {
         let present_log = l.native.present_log.clone();
         let lease = surface.lease();
         let gpu_arc = Arc::clone(gpu);
-        self.stall_present.last_lead = lead;
+        self.stall_present.last_handoff = Some(StallHandoff {
+            anchor,
+            period,
+            lead,
+            last_sample_at: None,
+        });
         let _ = rune_gpu::set_metal_surface_off_main_lease(surface, true);
         let armed = self.stall_present.arm(
             ArmedFrame {
@@ -389,12 +420,14 @@ impl Host {
                 has_layer_hook,
                 period,
                 lead,
+                first_due,
             },
             first_due,
         );
         if armed {
             self.stall_present.hit_history = hit_history;
         } else {
+            self.stall_present.last_handoff = None;
             let _ = rune_gpu::set_metal_surface_off_main_lease(surface, false);
         }
     }
@@ -405,13 +438,16 @@ impl Host {
         self.stall_present.lease_active
     }
 
-    /// Revokes any active off-thread stall lease and returns the armed frame's display-link
-    /// `lead` when the worker actually wrote at least one stall frame.
-    pub(crate) fn revoke_stall_present_for_draw(&mut self) -> Option<Duration> {
-        let lead = self.stall_present.last_lead;
+    /// Revokes any active off-thread stall lease and returns the armed frame's refresh-grid
+    /// [`StallHandoff`] when the worker actually wrote at least one stall frame.
+    pub(crate) fn revoke_stall_present_for_draw(&mut self) -> Option<StallHandoff> {
         self.stall_present.last_revoke_drew = false;
         self.revoke_stall_present();
-        self.stall_present.last_revoke_drew.then_some(lead)
+        if self.stall_present.last_revoke_drew {
+            self.stall_present.last_handoff.take()
+        } else {
+            None
+        }
     }
 
     /// Revokes any active off-thread stall lease, waits for an in-flight worker frame to finish
@@ -513,6 +549,13 @@ impl Host {
 
     fn apply_stall_present_records(&mut self, records: &[StallFrameRecord]) {
         for rec in records {
+            if let Some(handoff) = self.stall_present.last_handoff.as_mut() {
+                handoff.last_sample_at = Some(
+                    handoff
+                        .last_sample_at
+                        .map_or(rec.sample_at, |prev| prev.max(rec.sample_at)),
+                );
+            }
             if let Some(drawable_seq) = rec.drawable_seq {
                 let frame_seq = self.frame_reports.drawn_buffered(
                     rec.started,

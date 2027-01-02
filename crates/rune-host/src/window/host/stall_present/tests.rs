@@ -10,8 +10,9 @@ use rune_present::spatial_motion::SpatialMotionPath;
 
 use super::snapshot::{CommittedSpatialRow, CommittedSpatialSnapshot};
 use super::{
-    MAX_STALL_RECORDS, StallFrameRecord, StallGate, StallLeaseCore, TurnOutcome, WorkerWake,
-    parse_enabled_env, stall_grace,
+    MAX_STALL_RECORDS, StallFrameRecord, StallGate, StallLeaseCore, TIMEOUT_RETRY, TurnOutcome,
+    WorkerWake, advance_due, floor_to_refresh_grid, parse_enabled_env, round_to_refresh_grid,
+    stall_grace, stall_sample_time,
 };
 
 fn eligible_gate() -> StallGate {
@@ -751,4 +752,180 @@ fn macos_input_time_prefers_window_event_timestamp() {
         age >= Duration::from_millis(80) && age <= Duration::from_secs(2),
         "expected ~120 ms event age from WindowEvent::time, got {age:?}",
     );
+}
+
+#[test]
+fn stall_sample_time_snaps_late_wakeups_to_refresh_grid() {
+    let base = crate::time::now();
+    // 60 Hz: on-time, +4.3 ms, and +10 ms late wake-ups all land on the same refresh slot.
+    let p60 = Duration::from_nanos(16_666_666);
+    let submitted = base + Duration::from_millis(2);
+    let anchor = base + p60;
+    let lead = anchor - submitted;
+    let first_due = submitted + p60 + stall_grace(p60);
+
+    let on_time = stall_sample_time(anchor, p60, first_due, lead, None);
+    let median_late =
+        stall_sample_time(anchor, p60, first_due + Duration::from_micros(4_300), lead, None);
+    let ten_ms_late =
+        stall_sample_time(anchor, p60, first_due + Duration::from_millis(10), lead, None);
+    assert_eq!(on_time, anchor + p60);
+    assert_eq!(median_late, anchor + p60);
+    assert_eq!(ten_ms_late, anchor + p60);
+
+    // Next on-time wake-up advances by exactly one refresh period (no 1.5x / 0.5x bounce).
+    let second = stall_sample_time(anchor, p60, first_due + p60, lead, Some(ten_ms_late));
+    assert_eq!(second, anchor + 2 * p60);
+
+    // A wake-up that slips past the next refresh boundary skips ahead by whole refreshes.
+    let skipped_one =
+        stall_sample_time(anchor, p60, first_due + Duration::from_millis(14), lead, None);
+    let skipped_three = stall_sample_time(
+        anchor,
+        p60,
+        first_due + 3 * p60 + Duration::from_millis(5),
+        lead,
+        Some(skipped_one),
+    );
+    assert_eq!(skipped_one, anchor + 2 * p60);
+    assert_eq!(skipped_three, anchor + 4 * p60);
+
+    // 120 Hz: sub-refresh jitter snaps cleanly; a 10 ms delay skips ahead to the next slot.
+    let p120 = Duration::from_nanos(8_333_333);
+    let sub120 = base + Duration::from_millis(1);
+    let anchor120 = base + p120;
+    let lead120 = anchor120 - sub120;
+    let due120 = sub120 + p120 + stall_grace(p120);
+    assert_eq!(stall_sample_time(anchor120, p120, due120, lead120, None), anchor120 + p120);
+    assert_eq!(
+        stall_sample_time(anchor120, p120, due120 + Duration::from_micros(3_500), lead120, None),
+        anchor120 + p120,
+    );
+    assert_eq!(
+        stall_sample_time(anchor120, p120, due120 + Duration::from_millis(10), lead120, None),
+        anchor120 + 2 * p120,
+    );
+}
+
+#[test]
+fn stall_sample_time_and_grid_rounding_handle_monotonicity_and_fallbacks() {
+    let base = crate::time::now();
+    let anchor = base + Duration::from_millis(20);
+    let period = Duration::from_millis(16);
+
+    // Early wake-up clamps to `anchor`.
+    assert_eq!(
+        stall_sample_time(anchor, period, base, Duration::from_millis(5), None),
+        anchor,
+    );
+    // Never moves backward relative to `prev_sample`.
+    let prev = anchor + 3 * period;
+    assert_eq!(
+        stall_sample_time(anchor, period, anchor + period, Duration::ZERO, Some(prev)),
+        prev,
+    );
+    // Zero period falls back to raw `(started + lead).max(anchor)` and still honors `prev_sample`.
+    assert_eq!(
+        stall_sample_time(anchor, Duration::ZERO, anchor + Duration::from_millis(7), Duration::from_millis(3), None),
+        anchor + Duration::from_millis(10),
+    );
+    assert_eq!(
+        stall_sample_time(anchor, Duration::ZERO, anchor + Duration::from_millis(7), Duration::ZERO, Some(prev)),
+        prev,
+    );
+
+    // `floor_to_refresh_grid` and `round_to_refresh_grid` boundaries, including odd-ns ties.
+    assert_eq!(floor_to_refresh_grid(anchor, period, base), anchor);
+    assert_eq!(round_to_refresh_grid(anchor, period, base), anchor);
+    assert_eq!(
+        round_to_refresh_grid(anchor, Duration::ZERO, anchor + Duration::from_millis(9)),
+        anchor + Duration::from_millis(9),
+    );
+    assert_eq!(round_to_refresh_grid(anchor, period, anchor + Duration::from_millis(7)), anchor);
+    assert_eq!(
+        round_to_refresh_grid(anchor, period, anchor + Duration::from_millis(8)),
+        anchor + period,
+    );
+    let odd = Duration::from_nanos(11);
+    assert_eq!(round_to_refresh_grid(anchor, odd, anchor + Duration::from_nanos(5)), anchor);
+    assert_eq!(round_to_refresh_grid(anchor, odd, anchor + Duration::from_nanos(6)), anchor + odd);
+}
+
+#[test]
+fn advance_due_preserves_refresh_phase_across_overruns_and_retries() {
+    let first_due = crate::time::now() + Duration::from_millis(20);
+    let period = Duration::from_nanos(16_666_666);
+
+    assert_eq!(advance_due(first_due, period, first_due), first_due + period);
+    assert_eq!(
+        advance_due(first_due, period, first_due + TIMEOUT_RETRY),
+        first_due + period,
+    );
+    assert_eq!(
+        advance_due(first_due, period, first_due + period),
+        first_due + 2 * period,
+    );
+    assert_eq!(
+        advance_due(first_due, period, first_due + 2 * period + Duration::from_millis(10)),
+        first_due + 3 * period,
+    );
+    let now = first_due + Duration::from_millis(5);
+    assert_eq!(advance_due(first_due, Duration::ZERO, now), now);
+}
+
+#[test]
+fn snapshot_produces_identical_pose_for_jittered_wakeups_in_same_refresh() {
+    let mut store = AnimationStore::new();
+    let id = NodeId(7);
+    store.set(id, prop::OFFSET, Vec2::new(0.0, 0.0));
+    store.animate(id, prop::OFFSET, Vec2::new(300.0, 0.0), Spring::new(0.4, 0.0));
+    store.tick_at(0.05);
+
+    let base = crate::time::now();
+    let period = Duration::from_nanos(16_666_666);
+    let submitted = base + Duration::from_millis(2);
+    let anchor = base + period;
+    let lead = anchor - submitted;
+    let first_due = submitted + period + stall_grace(period);
+
+    let snap = CommittedSpatialSnapshot {
+        revision: 1,
+        scale: 2.0,
+        viewport_px: [0.0, 0.0, 800.0, 400.0],
+        store_now: 0.05,
+        time_scale: 1.0,
+        anchor,
+        rows: vec![
+            CommittedSpatialRow::IDENTITY,
+            CommittedSpatialRow {
+                parent: 0,
+                is_rigid: true,
+                snap_int: [false, false],
+                local_clip_px: [0.0, 0.0, 800.0, 400.0],
+                own_bounds_px: [0.0, 0.0, 100.0, 40.0],
+                populated_local_rect: [-100.0, 0.0, 800.0, 400.0],
+                motion: Some(SpatialMotionPath {
+                    base_position: [0.0, 0.0],
+                    base_opacity: 1.0,
+                    base_scale: 1.0,
+                    position: store.snapshot_moving_vec2(id, prop::OFFSET),
+                    opacity: None,
+                    scale: None,
+                }),
+                ..CommittedSpatialRow::IDENTITY
+            },
+        ],
+        quads: Vec::new(),
+    };
+
+    let t_on_time = stall_sample_time(anchor, period, first_due, lead, None);
+    let t_late =
+        stall_sample_time(anchor, period, first_due + Duration::from_millis(10), lead, None);
+    let mut out = Vec::new();
+    let first = snap.flatten_at(t_on_time, &mut out).expect("first flatten");
+    assert!(first.changed);
+    let saved = out.clone();
+    let again = snap.flatten_at(t_late, &mut out).expect("jittered flatten");
+    assert!(!again.changed);
+    assert_eq!(out, saved);
 }

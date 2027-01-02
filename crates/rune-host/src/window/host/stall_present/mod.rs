@@ -79,6 +79,102 @@ pub(crate) fn stall_grace(period: Duration) -> Duration {
     (period / 4).clamp(Duration::from_millis(2), Duration::from_millis(4))
 }
 
+/// Timing state from a revoked `stall_present` lease whose worker drew at least one frame, used
+/// to align the main thread's first frame back onto the same refresh grid without stepping behind
+/// the last pose shown on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StallHandoff {
+    /// Display-link target (`FrameClock::last()`) of the committed frame that armed the lease.
+    pub anchor: Instant,
+    /// Display refresh period defining the worker's `anchor + n * period` sample grid.
+    pub period: Duration,
+    /// Lead between the armed frame's submit time and `anchor`.
+    pub lead: Duration,
+    /// Latest `sample_at` actually presented by the worker during the revoked epoch, if any.
+    pub last_sample_at: Option<Instant>,
+}
+
+/// Floors `at` onto the refresh grid `anchor + n * period` (`n >= 0`).
+///
+/// Returns `anchor` when `at <= anchor`, and falls back to `at` when `period` is zero.
+#[inline]
+pub(crate) fn floor_to_refresh_grid(anchor: Instant, period: Duration, at: Instant) -> Instant {
+    if at <= anchor {
+        return anchor;
+    }
+    let period_ns = period.as_nanos();
+    if period_ns == 0 {
+        return at;
+    }
+    let rem_ns = at.saturating_duration_since(anchor).as_nanos() % period_ns;
+    // `rem_ns < period_ns`, so the quotient fits in `u64` (bounded by `period.as_secs()`) and
+    // subtracting `rem` from `at` stays `>= anchor` with exact integer precision.
+    let rem = Duration::new(
+        (rem_ns / 1_000_000_000) as u64,
+        (rem_ns % 1_000_000_000) as u32,
+    );
+    at.checked_sub(rem).unwrap_or(anchor)
+}
+
+/// Rounds `at` to the nearest point on the refresh grid `anchor + n * period` (`n >= 0`),
+/// breaking exact half-period ties upward.
+///
+/// Returns `anchor` when `at <= anchor`, and falls back to `at` when `period` is zero.
+#[inline]
+pub(crate) fn round_to_refresh_grid(anchor: Instant, period: Duration, at: Instant) -> Instant {
+    if at <= anchor {
+        return anchor;
+    }
+    let period_ns = period.as_nanos();
+    if period_ns == 0 {
+        return at;
+    }
+    let floored = floor_to_refresh_grid(anchor, period, at);
+    let rem_ns = at.saturating_duration_since(floored).as_nanos();
+    if rem_ns >= period_ns.div_ceil(2) {
+        floored.checked_add(period).unwrap_or(floored)
+    } else {
+        floored
+    }
+}
+
+/// Computes the analytic motion sample instant for one off-thread stall frame.
+///
+/// Snaps `started + lead` down to the display refresh grid `anchor + n * period` so wake-up
+/// jitter inside a refresh does not produce uneven motion steps, while a wake-up that is a whole
+/// refresh (or more) late still skips ahead to the current refresh slot. Clamps against
+/// `prev_sample` so sample times within an epoch never move backward.
+#[inline]
+pub(crate) fn stall_sample_time(
+    anchor: Instant,
+    period: Duration,
+    started: Instant,
+    lead: Duration,
+    prev_sample: Option<Instant>,
+) -> Instant {
+    let raw = started.checked_add(lead).unwrap_or(started);
+    let snapped = floor_to_refresh_grid(anchor, period, raw);
+    match prev_sample {
+        Some(prev) => snapped.max(prev),
+        None => snapped,
+    }
+}
+
+/// Returns the next wake-up instant `first_due + k * period` (`k >= 1`) strictly after `now`,
+/// preserving the refresh phase across overrun turns and `TIMEOUT_RETRY` backoffs.
+#[inline]
+pub(crate) fn advance_due(first_due: Instant, period: Duration, now: Instant) -> Instant {
+    if period.is_zero() {
+        return now;
+    }
+    let next = first_due.checked_add(period).unwrap_or(now);
+    if next > now {
+        return next;
+    }
+    let floored = floor_to_refresh_grid(first_due, period, now);
+    floored.checked_add(period).unwrap_or(now)
+}
+
 /// Eligibility inputs required before arming an off-thread spatial-node redraw lease.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
@@ -443,7 +539,7 @@ impl super::Host {
 
     #[inline(always)]
     #[allow(dead_code)]
-    pub(crate) fn revoke_stall_present_for_draw(&mut self) -> Option<Duration> { None }
+    pub(crate) fn revoke_stall_present_for_draw(&mut self) -> Option<StallHandoff> { None }
 
     #[inline(always)]
     pub(crate) fn revoke_stall_present(&mut self) {}
