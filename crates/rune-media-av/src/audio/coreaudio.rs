@@ -518,12 +518,47 @@ mod audiotoolbox_ffi {
         in_buffer: *mut AudioQueueBuffer,
     );
 
+    /// C-ABI mirror of CoreAudio's `SMPTETime` (`CoreAudioBaseTypes.h`, 24 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct SmpteTime {
+        pub(crate) subframes: i16,
+        pub(crate) subframe_divisor: i16,
+        pub(crate) counter: u32,
+        pub(crate) smpte_type: u32,
+        pub(crate) flags: u32,
+        pub(crate) hours: i16,
+        pub(crate) minutes: i16,
+        pub(crate) seconds: i16,
+        pub(crate) frames: i16,
+    }
+
+    /// C-ABI mirror of CoreAudio's `AudioTimeStamp` (`CoreAudioBaseTypes.h`, 64 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct AudioTimeStamp {
+        pub(crate) sample_time: f64,
+        pub(crate) host_time: u64,
+        pub(crate) rate_scalar: f64,
+        pub(crate) word_clock_time: u64,
+        pub(crate) smpte_time: SmpteTime,
+        pub(crate) flags: u32,
+        pub(crate) reserved: u32,
+    }
+
+    const _: () = {
+        assert!(size_of::<SmpteTime>() == 24);
+        assert!(size_of::<AudioTimeStamp>() == 64);
+        assert!(core::mem::offset_of!(AudioTimeStamp, host_time) == 8);
+        assert!(core::mem::offset_of!(AudioTimeStamp, flags) == 56);
+    };
+
     #[cfg(target_os = "macos")]
     pub(crate) type AudioQueueInputCallback = unsafe extern "C" fn(
         in_user_data: *mut c_void,
         in_aq: *mut c_void,
         in_buffer: *mut AudioQueueBuffer,
-        in_start_time: *const c_void,
+        in_start_time: *const AudioTimeStamp,
         in_num_packets: u32,
         in_packet_descs: *const c_void,
     );
@@ -576,6 +611,53 @@ mod audiotoolbox_ffi {
         pub(crate) fn AudioQueueStop(in_aq: *mut c_void, in_immediate: u8) -> i32;
         pub(crate) fn AudioQueueReset(in_aq: *mut c_void) -> i32;
         pub(crate) fn AudioQueueDispose(in_aq: *mut c_void, in_immediate: u8) -> i32;
+        pub(crate) fn AudioQueueGetCurrentTime(
+            in_aq: *mut c_void,
+            in_timeline: *mut c_void,
+            out_time_stamp: *mut AudioTimeStamp,
+            out_timeline_discontinuity: *mut u8,
+        ) -> i32;
+    }
+
+    const K_AUDIO_HARDWARE_BAD_DEVICE_ERROR: i32 = i32::from_be_bytes(*b"!dev");
+    const K_AUDIO_HARDWARE_BAD_OBJECT_ERROR: i32 = i32::from_be_bytes(*b"!obj");
+    const K_AUDIO_QUEUE_ERR_INVALID_DEVICE: i32 = -66680;
+    const K_AUDIO_QUEUE_ERR_QUEUE_INVALIDATED: i32 = -66671;
+    #[cfg(target_os = "ios")]
+    const K_AUDIO_QUEUE_ERR_CANNOT_START: i32 = -66681;
+    #[cfg(target_os = "ios")]
+    const K_AUDIO_QUEUE_ERR_CANNOT_START_YET: i32 = -66665;
+    #[cfg(target_os = "ios")]
+    const K_AV_AUDIO_SESSION_ERR_CANNOT_START_PLAYING: i32 = i32::from_be_bytes(*b"!pla");
+    #[cfg(target_os = "ios")]
+    const K_AV_AUDIO_SESSION_ERR_MEDIA_SERVICES_FAILED: i32 = i32::from_be_bytes(*b"msrv");
+
+    fn is_rebind_osstatus(status: i32) -> bool {
+        #[cfg(target_os = "ios")]
+        if matches!(
+            status,
+            K_AUDIO_QUEUE_ERR_CANNOT_START
+                | K_AUDIO_QUEUE_ERR_CANNOT_START_YET
+                | K_AV_AUDIO_SESSION_ERR_CANNOT_START_PLAYING
+                | K_AV_AUDIO_SESSION_ERR_MEDIA_SERVICES_FAILED
+        ) {
+            return true;
+        }
+        matches!(
+            status,
+            K_AUDIO_HARDWARE_BAD_DEVICE_ERROR
+                | K_AUDIO_HARDWARE_BAD_OBJECT_ERROR
+                | K_AUDIO_QUEUE_ERR_INVALID_DEVICE
+                | K_AUDIO_QUEUE_ERR_QUEUE_INVALIDATED
+        )
+    }
+
+    pub(crate) fn classify_osstatus(status: i32, op: &str) -> crate::audio::SinkError {
+        if is_rebind_osstatus(status) {
+            crate::audio::SinkError::Rebind(format!("{op} invalidated device (OSStatus {status})"))
+        } else {
+            crate::audio::SinkError::Lost(format!("{op} failed (OSStatus {status})"))
+        }
     }
 }
 

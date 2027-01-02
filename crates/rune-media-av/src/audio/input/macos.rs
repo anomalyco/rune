@@ -7,20 +7,25 @@ use super::super::coreaudio::{
     AudioObjectAddPropertyListener, AudioObjectPropertyAddress, AudioObjectRemovePropertyListener,
     AudioQueueAllocateBuffer, AudioQueueBuffer, AudioQueueDispose, AudioQueueEnqueueBuffer,
     AudioQueueNewInput, AudioQueueStart, AudioQueueStop, AudioStreamBasicDescription,
-    K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID,
+    AudioTimeStamp, K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID,
     K_AUDIO_FORMAT_FLAG_IS_FLOAT, K_AUDIO_FORMAT_FLAG_IS_PACKED,
     K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE, K_AUDIO_OBJECT_PROPERTY_NAME,
     K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT, K_AUDIO_OBJECT_SYSTEM_OBJECT, NUM_AUDIO_QUEUE_BUFFERS,
     default_device_id, enumerate_audio_device_ids, find_device_id_by_uid, is_device_alive,
-    read_cfstring_property, read_nominal_sample_rate, read_stream_channels,
-    set_queue_current_device,
+    read_cfstring_property, read_input_hardware_latency, read_nominal_sample_rate,
+    read_stream_channels, set_queue_current_device,
+};
+use super::super::timestamp::{
+    CaptureTiming, coreaudio_capture_time, coreaudio_sample_time_discontinuity, mach_timebase,
+    sample_mach_anchor,
 };
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 thread_local! {
     static IN_AUDIO_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -58,6 +63,10 @@ struct CallbackContext {
     shared: Arc<SharedInput>,
     stopping: AtomicBool,
     scratch: Mutex<Vec<f32>>,
+    timebase: Option<(u32, u32)>,
+    hardware_latency: Option<Duration>,
+    expected_sample_time: AtomicU64,
+    dropped_in_cb: AtomicBool,
 }
 
 struct CallbackFlagGuard(bool);
@@ -361,11 +370,48 @@ fn dispose_queue(queue: SendQueue, ctx: SendCtx, listeners: Option<InputDeviceLi
     }
 }
 
+fn read_capture_timing(
+    ctx: &CallbackContext,
+    in_start_time: *const AudioTimeStamp,
+    frames: usize,
+) -> CaptureTiming {
+    let mut discontinuity = ctx.dropped_in_cb.swap(false, Ordering::AcqRel);
+    let mut capture_time = None;
+    if !in_start_time.is_null() && in_start_time.is_aligned() {
+        // SAFETY: AudioToolbox guarantees `in_start_time` is valid for the duration of the
+        // callback; raw field projections avoid reading unused SMPTE or reserved bytes.
+        let (flags, host_time, sample_time) = unsafe {
+            (
+                (&raw const (*in_start_time).flags).read(),
+                (&raw const (*in_start_time).host_time).read(),
+                (&raw const (*in_start_time).sample_time).read(),
+            )
+        };
+        if let Some(timebase) = ctx.timebase {
+            let (now_ticks, now) = sample_mach_anchor();
+            capture_time = coreaudio_capture_time(
+                flags,
+                host_time,
+                now_ticks,
+                now,
+                timebase,
+                ctx.hardware_latency,
+            );
+        }
+        let expected = f64::from_bits(ctx.expected_sample_time.load(Ordering::Relaxed));
+        let (gap, next_expected) =
+            coreaudio_sample_time_discontinuity(flags, sample_time, frames, expected);
+        ctx.expected_sample_time.store(next_expected.to_bits(), Ordering::Relaxed);
+        discontinuity |= gap;
+    }
+    CaptureTiming { capture_time, hardware_latency: ctx.hardware_latency, discontinuity }
+}
+
 unsafe extern "C" fn input_callback(
     in_user_data: *mut c_void,
     in_aq: *mut c_void,
     in_buffer: *mut AudioQueueBuffer,
-    _in_start_time: *const c_void,
+    in_start_time: *const AudioTimeStamp,
     _in_num_packets: u32,
     _in_packet_descs: *const c_void,
 ) {
@@ -380,14 +426,19 @@ unsafe extern "C" fn input_callback(
             // SAFETY: AudioToolbox owns `in_buffer` for the duration of this callback.
             let buf = unsafe { &*in_buffer };
             let byte_len = buf.audio_data_byte_size as usize;
-            if !buf.audio_data.is_null()
-                && byte_len >= 4
-                && let Ok(mut scratch) = ctx.scratch.try_lock()
-            {
-                // SAFETY: `audio_data` is valid for `audio_data_byte_size` bytes.
-                let bytes = unsafe { std::slice::from_raw_parts(buf.audio_data.cast::<u8>(), byte_len) };
-                decode_f32_le_into(bytes, &mut scratch);
-                ctx.shared.push_captured(&scratch);
+            if !buf.audio_data.is_null() && byte_len >= 4 {
+                if let Ok(mut scratch) = ctx.scratch.try_lock() {
+                    // SAFETY: `audio_data` is valid for `audio_data_byte_size` bytes.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(buf.audio_data.cast::<u8>(), byte_len)
+                    };
+                    decode_f32_le_into(bytes, &mut scratch);
+                    let frames = scratch.len() / usize::from(ctx.shared.channels).max(1);
+                    let timing = read_capture_timing(ctx, in_start_time, frames);
+                    ctx.shared.push_captured_with_timing(&scratch, timing);
+                } else {
+                    ctx.dropped_in_cb.store(true, Ordering::Release);
+                }
             }
             if !ctx.stopping.load(Ordering::Acquire) && !ctx.shared.is_stopped() {
                 // SAFETY: Re-enqueues the buffer into the active input queue.
@@ -452,6 +503,10 @@ pub(super) fn open_stream(
         shared: Arc::clone(shared),
         stopping: AtomicBool::new(false),
         scratch: Mutex::new(Vec::with_capacity(scratch_cap)),
+        timebase: mach_timebase(),
+        hardware_latency: read_input_hardware_latency(target_device_id),
+        expected_sample_time: AtomicU64::new(f64::NAN.to_bits()),
+        dropped_in_cb: AtomicBool::new(false),
     }));
     let mut queue: *mut c_void = std::ptr::null_mut();
     // SAFETY: Passes valid ASBD, C callback, and heap-allocated `CallbackContext`.

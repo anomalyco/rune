@@ -3,6 +3,8 @@
 
 use super::SampleFormat;
 use super::machine::frames_to_duration;
+use super::timestamp::OutputTiming;
+use rune_core::time::Instant;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +33,8 @@ pub struct AudioRenderInfo {
     pub(crate) latency_frames: u64,
     pub(crate) last_accepted_frames: usize,
     pub(crate) discontinuity: bool,
+    pub(crate) presentation_time: Option<Instant>,
+    pub(crate) hardware_latency: Option<Duration>,
 }
 
 impl AudioRenderInfo {
@@ -81,6 +85,47 @@ impl AudioRenderInfo {
     pub fn discontinuity(&self) -> bool {
         self.discontinuity
     }
+
+    /// Estimated monotonic instant when the first frame of this render quantum will be heard at
+    /// the device output, on the same clock as
+    /// [`AudioInputInfo::capture_time`](super::AudioInputInfo::capture_time).
+    ///
+    /// When [`hardware_latency`](Self::hardware_latency) is `Some(lat)`, `lat` has already been
+    /// added to the projected stream presentation time. When device latency is unknown, the
+    /// uncompensated stream presentation time is returned.
+    ///
+    /// # Backend timestamp availability
+    ///
+    /// - **macOS / iOS (CoreAudio / AudioQueue):** projected from `AudioQueueGetCurrentTime`
+    ///   (`mSampleTime` and `mHostTime` on `mach_absolute_time`) once the queue has started, plus
+    ///   `hardware_latency()` (macOS HAL `kAudioDevicePropertyLatency` +
+    ///   `kAudioStreamPropertyLatency`, or iOS `AVAudioSession.outputLatency`). Returns `None`
+    ///   before the queue starts or while interrupted.
+    /// - **Windows (WASAPI):** projected from `IAudioClock::GetPosition` (`pu64Position` and
+    ///   `pu64QPCPosition` in 100 ns QPC units) once started. Because `IAudioClock` reports the
+    ///   endpoint position and WASAPI exposes no separate DAC latency, `hardware_latency()` is
+    ///   `None`.
+    /// - **Linux (PulseAudio simple API / ALSA), silent/headless, and unsupported targets:**
+    ///   returns `None` (no hardware presentation timestamp is available).
+    pub fn presentation_time(&self) -> Option<Instant> {
+        self.presentation_time
+    }
+
+    /// Downstream device and stream output latency included in
+    /// [`presentation_time`](Self::presentation_time), or `None` when the backend or device
+    /// reported none.
+    ///
+    /// Callers can recover the uncompensated stream presentation time with
+    /// `info.presentation_time().and_then(|t| t.checked_sub(lat))`.
+    pub fn hardware_latency(&self) -> Option<Duration> {
+        self.hardware_latency
+    }
+
+    pub(crate) fn with_timing(mut self, timing: OutputTiming) -> Self {
+        self.presentation_time = timing.presentation_time;
+        self.hardware_latency = timing.hardware_latency;
+        self
+    }
 }
 
 /// Real-time render callback invoked on the audio output worker to synthesize one interleaved
@@ -118,6 +163,8 @@ impl RenderState {
             latency_frames,
             last_accepted_frames: self.last_accepted_frames,
             discontinuity: self.discontinuity,
+            presentation_time: None,
+            hardware_latency: None,
         }
     }
 

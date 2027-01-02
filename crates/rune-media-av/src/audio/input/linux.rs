@@ -298,6 +298,7 @@ impl LinuxCapture {
             Self::Alsa { api, handle, channels, sample_rate } => {
                 let frames = (*sample_rate as usize / 60).clamp(128, 1_024);
                 let mut buf = vec![0.0f32; frames * usize::from(*channels)];
+                let mut discontinuity = false;
                 while !shared.is_stopped() {
                     // SAFETY: Reads up to `frames` interleaved `f32` frames into `buf`.
                     let rc = unsafe { (api.readi)(*handle, buf.as_mut_ptr().cast::<c_void>(), frames as c_ulong) };
@@ -310,10 +311,15 @@ impl LinuxCapture {
                             }
                             break;
                         }
+                        discontinuity = true;
                         continue;
                     }
                     let count = (rc as usize) * usize::from(*channels);
-                    shared.push_captured(&buf[..count.min(buf.len())]);
+                    let timing = crate::audio::timestamp::CaptureTiming {
+                        discontinuity: std::mem::take(&mut discontinuity),
+                        ..Default::default()
+                    };
+                    shared.push_captured_with_timing(&buf[..count.min(buf.len())], timing);
                 }
             }
         }

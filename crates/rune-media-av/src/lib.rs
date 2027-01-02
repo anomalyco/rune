@@ -41,6 +41,8 @@ pub use audio::AudioInputConfig;
 pub use audio::AudioInputDevice;
 pub use audio::AudioInputError;
 pub use audio::AudioInputFeeder;
+pub use audio::AudioInputInfo;
+pub use audio::AudioInputInfoCallback;
 pub use audio::AudioInputState;
 pub use audio::AudioInputStream;
 pub use audio::AudioLoopBounds;

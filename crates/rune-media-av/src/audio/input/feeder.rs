@@ -1,4 +1,7 @@
+use crate::audio::timestamp::CaptureTiming;
+use rune_core::time::Instant;
 use std::sync::Weak;
+use std::time::Duration;
 
 use super::SharedInput;
 
@@ -17,6 +20,33 @@ impl AudioInputFeeder {
             return 0;
         };
         shared.push_captured(samples)
+    }
+
+    /// Pushes interleaved `f32` PCM samples with an explicit monotonic `capture_time` for the
+    /// first frame (delivered to [`AudioInputInfo::capture_time`](super::AudioInputInfo::capture_time)).
+    /// Returns the number of aligned samples accepted (0 if the stream was stopped or dropped).
+    pub fn push_samples_at(&self, samples: &[f32], capture_time: Option<Instant>) -> usize {
+        self.push_samples_with_timing(samples, capture_time, None, false)
+    }
+
+    /// Pushes interleaved `f32` PCM samples with explicit timing metadata delivered verbatim to
+    /// [`AudioInputInfo`](super::AudioInputInfo) (`capture_time` is not shifted by
+    /// `hardware_latency`). Returns the number of aligned samples accepted (0 if the stream was
+    /// stopped or dropped).
+    pub fn push_samples_with_timing(
+        &self,
+        samples: &[f32],
+        capture_time: Option<Instant>,
+        hardware_latency: Option<Duration>,
+        discontinuity: bool,
+    ) -> usize {
+        let Some(shared) = self.shared.upgrade() else {
+            return 0;
+        };
+        shared.push_captured_with_timing(
+            samples,
+            CaptureTiming { capture_time, hardware_latency, discontinuity },
+        )
     }
 
     /// Generates and pushes `frames` of a deterministic sine wave across all channels.

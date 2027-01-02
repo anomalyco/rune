@@ -14,6 +14,7 @@ mod config;
 mod devices;
 mod error;
 mod feeder;
+mod info;
 #[cfg(target_os = "linux")]
 pub(super) mod linux;
 #[cfg(any(target_os = "linux", test))]
@@ -50,6 +51,7 @@ use web as platform;
 #[cfg(all(target_os = "windows", feature = "windows-media"))]
 use windows as platform;
 
+use crate::audio::timestamp::CaptureTiming;
 use crate::audio::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE};
 
 use crate::lock::lock;
@@ -61,6 +63,7 @@ pub(super) use devices::{clean_device_string, normalize_input_devices};
 pub use devices::{AudioInputDevice, list_audio_input_devices, list_audio_input_devices_async};
 pub use error::{AudioInputError, AudioInputState};
 pub use feeder::AudioInputFeeder;
+pub use info::{AudioInputInfo, AudioInputInfoCallback};
 use ring::{SampleRing, chunk_rms_peak};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -76,6 +79,11 @@ pub(crate) const DEFAULT_INPUT_CHANNELS: u16 = 1;
 /// [`AudioInputStream`].
 pub type AudioInputCallback = Arc<dyn Fn(&[f32]) + Send + Sync>;
 
+struct InputCallbacks {
+    plain: Option<AudioInputCallback>,
+    info: Option<AudioInputInfoCallback>,
+}
+
 pub(crate) struct SharedInput {
     pub(crate) sample_rate: u32,
     pub(crate) channels: u16,
@@ -87,9 +95,11 @@ pub(crate) struct SharedInput {
     peak_bits: AtomicU32,
     level_bits: AtomicU64,
     dropped: AtomicU64,
+    frame_index: AtomicU64,
+    pending_discontinuity: AtomicBool,
     stopped: AtomicBool,
     state: Mutex<AudioInputState>,
-    callback: Mutex<Option<AudioInputCallback>>,
+    callbacks: Mutex<InputCallbacks>,
     waker: WakerSlot,
     wake_gen: AtomicU64,
     backend: Mutex<Option<platform::PlatformHandle>>,
@@ -114,9 +124,14 @@ impl SharedInput {
             peak_bits: AtomicU32::new(0.0f32.to_bits()),
             level_bits: AtomicU64::new(pack_level(Level::SILENT)),
             dropped: AtomicU64::new(0),
+            frame_index: AtomicU64::new(0),
+            pending_discontinuity: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             state: Mutex::new(AudioInputState::Running),
-            callback: Mutex::new(config.callback),
+            callbacks: Mutex::new(InputCallbacks {
+                plain: config.callback,
+                info: config.info_callback,
+            }),
             waker,
             wake_gen: AtomicU64::new(0),
             backend: Mutex::new(None),
@@ -147,6 +162,7 @@ impl SharedInput {
         if samples == 0 {
             return;
         }
+        self.pending_discontinuity.store(true, Ordering::Release);
         let total = lock(&self.ring).record_dropped(samples);
         self.dropped.store(total, Ordering::Release);
     }
@@ -157,15 +173,29 @@ impl SharedInput {
     ///
     /// Returns the number of aligned samples accepted (0 if the stream is already stopped).
     pub(crate) fn push_captured(&self, samples: &[f32]) -> usize {
+        self.push_captured_with_timing(samples, CaptureTiming::default())
+    }
+
+    /// Same as [`push_captured`](Self::push_captured), attaching per-chunk [`CaptureTiming`] for
+    /// any installed [`AudioInputInfoCallback`].
+    pub(crate) fn push_captured_with_timing(
+        &self,
+        samples: &[f32],
+        timing: CaptureTiming,
+    ) -> usize {
         if self.is_stopped() {
             return 0;
         }
         let channels = usize::from(self.channels);
         let aligned_len = samples.len() - (samples.len() % channels);
         if aligned_len == 0 {
+            if timing.discontinuity {
+                self.pending_discontinuity.store(true, Ordering::Release);
+            }
             return 0;
         }
         let aligned = &samples[..aligned_len];
+        let frames = (aligned_len / channels) as u64;
 
         let (rms, peak) = chunk_rms_peak(aligned);
         self.rms_bits.store(rms.to_bits(), Ordering::Release);
@@ -179,19 +209,38 @@ impl SharedInput {
         };
         self.level_bits.store(pack_level(level), Ordering::Release);
 
-        let total_dropped = {
+        let (total_dropped, frame_index) = {
             let mut ring = lock(&self.ring);
             if self.is_stopped() {
                 return 0;
             }
             ring.push_drop_oldest(aligned);
-            ring.dropped()
+            let idx = self.frame_index.fetch_add(frames, Ordering::AcqRel);
+            (ring.dropped(), idx)
         };
         self.dropped.store(total_dropped, Ordering::Release);
+        // Bitwise `|` so a latched discontinuity is always consumed even when `timing.discontinuity`
+        // is already `true`.
+        let discontinuity =
+            timing.discontinuity | self.pending_discontinuity.swap(false, Ordering::AcqRel);
 
-        let cb = lock(&self.callback).clone();
+        let (cb, info_cb) = {
+            let cbs = lock(&self.callbacks);
+            (cbs.plain.clone(), cbs.info.clone())
+        };
         if let Some(cb) = cb {
             catch_unwind(AssertUnwindSafe(|| cb(aligned))).ok();
+        }
+        if let Some(info_cb) = info_cb {
+            let info = AudioInputInfo {
+                frame_index,
+                sample_rate: self.sample_rate,
+                channels: self.channels,
+                capture_time: timing.capture_time,
+                hardware_latency: timing.hardware_latency,
+                discontinuity,
+            };
+            catch_unwind(AssertUnwindSafe(|| info_cb(aligned, info))).ok();
         }
 
         let gen_id = self.wake_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
@@ -435,7 +484,16 @@ impl AudioInputStream {
 
     /// Installs, replaces, or clears (`None`) the sample arrival callback.
     pub fn set_callback(&self, callback: Option<AudioInputCallback>) {
-        *lock(&self.shared.callback) = callback;
+        lock(&self.shared.callbacks).plain = callback;
+    }
+
+    /// Installs, replaces, or clears (`None`) the timestamped sample arrival callback receiving
+    /// [`AudioInputInfo`] alongside each captured chunk.
+    ///
+    /// Independent of [`set_callback`](Self::set_callback); if both are installed, both run
+    /// outside internal locks before the stream waker fires.
+    pub fn set_info_callback(&self, callback: Option<AudioInputInfoCallback>) {
+        lock(&self.shared.callbacks).info = callback;
     }
 
     /// Stops capturing cleanly and releases OS capture resources. Idempotent.

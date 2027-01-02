@@ -5,7 +5,10 @@ use std::time::Duration;
 use super::super::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE};
 use super::devices::clean_device_string;
 use super::ring::{DEFAULT_INPUT_BUFFER_SAMPLES, MAX_INPUT_BUFFER_SAMPLES};
-use super::{AudioInputCallback, AudioInputError, DEFAULT_INPUT_CHANNELS, DEFAULT_INPUT_SAMPLE_RATE};
+use super::{
+    AudioInputCallback, AudioInputError, AudioInputInfo, AudioInputInfoCallback,
+    DEFAULT_INPUT_CHANNELS, DEFAULT_INPUT_SAMPLE_RATE,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum BufferSizing {
@@ -42,6 +45,7 @@ pub struct AudioInputConfig {
     channels: u16,
     buffer_sizing: BufferSizing,
     callback: Option<AudioInputCallback>,
+    info_callback: Option<AudioInputInfoCallback>,
     waker: Option<rune_core::Waker>,
 }
 
@@ -61,6 +65,7 @@ impl fmt::Debug for AudioInputConfig {
             .field("channels", &self.channels)
             .field("buffer_capacity_samples", &resolved_samples)
             .field("callback", &self.callback.is_some())
+            .field("info_callback", &self.info_callback.is_some())
             .field("waker", &self.waker.is_some())
             .finish()
     }
@@ -77,6 +82,7 @@ impl AudioInputConfig {
             channels,
             buffer_sizing: BufferSizing::Samples(DEFAULT_INPUT_BUFFER_SAMPLES),
             callback: None,
+            info_callback: None,
             waker: None,
         }
     }
@@ -135,6 +141,21 @@ impl AudioInputConfig {
         self
     }
 
+    /// Installs a real-time callback invoked with each captured chunk of interleaved `f32`
+    /// samples and its [`AudioInputInfo`] timing snapshot (capture timestamp, included hardware
+    /// latency, running frame index, and capture-side discontinuity flag).
+    ///
+    /// Called outside internal ring locks so reading levels or calling `stop` inside the callback
+    /// will not deadlock. Independent of [`on_samples`](Self::on_samples); if both are installed,
+    /// `on_samples` runs first, then `on_samples_with_info`, then the waker.
+    pub fn on_samples_with_info(
+        mut self,
+        callback: impl Fn(&[f32], AudioInputInfo) + Send + Sync + 'static,
+    ) -> Self {
+        self.info_callback = Some(Arc::new(callback));
+        self
+    }
+
     /// Installs a waker notified when captured samples arrive or the stream state changes.
     pub fn waker(mut self, waker: rune_core::Waker) -> Self {
         self.waker = Some(waker);
@@ -167,6 +188,7 @@ impl AudioInputConfig {
             channels: self.channels,
             buffer_capacity_samples,
             callback: self.callback,
+            info_callback: self.info_callback,
             waker: self.waker,
         })
     }
@@ -179,5 +201,6 @@ pub(crate) struct ValidatedInputConfig {
     pub(crate) channels: u16,
     pub(crate) buffer_capacity_samples: usize,
     pub(crate) callback: Option<AudioInputCallback>,
+    pub(crate) info_callback: Option<AudioInputInfoCallback>,
     pub(crate) waker: Option<rune_core::Waker>,
 }

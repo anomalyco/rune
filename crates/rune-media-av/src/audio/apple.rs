@@ -14,8 +14,11 @@ use super::coreaudio::{
     AudioQueueNewOutput, AudioQueuePrime, AudioQueueReset, AudioQueueStart, AudioQueueStop,
     AudioStreamBasicDescription, CoreAudioOutputTiming, CoreAudioTail,
     K_AUDIO_FORMAT_FLAG_IS_FLOAT, K_AUDIO_FORMAT_FLAG_IS_PACKED,
-    K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER, MAX_AUDIO_QUEUE_BUFFERS, compute_hardware_tail_frames,
-    plan_coreaudio_pool_for,
+    K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER, MAX_AUDIO_QUEUE_BUFFERS, classify_osstatus,
+    compute_hardware_tail_frames, plan_coreaudio_pool_for,
+};
+use super::timestamp::{
+    OutputTiming, coreaudio_hardware_latency, mach_timebase, query_queue_presentation_timing,
 };
 use super::{
     AudioBackend, AudioOutputError, OpenedSink, ReopenSpec, SampleFormat, SinkDevice, SinkError,
@@ -25,19 +28,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
-
-const K_AUDIO_HARDWARE_BAD_DEVICE_ERROR: i32 = i32::from_be_bytes(*b"!dev");
-const K_AUDIO_HARDWARE_BAD_OBJECT_ERROR: i32 = i32::from_be_bytes(*b"!obj");
-const K_AUDIO_QUEUE_ERR_INVALID_DEVICE: i32 = -66680;
-const K_AUDIO_QUEUE_ERR_QUEUE_INVALIDATED: i32 = -66671;
-#[cfg(target_os = "ios")]
-const K_AUDIO_QUEUE_ERR_CANNOT_START: i32 = -66681;
-#[cfg(target_os = "ios")]
-const K_AUDIO_QUEUE_ERR_CANNOT_START_YET: i32 = -66665;
-#[cfg(target_os = "ios")]
-const K_AV_AUDIO_SESSION_ERR_CANNOT_START_PLAYING: i32 = i32::from_be_bytes(*b"!pla");
-#[cfg(target_os = "ios")]
-const K_AV_AUDIO_SESSION_ERR_MEDIA_SERVICES_FAILED: i32 = i32::from_be_bytes(*b"msrv");
 
 /// Default total queue buffer duration in push mode (ms; split across 3 buffers).
 const DEFAULT_PUSH_BUFFER_MS: u64 = 36;
@@ -249,44 +239,20 @@ unsafe extern "C" fn output_callback(
     .is_ok();
 }
 
-fn is_rebind_osstatus(status: i32) -> bool {
-    #[cfg(target_os = "ios")]
-    if matches!(
-        status,
-        K_AUDIO_QUEUE_ERR_CANNOT_START
-            | K_AUDIO_QUEUE_ERR_CANNOT_START_YET
-            | K_AV_AUDIO_SESSION_ERR_CANNOT_START_PLAYING
-            | K_AV_AUDIO_SESSION_ERR_MEDIA_SERVICES_FAILED
-    ) {
-        return true;
-    }
-    matches!(
-        status,
-        K_AUDIO_HARDWARE_BAD_DEVICE_ERROR
-            | K_AUDIO_HARDWARE_BAD_OBJECT_ERROR
-            | K_AUDIO_QUEUE_ERR_INVALID_DEVICE
-            | K_AUDIO_QUEUE_ERR_QUEUE_INVALIDATED
-    )
-}
-
-fn classify_osstatus(status: i32, op: &str) -> SinkError {
-    if is_rebind_osstatus(status) {
-        SinkError::Rebind(format!("{op} invalidated device (OSStatus {status})"))
-    } else {
-        SinkError::Lost(format!("{op} failed (OSStatus {status})"))
-    }
-}
-
 /// Active macOS / iOS `AudioQueue` output stream implementing [`SinkDevice`].
 struct CoreAudioSink {
     queue: *mut c_void,
     pool: Arc<Pool>,
     callback_ctx: *const Pool,
     observer: Option<Box<dyn Send>>,
+    sample_rate: u32,
     frame_bytes: usize,
     frames_per_buf: usize,
     start_enqueued_buffers: usize,
     started: bool,
+    written_frames: u64,
+    timebase: Option<(u32, u32)>,
+    hardware_latency: Option<Duration>,
     staging: Option<StagedBuffer>,
 }
 
@@ -592,6 +558,7 @@ impl SinkDevice for CoreAudioSink {
         } else {
             self.staging = Some(staged);
         }
+        self.written_frames = self.written_frames.saturating_add(to_copy as u64);
         Ok(to_copy)
     }
 
@@ -636,6 +603,22 @@ impl SinkDevice for CoreAudioSink {
             .latency_frames_at(staged, now))
     }
 
+    fn next_presentation_timing(&mut self) -> OutputTiming {
+        if !self.started || self.queue.is_null() || self.is_session_interrupted() {
+            return OutputTiming { presentation_time: None, hardware_latency: self.hardware_latency };
+        }
+        // SAFETY: `self.queue` is a live, non-null `AudioQueueRef` owned by `self`.
+        unsafe {
+            query_queue_presentation_timing(
+                self.queue,
+                self.written_frames,
+                self.sample_rate,
+                self.timebase,
+                self.hardware_latency,
+            )
+        }
+    }
+
     fn flush(&mut self) -> Result<(), SinkError> {
         self.check_rebind()?;
         if let Some(staged) = self.staging.take() {
@@ -657,6 +640,7 @@ impl SinkDevice for CoreAudioSink {
                 self.started = false;
             }
         }
+        self.written_frames = 0;
         let mut g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
         g.enqueued_buffers = 0;
         g.tail.reset();
@@ -753,16 +737,25 @@ pub(super) fn open_audio_queue(
         )));
     }
 
+    let hardware_latency = coreaudio_hardware_latency(
+        timing.device_latency_frames,
+        timing.stream_latency_frames,
+        timing.nominal_sample_rate,
+    );
     // Build `CoreAudioSink` early so any subsequent allocation failure cleans up via `Drop`.
     let mut sink = CoreAudioSink {
         queue,
         pool: pool.clone(),
         callback_ctx,
         observer: None,
+        sample_rate: rate,
         frame_bytes,
         frames_per_buf: plan.frames_per_buf,
         start_enqueued_buffers: plan.start_enqueued_buffers,
         started: false,
+        written_frames: 0,
+        timebase: mach_timebase(),
+        hardware_latency,
         staging: None,
     };
 
