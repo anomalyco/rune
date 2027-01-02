@@ -4,12 +4,13 @@
 //! All state and routing are compiled out on `wasm32`, where native `PopupHost` surfaces are
 //! unavailable.
 
-#[cfg(not(target_arch = "wasm32"))]
-mod scroll;
+#[cfg(not(target_arch = "wasm32"))] mod requests;
+#[cfg(not(target_arch = "wasm32"))] mod scroll;
 #[cfg(not(target_arch = "wasm32"))] mod settings;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
+    pub use super::requests::SharedPopupRequests;
     pub use super::scroll::{MAX_PENDING_SHARED_SCROLLS, UnresolvedScroll, push_bounded_scroll};
     pub use super::settings::SharedPopupSystemSettings;
     use crate::runtime::driver::AppDriver;
@@ -114,6 +115,7 @@ mod imp {
         pub parent_memory_clipboard: Option<crate::clipboard::MemoryClipboard>,
         pub parent_trackpad_scroll_multiplier: f32,
         pub parent_system_settings: SharedPopupSystemSettings,
+        pub parent_open_urls_natively: bool,
         pub parent_claimed_focus: bool,
         pub parent_blurred: bool,
         pub parent_has_focus: bool,
@@ -164,7 +166,7 @@ mod imp {
 
     /// Cold per-`RuntimeCore` focus-group coordination state, allocated only for parent windows
     /// with `App::popup_host` and for shared popups' own `RuntimeCore`s.
-    #[derive(Clone, Debug, Default)]
+    #[derive(Debug, Default)]
     #[doc(hidden)]
     pub struct SharedPopupFocus {
         pub popup_focused: bool,
@@ -177,6 +179,8 @@ mod imp {
         pub last_seen_focus_gen: u64,
         pub unresolved_focus: Option<UnresolvedFocus>,
         pub unresolved_scrolls: Vec<UnresolvedScroll>,
+        pub(crate) forward_requests: bool,
+        pub(crate) forwarded: Option<Box<SharedPopupRequests>>,
         pub ime: SharedPopupIme,
     }
 
@@ -497,6 +501,7 @@ mod imp {
                 parent_memory_clipboard: self.memory_clipboard().cloned(),
                 parent_trackpad_scroll_multiplier: self.trackpad_scroll_multiplier(),
                 parent_system_settings: SharedPopupSystemSettings::capture(self),
+                parent_open_urls_natively: self.host.open_urls_natively,
                 parent_claimed_focus,
                 parent_blurred,
                 parent_has_focus,
@@ -761,35 +766,19 @@ impl crate::runtime::RuntimeCore {
     pub fn close_shared_popups(&mut self, _app: &mut dyn crate::runtime::driver::AppDriver) {}
     #[inline(always)]
     #[doc(hidden)]
-    pub fn shared_popup_owns_focus(&self) -> bool {
-        false
-    }
+    pub fn shared_popup_owns_focus(&self) -> bool { false }
     #[inline(always)]
-    pub(crate) fn shared_focus_held_by_peer(&self) -> bool {
-        false
-    }
+    pub(crate) fn shared_focus_held_by_peer(&self) -> bool { false }
     #[inline(always)]
-    pub(crate) fn shared_popup_ime_area(&self) -> Option<Option<[f32; 4]>> {
-        None
-    }
+    pub(crate) fn shared_popup_ime_area(&self) -> Option<Option<[f32; 4]>> { None }
     #[inline(always)]
-    pub(crate) fn shared_popup_ime_composing(&self) -> bool {
-        false
-    }
+    pub(crate) fn shared_popup_ime_composing(&self) -> bool { false }
     #[inline(always)]
-    pub(crate) fn shared_popup_ime_secure(&self) -> bool {
-        false
-    }
+    pub(crate) fn shared_popup_ime_secure(&self) -> bool { false }
     #[inline(always)]
-    pub(crate) fn shared_popup_ime_purpose(&self) -> Option<crate::ImePurpose> {
-        None
-    }
+    pub(crate) fn shared_popup_ime_purpose(&self) -> Option<crate::ImePurpose> { None }
     #[inline(always)]
-    pub(crate) fn shared_popup_ime_option_as_alt(&self) -> Option<crate::OptionAsAlt> {
-        None
-    }
+    pub(crate) fn shared_popup_ime_option_as_alt(&self) -> Option<crate::OptionAsAlt> { None }
     #[inline(always)]
-    pub(crate) fn shared_popup_ime_text(&self) -> Option<Option<crate::edit::ImeText>> {
-        None
-    }
+    pub(crate) fn shared_popup_ime_text(&self) -> Option<Option<crate::edit::ImeText>> { None }
 }

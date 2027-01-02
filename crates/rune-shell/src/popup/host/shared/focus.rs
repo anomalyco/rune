@@ -603,6 +603,7 @@ fn handle_sync<S: 'static>(
         return SharedPopupOutcome::default();
     }
 
+    get_host(state).enable_shared_request_forwarding(req.parent_open_urls_natively);
     let mut mutated = false;
     let now = get_host(state).clock.now();
 
@@ -740,19 +741,28 @@ pub(super) fn run_shared_popup_op<S: 'static>(
     op: SharedPopupOp,
     tx: &mut Tx,
 ) -> SharedPopupOutcome {
-    match op {
+    let outcome = match op {
         SharedPopupOp::Sync(req) => handle_sync(state, get_host, req, tx),
         SharedPopupOp::ForwardInput(input) => {
+            get_host(state).enable_shared_request_forwarding(tx.open_urls_natively);
             forward::handle_forward_input(state, get_host, input, tx)
         }
-        SharedPopupOp::BlurAll => handle_blur_all(state, get_host, tx),
+        SharedPopupOp::BlurAll => {
+            get_host(state).enable_shared_request_forwarding(tx.open_urls_natively);
+            handle_blur_all(state, get_host, tx)
+        }
         SharedPopupOp::ParentClosed => {
             let h = get_host(state);
             h.handle_parent_closed();
             if let Some(shared) = h.shared.as_deref_mut() {
                 shared.focus = SharedFocusState::default();
+                if let Some(reqs) = shared.pending_requests.take() {
+                    reqs.reject_on_parent_close();
+                }
             }
-            SharedPopupOutcome::default()
+            return SharedPopupOutcome::default();
         }
-    }
+    };
+    get_host(state).flush_shared_popup_requests(tx);
+    outcome
 }

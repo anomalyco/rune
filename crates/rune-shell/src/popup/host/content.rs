@@ -416,10 +416,8 @@ impl PopupContent {
     }
 
     #[doc(hidden)] pub fn take_shell_close(&mut self) -> bool {
-        matches!(
-            self.inner.core_mut().shell_request.take(),
-            Some(Shell::Close)
-        )
+        let core = self.inner.core_mut();
+        if matches!(core.shell_request, Some(Shell::Close)) { core.shell_request = None; true } else { false }
     }
 
     #[doc(hidden)] pub fn take_user_close_request(&mut self) -> bool {

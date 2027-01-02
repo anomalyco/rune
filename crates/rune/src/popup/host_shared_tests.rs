@@ -896,5 +896,9 @@ mod modal_tests;
 mod shared_window_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "host_shared_requests_tests.rs"]
+mod requests_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "host_system_settings_tests.rs"]
 mod system_settings_tests;

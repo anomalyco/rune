@@ -321,7 +321,10 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn deliver_end_of_frame_requests_cold(&mut self, end_of_frame: EndOfFrameRequests) {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    #[doc(hidden)] pub fn deliver_end_of_frame_requests_cold(&mut self, mut end_of_frame: EndOfFrameRequests) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.capture_shared_popup_end_of_frame(&mut end_of_frame);
         if !end_of_frame.open_urls.is_empty() {
             self.open_urls(end_of_frame.open_urls);
         }
@@ -455,9 +458,17 @@ impl RuntimeCore {
     #[cfg(not(target_arch = "wasm32"))]
     #[cold]
     #[inline(never)]
-    pub(super) fn sync_shared_popups_after_commit_cold(&mut self, app: &mut dyn AppDriver) {
+    pub(super) fn sync_shared_popups_after_commit_cold(
+        &mut self,
+        app: &mut dyn AppDriver,
+        end_of_frame: &mut EndOfFrameRequests,
+    ) {
         let mut one = self.transaction(app);
         let changed = self.run_shared_popup_sync(app, &mut one);
+        if one.cold().is_some() {
+            end_of_frame.extend_from(&mut one);
+            self.latch_after_picks(app, &mut one);
+        }
         if !one.wakes.is_empty() || one.cold().is_some() {
             crate::runtime::input::action::queue::merge(&mut self.frame.pending, one);
         }
