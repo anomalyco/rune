@@ -26,7 +26,8 @@ use super::jni_ext::{Jni, jbool, range_to_java};
 use super::util::{
     ACTION_CLICK, ACTION_FOCUS, ACTION_NEXT_AT_MOVEMENT_GRANULARITY,
     ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY, ACTION_SCROLL_BACKWARD, ACTION_SCROLL_FORWARD,
-    ACTION_SET_SELECTION, MOVEMENT_GRANULARITY_CHARACTER, MOVEMENT_GRANULARITY_LINE,
+    ACTION_SET_SELECTION, ACTION_SET_TEXT, MOVEMENT_GRANULARITY_CHARACTER,
+    MOVEMENT_GRANULARITY_LINE,
     MOVEMENT_GRANULARITY_PARAGRAPH, MOVEMENT_GRANULARITY_WORD,
 };
 #[cfg(any(all(target_os = "android", feature = "android"), test))]
@@ -114,6 +115,12 @@ impl NodeWrapper<'_> {
 
     pub(crate) fn range(&self) -> Option<Range> {
         Range::from_node(self.0)
+    }
+
+    pub(crate) fn supports_set_text(&self) -> bool {
+        self.is_editable()
+            && self.is_enabled()
+            && self.0.supports_action(Action::SetValue, &filter)
     }
 
     #[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
@@ -334,6 +341,7 @@ impl NodeWrapper<'_> {
             class_name: self.class_name(),
             add_click: clickable,
             add_focus: can_focus,
+            supports_set_text: self.supports_set_text(),
             supports_text_navigation: self.supports_text_navigation(),
             scroll_backward: self.0.supports_action(Action::ScrollLeft, &filter)
                 || self.0.supports_action(Action::ScrollUp, &filter)
@@ -378,6 +386,7 @@ pub(crate) struct NodeInfoSnapshot {
     class_name: &'static str,
     pub(crate) add_click: bool,
     add_focus: bool,
+    pub(crate) supports_set_text: bool,
     supports_text_navigation: bool,
     scroll_backward: bool,
     scroll_forward: bool,
@@ -588,6 +597,9 @@ impl NodeInfoSnapshot {
             return false;
         }
         if self.add_focus && !add_action(jni, node_info, ACTION_FOCUS) {
+            return false;
+        }
+        if self.supports_set_text && !add_action(jni, node_info, ACTION_SET_TEXT) {
             return false;
         }
         if self.supports_text_navigation {

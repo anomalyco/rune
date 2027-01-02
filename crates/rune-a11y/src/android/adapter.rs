@@ -27,8 +27,9 @@ use super::changes::{
 use super::event::{QueuedEvent, QueuedEvents};
 #[cfg(all(target_os = "android", feature = "android"))]
 use super::jni_ext::{Jni, get_package_name, jbool};
+use super::node::NodeWrapper;
 #[cfg(all(target_os = "android", feature = "android"))]
-use super::node::{NodeWrapper, add_action};
+use super::node::add_action;
 use super::text_nav::{traverse_long_text, traverse_text_runs};
 #[cfg(all(target_os = "android", feature = "android"))]
 use super::util::{FOCUS_ACCESSIBILITY, FOCUS_INPUT};
@@ -500,6 +501,29 @@ let shared = self.state.active_shared()?.clone();
         Some(QueuedEvents(events))
     }
 
+    fn set_text(
+        &mut self,
+        action_handler: &mut dyn ActionHandler,
+        virtual_view_id: i32,
+        value: &str,
+    ) -> Option<QueuedEvents> {
+        let shared = self.state.active_shared()?.clone();
+        let tree = shared.read();
+        let node = exposed_node_for_virtual_view(&tree, &self.node_id_map, virtual_view_id)?;
+        if !NodeWrapper(&node).supports_set_text() {
+            return None;
+        }
+        let (target_node, target_tree) = tree.locate_node(node.id())?;
+        drop(tree);
+        action_handler.do_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree,
+            target_node,
+            data: Some(ActionData::Value(Box::from(value))),
+        });
+        Some(QueuedEvents(Vec::new()))
+    }
+
     fn set_progress(
         &mut self,
         action_handler: &mut dyn ActionHandler,
@@ -662,12 +686,15 @@ let shared = self.state.active_shared()?.clone();
 
     #[inline(never)]
     fn perform_action_inner(&mut self, action_handler: &mut dyn ActionHandler, virtual_view_id: i32, action: &PlatformAction) -> Option<QueuedEvents> {
-        match action.0 {
+        match &action.0 {
             PlatformActionInner::Simple { action } => {
-                self.perform_simple_action(action_handler, virtual_view_id, action)
+                self.perform_simple_action(action_handler, virtual_view_id, *action)
+            }
+            PlatformActionInner::SetText { value } => {
+                self.set_text(action_handler, virtual_view_id, value)
             }
             PlatformActionInner::SetTextSelection { anchor, focus } => {
-                self.set_text_selection(action_handler, virtual_view_id, anchor, focus)
+                self.set_text_selection(action_handler, virtual_view_id, *anchor, *focus)
             }
             PlatformActionInner::CollapseTextSelection => {
                 self.collapse_text_selection(action_handler, virtual_view_id)
@@ -679,12 +706,12 @@ let shared = self.state.active_shared()?.clone();
             } => self.traverse_text(
                 action_handler,
                 virtual_view_id,
-                granularity,
-                forward,
-                extend_selection,
+                *granularity,
+                *forward,
+                *extend_selection,
             ),
             PlatformActionInner::SetProgress { value } => {
-                self.set_progress(action_handler, virtual_view_id, value)
+                self.set_progress(action_handler, virtual_view_id, *value)
             }
         }
     }

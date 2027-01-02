@@ -9,20 +9,25 @@ use rune_core::android_ffi::{JNIEnv, jint, jobject};
 
 #[cfg(all(target_os = "android", feature = "android"))]
 use super::jni_ext::{
-    Jni, bundle_contains_key, bundle_get_bool, bundle_get_float, bundle_get_int,
+    Jni, bundle_contains_key, bundle_get_bool, bundle_get_char_sequence, bundle_get_float,
+    bundle_get_int,
 };
 #[cfg(all(target_os = "android", feature = "android"))]
 use super::util::{
     ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT,
     ACTION_ARGUMENT_PROGRESS_VALUE, ACTION_ARGUMENT_SELECTION_END_INT,
-    ACTION_ARGUMENT_SELECTION_START_INT, ACTION_NEXT_AT_MOVEMENT_GRANULARITY,
-    ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY, ACTION_SET_PROGRESS, ACTION_SET_SELECTION,
+    ACTION_ARGUMENT_SELECTION_START_INT, ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+    ACTION_NEXT_AT_MOVEMENT_GRANULARITY, ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY,
+    ACTION_SET_PROGRESS, ACTION_SET_SELECTION, ACTION_SET_TEXT,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PlatformActionInner {
     Simple {
         action: i32,
+    },
+    SetText {
+        value: Box<str>,
     },
     SetTextSelection {
         anchor: i32,
@@ -40,7 +45,7 @@ pub(crate) enum PlatformActionInner {
 }
 
 /// Decoded Android accessibility action extracted from `performAction(virtualViewId, action, arguments)`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlatformAction(pub(crate) PlatformActionInner);
 
 impl PlatformAction {
@@ -92,6 +97,19 @@ impl PlatformAction {
                     extend_selection,
                 }))
             }
+            ACTION_SET_TEXT => {
+                // SAFETY: caller guarantees `env` is valid for this JNI frame.
+                let jni = unsafe { Jni::from_raw(env) }?;
+                if arguments.is_null() {
+                    return Some(Self::set_text_from_opt(None));
+                }
+                let value = bundle_get_char_sequence(
+                    jni,
+                    arguments,
+                    ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                )?;
+                Some(Self::set_text_from_opt(value))
+            }
             ACTION_SET_PROGRESS => {
                 if arguments.is_null() {
                     return None;
@@ -106,6 +124,16 @@ impl PlatformAction {
             }
             _ => Some(Self(PlatformActionInner::Simple { action })),
         }
+    }
+
+    /// Builds a `SetText` action, matching Android `TextView` by treating a null/absent
+    /// `CharSequence` argument as clearing the field to `""`.
+    #[cfg(any(all(target_os = "android", feature = "android"), test))]
+    #[inline]
+    pub(crate) fn set_text_from_opt(value: Option<Box<str>>) -> Self {
+        Self(PlatformActionInner::SetText {
+            value: value.unwrap_or_else(|| Box::from("")),
+        })
     }
 
     #[cfg(test)]
