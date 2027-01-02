@@ -321,8 +321,10 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             }
         }
         if plan.mode == ShiftMode::Offscreen {
+            let pcold = pcold_buf.unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
             if (sr_next.flags & ANY_SEEN) != 0
                 || (!group_rect_rigid && (sr_next.flags & INNER_GROUP_HIDDEN) != 0)
+                || layers::offscreen_inner_clip_hits_rounded(sr_next, pcold.rounded, plan.old_outer_paint_clip, plan.outer_paint_clip, plan.ddx_px, plan.ddy_px)
                 || !offscreen_still_hidden(
                     rt, next, r_next, sr_next, plan.outer_paint_clip, cur_vp, vp_edges, plan.fade_origin_changed, plan.ddx_px, plan.ddy_px,
                 )

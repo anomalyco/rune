@@ -879,3 +879,103 @@ fn inset_layout_shift_under_rounded_clip_keeps_ancestor_clip_strict() {
         }
     }
 }
+
+#[test]
+fn offscreen_inner_clip_crossing_stationary_rounded_mask_stays_strict() {
+    fn view(&_: &(), _: &mut Cx<()>) -> El {
+        // Tall rounded `clip_in_scroll` body inside a horizontal scroller: row 1 sits below the
+        // 120 pt viewport (offscreen) while still vertically inside the rounded mask, and its
+        // `clip_soft(0.0)` cells cross the mask's horizontal edges during `wheel_xy`.
+        let make_row = |key: &'static str, h: f32| {
+            row().key(key).w(600.0).h(h).shrink_by(0.0).children((0..6).map(|c| {
+                col()
+                    .key(format!("c{c}"))
+                    .size(100.0, h)
+                    .shrink_by(0.0)
+                    .clip_soft(0.0)
+                    .child(el().key("in").size(40.0, 12.0).fill(rgb(0.8, 0.8, 0.8)))
+            }))
+        };
+        let body = col()
+            .key("tbc")
+            .w(600.0)
+            .clip_rounded(3.0)
+            .clip_in_scroll()
+            .child(make_row("r0", 220.0))
+            .child(make_row("r1", 40.0));
+        col().size(240.0, 120.0).child(
+            col().key("hscroll").size(220.0, 260.0).scroll_x().child(body),
+        )
+    }
+
+    for scale in [1.5f32, 1.8] {
+        for spatial in [false, true] {
+            let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(spatial);
+            let mut strict = Runtime::new((), view, (240.0, 120.0), Env::new(true, scale));
+            let mut copy = Runtime::new((), view, (240.0, 120.0), Env::new(true, scale));
+            let mut fresh = Runtime::new((), view, (240.0, 120.0), Env::new(true, scale));
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.set_wheel_glide(false);
+                r.frame(0.0);
+            }
+            strict.set_paint_keep_strict(true);
+            copy.set_paint_keep_copies(true);
+            for (step, dx) in [-47.3f32, -120.0, -180.0, 220.0, -60.0].into_iter().enumerate() {
+                for r in [&mut strict, &mut copy, &mut fresh] {
+                    r.wheel_xy(100.0, 50.0, dx, 0.0);
+                }
+                strict.frame(1.0 / 60.0);
+                copy.frame(1.0 / 60.0);
+                fresh.paint.keep.or_insert().off_once = true;
+                fresh.frame(1.0 / 60.0);
+                let label = format!("offscreen_rounded_hscroll scale={scale} spatial={spatial} step={step}");
+                assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+                assert_bit_exact(&copy, &fresh, &label);
+            }
+        }
+    }
+}
+
+#[test]
+fn offscreen_inner_clip_layout_shift_non_pow2_scale_keeps_exact_clip() {
+    fn view(&lead: &f32, _: &mut Cx<f32>) -> El {
+        col().size(200.0, 120.0).scroll(ScrollSpec::default()).child(
+            row()
+                .key("strip")
+                .w(600.0)
+                .h(32.0)
+                .mt(105.0)
+                .clip_soft(0.0)
+                .child(el().key("lead").size(lead, 32.0).shrink_by(0.0))
+                .child(
+                    col()
+                        .key("off-cell")
+                        .size(80.0, 32.0)
+                        .shrink_by(0.0)
+                        .clip_soft(0.0)
+                        .child(el().key("in").size(20.0, 10.0).fill(Color::WHITE)),
+                ),
+        )
+    }
+
+    let mut strict = Runtime::new(260.0, view, (200.0, 120.0), Env::new(true, 1.8));
+    let mut copy = Runtime::new(260.0, view, (200.0, 120.0), Env::new(true, 1.8));
+    let mut fresh = Runtime::new(260.0, view, (200.0, 120.0), Env::new(true, 1.8));
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+    }
+    strict.set_paint_keep_strict(true);
+    copy.set_paint_keep_copies(true);
+    for (step, lead) in [280.0f32, 310.0, 290.0].into_iter().enumerate() {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|w, _| *w = lead);
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.or_insert().off_once = true;
+        fresh.frame(1.0 / 60.0);
+        let label = format!("offscreen_ls_1.8 step={step}");
+        assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+        assert_inh_clips_exact(&copy, &fresh, &label);
+    }
+}

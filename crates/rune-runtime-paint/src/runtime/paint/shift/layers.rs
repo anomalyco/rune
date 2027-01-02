@@ -431,6 +431,35 @@ rune_core::tls::thread_local! {
         })
 }
 
+/// True when an offscreen `INNER_CLIP` subtree enters under a rounded ancestor mask whose
+/// intersection with the subtree's clip can flip between empty and non-empty (or open a wrapper
+/// layer in `open_rounded_clip_layers_cold`), changing `InhCold::rounded` even while the subtree
+/// stays outside the viewport.
+#[inline]
+#[doc(hidden)] pub fn offscreen_inner_clip_hits_rounded(
+    sr: super::ShiftRec,
+    rounded: Option<([f32; 4], [f32; 4])>,
+    old_vis_clip: [f32; 4],
+    new_vis_clip: [f32; 4],
+    ddx_px: f32,
+    ddy_px: f32,
+) -> bool {
+    if (sr.flags & INNER_CLIP) == 0 {
+        return false;
+    }
+    let Some((mask, _)) = rounded else { return false };
+    let pad = 3.0;
+    let b = sr.bounds;
+    let outside = |vc: [f32; 4], dx: f32, dy: f32| {
+        let m = crate::runtime::rect::intersect(vc, mask);
+        !(m[2] > m[0] && m[3] > m[1])
+            || b[2] + dx < m[0] - pad
+            || b[0] + dx > m[2] + pad
+            || b[3] + dy < m[1] - pad
+            || b[1] + dy > m[3] + pad
+    };
+    !(outside(old_vis_clip, 0.0, 0.0) && outside(new_vis_clip, ddx_px, ddy_px))
+}
 /// True when any edge in `clip` is an open `NO_CLIP` sentinel (`|edge| >= OPEN_EDGE`).
 #[inline(always)]
 #[doc(hidden)] pub fn has_open_edge(clip: [f32; 4]) -> bool {

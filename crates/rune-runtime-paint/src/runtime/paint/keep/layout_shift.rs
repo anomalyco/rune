@@ -424,7 +424,10 @@ fn plan_layout_shift(
     }
     if shift::layers::rounded_layer_keeps_outer_mask(sr.flags, pcold.rounded, vis_clip) { return None; }
     let mode = if !is_visible {
-        if !offscreen_still_hidden_xy(rt, i, r, sr, vis_clip, cur_vp, vp_edges, fade_changed, ddx_px, ddy_px) { return None; }
+        if (!pow2 && (sr.flags & shift::INNER_CLIP) != 0)
+            || shift::layers::offscreen_inner_clip_hits_rounded(sr, pcold.rounded, old_outer_paint_clip, vis_clip, ddx_px, ddy_px)
+            || !offscreen_still_hidden_xy(rt, i, r, sr, vis_clip, cur_vp, vp_edges, fade_changed, ddx_px, ddy_px)
+        { return None; }
         shift::ShiftMode::Offscreen
     } else {
         let is_int = shift_x == shift_x.trunc() && shift_y == shift_y.trunc();

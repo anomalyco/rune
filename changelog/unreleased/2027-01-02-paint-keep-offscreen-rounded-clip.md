@@ -1,0 +1,1 @@
+- Fix `PaintKeep` scroll- and layout-shift mismatches on offscreen clipped subtrees (such as wide horizontally scrolling Markdown table cells at fractional scales) by repainting offscreen `INNER_CLIP` subtrees that can cross a stationary rounded ancestor mask or undergo a layout shift at a non-power-of-two scale.

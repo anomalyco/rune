@@ -559,6 +559,7 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
         return None;
     } else if (sr.flags & ANY_SEEN) == 0 {
         if (moving.rounded_changed && !moving_inh::offscreen_rounded_ok(rt, sr, old_entering_cold, old_cold, pcold, old_outer_paint_clip, vis_clip))
+            || layers::offscreen_inner_clip_hits_rounded(sr, pcold.rounded, old_outer_paint_clip, vis_clip, ddx_px, ddy_px)
             || !offscreen_still_hidden(rt, i, r, sr, vis_clip, vp, vp_edges, fade_origin_changed, ddx_px, ddy_px)
         { return None; }
         (ShiftMode::Offscreen, false)
