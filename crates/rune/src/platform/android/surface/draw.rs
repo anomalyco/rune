@@ -22,6 +22,12 @@ use crate::time::Instant;
 use crate::window::{Missed, Presented, PresentedSurface};
 
 use super::choreographer::choreographer_wake_after_secs;
+use super::present::{ACQUIRE_TIMEOUT, PresentWait, present_wait_budget};
+
+enum ReblendOutcome {
+    Done(bool),
+    Busy,
+}
 use super::telemetry::{
     AcquireSample, AndroidGpuTelemetry, ImageAcquireTimer, PresentWaitRecord, begin_observed_draw,
     can_record_android_presented, can_time_android_gpu, clear_touch_latency,
@@ -100,6 +106,7 @@ impl AndroidSurface {
                 encoded: None,
                 present_returned: None,
                 offloaded_present: false,
+                reblend_timed_out: false,
                 summary: FrameSummary::default(),
             };
             host_step::run(&mut draw);
@@ -110,8 +117,11 @@ impl AndroidSurface {
         summary.into()
     }
 
-    fn acquire(&mut self, measure_image: bool) -> AcquireSample {
-        let worker_wait = self.wait_present();
+    fn acquire(&mut self, measure_image: bool, refresh_hz: Option<f64>) -> AcquireSample {
+        let worker_wait = match self.wait_present_bounded(present_wait_budget(refresh_hz)) {
+            PresentWait::Done(rec) => rec,
+            PresentWait::Busy => return (Acquire::Missed(Missed::Timeout), None, None),
+        };
         if self.gpu.is_lost() {
             return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
         }
@@ -126,14 +136,19 @@ impl AndroidSurface {
         let got = acquire_guarded(
             || gpu.is_lost(),
             true,
-            || match image_timer.record(|| attached.surface.get_current_texture()) {
-                rune_gpu::CurrentSurfaceTexture::Success(f) | rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                    AcquireOutcome::Ready(f)
+            || {
+                let _ = attached.surface.set_next_acquire_timeout(Some(ACQUIRE_TIMEOUT));
+                let tex = image_timer.record(|| attached.surface.get_current_texture());
+                let _ = attached.surface.set_next_acquire_timeout(None);
+                match tex {
+                    rune_gpu::CurrentSurfaceTexture::Success(f) | rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                        AcquireOutcome::Ready(f)
+                    }
+                    rune_gpu::CurrentSurfaceTexture::Outdated | rune_gpu::CurrentSurfaceTexture::Lost => {
+                        AcquireOutcome::OutdatedOrLost
+                    }
+                    _ => AcquireOutcome::Other,
                 }
-                rune_gpu::CurrentSurfaceTexture::Outdated | rune_gpu::CurrentSurfaceTexture::Lost => {
-                    AcquireOutcome::OutdatedOrLost
-                }
-                _ => AcquireOutcome::Other,
             },
             || crate::window::configure(&attached.surface, gpu, &attached.config),
         );
@@ -144,10 +159,14 @@ impl AndroidSurface {
         &mut self,
         renderer: &mut Renderer,
         rt: &mut RuntimeCore,
-    ) -> (bool, Option<PresentWaitRecord>) {
-        let worker_wait = self.wait_present();
+        refresh_hz: Option<f64>,
+    ) -> (ReblendOutcome, Option<PresentWaitRecord>) {
+        let worker_wait = match self.wait_present_bounded(present_wait_budget(refresh_hz)) {
+            PresentWait::Done(rec) => rec,
+            PresentWait::Busy => return (ReblendOutcome::Busy, None),
+        };
         let Some(attached) = &mut self.surface else {
-            return (false, worker_wait);
+            return (ReblendOutcome::Done(false), worker_wait);
         };
         let mut depth = rt.wide_color_depth();
         let ok = crate::window::reblend_core(
@@ -164,7 +183,7 @@ impl AndroidSurface {
             self.surface_srgb_blend = rt.srgb_blend();
             Presented::invalidate(&mut self.presented);
         }
-        (ok, worker_wait)
+        (ReblendOutcome::Done(ok), worker_wait)
     }
 
     /// Drains queued runtime `Tx::prewarm_shader` / `Tx::prewarm_shaders` requests from `rt`,
@@ -317,6 +336,7 @@ struct PageDraw<'a> {
     encoded: Option<Instant>,
     present_returned: Option<Instant>,
     offloaded_present: bool,
+    reblend_timed_out: bool,
     summary: FrameSummary,
 }
 
@@ -437,14 +457,23 @@ impl FrameHost for PageDraw<'_> {
 
     #[inline]
     fn reblend(&mut self) -> bool {
-        let (ok, worker_wait) = self.surface.reblend(self.renderer, self.page.core_mut());
+        let (outcome, worker_wait) =
+            self.surface.reblend(self.renderer, self.page.core_mut(), self.refresh_hz);
         if worker_wait.is_some() {
             deliver_acquire_timing(self.frame_reports, worker_wait, None);
         }
-        if ok {
-            self.damage.reset();
+        match outcome {
+            ReblendOutcome::Done(ok) => {
+                if ok {
+                    self.damage.reset();
+                }
+                ok
+            }
+            ReblendOutcome::Busy => {
+                self.reblend_timed_out = true;
+                false
+            }
         }
-        ok
     }
 
     #[inline]
@@ -453,7 +482,7 @@ impl FrameHost for PageDraw<'_> {
         let (got, worker_wait, image_wait) = {
             let _acquire = StageGuard::enter(FrameStage::Acquire);
             let start = self.t0.map(|_| crate::time::now());
-            let res = self.surface.acquire(observe);
+            let res = self.surface.acquire(observe, self.refresh_hz);
             if let Some(start) = start {
                 self.acquire_dur = self.acquire_dur.saturating_add(start.elapsed());
             }
@@ -521,6 +550,14 @@ impl FrameHost for PageDraw<'_> {
 
     #[inline]
     fn on_missed(&mut self, missed: Missed, stepped: bool) {
+        // `host_step` reports a failed `reblend()` as `Missed::Unconfigured`; when we only backed
+        // off because the previous offloaded present was still running, treat it as a transient
+        // `Missed::Timeout` so `EmbedSurfaceHealth` retries on the next vsync instead of giving up.
+        let missed = if self.reblend_timed_out && missed == Missed::Unconfigured {
+            Missed::Timeout
+        } else {
+            missed
+        };
         let t0 = self.t0.unwrap_or_else(crate::time::now);
         let retry_now = self.surface.surface_health.step(EmbedSurfaceEvent::Missed(missed));
         let comp_animating = self.compositor_animating();
@@ -541,7 +578,9 @@ impl FrameHost for PageDraw<'_> {
             self.refresh_hz,
             crate::time::now(),
         );
-        self.renderer.abort_gpu_timer();
+        if !self.surface.present_is_busy() {
+            self.renderer.abort_gpu_timer();
+        }
         self.frame_scope.end();
         let reason = crate::frame::encoded::skip_from_missed(missed);
         deliver_touch_skipped(self.touch_latency, self.frame_reports, reason);

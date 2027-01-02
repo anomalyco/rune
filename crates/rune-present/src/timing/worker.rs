@@ -7,6 +7,7 @@
 
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use rune_core::machine::Effects;
 
@@ -126,6 +127,29 @@ impl PresentWorker {
                 step(&mut self.state, Event::Panicked);
                 std::panic::resume_unwind(panic);
             }
+        }
+    }
+
+    /// Blocks for at most `timeout` until the job in flight, if any, has finished.
+    ///
+    /// Returns `true` when no job remains in flight, or `false` if the job is still running when
+    /// `timeout` expires (leaving the worker busy so the caller must not acquire, reconfigure, or
+    /// drop the surface yet). A job that panicked panics here on the owner's thread, matching
+    /// [`Self::wait`].
+    pub fn wait_timeout(&mut self, timeout: Duration) -> bool {
+        if !matches!(self.state, State::Busy(_)) {
+            return true;
+        }
+        match self.done.recv_timeout(timeout) {
+            Ok(Ok(())) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = step(&mut self.state, Event::Wait);
+                true
+            }
+            Ok(Err(panic)) => {
+                step(&mut self.state, Event::Panicked);
+                std::panic::resume_unwind(panic);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
         }
     }
 }

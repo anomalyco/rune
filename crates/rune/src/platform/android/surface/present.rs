@@ -4,6 +4,7 @@
 use std::sync::Arc;
 #[cfg(target_os = "android")]
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 #[cfg(target_os = "android")]
 use crate::frame::encoded::FrameReports;
@@ -84,8 +85,70 @@ pub(super) fn select_present_offload(
     )
 }
 
+/// Lower bound for the UI-thread wait on the previous offloaded Android `PresentWorker` frame.
+const PRESENT_WAIT_MIN_MS: f64 = 24.0;
+/// Upper bound for the UI-thread wait on the previous offloaded Android `PresentWorker` frame.
+const PRESENT_WAIT_MAX_MS: f64 = 50.0;
+/// Fallback UI-thread present-wait budget (two 60 Hz refresh intervals) when refresh rate is unknown.
+pub(super) const PRESENT_WAIT_DEFAULT: Duration = Duration::from_millis(33);
+/// One-shot timeout applied to each Android `vkAcquireNextImageKHR` call so a stalled compositor or
+/// driver cannot block the UI thread indefinitely.
+pub(super) const ACQUIRE_TIMEOUT: Duration = Duration::from_millis(4);
+
+/// Computes the bounded UI-thread wait budget for the previous offloaded `PresentWorker` job:
+/// two display refresh intervals clamped to `24..=50 ms` (giving slower drivers that routinely
+/// span one to two vsyncs room to finish without stalling input or lifecycle callbacks), or
+/// `33 ms` when `refresh_hz` is missing, non-finite, or non-positive.
+pub(super) fn present_wait_budget(refresh_hz: Option<f64>) -> Duration {
+    match refresh_hz {
+        Some(hz) if hz.is_finite() && hz > 0.0 => {
+            let ms = (2000.0 / hz).clamp(PRESENT_WAIT_MIN_MS, PRESENT_WAIT_MAX_MS);
+            Duration::from_millis(ms as u64)
+        }
+        _ => PRESENT_WAIT_DEFAULT,
+    }
+}
+
+/// Outcome of a bounded UI-thread wait on the previous offloaded `PresentWorker` job.
+#[cfg(target_os = "android")]
+pub(super) enum PresentWait {
+    /// No offloaded job remains in flight; the surface may be acquired or reconfigured.
+    Done(Option<super::telemetry::PresentWaitRecord>),
+    /// The previous job is still running and still owns its `SurfaceTexture`.
+    Busy,
+}
+
 #[cfg(target_os = "android")]
 impl AndroidSurface {
+    /// Returns `true` while an offloaded `PresentWorker` job is still in flight.
+    #[inline]
+    pub(super) fn present_is_busy(&self) -> bool {
+        self.present.as_ref().is_some_and(|w| w.is_busy())
+    }
+
+    /// Waits up to `timeout` for the previous offloaded `PresentWorker` job, keeping
+    /// `in_flight_present` intact when it stays busy so a later frame still attributes the wait.
+    pub(super) fn wait_present_bounded(&mut self, timeout: Duration) -> PresentWait {
+        let Some(worker) = self.present.as_mut().filter(|w| w.is_busy()) else {
+            self.in_flight_present = None;
+            return PresentWait::Done(None);
+        };
+        let t0 = crate::time::now();
+        let finished = worker.wait_timeout(timeout);
+        let t1 = crate::time::now();
+        let dur = t1.saturating_duration_since(t0);
+        let elapsed = dur.as_nanos().min(u64::MAX as u128) as u64;
+        self.last_wait_present_nanos = self.last_wait_present_nanos.saturating_add(elapsed);
+        if !finished {
+            return PresentWait::Busy;
+        }
+        let origin = self.in_flight_present.take();
+        PresentWait::Done(Some(super::telemetry::PresentWaitRecord {
+            span: super::telemetry::span_between(t0, t1),
+            origin,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_and_present(
         &mut self,

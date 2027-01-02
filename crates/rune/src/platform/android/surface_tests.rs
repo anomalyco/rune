@@ -942,3 +942,30 @@ fn android_prepare_draw_reuses_cached_swapchain_view() {
         "Android draw.rs must not create an uncached swapchain view on the Vulkan path",
     );
 }
+
+#[test]
+fn android_present_wait_budget_clamps_two_refresh_intervals_and_sanitizes_invalid_hz() {
+    use std::time::Duration;
+    use super::present::{ACQUIRE_TIMEOUT, PRESENT_WAIT_DEFAULT, present_wait_budget};
+
+    assert_eq!(ACQUIRE_TIMEOUT, Duration::from_millis(4));
+    assert_eq!(present_wait_budget(Some(120.0)), Duration::from_millis(24));
+    assert_eq!(present_wait_budget(Some(90.0)), Duration::from_millis(24));
+    assert_eq!(present_wait_budget(Some(60.0)), Duration::from_millis(33));
+    assert_eq!(present_wait_budget(Some(50.0)), Duration::from_millis(40));
+    assert_eq!(present_wait_budget(Some(30.0)), Duration::from_millis(50));
+    assert_eq!(present_wait_budget(Some(1e-300)), Duration::from_millis(50));
+    for bad in [None, Some(0.0), Some(-60.0), Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
+        assert_eq!(present_wait_budget(bad), PRESENT_WAIT_DEFAULT, "hz={bad:?}");
+    }
+}
+
+#[test]
+fn android_draw_bounds_present_wait_and_swapchain_acquire() {
+    let draw = include_str!("surface/draw.rs").replace("\r\n", "\n");
+    assert!(!draw.contains("self.wait_present()"), "draw.rs must not block unboundedly on wait_present");
+    assert_eq!(draw.matches("self.wait_present_bounded(present_wait_budget(refresh_hz))").count(), 2);
+    assert!(draw.contains("set_next_acquire_timeout(Some(ACQUIRE_TIMEOUT))"));
+    assert!(draw.contains("set_next_acquire_timeout(None)"));
+    assert!(draw.contains("if self.reblend_timed_out && missed == Missed::Unconfigured"));
+}

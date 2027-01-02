@@ -320,3 +320,55 @@ fn is_busy_and_is_inline_track_offloaded_and_panicked_states() {
     assert!(!worker.is_busy());
     assert!(worker.is_inline());
 }
+
+#[test]
+fn wait_timeout_leaves_busy_worker_running_until_done() {
+    let mut worker = PresentWorker::spawn().expect("a thread");
+    assert!(worker.wait_timeout(Duration::ZERO), "idle worker finishes immediately");
+
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let done = Arc::new(AtomicUsize::new(0));
+    let flag = Arc::clone(&done);
+    worker.run(move || {
+        gate.recv().unwrap();
+        flag.store(1, Ordering::SeqCst);
+    });
+
+    assert!(!worker.wait_timeout(Duration::from_millis(5)));
+    assert!(worker.is_busy(), "timed-out wait must leave the worker busy");
+    assert_eq!(done.load(Ordering::SeqCst), 0);
+
+    release.send(()).unwrap();
+    assert!(worker.wait_timeout(Duration::from_secs(2)));
+    assert!(!worker.is_busy());
+    assert!(!worker.is_inline());
+    assert_eq!(done.load(Ordering::SeqCst), 1);
+
+    let caller = std::thread::current().id();
+    let off_thread = Arc::new(AtomicUsize::new(0));
+    let flag = Arc::clone(&off_thread);
+    worker.run(move || {
+        if std::thread::current().id() != caller {
+            flag.store(1, Ordering::SeqCst);
+        }
+    });
+    assert!(worker.wait_timeout(Duration::from_secs(2)));
+    assert_eq!(off_thread.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn wait_timeout_propagates_panic_and_switches_inline() {
+    let mut worker = PresentWorker::spawn().expect("a thread");
+    worker.run(|| panic!("present failed"));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        worker.wait_timeout(Duration::from_secs(2))
+    }));
+    let message = caught
+        .expect_err("the panic came back")
+        .downcast::<&str>()
+        .map(|m| *m);
+    assert_eq!(message.ok(), Some("present failed"));
+    assert!(!worker.is_busy());
+    assert!(worker.is_inline());
+    assert!(worker.wait_timeout(Duration::ZERO));
+}

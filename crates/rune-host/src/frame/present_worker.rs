@@ -100,6 +100,13 @@ impl PresentWorker {
     #[doc(hidden)] pub fn wait(&mut self) {
         self.inner.wait();
     }
+
+    /// Blocks for at most `timeout` until the job in flight, if any, has finished, returning
+    /// `false` while leaving the worker busy if the timeout expires first.
+    #[inline]
+    #[doc(hidden)] pub fn wait_timeout(&mut self, timeout: std::time::Duration) -> bool {
+        self.inner.wait_timeout(timeout)
+    }
 }
 
 /// Environment variable (`RUNE_SYNC_PRESENT=1|true|on|yes`) forcing synchronous UI-thread
