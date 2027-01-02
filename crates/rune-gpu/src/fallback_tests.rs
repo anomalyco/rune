@@ -591,3 +591,42 @@ fn pick_with_lazy_gl_never_probes_gl_on_hardware_vulkan_and_preserves_full_ranki
     assert_eq!(err, Err("no adapter"));
     assert_eq!(gl_probes, 8, "allow_gl = false must never probe GL");
 }
+
+#[test]
+fn same_adapter_deduplicates_dx12_uma_resolved_hardware_while_keeping_cpu_and_other_backends_strict() {
+    use crate::Backend::{BrowserWebGpu, Dx12, Gl, Metal, Noop, Vulkan};
+    use crate::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+
+    let apu_resolved = candidate(0, "AMD Radeon(TM) 780M", Dx12, IntegratedGpu, 0x1002, 0x15BF, "", true, true);
+    let apu_heuristic = candidate(0, "AMD Radeon(TM) 780M", Dx12, DiscreteGpu, 0x1002, 0x15BF, "", true, true);
+    let apu_cpu = candidate(1, "AMD Radeon(TM) 780M", Dx12, Cpu, 0x1002, 0x15BF, "", true, true);
+    let apu_virtual = candidate(2, "AMD Radeon(TM) 780M", Dx12, VirtualGpu, 0x1002, 0x15BF, "", true, true);
+    let apu_other = candidate(3, "AMD Radeon(TM) 780M", Dx12, Other, 0x1002, 0x15BF, "", true, true);
+    let warp = candidate(4, "Microsoft Basic Render Driver", Dx12, Cpu, 0x1414, 0x008C, "", true, true);
+    let other_gpu = candidate(5, "AMD Radeon RX 7900 XTX", Dx12, DiscreteGpu, 0x1002, 0x744C, "", true, true);
+
+    // DX12 hardware IntegratedGpu <-> DiscreteGpu with identical identity match symmetrically.
+    assert!(apu_resolved.same_adapter(&apu_heuristic));
+    assert!(apu_heuristic.same_adapter(&apu_resolved));
+
+    // Software, virtual, other, and distinct GPUs stay distinct even with matching IDs.
+    for distinct in [&apu_cpu, &apu_virtual, &apu_other, &warp, &other_gpu] {
+        assert!(!apu_resolved.same_adapter(distinct), "must not match {distinct:?}");
+        assert!(!apu_heuristic.same_adapter(distinct), "must not match {distinct:?}");
+    }
+
+    // Fallback enumeration skips the heuristic DiscreteGpu entry after the UMA-resolved APU failed.
+    let enumerated = [apu_heuristic.clone(), other_gpu.clone(), warp.clone()];
+    assert_eq!(
+        order_fallbacks(std::slice::from_ref(&apu_resolved), &enumerated, &[(0x1002, 0x15BF)], None, false),
+        vec![5, 4],
+    );
+
+    // Non-DX12 backends keep IntegratedGpu and DiscreteGpu strictly distinct.
+    for backend in [Vulkan, Metal, Gl, BrowserWebGpu, Noop] {
+        let igpu = candidate(0, "Shared Name", backend, IntegratedGpu, 0x1002, 0x15BF, "0000:01:00.0", true, true);
+        let dgpu = candidate(1, "Shared Name", backend, DiscreteGpu, 0x1002, 0x15BF, "0000:01:00.0", true, true);
+        assert!(!igpu.same_adapter(&dgpu), "{backend:?} must keep IntegratedGpu and DiscreteGpu distinct");
+        assert!(!dgpu.same_adapter(&igpu), "{backend:?} must keep DiscreteGpu and IntegratedGpu distinct");
+    }
+}

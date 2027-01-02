@@ -123,11 +123,12 @@ fn adopt_raw_d3d12_shares_handles_and_transitions_imported_texture() {
     }
 
     // SAFETY: `raw_dev` and `raw_q` are live COM interfaces owned by `owner_dev`/`owner_queue`.
-    let (_adopted_adapter, adopted_dev, adopted_queue) = unsafe {
+    let (adopted_adapter, adopted_dev, adopted_queue) = unsafe {
         adopted_inst.adopt_raw_d3d12_device(raw_dev, raw_q, &DeviceDescriptor::default())
     }
     .expect("adopt DX12 device and direct queue");
 
+    assert_eq!(adopted_adapter.get_info(), adopted_dev.adapter_info());
     assert_eq!(adopted_dev.try_raw_d3d12_device_ptr(), Some(raw_dev));
     assert_eq!(adopted_queue.try_raw_d3d12_queue_ptr(), Some(raw_q));
     assert_ne!(adopted_dev.key(), owner_dev.key());

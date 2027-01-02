@@ -26,7 +26,84 @@ use super::loader::{
     query_driver_version, supports_d3d12_placed_suballocation,
 };
 
-pub(crate) type PrecreatedDevice = (ID3D12Device, D3D12_FEATURE_DATA_D3D12_OPTIONS);
+pub(crate) type PrecreatedDevice = (ID3D12Device, D3D12_FEATURE_DATA_D3D12_OPTIONS, Option<bool>);
+
+/// Dedicated-VRAM threshold above which zero-device DXGI enumeration heuristically classifies a
+/// hardware adapter as discrete until `D3D12_FEATURE_ARCHITECTURE::UMA` is queried on a live
+/// `ID3D12Device`.
+pub(super) const DISCRETE_VRAM_HEURISTIC_BYTES: usize = 512 * 1024 * 1024;
+
+/// Classifies a DX12 adapter's [`types::DeviceType`] from its software flag, dedicated VRAM size,
+/// and optional authoritative `D3D12_FEATURE_ARCHITECTURE::UMA` query result.
+///
+/// Software adapters (WARP) always stay [`types::DeviceType::Cpu`] even though WARP reports
+/// `UMA = 1`. Hardware adapters prefer `uma` when known, falling back to the `> 512 MiB`
+/// dedicated-VRAM heuristic for zero-device enumeration or failed feature queries.
+#[inline]
+#[must_use]
+pub(super) const fn classify_dx12_device_type(
+    is_software: bool,
+    dedicated_video_memory: usize,
+    uma: Option<bool>,
+) -> types::DeviceType {
+    if is_software {
+        types::DeviceType::Cpu
+    } else if let Some(is_uma) = uma {
+        if is_uma {
+            types::DeviceType::IntegratedGpu
+        } else {
+            types::DeviceType::DiscreteGpu
+        }
+    } else if dedicated_video_memory > DISCRETE_VRAM_HEURISTIC_BYTES {
+        types::DeviceType::DiscreteGpu
+    } else {
+        types::DeviceType::IntegratedGpu
+    }
+}
+
+/// Latches an authoritative `D3D12_FEATURE_ARCHITECTURE::UMA` classification into `resolved`
+/// (shared across clones of a [`Dx12Adapter`]).
+///
+/// Ignores software adapters (preserving [`types::DeviceType::Cpu`] for WARP) and `None` (failed
+/// feature queries never overwrite heuristic or previously resolved adapter metadata).
+#[inline]
+pub(super) fn record_resolved_uma(
+    base: &types::AdapterInfo,
+    resolved: &OnceLock<types::AdapterInfo>,
+    is_software: bool,
+    dedicated_video_memory: usize,
+    uma: Option<bool>,
+) {
+    if is_software {
+        return;
+    }
+    let Some(is_uma) = uma else {
+        return;
+    };
+    let _ = resolved.get_or_init(|| {
+        let mut info = base.clone();
+        info.device_type = classify_dx12_device_type(false, dedicated_video_memory, Some(is_uma));
+        info
+    });
+}
+
+/// Queries `D3D12_FEATURE_ARCHITECTURE::UMA` on a live `ID3D12Device`.
+///
+/// Returns `Some(true)` on unified-memory architectures (integrated GPUs, APUs, WARP),
+/// `Some(false)` on discrete GPUs, or `None` when the driver rejects `CheckFeatureSupport`.
+fn query_device_uma(device: &ID3D12Device) -> Option<bool> {
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: `arch` matches `D3D12_FEATURE_ARCHITECTURE` in type and size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE,
+            ptr::from_mut(&mut arch).cast(),
+            size_of_val(&arch) as u32,
+        )
+    }
+    .is_ok()
+    .then_some(arch.UMA != 0)
+}
 
 /// Returns whether `tier` satisfies D3D12 Resource Binding Tier 2 or higher.
 ///
@@ -123,8 +200,8 @@ fn is_software_desc(desc: &DXGI_ADAPTER_DESC1) -> bool {
 
 /// Creates an `ID3D12Device` on `raw` with `D3D_FEATURE_LEVEL_11_0` as the minimum feature level
 /// through [`D3d12Lib::create_device`] (D3D12 exposes the adapter's highest supported feature
-/// level above the floor) and verifies D3D12 Resource Binding Tier 2 or higher via
-/// `D3D12_FEATURE_D3D12_OPTIONS`.
+/// level above the floor), verifies D3D12 Resource Binding Tier 2 or higher via
+/// `D3D12_FEATURE_D3D12_OPTIONS`, and queries `D3D12_FEATURE_ARCHITECTURE::UMA`.
 pub(crate) fn create_tier2_device(
     lib: &D3d12Lib,
     raw: &IDXGIAdapter1,
@@ -132,7 +209,8 @@ pub(crate) fn create_tier2_device(
 ) -> Result<PrecreatedDevice, Dx12Error> {
     let device = lib.create_device(raw, D3D_FEATURE_LEVEL_11_0)?;
     let opts = verify_tier2_device(&device, name)?;
-    Ok((device, opts))
+    let uma = query_device_uma(&device);
+    Ok((device, opts, uma))
 }
 
 fn verify_tier2_device(
@@ -275,7 +353,8 @@ impl Dx12Instance {
             .map_err(|e| Dx12Error::from_win("IDXGIAdapter1::GetDesc1", &e))?;
         let adapter = self.wrap_adapter(adapter_raw, adapter_desc);
         let opts = verify_tier2_device(&raw_device, &adapter.info.name)?;
-        let (device, queue) = adapter.open_with_raw(raw_device, opts, raw_queue, desc)?;
+        let uma = query_device_uma(&raw_device);
+        let (device, queue) = adapter.open_with_raw(raw_device, opts, uma, raw_queue, desc)?;
         Ok((adapter, device, queue))
     }
 
@@ -430,13 +509,9 @@ impl Dx12Instance {
         precreated: Option<PrecreatedDevice>,
     ) -> Dx12Adapter {
         let is_software = is_software_desc(&desc);
-        let device_type = if is_software {
-            types::DeviceType::Cpu
-        } else if desc.DedicatedVideoMemory > 512 * 1024 * 1024 {
-            types::DeviceType::DiscreteGpu
-        } else {
-            types::DeviceType::IntegratedGpu
-        };
+        let precreated_uma = precreated.as_ref().and_then(|(_, _, uma)| *uma);
+        let device_type =
+            classify_dx12_device_type(is_software, desc.DedicatedVideoMemory, precreated_uma);
         let mut info = types::AdapterInfo::new(device_type, types::Backend::Dx12);
         info.name = name;
         info.vendor = desc.VendorId;
@@ -444,10 +519,19 @@ impl Dx12Instance {
         if let Some([a, b, c, d]) = query_driver_version(&raw) {
             info.driver_info = format!("{a}.{b}.{c}.{d}");
         }
+        let resolved_info = Arc::new(OnceLock::new());
+        record_resolved_uma(
+            &info,
+            &resolved_info,
+            is_software,
+            desc.DedicatedVideoMemory,
+            precreated_uma,
+        );
         Dx12Adapter {
             raw,
             desc,
             info,
+            resolved_info,
             is_software,
             lib: Arc::clone(&self.lib),
             shader_compiler: self.shader_compiler.clone(),
@@ -463,6 +547,7 @@ pub struct Dx12Adapter {
     pub(crate) raw: IDXGIAdapter1,
     pub(crate) desc: DXGI_ADAPTER_DESC1,
     pub(crate) info: types::AdapterInfo,
+    pub(crate) resolved_info: Arc<OnceLock<types::AdapterInfo>>,
     pub(crate) is_software: bool,
     pub(crate) lib: Arc<D3d12Lib>,
     pub(crate) shader_compiler: types::Dx12Compiler,
@@ -471,7 +556,7 @@ pub struct Dx12Adapter {
 
 impl Dx12Adapter {
     pub fn info(&self) -> &types::AdapterInfo {
-        &self.info
+        self.resolved_info.get().unwrap_or(&self.info)
     }
 
     pub fn is_software(&self) -> bool {
@@ -486,24 +571,48 @@ impl Dx12Adapter {
         &self.raw
     }
 
+    fn record_uma(&self, uma: Option<bool>) {
+        record_resolved_uma(
+            &self.info,
+            &self.resolved_info,
+            self.is_software,
+            self.desc.DedicatedVideoMemory,
+            uma,
+        );
+    }
+
     /// Verifies D3D12 Resource Binding Tier 2+ on a metadata-only adapter and stashes the created
     /// device for single-shot reuse by [`Self::request_device`] so no duplicate device is created.
     #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
     pub(crate) fn qualify_tier2(&self) -> Result<(), Dx12Error> {
-        if self.precreated.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        let existing_uma = self
+            .precreated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, _, uma)| *uma);
+        if let Some(uma) = existing_uma {
+            self.record_uma(uma);
             return Ok(());
         }
         let dev = create_tier2_device(&self.lib, &self.raw, &self.info.name)?;
-        let mut slot = self.precreated.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
-            *slot = Some(dev);
-        }
+        self.record_uma(dev.2);
+        let retired = {
+            let mut slot = self.precreated.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(dev);
+                None
+            } else {
+                Some(dev)
+            }
+        };
+        drop(retired);
         Ok(())
     }
 
     #[must_use]
     pub fn get_info(&self) -> types::AdapterInfo {
-        self.info.clone()
+        self.info().clone()
     }
 
     #[must_use]
@@ -553,10 +662,11 @@ impl Dx12Adapter {
         &self,
         desc: &types::DeviceDescriptor<types::Label<'_>>,
     ) -> Result<(Dx12Device, Dx12Queue), Dx12Error> {
-        let (raw, opts) = match take_precreated(&self.precreated) {
+        let (raw, opts, uma) = match take_precreated(&self.precreated) {
             Some(precreated) => precreated,
             None => create_tier2_device(&self.lib, &self.raw, &self.info.name)?,
         };
+        self.record_uma(uma);
         set_debug_name(&raw, desc.label);
 
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
@@ -568,27 +678,20 @@ impl Dx12Adapter {
         // SAFETY: creating the primary direct command queue on `raw`.
         let queue_raw: ID3D12CommandQueue = unsafe { raw.CreateCommandQueue(&queue_desc) }
             .map_err(|e| Dx12Error::from_win("CreateCommandQueue", &e))?;
-        self.open_with_raw(raw, opts, queue_raw, desc)
+        self.open_with_raw(raw, opts, uma, queue_raw, desc)
     }
 
     fn open_with_raw(
         &self,
         raw: ID3D12Device,
         opts: D3D12_FEATURE_DATA_D3D12_OPTIONS,
+        uma: Option<bool>,
         queue_raw: ID3D12CommandQueue,
         desc: &types::DeviceDescriptor<types::Label<'_>>,
     ) -> Result<(Dx12Device, Dx12Queue), Dx12Error> {
-        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-        // SAFETY: `arch` matches `D3D12_FEATURE_ARCHITECTURE`.
-        let is_uma = unsafe {
-            raw.CheckFeatureSupport(
-                D3D12_FEATURE_ARCHITECTURE,
-                ptr::from_mut(&mut arch).cast(),
-                size_of_val(&arch) as u32,
-            )
-        }
-        .is_ok()
-            && arch.UMA != 0;
+        self.record_uma(uma);
+        let is_uma = uma.unwrap_or(false);
+        let info = self.info().clone();
 
         let driver_ver = query_driver_version(&self.raw);
         let placed_suballoc_safe = supports_d3d12_placed_suballocation(
@@ -597,7 +700,7 @@ impl Dx12Adapter {
             is_uma,
             opts.ResourceHeapTier,
             driver_ver,
-            &self.info.name,
+            &info.name,
         );
 
         let removed = Arc::new(AtomicBool::new(false));
@@ -617,14 +720,6 @@ impl Dx12Adapter {
 
         // SAFETY: `GetAdapterLuid` is a plain query on a live `ID3D12Device`.
         let adapter_luid = unsafe { raw.GetAdapterLuid() };
-        let mut info = self.info.clone();
-        if !self.is_software {
-            info.device_type = if is_uma {
-                types::DeviceType::IntegratedGpu
-            } else {
-                types::DeviceType::DiscreteGpu
-            };
-        }
         let mut shader_cache = D3D12_FEATURE_DATA_SHADER_CACHE::default();
         let allow_parallel_dxil_pso =
             supports_parallel_dxil_pso(self.is_software, self.desc.VendorId, driver_ver);

@@ -329,11 +329,27 @@ impl Candidate {
     }
 
     /// Whether two candidates refer to the same adapter.
+    ///
+    /// On DX12, zero-device enumeration classifies hardware adapters heuristically from
+    /// `DedicatedVideoMemory`, whereas a probed/opened adapter refines `IntegratedGpu` vs
+    /// `DiscreteGpu` from `D3D12_FEATURE_ARCHITECTURE::UMA`. Treat those two hardware variants
+    /// as equivalent on DX12 when `(vendor, device, name, pci)` match, while keeping `Cpu` and
+    /// other device types distinct.
     pub fn same_adapter(&self, other: &Self) -> bool {
+        let same_type = self.device_type == other.device_type
+            || (self.backend == crate::Backend::Dx12
+                && matches!(
+                    self.device_type,
+                    crate::DeviceType::IntegratedGpu | crate::DeviceType::DiscreteGpu
+                )
+                && matches!(
+                    other.device_type,
+                    crate::DeviceType::IntegratedGpu | crate::DeviceType::DiscreteGpu
+                ));
         self.backend == other.backend
             && self.vendor == other.vendor
             && self.device == other.device
-            && self.device_type == other.device_type
+            && same_type
             && self.name == other.name
             && self.pci.eq_ignore_ascii_case(&other.pci)
     }

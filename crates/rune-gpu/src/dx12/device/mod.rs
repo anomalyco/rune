@@ -513,6 +513,8 @@ impl Dx12Device {
 }
 
 #[cfg(test)]
+mod adapter_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod yuv_tests;
