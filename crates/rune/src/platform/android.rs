@@ -25,6 +25,8 @@ mod bridge_thread_name;
 #[cfg(test)]
 mod bridge_tests;
 #[cfg(target_os = "android")]
+pub(crate) mod calendar_jni;
+#[cfg(target_os = "android")]
 pub(crate) mod credentials_jni;
 #[cfg(test)]
 mod capture_exclusion_tests;

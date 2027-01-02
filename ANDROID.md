@@ -49,6 +49,8 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
 - **Google Pay payment sheet (`Tx::pay`, opt-in `pay` feature)**:
   - AndroidX-free, AAR-free reflection helper (`RunePayment`) wired automatically by `RuneActivity` (`REQUEST_CODE_PAYMENT = 0x5268`, retaining launched sheets across configuration changes). Resolves `com.google.android.gms:play-services-wallet` only when the host app bundles it, runs `PaymentsClient.isReadyToPay` then `loadPaymentData` via `AutoResolveHelper`, and returns only `paymentMethodData.tokenizationData.token` in `PaymentResult::Paid`.
   - Embedding hosts with their own `Activity` can override `RuneView.onPayment` and reply via `deliverPaymentPaid`, `deliverPaymentCancelled`, or `deliverPaymentFailed`.
+- **System calendar (`rune::calendar`, opt-in `calendar` feature)**:
+  - AndroidX-free helper (`RuneCalendar`) bound lazily only when `calendar` is enabled, querying `CalendarContract.Instances` and `CalendarContract.Calendars` off the UI thread with `READ_CALENDAR` permission checks and `SecurityException` handling, normalizing UTC-midnight all-day events to half-open local-midnight bounds, and forwarding `REQUEST_CODE_READ_CALENDAR = 0x5269` via `RuneActivity` / `RuneView.handleRequestPermissionsResult`. Opting-in apps must declare `android.permission.READ_CALENDAR` in `AndroidManifest.xml`.
 - **Insets and Back**:
   - Hardware system bars and display cutouts map to `Cx::safe_area()` (`[top, right, bottom, left]` in dp).
   - Soft keyboard overlap maps separately to `Cx::keyboard_inset()` (dp from bottom) so `El::on_edge_drag` bands stay bound to hardware chrome while views can pad by `cx.safe_area()[2].max(cx.keyboard_inset())` and focused text fields auto-scroll above the keyboard.
