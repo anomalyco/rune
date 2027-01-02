@@ -1,0 +1,1 @@
+- Fix a Linux stack overflow on the first pointer press when `App::on_window_pointer` (or a matching window, overlay, or web-island pointer hook) is registered, caused by `primary_paste_pending` calling itself instead of checking the pending primary-selection paste state (#14072).
