@@ -302,8 +302,6 @@ tx_cold_fields! {
             release_damage_copy: bool,
             /// `Tx::request_cold_trim`: runs one post-frame cold-cache trim after closing a heavy view.
             cold_trim: bool,
-            /// `Tx::register_remote_notifications`: calls `UIApplication` / `NSApplication` `registerForRemoteNotifications` on iOS and macOS.
-            register_remote_notifications: bool,
         }
 
         later {
@@ -390,6 +388,8 @@ tx_cold_fields! {
             start_drag_out: Option<crate::DragItem>,
             /// `Tx::set_drag_image`: replace the picture of the active OS `drag_out` session.
             set_drag_image: Option<crate::DragImage>,
+            /// `Tx::register_remote_notifications` / `Tx::unregister_remote_notifications`; last call wins.
+            remote_notifications: Option<super::RemoteNotificationRequest>,
         }
 
         custom {

@@ -1,0 +1,1 @@
+- Added `Tx::unregister_remote_notifications()` (iOS and macOS) and `rune::ios::unregister_remote_notifications()` to call `UIApplication` / `NSApplication` `unregisterForRemoteNotifications` on the main thread, with last-call-wins ordering against `Tx::register_remote_notifications()` within a transaction and safe no-ops on other platforms and in headless runs (#14071).

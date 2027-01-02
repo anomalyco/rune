@@ -1,4 +1,4 @@
-//! macOS APNs remote-notification registration (`registerForRemoteNotifications`) and
+//! macOS APNs remote-notification registration (`registerForRemoteNotifications` / `unregisterForRemoteNotifications`) and
 //! `NSApplicationDelegate` callback wiring (`didRegisterForRemoteNotificationsWithDeviceToken:`,
 //! `didFailToRegisterForRemoteNotificationsWithError:`, `didReceiveRemoteNotification:`).
 //!
@@ -34,6 +34,30 @@ fn register_remote_notifications_on_main() {
     autoreleasepool(|| unsafe {
         let app = NSApplication::shared_application();
         let (): () = msg_send![&*app, registerForRemoteNotifications];
+    });
+}
+
+/// Unregisters from APNs remote notifications via
+/// `NSApplication.sharedApplication.unregisterForRemoteNotifications`.
+///
+/// Safe to call from any thread: if called off AppKit's main thread, dispatches to the main queue
+/// automatically.
+#[doc(hidden)]
+pub fn unregister_remote_notifications() {
+    if NSThread::is_main_thread() {
+        unregister_remote_notifications_on_main();
+    } else {
+        crate::platform::main_queue::on_main(unregister_remote_notifications_on_main);
+    }
+}
+
+fn unregister_remote_notifications_on_main() {
+    // SAFETY: called on AppKit's main thread inside an autorelease pool;
+    // `NSApplication.sharedApplication.unregisterForRemoteNotifications` takes no arguments and
+    // returns void.
+    autoreleasepool(|| unsafe {
+        let app = NSApplication::shared_application();
+        let (): () = msg_send![&*app, unregisterForRemoteNotifications];
     });
 }
 
