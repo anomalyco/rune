@@ -137,7 +137,7 @@ pub(crate) mod widget;
 mod widget_tests;
 
 #[cfg(target_os = "android")]
-pub(crate) use bridge::{open_in_app_browser, open_url};
+pub(crate) use bridge::{open_app_settings, open_in_app_browser, open_url};
 #[cfg(target_os = "android")]
 pub use bridge::{application_context, java_vm};
 #[cfg(target_os = "android")]
@@ -183,5 +183,6 @@ pub(crate) fn ensure_target_host_hooks() {
         android_notify_opened: host::notify_opened,
         android_open_url: open_url,
         android_open_in_app_browser: open_in_app_browser,
+        android_open_app_settings: open_app_settings,
     });
 }

@@ -2655,6 +2655,31 @@ open class RuneView @JvmOverloads constructor(
     }
 
     /**
+     * Called by Rust (via JNI) to open this app's own page in Android system Settings using
+     * `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` and `package:<packageName>`. Returns `null`
+     * on success, or an error string when no activity handles the intent or the launch fails.
+     */
+    fun openAppSettings(): String? {
+        val pkg = context.packageName
+        if (pkg.isNullOrEmpty()) {
+            return "Android package name is unavailable"
+        }
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", pkg, null),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val target = findActivity(context)
+        return try {
+            (target ?: context).startActivity(intent)
+            null
+        } catch (_: ActivityNotFoundException) {
+            "no app settings activity found"
+        } catch (e: RuntimeException) {
+            e.message ?: e.javaClass.simpleName
+        }
+    }
+
+    /**
      * Forwards an incoming URL (custom scheme or Android App Link) to `App::on_open_url`.
      *
      * Returns `true` when the URL was valid and either delivered to a listening app or buffered

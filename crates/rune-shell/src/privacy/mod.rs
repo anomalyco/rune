@@ -1,5 +1,6 @@
 //! OS privacy permission checks and System Settings pane deep-links: [`status`], [`request`],
-//! [`open_settings_supported`], [`open_system_settings`], and [`open_privacy_settings`].
+//! [`open_settings_supported`], [`open_system_settings`], [`open_privacy_settings`], and
+//! [`open_app_settings`].
 //!
 //! This module lives behind the `desktop-shell` feature and keeps `Tx::open_url`'s
 //! `http:`/`https:`/`mailto:` allowlist untouched: only the fixed, typed OS settings URIs below are
@@ -26,14 +27,22 @@
 //!     or registration call.
 //!   - [`open_system_settings`] opens `x-apple.systempreferences:com.apple.preference.security?...`
 //!     (and `x-apple.systempreferences:com.apple.settings.Storage` for
-//!     [`SystemSettingsPane::Storage`]) via `NSWorkspace`.
+//!     [`SystemSettingsPane::Storage`]) via `NSWorkspace`, and returns
+//!     [`PrivacyError::Unsupported`] for [`SystemSettingsPane::App`].
 //! - **Windows:**
 //!   - [`status`] and [`request`] return [`PermissionStatus::Unsupported`] (no app-level query or
 //!     prompt is performed here).
 //!   - [`open_system_settings`] opens `ms-settings:privacy-microphone`,
 //!     `ms-settings:privacy-webcam`, and `ms-settings:storagesense` via `ShellExecuteW`, and
 //!     returns [`PrivacyError::Unsupported`] for panes with no direct Windows equivalent.
-//! - **Linux, web (`wasm32`), iOS, Android, and other platforms:**
+//! - **iOS and Android:**
+//!   - [`status`] and [`request`] return [`PermissionStatus::Unsupported`].
+//!   - [`open_system_settings`] supports [`SystemSettingsPane::App`] (also via
+//!     [`open_app_settings`]): iOS opens UIKit's public `UIApplicationOpenSettingsURLString` via
+//!     `UIApplication.openURL:options:completionHandler:` on the main thread, and Android launches
+//!     `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` with `package:<packageName>` and
+//!     `Intent.FLAG_ACTIVITY_NEW_TASK`. Other panes return [`PrivacyError::Unsupported`].
+//! - **Linux, web (`wasm32`), and other platforms:**
 //!   - [`status`] and [`request`] return [`PermissionStatus::Unsupported`],
 //!     [`open_settings_supported`] returns `false`, and [`open_system_settings`] returns
 //!     [`PrivacyError::Unsupported`].
@@ -117,6 +126,9 @@ pub enum SystemSettingsPane {
     Camera,
     /// System Storage / Storage Sense.
     Storage,
+    /// This app's own page in System Settings (for example to change a refused permission on iOS
+    /// or Android).
+    App,
 }
 
 impl SystemSettingsPane {
@@ -255,14 +267,22 @@ pub fn request(permission: Permission, callback: impl FnOnce(PermissionStatus) +
 pub const fn open_settings_supported(pane: SystemSettingsPane) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let _ = pane;
-        true
+        macos_settings_uri(pane).is_some()
     }
     #[cfg(target_os = "windows")]
     {
         windows_settings_uri(pane).is_some()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        matches!(pane, SystemSettingsPane::App)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "ios",
+        target_os = "android",
+    )))]
     {
         let _ = pane;
         false
@@ -286,25 +306,36 @@ pub fn open_privacy_settings(permission: Permission) -> Result<(), PrivacyError>
     open_system_settings(SystemSettingsPane::from_permission(permission))
 }
 
+/// Opens this app's own page in the operating system's System Settings.
+///
+/// Supported on iOS and Android (for example to let the user re-enable a refused permission);
+/// returns [`PrivacyError::Unsupported`] on other platforms. Equivalent to
+/// `open_system_settings(SystemSettingsPane::App)`. In headless mode, records
+/// [`SystemSettingsPane::App`] for [`take_open_settings_requests`] and returns `Ok(())`.
+pub fn open_app_settings() -> Result<(), PrivacyError> {
+    open_system_settings(SystemSettingsPane::App)
+}
+
 #[cfg(any(test, target_os = "macos"))]
-pub(crate) const fn macos_settings_uri(pane: SystemSettingsPane) -> &'static str {
+pub(crate) const fn macos_settings_uri(pane: SystemSettingsPane) -> Option<&'static str> {
     match pane {
         SystemSettingsPane::Accessibility => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         }
         SystemSettingsPane::ScreenRecording => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
         }
         SystemSettingsPane::InputMonitoring => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
         }
         SystemSettingsPane::Microphone => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
         }
         SystemSettingsPane::Camera => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
         }
-        SystemSettingsPane::Storage => "x-apple.systempreferences:com.apple.settings.Storage",
+        SystemSettingsPane::Storage => Some("x-apple.systempreferences:com.apple.settings.Storage"),
+        SystemSettingsPane::App => None,
     }
 }
 
@@ -316,7 +347,8 @@ pub(crate) const fn windows_settings_uri(pane: SystemSettingsPane) -> Option<&'s
         SystemSettingsPane::Storage => Some("ms-settings:storagesense"),
         SystemSettingsPane::Accessibility
         | SystemSettingsPane::ScreenRecording
-        | SystemSettingsPane::InputMonitoring => None,
+        | SystemSettingsPane::InputMonitoring
+        | SystemSettingsPane::App => None,
     }
 }
 
@@ -344,7 +376,7 @@ fn open_system_settings_live(pane: SystemSettingsPane) -> Result<(), PrivacyErro
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         #[cfg(target_os = "macos")]
-        let uri: Option<&'static str> = Some(macos_settings_uri(pane));
+        let uri: Option<&'static str> = macos_settings_uri(pane);
         #[cfg(target_os = "windows")]
         let uri: Option<&'static str> = windows_settings_uri(pane);
 
@@ -355,7 +387,32 @@ fn open_system_settings_live(pane: SystemSettingsPane) -> Result<(), PrivacyErro
         };
         crate::open_url::open(uri).map_err(|err| PrivacyError::Failed(err.to_string()))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "ios")]
+    {
+        if matches!(pane, SystemSettingsPane::App) {
+            return rune_host::platform::target_hooks::ios_open_app_settings()
+                .map_err(PrivacyError::Failed);
+        }
+        Err(PrivacyError::Unsupported(format!(
+            "{pane:?} settings pane is not supported on this platform"
+        )))
+    }
+    #[cfg(target_os = "android")]
+    {
+        if matches!(pane, SystemSettingsPane::App) {
+            return rune_host::platform::target_hooks::android_open_app_settings()
+                .map_err(PrivacyError::Failed);
+        }
+        Err(PrivacyError::Unsupported(format!(
+            "{pane:?} settings pane is not supported on this platform"
+        )))
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "ios",
+        target_os = "android",
+    )))]
     {
         Err(PrivacyError::Unsupported(format!(
             "{pane:?} settings pane is not supported on this platform"
