@@ -477,7 +477,8 @@ scripts/web-build.sh my-app --split --profile start.prof --out target/web
 - **Keep rules:** By default `--profile` also keeps idle/between-frame cleanup functions
   (`shrink_*`, `compact_*`, `rest`, `on_rest`, `trim_unused`, `give_back`) that a single
   recording can miss. Add extra glob patterns with repeatable `--keep <glob>`, or pass
-  `--no-default-keep` to opt out of the built-in rules.
+  `--no-default-keep` to opt out of the built-in rules. Neither `--keep` nor the built-in keep
+  rules pull functions reachable only behind explicit `#[rune::split]` chunks into `main`.
 - **Chunk sizing and early calls:** Cold functions and their owned constants are packed into
   `cold-0`, `cold-1`, … up to `--max-chunk-bytes` (default `6291456`, 6 MiB, leaving headroom
   below Chromium's 8 MB main-thread synchronous `new WebAssembly.Module` limit); constants shared
@@ -512,7 +513,8 @@ scripts/web-build.sh my-app --split --profile start.prof --out target/web
   string literals, panic locations, or vtables) still change relocated constants in chunks that
   reference those shifted addresses.
 - **Composition:** When `.rune_split_points` is also present, explicit `#[rune::split]` chunks
-  keep their own names and async-only boundaries while the remaining cold code goes into `cold-*`.
+  keep their own names, async-only boundaries, and exclusive code/data even when a recording
+  exercises them, while the remaining cold code goes into `cold-*`.
 
 ## Pre-compression and offline caching (`--precompress` and `--sw`)
 

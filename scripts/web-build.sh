@@ -49,7 +49,7 @@ Options:
                          exposes window.__runeSplitProfile() returning RPROF v1 bytes
   --profile FILE         With --split, pass a recorded startup profile to rune split (repeatable;
                          RPROF v1 binary or text; unions multiple runs)
-  --keep GLOB            With --split --profile, keep matching function names in main (repeatable)
+  --keep GLOB            With --split --profile, keep matching function names in main (repeatable; skips #[rune::split]-only funcs)
   --no-default-keep      With --split --profile, disable built-in idle/cleanup keep rules
   --max-chunk-bytes N    With --split --profile, target max bytes per cold chunk (positive int)
   --stable-names         Pass --stable-names to rune split (symbol-hashed bridge exports for less

@@ -118,7 +118,8 @@ impl ProfileOptions {
 pub struct ProfileSpec {
     /// `(label, raw_bytes)` pairs; multiple startup recordings are unioned together.
     pub profiles: Vec<(String, Vec<u8>)>,
-    /// Extra glob patterns (`*`, `?`) of function names to keep in `main`.
+    /// Extra glob patterns (`*`, `?`) of function names to keep in `main` (skips functions
+    /// reachable only behind explicit `#[rune::split]` boundaries).
     pub keep: Vec<String>,
     /// Whether to apply built-in idle/cleanup keep rules (`shrink_*`, `compact_*`, `rest`, etc.).
     pub default_keep: bool,

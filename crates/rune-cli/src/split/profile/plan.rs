@@ -119,17 +119,51 @@ pub fn build_profile_split_plan_with_options(
         .collect();
     let live = traverse_reachable(module, &live_roots, &active_data_roots, &empty, &empty)?;
 
+    // Functions reachable only behind explicit `#[rune::split]` boundaries (excluded from
+    // `main_side` and unreachable from orphan active table slots or active data segments).
+    // Recording a split feature or matching a keep rule must not pull these into `main`.
+    let mut explicit_only_funcs = DenseBitSet::with_capacity_bits(total_funcs);
+    if !explicit_reach.is_empty() {
+        let mut explicit_only_data = DenseBitSet::with_capacity_bits(module.data_segments.len());
+        for reach in &explicit_reach {
+            explicit_only_funcs.union_with(&reach.funcs);
+            explicit_only_data.union_with(&reach.data);
+        }
+        let orphan_table: DenseBitSet = existing_slots
+            .iter()
+            .map(|(_, f)| f)
+            .filter(|&f| {
+                !wbg.is_compile_time_descriptor(f)
+                    && !main_side.funcs.contains(f)
+                    && !explicit_only_funcs.contains(f)
+            })
+            .collect();
+        let orphan_data: DenseBitSet = active_data_roots
+            .iter()
+            .filter(|&d| !main_side.data.contains(d) && !explicit_only_data.contains(d))
+            .collect();
+        if !orphan_table.is_empty() || !orphan_data.is_empty() {
+            let extra =
+                traverse_reachable(module, &orphan_table, &orphan_data, &split_func_set, &empty)?;
+            for f in extra.funcs.iter() {
+                explicit_only_funcs.remove(f);
+            }
+        }
+    }
+
     let hot = collect_hot_set(
         module,
         &main_roots,
         &split_func_set,
+        &explicit_only_funcs,
         &wbg,
         hot_from_profile,
         &live.funcs,
         &icf_dups,
     );
 
-    // Assign explicit-chunk-exclusive functions first; multi-explicit and remaining live funcs go cold.
+    // Assign hot `main` functions, then explicit-chunk-exclusive functions; multi-explicit and
+    // remaining live funcs go cold.
     let num_explicit = explicit_names.len();
     let mut func_slots = vec![OwnerSlot::Unassigned; module.bodies.len()];
     for f in hot.iter() {
@@ -342,10 +376,12 @@ pub fn build_profile_split_plan_with_options(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_hot_set(
     module: &ParsedModule,
     main_roots: &DenseBitSet,
     split_func_set: &DenseBitSet,
+    explicit_only_funcs: &DenseBitSet,
     wbg: &WbindgenDescriptors,
     hot_from_profile: &DenseBitSet,
     live_funcs: &DenseBitSet,
@@ -356,7 +392,11 @@ fn collect_hot_set(
     hot.union_with(&wbg.generic_import_shims);
     hot.union_with(&wbg.pure_describe_funcs);
     for f in hot_from_profile.iter() {
-        if live_funcs.contains(f) && !split_func_set.contains(f) && !icf_dups.contains(f) {
+        if live_funcs.contains(f)
+            && !split_func_set.contains(f)
+            && !explicit_only_funcs.contains(f)
+            && !icf_dups.contains(f)
+        {
             hot.insert(f);
         }
     }
