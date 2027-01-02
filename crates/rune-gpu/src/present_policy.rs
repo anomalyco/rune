@@ -56,6 +56,27 @@ pub fn is_nvidia_kepler_nvk(info: &crate::AdapterInfo) -> bool {
             || has_ascii_word_ignore_case(&info.driver_info, "nvk"))
 }
 
+/// Whether `info` describes an NVIDIA Kepler GPU running on the proprietary (non-`NVK`) Vulkan
+/// driver (the legacy `470.xx` / Vulkan 1.2 branch).
+pub fn is_nvidia_kepler_proprietary_vulkan(info: &crate::AdapterInfo) -> bool {
+    info.backend == crate::Backend::Vulkan
+        && info.vendor == NVIDIA_VENDOR_ID
+        && is_nvidia_kepler_device_id(info.device)
+        && !is_nvidia_kepler_nvk(info)
+}
+
+/// Whether `info` must disable content-local `SpatialNode` emission (along with the pure-scroll
+/// and persistent `ChunkArena` fast paths it drives) and paint flat `spatial_id = 0` instances.
+///
+/// On NVIDIA Kepler GPUs running the legacy proprietary `470.xx` Vulkan 1.2 driver (for example
+/// GeForce GTX 780 on `470.256.02`), scrolling `clip_rounded` images with `SpatialNode` active
+/// can leave duplicated ghost copies until a full resize redraw (#13930). Disabling `SpatialNode`
+/// keeps full Vulkan GPU rendering and `PaintKeep` enabled while routing frames through the flat
+/// `prepare_ui` upload path.
+pub fn disables_spatial_nodes(info: &crate::AdapterInfo) -> bool {
+    is_nvidia_kepler_proprietary_vulkan(info)
+}
+
 /// PCI vendor ID for Microsoft's WARP software rasterizer (`Microsoft Basic Render Driver`).
 const WARP_VENDOR_ID: u32 = 0x1414;
 

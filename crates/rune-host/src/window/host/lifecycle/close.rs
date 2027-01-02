@@ -399,7 +399,11 @@ impl Host {
     #[doc(hidden)] pub fn sync_gpu_adapter_info(&mut self, info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>) {
         self.native_handle.set_gpu_adapter_info(info.clone());
         self.shared.set_gpu_adapter_info(info.clone());
-        self.app.rt_mut().set_gpu_adapter_info(info);
+        let rt = self.app.rt_mut();
+        if info.as_deref().is_some_and(rune_gpu::present_policy::disables_spatial_nodes) {
+            rt.set_spatial_nodes_enabled(false);
+        }
+        rt.set_gpu_adapter_info(info);
     }
 
     /// Whether a close runs `on_close` (`Life::closes`).

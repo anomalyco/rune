@@ -282,6 +282,9 @@ impl HeadlessGpu {
         let info = self.gpu.adapter.get_info();
         rt.set_renderer_kind(crate::RendererKind::Gpu);
         rt.set_render_tier(Some(crate::render::render_tier_for_adapter(&info)));
+        if rune_gpu::present_policy::disables_spatial_nodes(&info) {
+            rt.set_spatial_nodes_enabled(false);
+        }
         rt.set_gpu_adapter_info(Some(Arc::new(info)));
     }
 }
