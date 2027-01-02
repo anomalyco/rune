@@ -9,6 +9,10 @@ use crate::vulkan::command::VulkanCommandBuffer;
 use crate::vulkan::device::VulkanDeviceShared;
 use crate::vulkan::swapchain::VulkanSurfaceTexture;
 use crate::vulkan::sync::SubmitSignal;
+use crate::vulkan::sync::present_plan::{
+    CbImageState, PresentSignalMode, batch_ends_in_present, plan_target_sem_ops,
+    should_signal_present,
+};
 use crate::vulkan::vk_ffi as vk;
 use crate::vulkan::{VulkanError, check_same_device, lock_unpoison};
 
@@ -177,6 +181,52 @@ pub(crate) fn validate_external_sync(
     Ok(())
 }
 
+fn cb_image_state(cb: &VulkanCommandBuffer, image: vk::Image) -> CbImageState {
+    if cb.uses.has_raw_vk_cmd() {
+        return CbImageState::Other;
+    }
+    if let Some(tr) = cb
+        .uses
+        .image_transitions
+        .iter()
+        .find(|tr| tr.mip == 0 && tr.layer == 0 && tr.texture.raw() == image)
+    {
+        return if tr.final_state.layout == vk::ImageLayout::PRESENT_SRC_KHR {
+            CbImageState::PresentReady
+        } else {
+            CbImageState::Other
+        };
+    }
+    if cb.uses.touched_images.contains(&image) {
+        CbImageState::Other
+    } else {
+        CbImageState::Untouched
+    }
+}
+
+/// Resolves per-target present-semaphore signaling for `surface_targets` in submission order.
+pub(super) fn plan_surface_signals(
+    pending_cb: Option<&VulkanCommandBuffer>,
+    command_buffers: &[VulkanCommandBuffer],
+    surface_targets: &[&mut VulkanSurfaceTexture],
+    mode: PresentSignalMode,
+) -> SmallVec<bool, INLINE_SUBMIT_SCRATCH> {
+    let mut out = SmallVec::with_capacity(surface_targets.len());
+    for target in surface_targets {
+        let ends_in_present = mode == PresentSignalMode::WhenReady && {
+            let img = target.raw_image();
+            batch_ends_in_present(
+                pending_cb
+                    .into_iter()
+                    .chain(command_buffers.iter())
+                    .map(|cb| cb_image_state(cb, img)),
+            )
+        };
+        out.push(should_signal_present(mode, ends_in_present));
+    }
+    out
+}
+
 /// Assembles `VkSubmitInfo` (plus `VkTimelineSemaphoreSubmitInfo` when any wait, signal, or Rune
 /// completion signal uses a timeline semaphore) and invokes `vkQueueSubmit` under `queue_lock`.
 ///
@@ -186,10 +236,11 @@ pub(super) fn execute_queue_submit(
     shared: &VulkanDeviceShared,
     raw_cbs: &[vk::CommandBuffer],
     surface_targets: &[&mut VulkanSurfaceTexture],
-    signal_present: bool,
+    target_signals: &[bool],
     signal: &SubmitSignal,
     sync_spec: SyncSpec<'_>,
 ) -> (Vec<VulkanQueueWait>, vk::VkResult<()>) {
+    debug_assert_eq!(surface_targets.len(), target_signals.len());
     let (staged_waits, ext_waits, ext_signals, ext_fence) = match sync_spec {
         SyncSpec::PendingWaits => (shared.pending_writes.take_waits(), &[][..], &[][..], None),
         SyncSpec::External { waits, signals, fence_raw } => (Vec::new(), waits, signals, fence_raw),
@@ -216,8 +267,8 @@ pub(super) fn execute_queue_submit(
         has_timeline |= w.value.is_some();
     }
 
-    let sig_cap =
-        ext_signals.len() + if signal_present { surface_targets.len() } else { 0 } + 1;
+    let present_sig_count = target_signals.iter().filter(|&&s| s).count();
+    let sig_cap = ext_signals.len() + present_sig_count + 1;
     let mut sig_sems: SmallVec<vk::Semaphore, INLINE_SUBMIT_SCRATCH> =
         SmallVec::with_capacity(sig_cap);
     let mut sig_vals: SmallVec<u64, INLINE_SUBMIT_SCRATCH> = SmallVec::with_capacity(sig_cap);
@@ -227,21 +278,29 @@ pub(super) fn execute_queue_submit(
         sig_vals.push(s.value.unwrap_or(0));
         has_timeline |= s.value.is_some();
     }
-    for target in surface_targets {
-        if !target.acquire_consumed {
+    for (target, &sig_present) in surface_targets.iter().zip(target_signals.iter()) {
+        let ops = plan_target_sem_ops(
+            target.acquire_consumed,
+            target.present_signaled,
+            target.presented,
+            sig_present,
+        );
+        if ops.wait_acquire {
             wait_sems.push(target.acquire_semaphore());
             wait_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
             wait_vals.push(0);
         }
-        if signal_present {
+        if ops.wait_present || ops.signal_present {
             let present_sem = target.present_semaphore();
-            if target.present_signaled && !target.presented {
+            if ops.wait_present {
                 wait_sems.push(present_sem);
                 wait_stages.push(vk::PipelineStageFlags::TOP_OF_PIPE);
                 wait_vals.push(0);
             }
-            sig_sems.push(present_sem);
-            sig_vals.push(0);
+            if ops.signal_present {
+                sig_sems.push(present_sem);
+                sig_vals.push(0);
+            }
         }
     }
 
@@ -336,7 +395,7 @@ impl VulkanQueue {
             self.pending(),
             &mut cbs,
             targets,
-            false,
+            PresentSignalMode::Never,
             false,
             SyncSpec::External { waits, signals, fence_raw },
         );

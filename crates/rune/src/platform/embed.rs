@@ -448,10 +448,12 @@ impl LayerHostCore {
     fn submit_and_present(
         &mut self,
         rt: &mut RuntimeCore,
-        prepared: PreparedEmbedFrame,
+        #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "android")), allow(unused_mut))] mut prepared: PreparedEmbedFrame,
         capture_sink: crate::frame::capture::ReplySink,
         on_release_gpu: &mut dyn FnMut(),
     ) -> Instant {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+        self.gpu.transition_for_present(&mut prepared.encoder, &prepared.frame.texture);
         self.renderer.submit(&self.gpu.queue, prepared.encoder);
         if let Some(batch) = prepared.capture {
             batch.spawn_native(Arc::clone(&self.gpu), capture_sink);
