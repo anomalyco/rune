@@ -294,6 +294,8 @@ impl RuntimeCore {
         if !touch_handle_ops.is_empty() {
             self.apply_touch_handle_ops(app, touch_handle_ops);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.capture_shared_popup_tx_requests(tx);
         self.shell_request = self.shell_request.max(tx.take_cold(|cold| &mut cold.shell));
         if let Some(next) = tx.take_cold(|cold| &mut cold.quit_consent) {
             self.quit_consent = Some(match self.quit_consent {

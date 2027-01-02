@@ -511,6 +511,10 @@ impl PopupHost {
         let mut entry_info = self.entries.remove(&id);
         if let Some(content) = entry_info.as_mut().and_then(|e| e.content.as_deref_mut()) {
             content.flush_clipboard();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(reqs) = content.core_mut().take_shared_popup_requests() {
+                self.push_shared_popup_requests(reqs);
+            }
         }
         let mut restored = false;
         for done_effect in finish_effects {
