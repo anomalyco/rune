@@ -175,6 +175,11 @@ pub(super) fn is_blocked(app: &NSApplication) -> bool {
 
 fn is_quit_key_event(event: &NSEvent) -> bool {
     let Some(key_code) = event.key_code() else { return false };
+    // Always consult the ⌘ layer (including on `KeyUp` after `⌘` is released) so layouts like
+    // "Dvorak - QWERTY ⌘" track the physical key that actually fired ⌘Q.
+    if let Some(cmd_chars) = super::keyboard::command_layer_char(key_code) {
+        return is_quit_key_chars(Some(cmd_chars.as_str()), key_code);
+    }
     let chars = event
         .characters_ignoring_modifiers()
         .map(|s| s.to_string_utf8());

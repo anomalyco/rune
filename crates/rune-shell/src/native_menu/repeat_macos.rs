@@ -16,7 +16,7 @@ use super::key_equivalent::{
     COMMAND, KeyPress, KeysFirstAction, MODIFIER_MASK, SHIFT, classify_keys_first, matches_event,
 };
 use rune_objc::app_kit::{
-    NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSMenu,
+    NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSMenu,
     NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification, NSMenuItem,
 };
 use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSThread};
@@ -160,25 +160,62 @@ pub(super) fn has_user_key_equivalent(item: &NSMenuItem) -> bool {
     true
 }
 
-fn unshifted_characters(event: &NSEvent, flags: usize) -> Option<String> {
-    if flags & SHIFT == 0 {
+fn characters_by_applying_modifiers(event: &NSEvent, mods: NSEventModifierFlags) -> Option<String> {
+    if !matches!(event.event_type(), NSEventType::KeyDown | NSEventType::KeyUp) {
         return None;
     }
-    // SAFETY: `event` is a live `KeyDown` `NSEvent`; `respondsToSelector:` guards the macOS
+    // SAFETY: `event` is a live key `NSEvent`; `respondsToSelector:` guards the macOS
     // 10.15+ `charactersByApplyingModifiers:` selector.
     let supported: BOOL =
         unsafe { msg_send![event, respondsToSelector: sel!(charactersByApplyingModifiers:)] };
     if !from_objc_bool(supported) {
         return None;
     }
-    // Keep Command so layouts that switch to QWERTY under ⌘ report the same base character
-    // AppKit matches for the menu equivalent.
-    let mods = NSEventModifierFlags(flags & COMMAND);
-    // SAFETY: verified above that `event` is a `KeyDown` `NSEvent` responding to
+    // SAFETY: verified above that `event` is a `KeyDown`/`KeyUp` `NSEvent` responding to
     // `charactersByApplyingModifiers:`, which returns a nullable `+0` `NSString *`.
     let raw: *const AnyObject = unsafe { msg_send![event, charactersByApplyingModifiers: mods] };
     // SAFETY: `raw` is null or a live `NSString *`.
-    unsafe { NSString::retain_ptr(raw) }.map(|s| s.to_string())
+    unsafe { NSString::retain_ptr(raw) }.map(|s| s.to_string_utf8())
+}
+
+/// Returns `event`'s shortcut-matching characters, honoring the active layout's `⌘` layer when
+/// `Command` is held and changes the key's character (for example "Dvorak - QWERTY ⌘", Cyrillic,
+/// Hebrew, Arabic, or Greek). Falls back to `charactersIgnoringModifiers` when the layout does
+/// not switch the key under `⌘`, preserving shifted punctuation (such as `⌘⇧=` -> `"+"` on US)
+/// and synthesized events.
+pub(crate) fn command_aware_characters(event: &NSEvent) -> Option<String> {
+    let flags = event.modifier_flags().0;
+    if flags & COMMAND != 0 {
+        let is_printable = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
+        if let Some(cmd) =
+            characters_by_applying_modifiers(event, NSEventModifierFlags(COMMAND))
+                .filter(|s| is_printable(s))
+        {
+            let base = characters_by_applying_modifiers(event, NSEventModifierFlags::empty());
+            if base.as_deref() != Some(cmd.as_str()) {
+                if flags & SHIFT != 0
+                    && let Some(shifted) = characters_by_applying_modifiers(
+                        event,
+                        NSEventModifierFlags(COMMAND | SHIFT),
+                    )
+                    .filter(|s| is_printable(s) && s.as_str() != cmd.as_str())
+                {
+                    return Some(shifted);
+                }
+                return Some(cmd);
+            }
+        }
+    }
+    event.characters_ignoring_modifiers().map(|s| s.to_string_utf8())
+}
+
+fn unshifted_characters(event: &NSEvent, flags: usize) -> Option<String> {
+    if flags & SHIFT == 0 {
+        return None;
+    }
+    // Keep Command so layouts that switch to QWERTY under ⌘ report the same base character
+    // AppKit matches for the menu equivalent.
+    characters_by_applying_modifiers(event, NSEventModifierFlags(flags & COMMAND))
 }
 
 enum Scan {
@@ -242,8 +279,7 @@ fn forward(items: &[Item], event: &NSEvent) -> bool {
     if !modal.is_null() {
         return false;
     }
-    let Some(chars) = event.characters_ignoring_modifiers() else { return false };
-    let chars = chars.to_string();
+    let Some(chars) = command_aware_characters(event) else { return false };
     let flags = event.modifier_flags().0 & MODIFIER_MASK;
     let repeat = event.is_a_repeat().unwrap_or(false);
     let mut unshifted: Option<Option<String>> = None;
