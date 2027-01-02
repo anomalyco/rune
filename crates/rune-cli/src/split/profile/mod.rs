@@ -30,7 +30,10 @@ use crate::split::dense::DenseBitSet;
 use crate::split::graph::SplitPlan;
 use crate::split::reloc::{LinkingSymbol, ParsedModule};
 
-pub use pack::{LAYOUT_HEADER, format_cold_layout, parse_cold_layout};
+pub use pack::{
+    LAYOUT_HEADER, SLOTS_HEADER, SlotMapEntry, format_cold_layout, format_slot_map,
+    parse_cold_layout, parse_slot_map,
+};
 #[cfg(test)]
 pub(crate) use pack::symbol_crate_group;
 pub use plan::{build_profile_split_plan, build_profile_split_plan_with_options};
@@ -78,6 +81,7 @@ pub struct ProfileOptions {
     pub max_chunk_bytes: u64,
     pub previous_layout: Option<PathBuf>,
     pub layout_out: Option<PathBuf>,
+    pub slots_out: Option<PathBuf>,
 }
 
 impl ProfileOptions {
@@ -159,6 +163,8 @@ pub struct ProfileSplitPlan {
     pub loader_slot: Option<u32>,
     /// `(cold_chunk_name, sorted_symbol_names)` for optional `--layout-out` sidecar emission.
     pub cold_layout: Vec<(String, Vec<String>)>,
+    /// Sorted `(slot, chunk_name, symbol)` entries for optional `--slots-out` sidecar emission.
+    pub slot_map: Vec<SlotMapEntry>,
 }
 
 /// Computes a non-zero 64-bit BLAKE3 fingerprint of an uninstrumented input `.wasm` binary.

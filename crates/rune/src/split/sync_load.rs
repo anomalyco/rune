@@ -17,7 +17,7 @@ pub struct SyncLoad {
     pub compile_ms: f64,
     /// `Table(0)` slot whose placeholder stub triggered the load, when triggered by a stub.
     pub slot: Option<u32>,
-    /// Triggering function name from the chunk's `name` section, when present.
+    /// Triggering function name from the chunk's `name` section or the loader's slot map, when available.
     pub function: Option<Box<str>>,
 }
 

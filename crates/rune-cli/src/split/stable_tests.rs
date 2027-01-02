@@ -11,11 +11,15 @@ use crate::split::abi::SPLIT_POINTS_SECTION;
 use crate::split::bridge::{MAIN_FUNC_BRIDGE_PREFIX, stable_bridge_name};
 use crate::split::patch::{write_custom_section, write_section, write_str, write_uleb128_u32};
 use crate::split::profile::{
-    LAYOUT_HEADER, ProfileOptions, ProfileSpec, compute_profile_module_hash, encode_binary_profile,
-    format_cold_layout, parse_cold_layout, symbol_crate_group,
+    LAYOUT_HEADER, ProfileOptions, ProfileSpec, SLOTS_HEADER, SlotMapEntry,
+    compute_profile_module_hash, encode_binary_profile, format_cold_layout, format_slot_map,
+    parse_cold_layout, parse_slot_map, symbol_crate_group,
 };
 use crate::split::reloc::parse_wasm_module_owned;
-use crate::split::{SplitArgs, SplitMode, SplitOptions, split_wasm_bytes_with_options};
+use crate::split::{
+    SplitArgs, SplitMode, SplitOptions, split_wasm_bytes_with_options,
+    split_wasm_file_with_profile,
+};
 
 fn svec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
@@ -339,6 +343,7 @@ fn parse_split_cli_flags_for_stable_names_and_layout_sidecars() {
         "rune", "split", "in.wasm", "-o", "dist",
         "--stable-names", "--profile", "a.prof",
         "--previous-layout", "prev.layout", "--layout-out=next.layout",
+        "--slots-out=slots.tsv",
     ]))
     .unwrap();
     assert_eq!(
@@ -356,6 +361,7 @@ fn parse_split_cli_flags_for_stable_names_and_layout_sidecars() {
                     max_chunk_bytes: crate::split::profile::DEFAULT_MAX_CHUNK_BYTES,
                     previous_layout: Some(PathBuf::from("prev.layout")),
                     layout_out: Some(PathBuf::from("next.layout")),
+                    slots_out: Some(PathBuf::from("slots.tsv")),
                 },
             },
             manifest: None,
@@ -363,7 +369,96 @@ fn parse_split_cli_flags_for_stable_names_and_layout_sidecars() {
         })
     );
     assert!(parse(&svec(&["rune", "split", "in.wasm", "-o", "dist", "--layout-out", "x"])).is_err());
+    assert!(parse(&svec(&["rune", "split", "in.wasm", "-o", "dist", "--slots-out", "x"])).is_err());
+    assert!(parse(&svec(&["rune", "split", "--finalize-manifest", "dist", "--slots-out", "x"])).is_err());
+    assert!(parse(&svec(&["rune", "split", "--instrument", "in.wasm", "-o", "out.wasm", "--slots-out", "x"])).is_err());
     assert!(parse(&svec(&["rune", "split", "--finalize-manifest", "dist", "--stable-names"])).is_err());
     assert!(parse(&svec(&["rune", "split", "--instrument", "in.wasm", "-o", "out.wasm", "--stable-names"])).is_err());
     assert!(parse(&svec(&["rune", "split", "in.wasm", "-o", "dist", "--stable-names=true"])).is_err());
+}
+
+#[test]
+fn parse_and_format_slot_map_round_trip_and_reject_malformed_lines() {
+    let entries = vec![
+        SlotMapEntry { slot: 2, chunk: "cold-0".into(), symbol: "alpha::cold_one".into() },
+        SlotMapEntry { slot: 5, chunk: "cold-1".into(), symbol: "beta::cold_two".into() },
+    ];
+    let formatted = format_slot_map(&entries);
+    assert!(formatted.starts_with(SLOTS_HEADER));
+    let parsed = parse_slot_map(&formatted).unwrap();
+    assert_eq!(
+        parsed,
+        BTreeMap::from([
+            (2u32, ("cold-0".to_string(), "alpha::cold_one".to_string())),
+            (5u32, ("cold-1".to_string(), "beta::cold_two".to_string())),
+        ])
+    );
+
+    assert!(parse_slot_map("not_a_tab\n").is_err());
+    assert!(parse_slot_map("2\tcold-0\n").is_err());
+    assert!(parse_slot_map("abc\tcold-0\tfoo\n").is_err());
+    assert!(parse_slot_map("2\t../evil\tfoo\n").is_err());
+    assert!(parse_slot_map("2\tcold-0\t\n").is_err());
+}
+
+#[test]
+fn slots_out_writes_every_placeholder_stub_slot_chunk_and_symbol() {
+    // main_entry calls cold functions `alpha::f1` and `beta::g1`, while `beta::g2` is called only
+    // from `beta::g1` (so `beta::g2` has no stub, while `alpha::f1` and `beta::g1` do).
+    let wasm = build_fn_module(
+        &[
+            ("main_entry", vec![0x00, 0x10, 1, 0x1A, 0x10, 2, 0x0B]),
+            ("alpha::f1", padded_const_body(1, 20)),
+            ("beta::g1", vec![0x00, 0x10, 3, 0x0B]),
+            ("beta::g2", padded_const_body(2, 20)),
+        ],
+        None,
+    );
+    let tmp = std::env::temp_dir().join(format!(
+        "rune-cli-slots-out-{}-{}",
+        std::process::id(),
+        rune_core::time::system_now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let in_wasm = tmp.join("in.wasm");
+    let prof_path = tmp.join("start.prof");
+    let out_dir = tmp.join("dist");
+    let layout_path = tmp.join("sidecars/layout.tsv");
+    let slots_path = tmp.join("sidecars/slots.tsv");
+
+    std::fs::write(&in_wasm, &wasm).unwrap();
+    let hash = compute_profile_module_hash(&wasm);
+    std::fs::write(&prof_path, encode_binary_profile(hash, 4, &[0b0001])).unwrap();
+
+    let opts = ProfileOptions {
+        profiles: vec![prof_path],
+        keep: Vec::new(),
+        default_keep: false,
+        max_chunk_bytes: 4096,
+        previous_layout: None,
+        layout_out: Some(layout_path.clone()),
+        slots_out: Some(slots_path.clone()),
+    };
+    split_wasm_file_with_profile(&in_wasm, &out_dir, false, None, None, &opts).unwrap();
+
+    let layout_text = std::fs::read_to_string(&layout_path).unwrap();
+    assert!(layout_text.starts_with(LAYOUT_HEADER));
+    let layout_map = parse_cold_layout(&layout_text).unwrap();
+    assert!(layout_map.contains_key("alpha::f1"));
+    assert!(layout_map.contains_key("beta::g1"));
+    assert!(layout_map.contains_key("beta::g2"));
+
+    let slots_text = std::fs::read_to_string(&slots_path).unwrap();
+    assert!(slots_text.starts_with(SLOTS_HEADER));
+    let slot_map = parse_slot_map(&slots_text).unwrap();
+    let syms: BTreeSet<&str> = slot_map.values().map(|(_, s)| s.as_str()).collect();
+    assert_eq!(syms, BTreeSet::from(["alpha::f1", "beta::g1"]));
+    for (chunk, sym) in slot_map.values() {
+        assert_eq!(layout_map.get(sym), Some(chunk));
+    }
+
+    std::fs::remove_dir_all(&tmp).ok();
 }

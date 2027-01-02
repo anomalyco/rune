@@ -13,6 +13,18 @@ use crate::split::reloc::ParsedModule;
 /// Header line written at the top of `--layout-out` sidecar files.
 pub const LAYOUT_HEADER: &str = "# rune-split-layout-v1";
 
+/// Header line written at the top of `--slots-out` sidecar files.
+pub const SLOTS_HEADER: &str = "# rune-split-slots-v1";
+
+/// One placeholder-stub slot mapping written to a `--slots-out` sidecar
+/// (`<slot>\t<chunk>\t<symbol>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotMapEntry {
+    pub slot: u32,
+    pub chunk: String,
+    pub symbol: String,
+}
+
 /// Parses a build-only `cold-N` layout sidecar (`<chunk>\t<symbol>` per line).
 ///
 /// Kept separate from `split-manifest.json` so runtime page loads never download per-function
@@ -57,6 +69,70 @@ pub fn format_cold_layout(entries: &[(String, Vec<String>)]) -> String {
         }
     }
     out
+}
+
+/// Formats sorted placeholder-stub mappings into a deterministic `--slots-out` sidecar string
+/// (`<slot>\t<chunk>\t<symbol>` per line).
+pub fn format_slot_map(entries: &[SlotMapEntry]) -> String {
+    let mut out = String::from(SLOTS_HEADER);
+    out.push('\n');
+    for entry in entries {
+        writeln!(out, "{}\t{}\t{}", entry.slot, entry.chunk, entry.symbol).ok();
+    }
+    out
+}
+
+/// Parses a build-only placeholder-stub slot map sidecar (`<slot>\t<chunk>\t<symbol>` per line)
+/// into `slot -> (chunk, symbol)`.
+pub fn parse_slot_map(text: &str) -> Result<BTreeMap<u32, (String, String)>, CliError> {
+    let mut map = BTreeMap::new();
+    for (line_no, raw) in text.lines().enumerate() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((raw_slot, rest)) = line.split_once('\t') else {
+            return Err(error_fmt(format_args!(
+                "invalid split slot map line {}: expected `<slot>\\t<chunk>\\t<symbol>`",
+                line_no + 1
+            )));
+        };
+        let Some((chunk, symbol)) = rest.split_once('\t') else {
+            return Err(error_fmt(format_args!(
+                "invalid split slot map line {}: expected `<slot>\\t<chunk>\\t<symbol>`",
+                line_no + 1
+            )));
+        };
+        let slot: u32 = raw_slot.parse().map_err(|_| {
+            error_fmt(format_args!(
+                "invalid table slot `{raw_slot}` on split slot map line {}",
+                line_no + 1
+            ))
+        })?;
+        if !is_valid_slot_chunk_name(chunk) {
+            return Err(error_fmt(format_args!(
+                "invalid chunk name `{chunk}` on split slot map line {}",
+                line_no + 1
+            )));
+        }
+        if symbol.is_empty() {
+            return Err(error_fmt(format_args!(
+                "empty symbol name on split slot map line {}",
+                line_no + 1
+            )));
+        }
+        map.insert(slot, (chunk.to_owned(), symbol.to_owned()));
+    }
+    Ok(map)
+}
+
+fn is_valid_slot_chunk_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name.contains(['/', '\\'])
+        && !name.bytes().any(|b| b <= b' ')
 }
 
 fn is_valid_cold_chunk_name(name: &str) -> bool {

@@ -61,8 +61,8 @@ use crate::split::manifest::{
 };
 use crate::split::plan::ModulePlan;
 use crate::split::profile::{
-    ProfileOptions, ProfileSpec, build_profile_split_plan_with_options,
-    compute_profile_module_hash, format_cold_layout, inject_placeholder_stubs,
+    ProfileOptions, ProfileSpec, SlotMapEntry, build_profile_split_plan_with_options,
+    compute_profile_module_hash, format_cold_layout, format_slot_map, inject_placeholder_stubs,
     instrument_wasm_file, remap_hot_after_icf, resolve_hot_funcs, warn_oversized_sync_chunks,
 };
 use crate::split::reloc::parse_wasm_module_owned;
@@ -72,7 +72,7 @@ pub const SPLIT_HELP: &str = "Split a `--emit-relocs` WebAssembly module into ma
 
 Usage:
   rune split <input.wasm> --out-dir <dir> [--pre-opt] [--stable-names] [--manifest <path>] [--chunk-tag <tag>]
-  rune split <input.wasm> --out-dir <dir> --profile <path>... [--keep <glob>...] [--no-default-keep] [--max-chunk-bytes <n>] [--previous-layout <path>] [--layout-out <path>] [--pre-opt] [--stable-names] [--manifest <path>] [--chunk-tag <tag>]
+  rune split <input.wasm> --out-dir <dir> --profile <path>... [--keep <glob>...] [--no-default-keep] [--max-chunk-bytes <n>] [--previous-layout <path>] [--layout-out <path>] [--slots-out <path>] [--pre-opt] [--stable-names] [--manifest <path>] [--chunk-tag <tag>]
   rune split --instrument <input.wasm> -o <out.wasm>
   rune split --finalize-manifest <dir> [--manifest <path>] [--chunk-tag <tag>]
 
@@ -86,6 +86,7 @@ Options:
   --max-chunk-bytes <n>       Target max bytes (code + constants) per cold chunk with --profile (default: 6291456)
   --previous-layout <path>    Keep cold functions in their prior cold-N chunk when they still fit (with --profile)
   --layout-out <path>         Write build-only cold-N symbol layout sidecar for future --previous-layout runs
+  --slots-out <path>          Write build-only placeholder-stub slot map sidecar (<slot>\\t<chunk>\\t<symbol>)
   --stable-names              Hash bridge export names from symbols instead of importer rank (less churn on redeploy)
   --pre-opt                   Emit pre-optimization chunks and manifest before `wasm-opt`
   --manifest <path>           Override manifest path (default: <out-dir>/split-manifest.json)
@@ -334,13 +335,19 @@ fn split_wasm_owned_with_tag(
     Ok(split_wasm_owned_inner(bytes, pre_opt, chunk_tag, false, None)?.0)
 }
 
+#[derive(Default)]
+struct ProfileSidecars {
+    cold_layout: Vec<(String, Vec<String>)>,
+    slot_map: Vec<SlotMapEntry>,
+}
+
 fn split_wasm_owned_inner(
     bytes: Vec<u8>,
     pre_opt: bool,
     chunk_tag: Option<&str>,
     stable_names: bool,
     profile: Option<&ProfileSpec>,
-) -> Result<(SplitOutput, Vec<(String, Vec<String>)>), CliError> {
+) -> Result<(SplitOutput, ProfileSidecars), CliError> {
     if let Some(tag) = chunk_tag {
         validate_chunk_tag(tag)?;
     }
@@ -351,7 +358,7 @@ fn split_wasm_owned_inner(
         _ => None,
     };
     icf::fold_identical_funcs(&mut parsed)?;
-    let (plan, profile_stubs, profile_loader_slot, cold_layout) =
+    let (plan, profile_stubs, profile_loader_slot, sidecars) =
         match (profile, hot_from_profile.as_mut()) {
             (Some(spec), Some(hot)) => {
                 remap_hot_after_icf(&parsed, hot);
@@ -362,9 +369,19 @@ fn split_wasm_owned_inner(
                     stable_names,
                     spec.previous_layout.as_ref(),
                 )?;
-                (p.plan, p.stubs, p.loader_slot, p.cold_layout)
+                (
+                    p.plan,
+                    p.stubs,
+                    p.loader_slot,
+                    ProfileSidecars { cold_layout: p.cold_layout, slot_map: p.slot_map },
+                )
             }
-            _ => (build_split_plan_with_options(&parsed, stable_names)?, Vec::new(), None, Vec::new()),
+            _ => (
+                build_split_plan_with_options(&parsed, stable_names)?,
+                Vec::new(),
+                None,
+                ProfileSidecars::default(),
+            ),
         };
 
     // 1. Emit, validate, and hash modules in parallel (most defined functions first), keeping
@@ -489,7 +506,7 @@ fn split_wasm_owned_inner(
         shared: shared_artifact,
         chunks: chunk_artifacts,
     };
-    Ok((SplitOutput { manifest, files }, cold_layout))
+    Ok((SplitOutput { manifest, files }, sidecars))
 }
 
 /// Reads `input`, splits it, and writes all `.wasm` files and the JSON manifest to `out_dir`.
@@ -547,7 +564,7 @@ fn split_wasm_file_inner(
     let bytes = fs::read(input).map_err(|err| {
         error_fmt(format_args!("failed to read input wasm {}: {err}", input.display()))
     })?;
-    let (output, cold_layout) =
+    let (output, sidecars) =
         split_wasm_owned_inner(bytes, pre_opt, chunk_tag, stable_names, spec.as_ref())?;
     let manifest = write_split_output(output, out_dir, manifest_override)?;
     if let Some(layout_path) = profile.and_then(|p| p.layout_out.as_deref()) {
@@ -559,10 +576,26 @@ fn split_wasm_file_inner(
                 ))
             })?;
         }
-        fs::write(layout_path, format_cold_layout(&cold_layout)).map_err(|err| {
+        fs::write(layout_path, format_cold_layout(&sidecars.cold_layout)).map_err(|err| {
             error_fmt(format_args!(
                 "failed to write split layout {}: {err}",
                 layout_path.display()
+            ))
+        })?;
+    }
+    if let Some(slots_path) = profile.and_then(|p| p.slots_out.as_deref()) {
+        if let Some(parent) = slots_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|err| {
+                error_fmt(format_args!(
+                    "failed to create slot map directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        fs::write(slots_path, format_slot_map(&sidecars.slot_map)).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to write split slot map {}: {err}",
+                slots_path.display()
             ))
         })?;
     }
