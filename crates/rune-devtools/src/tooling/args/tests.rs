@@ -38,3 +38,76 @@ fn unprefixed_headless_trigger_reports_only_unprefixed_flags_before_double_dash(
     let (pargs, _) = Args::try_parse_split(prefixed.clone()).expect("parse --rune-out");
     assert_eq!(super::unprefixed_headless_trigger(&prefixed, &pargs), None);
 }
+
+#[test]
+fn required_value_flags_reject_following_flags_and_separator() {
+    use crate::app::flags::{FlagValue, flags_for};
+
+    for (argv, expected) in [
+        (&["--tree", "--scene", "on"][..], "--tree needs a value"),
+        (&["--tree", "--scene=on"][..], "--tree needs a value"),
+        (&["--tree", "--rune-scene", "on"][..], "--tree needs a value"),
+        (&["--rune-tree", "--scene", "on"][..], "--rune-tree needs a value"),
+        (&["--tree", "--", "--app-flag"][..], "--tree needs a value"),
+        (&["--tree", "--app-flag"][..], "--tree needs a value"),
+        (&["--tree", "-h"][..], "--tree needs a value"),
+        (&["--tree"][..], "--tree needs a value"),
+        (&["--snap", "--tree", "out.json"][..], "--snap needs a value"),
+        (&["--script", "--tree", "out.json"][..], "--script needs a value"),
+        (&["--scene", "--tree", "out.json"][..], "--scene needs a value"),
+    ] {
+        let Err(err) = Args::try_parse_split(s(argv)) else {
+            panic!("expected error for {argv:?}");
+        };
+        assert_eq!(err.message(), expected, "argv={argv:?}");
+    }
+
+    for spec in flags_for(true) {
+        if !matches!(spec.value, FlagValue::Required(_)) {
+            continue;
+        }
+        let expected = format!("{} needs a value", spec.name);
+        let Err(trailing) = Args::try_parse_split(s(&[spec.name])) else {
+            panic!("expected error for trailing {}", spec.name);
+        };
+        assert_eq!(trailing.message(), expected);
+        for next in ["--", "--scene", "--rune-scene", "--app-flag", "-h"] {
+            let Err(err) = Args::try_parse_split(s(&[spec.name, next])) else {
+                panic!("expected error for {} {next}", spec.name);
+            };
+            assert_eq!(err.message(), expected, "{} {next}", spec.name);
+        }
+    }
+}
+
+#[test]
+fn required_value_flags_keep_inline_dash_and_negative_values() {
+    let (inline, extra) = Args::try_parse_split(s(&[
+        "--tree=--scene",
+        "--scene",
+        "on",
+        "--snap=--",
+        "--window=-h",
+        "--",
+        "--app-flag",
+    ]))
+    .expect("inline flag-shaped values");
+    assert_eq!(inline.tree, Some(PathBuf::from("--scene")));
+    assert_eq!(inline.scene.as_deref(), Some("on"));
+    assert_eq!(inline.snap, Some(PathBuf::from("--")));
+    assert_eq!(inline.window.as_deref(), Some("-h"));
+    assert_eq!(extra, s(&["--app-flag"]));
+
+    let (stdin_plan, _) = Args::try_parse_split(s(&["--plan", "-"])).expect("--plan -");
+    assert_eq!(stdin_plan.plan, Some(PathBuf::from("-")));
+
+    let (neg_crop, _) =
+        Args::try_parse_split(s(&["--snap", "out.png", "--crop", "-10,-20,100,50"]))
+            .expect("negative --crop coordinates");
+    assert_eq!(neg_crop.crops, vec![[-10.0, -20.0, 100.0, 50.0]]);
+
+    let Err(neg_at) = Args::try_parse_split(s(&["--at", "-0.5"])) else {
+        panic!("expected --at -0.5 to fail range validation");
+    };
+    assert_eq!(neg_at.message(), "--at must be finite and non-negative");
+}

@@ -121,6 +121,7 @@ fn invalid_cli_flags_and_scripts_return_err() {
 
     let cases: &[(&[&str], &str)] = &[
         (&["--size"], "needs a value"),
+        (&["--tree", "--scene", "on"], "--tree needs a value"),
         (&["--size", "not-a-size"], "--size is WxH"),
         (&["--scale", "0"], "--scale is a number above 0"),
         (&["--fps", "abc"], "not a number"),

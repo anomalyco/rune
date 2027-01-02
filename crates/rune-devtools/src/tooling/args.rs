@@ -397,7 +397,16 @@ fn value_or_next<'a>(
     *i += 1;
     argv.get(*i)
         .map(String::as_str)
+        .filter(|v| !is_flag_token(v))
         .ok_or_else(|| missing_value_err(flag))
+}
+
+/// Rejects `--`, any `--*` flag, and known short tooling flags (such as `-h`) as a separate-arg
+/// value so an omitted value cannot swallow the next flag. Use `--flag=value` for literal values
+/// that start with `--` or match a short tooling flag.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+fn is_flag_token(arg: &str) -> bool {
+    arg.starts_with("--") || super::flags::lookup_flag(arg).is_some()
 }
 
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]

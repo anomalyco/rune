@@ -7,7 +7,15 @@ fn next_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a s
     *i += 1;
     args.get(*i)
         .map(String::as_str)
+        .filter(|v| !is_flag_token(v))
         .ok_or_else(|| usage_fmt(format_args!("{flag} requires a value")))
+}
+
+/// Rejects `--`, any `--*` flag, and single-letter short flags (such as `-h` or `-p`) as a
+/// separate-arg value, while keeping `-` (stdin or ad-hoc signing) and negative numbers valid.
+/// Use `--flag=value` for literal flag-shaped values.
+fn is_flag_token(arg: &str) -> bool {
+    arg.starts_with("--") || matches!(arg.as_bytes(), [b'-', c] if c.is_ascii_alphabetic())
 }
 
 pub(crate) fn split_flag(arg: &str) -> (&str, Option<&str>) {
