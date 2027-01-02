@@ -16,7 +16,7 @@ use crate::shader_hash::canonicalize_constants;
 use crate::types::{DeviceKey, ShaderModuleDescriptor, ShaderSource};
 use crate::wgsl_hooks::HookShaderStage;
 #[cfg(feature = "wgsl-compiler")]
-use crate::wgsl_hooks::{ParsedWgsl, SpvStageEmitRequest};
+use crate::wgsl_hooks::{HookBinding, ParsedWgsl, SpvStageEmitRequest};
 
 use super::Device;
 use super::super::pipeline::{ShaderError, VulkanShaderModule};
@@ -26,7 +26,7 @@ use super::super::spv_entry::{
     has_multiple_entry_points, needs_separate_entry_points,
 };
 use super::super::{VulkanError, lock_unpoison};
-use super::resources::{ShaderModule, report_vk_error};
+use super::resources::{BindGroupLayout, ShaderModule, report_vk_error};
 
 const CROSS_DEVICE_ERR: &str = "cross-device Vulkan resource";
 const MAX_STAGE_CACHE_ENTRIES: usize = 64;
@@ -74,6 +74,8 @@ impl StageCacheKey {
 pub(crate) struct CachedStage {
     module: Arc<VulkanShaderModule>,
     entry_point: Arc<str>,
+    #[cfg(feature = "wgsl-compiler")]
+    bindings: Option<Arc<[HookBinding]>>,
 }
 
 pub(super) enum EntryName<'a> {
@@ -132,6 +134,22 @@ impl ShaderModuleInner {
             Self::RuntimeWgsl { stages, .. } => lock_unpoison(stages).len(),
         }
     }
+}
+
+const fn missing_stage_module_err(stage: HookShaderStage) -> &'static str {
+    match stage {
+        HookShaderStage::Vertex => "RenderPipeline requires a valid vertex shader module",
+        HookShaderStage::Fragment => "RenderPipeline requires a valid fragment shader module",
+        HookShaderStage::Compute => "ComputePipeline requires a valid compute shader module",
+    }
+}
+
+#[cfg(feature = "wgsl-compiler")]
+fn vk_group_entries(
+    layouts: &[Option<BindGroupLayout>],
+    group: u32,
+) -> Option<&[crate::types::BindGroupLayoutEntry]> {
+    layouts.get(group as usize)?.as_ref()?.raw.as_deref().map(|bgl| bgl.entries.as_slice())
 }
 
 const fn default_entry_point(stage: HookShaderStage) -> &'static str {
@@ -306,14 +324,36 @@ impl Device {
 
     pub(super) fn resolve_stage_module<'a>(
         &self,
+        label: &str,
+        layouts: &[Option<BindGroupLayout>],
         module: &ShaderModule,
         stage: HookShaderStage,
         entry_point: Option<&'a str>,
         constants: &[(&str, f64)],
     ) -> Option<(Arc<VulkanShaderModule>, EntryName<'a>)> {
-        match module.inner.as_deref()? {
+        match self.resolve_stage_module_inner(label, layouts, module, stage, entry_point, constants) {
+            Ok(pair) => Some(pair),
+            Err(true) => None,
+            Err(false) => {
+                self.0.shared.error_hub.report_validation(missing_stage_module_err(stage));
+                None
+            }
+        }
+    }
+
+    #[cfg_attr(not(feature = "wgsl-compiler"), allow(unused_variables))]
+    fn resolve_stage_module_inner<'a>(
+        &self,
+        label: &str,
+        layouts: &[Option<BindGroupLayout>],
+        module: &ShaderModule,
+        stage: HookShaderStage,
+        entry_point: Option<&'a str>,
+        constants: &[(&str, f64)],
+    ) -> Result<(Arc<VulkanShaderModule>, EntryName<'a>), bool> {
+        match module.inner.as_deref().ok_or(false)? {
             ShaderModuleInner::RawSpv(raw) => {
-                Some((Arc::clone(raw), EntryName::Borrowed(entry_point.unwrap_or(default_entry_point(stage)))))
+                Ok((Arc::clone(raw), EntryName::Borrowed(entry_point.unwrap_or(default_entry_point(stage)))))
             }
             ShaderModuleInner::Builtin {
                 device_key,
@@ -326,18 +366,29 @@ impl Device {
             } => {
                 if *device_key != self.0.shared.key {
                     report_vk_error(&self.0.shared.error_hub, &VulkanError::InvalidArgument(CROSS_DEVICE_ERR));
-                    return None;
+                    return Err(false);
                 }
                 if constants.is_empty() && split_base.is_none() {
-                    let raw = base.as_ref()?;
-                    return Some((
+                    let raw = base.as_ref().ok_or(false)?;
+                    return Ok((
                         Arc::clone(raw),
                         EntryName::Borrowed(entry_point.unwrap_or(default_entry_point(stage))),
                     ));
                 }
                 let canonical = canonicalize_constants(constants);
                 if let Some(hit) = lookup_cached_stage(variants, stage, entry_point, &canonical) {
-                    return Some((hit.module, EntryName::Shared(hit.entry_point)));
+                    #[cfg(feature = "wgsl-compiler")]
+                    if let Some(bindings) = &hit.bindings
+                        && let Err(msg) = crate::wgsl_hooks::validate_stage_bindings(
+                            stage,
+                            bindings,
+                            |g| vk_group_entries(layouts, g),
+                        )
+                    {
+                        self.0.shared.error_hub.report_validation(format!("{label}: {msg}"));
+                        return Err(true);
+                    }
+                    return Ok((hit.module, EntryName::Shared(hit.entry_point)));
                 }
                 let builtin_words = if self.needs_builtin_spv_bypass() {
                     None
@@ -347,48 +398,65 @@ impl Device {
                     lookup_builtin_spv_with_constants(wgsl_source, &canonical)
                 };
                 let compiled = if let Some(words) = builtin_words {
-                    self.create_builtin_stage_module(words, stage, entry_point)
+                    self.create_builtin_stage_module(words, stage, entry_point).map_err(|err| {
+                        report_vk_error(&self.0.shared.error_hub, &err);
+                        false
+                    })
                 } else {
                     #[cfg(feature = "wgsl-compiler")]
                     {
-                        self.compile_builtin_fallback(wgsl_source, *shader_f16, stage, entry_point, &canonical)
+                        self.compile_builtin_fallback(
+                            label,
+                            layouts,
+                            wgsl_source,
+                            *shader_f16,
+                            stage,
+                            entry_point,
+                            &canonical,
+                        )
                     }
                     #[cfg(not(feature = "wgsl-compiler"))]
                     {
-                        Err(VulkanError::Unsupported(MISSING_BUILTIN_ERR))
+                        report_vk_error(
+                            &self.0.shared.error_hub,
+                            &VulkanError::Unsupported(MISSING_BUILTIN_ERR),
+                        );
+                        Err(false)
                     }
                 };
-                match compiled {
-                    Ok(stage_mod) => {
-                        let key = StageCacheKey::new(stage, entry_point, &canonical);
-                        let chosen = insert_cached_stage(variants, key, stage_mod);
-                        Some((chosen.module, EntryName::Shared(chosen.entry_point)))
-                    }
-                    Err(err) => {
-                        report_vk_error(&self.0.shared.error_hub, &err);
-                        None
-                    }
-                }
+                let stage_mod = compiled?;
+                let key = StageCacheKey::new(stage, entry_point, &canonical);
+                let chosen = insert_cached_stage(variants, key, stage_mod);
+                Ok((chosen.module, EntryName::Shared(chosen.entry_point)))
             }
             #[cfg(feature = "wgsl-compiler")]
             ShaderModuleInner::RuntimeWgsl { device_key, shader_f16, parsed, stages } => {
                 if *device_key != self.0.shared.key {
                     report_vk_error(&self.0.shared.error_hub, &VulkanError::InvalidArgument(CROSS_DEVICE_ERR));
-                    return None;
+                    return Err(false);
+                }
+                if let Err(msg) = crate::wgsl_hooks::validate_parsed_stage_bindings(
+                    parsed,
+                    stage,
+                    entry_point,
+                    |g| vk_group_entries(layouts, g),
+                ) {
+                    self.0.shared.error_hub.report_validation(format!("{label}: {msg}"));
+                    return Err(true);
                 }
                 let canonical = canonicalize_constants(constants);
                 if let Some(hit) = lookup_cached_stage(stages, stage, entry_point, &canonical) {
-                    return Some((hit.module, EntryName::Shared(hit.entry_point)));
+                    return Ok((hit.module, EntryName::Shared(hit.entry_point)));
                 }
                 match self.compile_parsed_stage(parsed, *shader_f16, stage, entry_point, &canonical) {
                     Ok(stage_mod) => {
                         let key = StageCacheKey::new(stage, entry_point, &canonical);
                         let chosen = insert_cached_stage(stages, key, stage_mod);
-                        Some((chosen.module, EntryName::Shared(chosen.entry_point)))
+                        Ok((chosen.module, EntryName::Shared(chosen.entry_point)))
                     }
                     Err(err) => {
                         report_vk_error(&self.0.shared.error_hub, &err);
-                        None
+                        Err(false)
                     }
                 }
             }
@@ -406,13 +474,20 @@ impl Device {
                 extract_single_entry_point(words, spv_exec_model(stage), entry_point)
         {
             return VulkanShaderModule::from_spv(&self.0.shared, &split)
-                .map(|m| CachedStage { module: Arc::new(m), entry_point: Arc::from(resolved) })
+                .map(|m| CachedStage {
+                    module: Arc::new(m),
+                    entry_point: Arc::from(resolved),
+                    #[cfg(feature = "wgsl-compiler")]
+                    bindings: None,
+                })
                 .map_err(VulkanError::Shader);
         }
         VulkanShaderModule::from_spv(&self.0.shared, words)
             .map(|m| CachedStage {
                 module: Arc::new(m),
                 entry_point: Arc::from(entry_point.unwrap_or(default_entry_point(stage))),
+                #[cfg(feature = "wgsl-compiler")]
+                bindings: None,
             })
             .map_err(VulkanError::Shader)
     }
@@ -431,24 +506,49 @@ impl Device {
         let resp = (table.emit_spv_stage)(parsed, &req)
             .map_err(|err| VulkanError::Shader(ShaderError::WgslCompile(err)))?;
         let module = VulkanShaderModule::from_spv(&self.0.shared, &resp.words)?;
-        Ok(CachedStage { module: Arc::new(module), entry_point: Arc::from(resp.entry_point) })
+        let bindings = crate::wgsl_hooks::binding_hooks()
+            .and_then(|h| (h.reflect_parsed)(parsed, stage, Some(&resp.entry_point)).ok())
+            .map(Arc::from);
+        Ok(CachedStage {
+            module: Arc::new(module),
+            entry_point: Arc::from(resp.entry_point),
+            bindings,
+        })
     }
 
     #[cfg(feature = "wgsl-compiler")]
+    #[allow(clippy::too_many_arguments)]
     fn compile_builtin_fallback(
         &self,
+        label: &str,
+        layouts: &[Option<BindGroupLayout>],
         wgsl_source: &str,
         shader_f16: bool,
         stage: HookShaderStage,
         entry_point: Option<&str>,
         constants: &[(&str, f64)],
-    ) -> Result<CachedStage, VulkanError> {
+    ) -> Result<CachedStage, bool> {
+        let report = |err: VulkanError| {
+            report_vk_error(&self.0.shared.error_hub, &err);
+            false
+        };
         if parse_prebuilt_blake3(wgsl_source).is_some() {
-            return Err(VulkanError::Unsupported(MISSING_BUILTIN_ERR));
+            return Err(report(VulkanError::Unsupported(MISSING_BUILTIN_ERR)));
         }
-        let table = crate::wgsl_hooks::get().ok_or(VulkanError::Unsupported(MISSING_BUILTIN_ERR))?;
+        let table = crate::wgsl_hooks::get()
+            .ok_or_else(|| report(VulkanError::Unsupported(MISSING_BUILTIN_ERR)))?;
         let parsed = (table.parse_spv)("", wgsl_source, shader_f16)
-            .map_err(|err| VulkanError::Shader(ShaderError::WgslCompile(err)))?;
+            .map_err(|err| report(VulkanError::Shader(ShaderError::WgslCompile(err))))?;
+        if let Err(msg) = crate::wgsl_hooks::validate_parsed_stage_bindings(
+            &parsed,
+            stage,
+            entry_point,
+            |g| vk_group_entries(layouts, g),
+        ) {
+            self.0.shared.error_hub.report_validation(format!("{label}: {msg}"));
+            return Err(true);
+        }
         self.compile_parsed_stage(&parsed, shader_f16, stage, entry_point, constants)
+            .map_err(report)
     }
 }

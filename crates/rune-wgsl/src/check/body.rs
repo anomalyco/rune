@@ -42,7 +42,7 @@ pub(super) fn validate_all_bodies(
     ast: &Module,
     ctx: &CheckCtx,
     globals: &[super::GlobalBindingInfo],
-) -> Result<(), WgslError> {
+) -> Result<Vec<Box<[u32]>>, WgslError> {
     let mut fn_sigs: HashMap<&str, FnSig> = HashMap::with_capacity(ast.functions.len());
     for (idx, f) in ast.functions.iter().enumerate() {
         let ret_ty = match &f.return_ty {
@@ -132,7 +132,7 @@ pub(super) fn validate_all_bodies(
     }
     super::io::validate_entry_point_derivatives(ast, &fn_usage, &deriv_fns)?;
     super::io::validate_entry_point_subgroups(ast, &fn_usage, &subgroup_fns)?;
-    super::io::validate_entry_point_bindings(ast, globals, &fn_usage)
+    super::bindings::validate_entry_point_bindings(ast, globals, &fn_usage)
 }
 
 pub(super) struct BodyChecker<'a> {

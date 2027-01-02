@@ -202,6 +202,27 @@ impl<F> StageCache<F> {
     }
 }
 
+/// Validates that every `@group/@binding` statically used by `point` exists in `layout`, is visible
+/// to `point.kind`, and has a compatible type before consulting the stage cache (whose key only
+/// records assigned Metal slot indices and mutability, not full `BindingType`).
+#[cfg(feature = "metal-wgsl-compiler")]
+fn validate_stage_layout(
+    parsed: &ParsedIr,
+    point: &Point<'_>,
+    layout: &LayoutRaw,
+) -> Result<(), CompileError> {
+    let stage = match point.kind {
+        ShaderStage::Vertex => crate::wgsl_hooks::HookShaderStage::Vertex,
+        ShaderStage::Fragment => crate::wgsl_hooks::HookShaderStage::Fragment,
+        ShaderStage::Compute => crate::wgsl_hooks::HookShaderStage::Compute,
+    };
+    crate::wgsl_hooks::validate_parsed_stage_bindings(parsed, stage, point.entry, |group| {
+        let idx = group as usize;
+        layout.group_required(idx).then(|| layout.group_entries(idx)).flatten().map(|e| e.as_ref())
+    })
+    .map_err(CompileError::validation)
+}
+
 /// Looks up `point` in `shared.stage_cache`, compiling outside the cache lock on miss and caching
 /// only successful results (with `msl_lang` refreshed in case compilation lowered `shared.msl`).
 #[allow(clippy::too_many_arguments)]
@@ -215,6 +236,8 @@ pub(super) fn compile_cached(
     points: bool,
     hooks: &WgslCompilerHooks,
 ) -> Result<Compiled, CompileError> {
+    #[cfg(feature = "metal-wgsl-compiler")]
+    validate_stage_layout(parsed, point, layout)?;
     let key = StageCacheKey::new(shared, ir, point, layout, stage_index, points, hooks);
     let hit = shared.stage_cache.lock().get(&key);
     if let Some(cached) = hit {

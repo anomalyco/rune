@@ -506,7 +506,9 @@ fn main(@builtin(local_invocation_index) lid: u32) {
                 },
                 count: None,
             };
-            let s_rw = BindGroupLayoutEntry {
+            let extra_ro = BindGroupLayoutEntry { binding: 2, ..s_ro };
+            let extra_rw = BindGroupLayoutEntry {
+                binding: 2,
                 ty: BindingType::Buffer {
                     ty: BufferBindingType::Storage { read_only: false },
                     has_dynamic_offset: false,
@@ -524,9 +526,9 @@ fn main(@builtin(local_invocation_index) lid: u32) {
                 },
                 count: None,
             };
-            let bgl_a = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: None, entries: &[s_ro] });
-            let bgl_slot = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: None, entries: &[u_pad, s_ro] });
-            let bgl_rw = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: None, entries: &[s_rw] });
+            let bgl_a = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: None, entries: &[s_ro, extra_ro] });
+            let bgl_slot = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: None, entries: &[u_pad, s_ro, extra_ro] });
+            let bgl_rw = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: None, entries: &[s_ro, extra_rw] });
             let pl = |bgl: &exports::BindGroupLayout, imm: u32| {
                 device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
                     label: None,

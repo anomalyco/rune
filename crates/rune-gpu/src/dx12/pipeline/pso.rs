@@ -22,6 +22,20 @@ use crate::types;
 
 const MAX_COLOR_TARGETS: usize = 8;
 
+#[cfg(feature = "wgsl-compiler")]
+fn validate_stage_layout(
+    label: &str,
+    source: &str,
+    stage: crate::wgsl_hooks::HookShaderStage,
+    entry_point: &str,
+    layout: &Dx12PipelineLayout,
+) -> Result<(), Dx12Error> {
+    crate::wgsl_hooks::validate_source_stage_bindings(source, stage, Some(entry_point), |group| {
+        layout.group_layouts.get(group as usize).and_then(|opt| opt.as_deref())
+    })
+    .map_err(|msg| Dx12Error::InvalidArgument(format!("{label}: {msg}")))
+}
+
 /// Process-wide serialization lock around raw `ID3D12Device::CreateGraphicsPipelineState` and
 /// `CreateComputePipelineState` FFI calls that may enter `dxilconv.dll` or run on legacy/software
 /// drivers.
@@ -190,6 +204,30 @@ impl Dx12RenderPipeline {
         // every WGSL stage together so runtime `TEXCOORD{N}` varyings never pair with precompiled
         // Naga `LOC{N}` varyings (and specialized fragment overrides stay aligned).
         let both_precompiled = vs_pre.is_some() && (desc.fragment.is_none() || fs_pre.is_some());
+        #[cfg(feature = "wgsl-compiler")]
+        if !both_precompiled {
+            let label = desc.label.unwrap_or("RenderPipeline");
+            if let Some(src) = desc.vertex.module.wgsl_source() {
+                validate_stage_layout(
+                    label,
+                    src,
+                    crate::wgsl_hooks::HookShaderStage::Vertex,
+                    desc.vertex.entry_point,
+                    desc.layout,
+                )?;
+            }
+            if let Some(frag) = &desc.fragment
+                && let Some(src) = frag.module.wgsl_source()
+            {
+                validate_stage_layout(
+                    label,
+                    src,
+                    crate::wgsl_hooks::HookShaderStage::Fragment,
+                    frag.entry_point,
+                    desc.layout,
+                )?;
+            }
+        }
         let vs_bytes = desc
             .vertex
             .module
@@ -553,6 +591,21 @@ impl Dx12ComputePipeline {
         is_software: bool,
         allow_parallel_dxil_pso: bool,
     ) -> Result<Self, Dx12Error> {
+        #[cfg(feature = "wgsl-compiler")]
+        if let Some(src) = desc.module.wgsl_source()
+            && desc
+                .module
+                .try_resolve_precompiled(desc.entry_point, &desc.layout.bindings, desc.constants)
+                .is_none()
+        {
+            validate_stage_layout(
+                desc.label.unwrap_or("ComputePipeline"),
+                src,
+                crate::wgsl_hooks::HookShaderStage::Compute,
+                desc.entry_point,
+                desc.layout,
+            )?;
+        }
         let cs_bytes = desc
             .module
             .resolve_bytecode(
