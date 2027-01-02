@@ -1,0 +1,1 @@
+- Tooling & CLI: value-taking flags in the app tooling parser and `rune` CLI now fail with a missing-value error instead of swallowing `--` or a following flag (for example `--tree --scene on` now reports `--tree needs a value` instead of writing a file named `--scene`), while keeping `-`, negative numbers, and `--flag=value` for literal flag-shaped values (#14042).

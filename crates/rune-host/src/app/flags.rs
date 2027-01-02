@@ -521,6 +521,7 @@ define_flags! {
     }
     regular.push_str(&experimental);
     regular.push_str("\n  every flag above also accepts a --rune- prefix (for example --rune-out)\n");
+    regular.push_str("  use --flag=VALUE to pass a value that starts with --\n");
     regular.push_str("  other arguments, and everything after --, are passed to the app (rune::tooling::extra_args)\n");
     regular
 }

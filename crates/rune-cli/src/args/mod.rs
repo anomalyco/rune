@@ -4,6 +4,8 @@ mod capture;
 mod commands;
 mod flags;
 mod help;
+#[cfg(test)]
+mod tests;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
