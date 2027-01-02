@@ -4,6 +4,10 @@
 //! category of its own (one per set of actions, registered with the center before the post); a
 //! press comes back as the click, with the action and the words typed, without the app coming
 //! forward (the actions don't ask for the foreground).
+//!
+//! Requests to the center run on one serial background queue (`queue`): they can block for as long
+//! as the system's notification service does. Only the delegate is set on the calling thread, so it
+//! is in place before the app finishes launching.
 
 #![allow(unsafe_code)]
 
@@ -12,8 +16,10 @@ use std::sync::{Mutex, OnceLock};
 
 use super::dispatch::PendingGenerations;
 mod delivered;
+mod queue;
 
 pub(super) use self::delivered::{delivered, remove_group};
+pub(super) use self::queue::flush;
 #[cfg(test)]
 use self::delivered::{delivered_on, remove_group_on};
 use super::{Action, Click, Notification, Permission, PermissionOptions};
@@ -116,9 +122,11 @@ pub(super) unsafe fn get_notification_settings(
 }
 
 pub(super) fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
-    // SAFETY: `permission` is gated on `bundled()`, so `center()` returns the app's singleton
-    // `UNUserNotificationCenter` without throwing.
-    unsafe { permission_on(center(), cb) };
+    queue::run("a notification permission check", move || {
+        // SAFETY: `permission` is gated on `bundled()`, so `center()` returns the app's singleton
+        // `UNUserNotificationCenter` without throwing.
+        unsafe { permission_on(center(), cb) };
+    });
 }
 
 pub(super) unsafe fn permission_on(
@@ -158,9 +166,11 @@ pub(super) fn request_permission(
         cb(Permission::Unavailable);
         return;
     }
-    // SAFETY: `request_permission` is gated on `crate::available()` (`bundled()`), so `center()`
-    // returns the app's singleton `UNUserNotificationCenter` without throwing.
-    unsafe { request_permission_on(center(), options, cb) };
+    queue::run("a notification permission request", move || {
+        // SAFETY: `request_permission` is gated on `crate::available()` (`bundled()`), so
+        // `center()` returns the app's singleton `UNUserNotificationCenter` without throwing.
+        unsafe { request_permission_on(center(), options, cb) };
+    });
 }
 
 pub(super) unsafe fn request_permission_on(
@@ -196,16 +206,19 @@ pub(super) unsafe fn request_permission_on(
 /// `requestAuthorizationWithOptions:completionHandler:` never lets a stale
 /// `addNotificationRequest:` land after `remove` has already cleared the center.
 ///
-/// Lock order is strictly `pending_posts` -> `categories`; `UNUserNotificationCenter` calls are
-/// async XPC and never re-enter `pending_posts`.
+/// Lock order is strictly `pending_posts` -> `categories`. `UNUserNotificationCenter` calls made
+/// under it can block on the notification service, so only the queue and the center's own
+/// completion queues take it, never the app's calling thread.
 fn pending_posts() -> &'static Mutex<PendingGenerations> {
     static PENDING: OnceLock<Mutex<PendingGenerations>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(PendingGenerations::default()))
 }
 
 pub(super) fn post(n: Notification) {
-    // SAFETY: `post` is gated on `bundled()`, and `add` runs inside its own autorelease pool.
-    unsafe { post_on(center(), n, add) };
+    queue::run("a notification post", move || {
+        // SAFETY: `post` is gated on `bundled()`, and `add` runs inside its own autorelease pool.
+        unsafe { post_on(center(), n, add) };
+    });
 }
 
 unsafe fn post_on(center: *mut AnyObject, n: Notification, add_fn: unsafe fn(&Notification)) {
@@ -351,12 +364,22 @@ pub(super) unsafe fn dictionary(info: &[(String, String)]) -> *mut AnyObject {
 }
 
 pub(super) fn remove(ids: &[&str]) {
+    remove_from(center, ids);
+}
+
+/// Queues the removal of `ids` from the center that `center` returns, which is asked for on the
+/// queue. `remove` is gated on `bundled()`, so the app's own center is there without throwing.
+fn remove_from(center: unsafe fn() -> *mut AnyObject, ids: &[&str]) {
     if ids.is_empty() {
         return;
     }
-    // SAFETY: `remove` is gated on `bundled()`, so `center()` returns the app's singleton
-    // `UNUserNotificationCenter` without throwing.
-    unsafe { remove_on(center(), ids) };
+    let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+    queue::run("a notification removal", move || {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        // SAFETY: callers pass a function returning a live `UNUserNotificationCenter` (or test
+        // stand-in).
+        unsafe { remove_on(center(), &ids) };
+    });
 }
 
 unsafe fn remove_on(center: *mut AnyObject, ids: &[&str]) {
