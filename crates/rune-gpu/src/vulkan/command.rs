@@ -4,12 +4,12 @@
 //! pitch & copy bounds validation (P1-8), and attachment extent validation (P2-2).
 
 use std::collections::hash_map::Entry;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rune_alloc::{SmallBuf, SmallVec};
 
 use super::vk_ffi as vk;
-use super::{VulkanError, buffer_hazard::{ACCESS_TRANSFER, ACCESS_TRANSFER_WRITE, PreTransferTracker}, check_same_device, copy_check::{BufferSpan, CopyTextureMeta, PendingTransferBatch, build_buf_img_copy_checked}, lock_unpoison, query::validate, state_for_layout, validate_buffer_span};
+use super::{VulkanError, buffer_hazard::{ACCESS_TRANSFER, ACCESS_TRANSFER_WRITE, PreTransferTracker}, check_same_device, copy_check::{BufferSpan, CopyTextureMeta, PendingTransferBatch, build_buf_img_copy_checked}, query::validate, state_for_layout, validate_buffer_span};
 use super::buffer::{UploadRef, VulkanBuffer};
 use super::descriptors::VulkanTextureView;
 use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture, framebuffer_cache::FramebufferKey};
@@ -30,7 +30,7 @@ pub(crate) mod scratch;
 pub(crate) use self::scratch::SubresourceTransition;
 use self::scratch::{EncoderUses, LocalImagesMap, LocalQueriesMap, LocalTransientMap, PostPassTransition, VulkanEncoderScratch};
 
-const MAX_IDLE_COMMAND_POOLS: usize = 4;
+mod pool;
 
 pub struct VulkanCommandPool {
     pub(crate) raw: vk::CommandPool,
@@ -117,32 +117,17 @@ impl VulkanCommandPool {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct CommandPoolRecycler { pools: Mutex<Vec<VulkanCommandPool>> }
+pub(crate) type CommandPoolRecycler = pool::PoolRecycler<VulkanCommandPool>;
 
 impl CommandPoolRecycler {
     pub(crate) fn acquire(&self, raw: &vk::Device, family: u32) -> Result<VulkanCommandPool, VulkanError> {
-        if let Some(pool) = lock_unpoison(&self.pools).pop() { return Ok(pool); }
-        VulkanCommandPool::new(raw, family)
+        self.acquire_with(|| VulkanCommandPool::new(raw, family))
     }
-
-    pub(crate) fn recycle(&self, raw: &vk::Device, mut pool: VulkanCommandPool) {
-        pool.reset_after_completion(raw);
-        let overflow = {
-            let mut guard = lock_unpoison(&self.pools);
-            if guard.len() < MAX_IDLE_COMMAND_POOLS { guard.push(pool); None } else { Some(pool) }
-        };
-        if let Some(excess) = overflow { excess.destroy(raw); }
-    }
-
-    pub(crate) fn take_excess(&self, keep: usize) -> Vec<VulkanCommandPool> {
-        let mut guard = lock_unpoison(&self.pools);
-        if guard.len() <= keep { Vec::new() } else if keep == 0 { core::mem::take(&mut *guard) } else { guard.split_off(keep) }
+    pub(crate) fn recycle(&self, raw: &vk::Device, pool: VulkanCommandPool) {
+        self.recycle_with(pool, |p| p.reset_after_completion(raw), |p| p.destroy(raw));
     }
     pub(crate) fn trim_to(&self, raw: &vk::Device, keep: usize) { for pool in self.take_excess(keep) { pool.destroy(raw); } }
     pub(crate) fn destroy_all(&self, raw: &vk::Device) { self.trim_to(raw, 0); }
-    #[cfg(test)] pub(crate) fn push_for_test(&self, pool: VulkanCommandPool) { lock_unpoison(&self.pools).push(pool); }
-    #[cfg(test)] pub(crate) fn len(&self) -> usize { lock_unpoison(&self.pools).len() }
 }
 
 pub struct ColorAttachment<'a> {

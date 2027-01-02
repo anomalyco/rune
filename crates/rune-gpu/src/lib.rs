@@ -125,6 +125,10 @@ mod vulkan_allocator_sizing;
 mod vulkan_buffer_hazard;
 #[cfg(test)]
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[path = "vulkan/command/pool.rs"]
+mod vulkan_command_pool;
+#[cfg(test)]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 #[path = "vulkan/surface_cache.rs"]
 mod vulkan_surface_cache;
 #[cfg(any(target_os = "linux", target_os = "android"))]
